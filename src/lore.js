@@ -57,17 +57,17 @@ export function toEntry(ai, d) {
  * Scan-time gate. Removes managed entries whose knowers are not the POV or in the scene, and makes sure this chat's
  * managed books are scanned even when they are not activated. Mutates the arrays SillyTavern passes in.
  */
-export function gateEntries(lists, { managedBooks, knowersOf, present, extraEntries }) {
+export function gateEntries(lists, { managedBooks, knowersOf, present, extraEntries, allowNarrator = true }) {
     const isManaged = w => managedBooks.has(w);
+    const allowed = k => !k || !k.length || k.includes('public') || (allowNarrator && k.includes('narrator')) || k.some(id => present.has(id));
     const seen = new Set();
     for (const arr of lists) {
         for (let i = arr.length - 1; i >= 0; i--) {
             const e = arr[i]; if (!e || !isManaged(e.world)) continue;
             seen.add(e.world);
-            const k = knowersOf(e.world, e.uid);
-            if (k && k.length && !k.includes('public') && !k.some(id => present.has(id))) arr.splice(i, 1);
+            if (!allowed(knowersOf(e.world, e.uid))) arr.splice(i, 1);
         }
     }
-    const add = (extraEntries || []).filter(e => !seen.has(e.world)).filter(e => { const k = knowersOf(e.world, e.uid); return !k || !k.length || k.includes('public') || k.some(id => present.has(id)); });
+    const add = (extraEntries || []).filter(e => !seen.has(e.world)).filter(e => allowed(knowersOf(e.world, e.uid)));
     return add;
 }

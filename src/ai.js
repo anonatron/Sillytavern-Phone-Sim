@@ -12,8 +12,9 @@ function toText(res) {
     if (typeof res.content === 'string') return res.content;
     if (Array.isArray(res.content)) return res.content.filter(x => x && x.type === 'text').map(x => x.text).join('');
     if (res.choices && res.choices[0]) { const m = res.choices[0].message; const c = m ? m.content : res.choices[0].text; return Array.isArray(c) ? c.map(x => (x && x.text) || '').join('') : (c ?? ''); }
-    if (res.candidates && res.candidates[0]) return ((res.candidates[0].content || {}).parts || []).map(x => x.text || '').join('');
+    if (res.candidates && res.candidates[0]) return ((res.candidates[0].content || {}).parts || []).filter(x => x && !x.thought).map(x => x.text || '').join('');
     if (typeof res.output === 'string') return res.output;
+    if (typeof res === 'object') return '';
     return String(res);
 }
 /** Why the API ended the last reply ('stop', 'length', 'max_tokens', …) when the source tells us; '' otherwise. */
@@ -44,14 +45,14 @@ export async function callPhoneAI(p, s, o = {}) {
             stream: false, messages, model: s.ai.customModel, chat_completion_source: 'custom', custom_url: s.ai.customUrl.replace(/\/+$/, ''),
             max_tokens: maxTokens, temperature: Number(s.ai.temperature ?? 0.9),
         };
-        if (s.ai.customKey) payload.custom_include_headers = `Authorization: "Bearer ${String(s.ai.customKey).replace(/"/g, '')}"`;
+        if (s.ai.customKey) payload.custom_include_headers = `Authorization: "Bearer ${String(s.ai.customKey).replace(/["\r\n]/g, '')}"`;
         raw = await c.ChatCompletionService.processRequest(payload, {}, !o.rawFinish, o.signal || null);
     } else {
         const api = c.mainApi || '';
         const storyApi = api === 'novel' || api === 'kobold' || api === 'koboldhorde';
         const hint = 'Your main connection is a story-writing text model (NovelAI-style), which caps replies at a few hundred tokens and does not follow JSON or code instructions well. In Phone Sim settings, set “Phone AI source” to a Connection profile or custom endpoint that uses a chat/instruct model.';
         if (storyApi && !warnedStoryApi) { warnedStoryApi = true; try { toastr.warning(hint, 'Phone Sim', { timeOut: 15000 }); } catch (e) { /* no toastr */ } }
-        try { raw = await c.generateRaw({ prompt: p.user, systemPrompt: p.system, responseLength: maxTokens, trimNames: false }); }
+        try { raw = await c.generateRaw({ prompt: p.user, systemPrompt: p.system, responseLength: maxTokens, trimNames: false, ...(o.signal ? { signal: o.signal } : {}) }); }
         catch (err) { if (storyApi) throw new Error(`${err.message || err}. ${hint}`); throw err; }
     }
     lastFinish = finishOf(raw);
@@ -63,7 +64,7 @@ export async function callPhoneAI(p, s, o = {}) {
 
 /** Pull the first JSON object out of a model reply (handles code fences, prose, trailing commas, smart quotes). */
 export function parseJsonLoose(text) {
-    let t = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    let t = String(text || '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim();
     const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/i); if (fence) t = fence[1];
     const start = t.indexOf('{'); if (start < 0) throw new Error('No JSON in reply');
     let depth = 0, inStr = false, escNext = false, end = -1;
@@ -117,11 +118,9 @@ export async function callVisionAI(prompt, b64, s) {
         const url = v.customUrl || (s.ai.source === 'custom' ? s.ai.customUrl : ''); const model = v.customModel || (s.ai.source === 'custom' ? s.ai.customModel : ''); const key = v.customKey || (s.ai.source === 'custom' ? s.ai.customKey : '');
         if (!url || !model) throw new Error('Set the picture-reading endpoint URL and model in Phone Sim settings.');
         const payload = { stream: false, messages: [{ role: 'user', content: parts }], model, chat_completion_source: 'custom', custom_url: url.replace(/\/+$/, ''), max_tokens: 500, temperature: 0.2 };
-        if (key) payload.custom_include_headers = `Authorization: "Bearer ${String(key).replace(/"/g, '')}"`;
+        if (key) payload.custom_include_headers = `Authorization: "Bearer ${String(key).replace(/["\r\n]/g, '')}"`;
         raw = await c.ChatCompletionService.processRequest(payload, {}, true, null);
     }
-    lastFinish = finishOf(raw);
-    if (o.rawFinish) console.log(`[Phone Sim] ${source} reply: finish_reason=${lastFinish || '?'}, max_tokens sent=${maxTokens}`);
     const text = toText(raw).trim(); if (!text) throw new Error('The picture reader returned nothing.');
     return text;
 }

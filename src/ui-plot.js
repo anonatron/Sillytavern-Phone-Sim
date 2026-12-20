@@ -203,12 +203,12 @@ export function renderEventsTab(host, api, ui) {
         if (a === 'test') {
             const r = await api.fireEvent(ev, { prompt: ev.prompt, preview: true });
             if (r && r.scripts) {
-                const box = document.createElement('div'); box.innerHTML = `<h3>Preview: ${esc(ev.name)}</h3><small>${esc((r.j && r.j.summary) || '')}</small>${r.scripts.map(sc => `<pre class="phx-pre">${esc(sc)}</pre>`).join('')}${(r.j.public || []).map(p => `<pre class="phx-pre">[public ${esc(p.app)}] ${esc(JSON.stringify(p.items, null, 1))}</pre>`).join('')}`;
+                const box = document.createElement('div'); box.innerHTML = `<h3>Preview: ${esc(ev.name)}</h3><small>${esc((r.j && r.j.summary) || '')}</small>${r.scripts.map(sc => `<pre class="phx-pre">${esc(sc)}</pre>`).join('')}${((r.j && r.j.public) || []).map(p => `<pre class="phx-pre">[public ${esc(p.app)}] ${esc(JSON.stringify(p.items, null, 1))}</pre>`).join('')}`;
                 await ctx().callGenericPopup(box, ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true });
             }
         }
         if (a === 'dup') { const n = newEvent(Object.assign({}, JSON.parse(JSON.stringify(ev)), { id: undefined, name: ev.name + ' (copy)', runs: 0, state: {} })); delete n.id; const nn = newEvent(n); m.events.push(nn); sel = ui.eventSel = nn.id; save(); draw(); }
-        if (a === 'del') { if (await ctx().callGenericPopup(`Delete the event "${ev.name}"?`, ctx().POPUP_TYPE.CONFIRM)) { m.events = m.events.filter(x => x.id !== ev.id); sel = ui.eventSel = m.events[0] ? m.events[0].id : null; save(); draw(); } }
+        if (a === 'del') { if (await ctx().callGenericPopup(`Delete the event "${esc(ev.name)}"?`, ctx().POPUP_TYPE.CONFIRM)) { m.events = m.events.filter(x => x.id !== ev.id); sel = ui.eventSel = m.events[0] ? m.events[0].id : null; save(); draw(); } }
     };
     host.onchange = ev0 => {
         const t = ev0.target;

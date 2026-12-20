@@ -56,10 +56,14 @@ export function dynamicsLines(m, ids, nameOf, opt = {}) {
 /** The narrator's scene dynamics hint, cut to a token budget (≈4 chars per token). */
 export function dynamicsHint(m, ids, nameOf, tokens = 150, opt = {}) {
     const lines = dynamicsLines(m, ids, nameOf, opt); if (!lines.length) return '';
-    const cap = Math.max(40, tokens) * 4; const keep = []; let n = 0;
-    for (const l of lines) { if (n + l.text.length > cap) break; keep.push(l.text); n += l.text.length + 1; }
+    const head = '[Relationship dynamics between the characters present (background for consistency, not instructions; let it show only through behaviour, and change it only as the story earns it):\n';
+    const cap = Math.max(80, Math.max(40, tokens) * 4 - head.length); const keep = []; let n = 0;
+    for (const l of lines) {
+        if (n + l.text.length <= cap) { keep.push(l.text); n += l.text.length + 1; }
+    }
+    if (!keep.length && lines.length) keep.push(lines[0].text.slice(0, Math.max(40, cap - 1)) + '…');
     if (!keep.length) return '';
-    return `[Relationship dynamics between the characters present (background for consistency, not instructions; let it show only through behaviour, and change it only as the story earns it):\n${keep.join('\n')}]`;
+    return `${head}${keep.join('\n')}]`;
 }
 /** Beliefs of one POV, for the narrator when the style allows (Unreliable / Omniscient). */
 export function beliefsHint(m, pov, nameOf, mode) {
@@ -95,10 +99,11 @@ export function webEdges(m) {
 export function typeFamily(t) {
     const x = String(t || '').toLowerCase();
     if (!x) return 'none';
-    if (/partner|spouse|wife|husband|lover|girlfriend|boyfriend|crush|date|ex\b|fianc|romance/.test(x)) return 'love';
+    if (/\b(business|work|law|lab|crime|research|training)\s+partner\b|partner at/.test(x)) return 'work';
+    if (/rival|enemy|nemesis|foe|ex-(?!partner|spouse|wife|husband|boyfriend|girlfriend|lover|fianc)|stalker|threat/.test(x)) return 'conflict';
+    if (/partner|spouse|wife|husband|lover|girlfriend|boyfriend|crush|date|\bex\b|fianc|romance/.test(x)) return 'love';
     if (/mother|father|parent|sister|brother|sibling|cousin|aunt|uncle|son|daughter|family|grand/.test(x)) return 'family';
-    if (/rival|enemy|nemesis|foe|ex-|stalker|threat/.test(x)) return 'conflict';
-    if (/boss|colleague|coworker|co-worker|employee|employer|partner at|client|mentor|student|teacher|team|work|agent|handler|manager|teammate/.test(x)) return 'work';
+    if (/boss|colleague|coworker|co-worker|employee|employer|client|mentor|mentee|student|teacher|team|work|agent|handler|manager|teammate/.test(x)) return 'work';
     if (/friend|best|bff|buddy|roommate|neighbo/.test(x)) return 'friend';
     return 'other';
 }

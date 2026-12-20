@@ -4,9 +4,19 @@ import { esc } from './engine.js';
 const ctx = () => SillyTavern.getContext();
 const SKIP = '.phx-mono,[data-libjson],[data-adata],[data-notes],[data-acode],[data-import]';
 const labelOf = el => { const l = el.closest('label'); const t = l ? [...l.childNodes].filter(n => n.nodeType === 3 || (n.tagName === 'SMALL')).map(n => n.textContent).join(' ').trim() : ''; return t || el.placeholder || el.dataset.f || 'text'; };
+const PRIVATE_FIELD = 'input[type="password"],[data-my],[data-sec],[data-psy="secrets"],[data-qf="premise"]';
+function inClosedSpoiler(x) {
+    let d = x.closest('details');
+    while (d) {
+        if (d.classList.contains('phx-secret')) return true;
+        if (!d.open) { const sm = d.querySelector(':scope > summary'); if (d.classList.contains('phx-spoiler') || (sm && /spoiler|secret/i.test(sm.textContent))) return true; }
+        d = d.parentElement && d.parentElement.closest('details');
+    }
+    return false;
+}
 function formText(el) {
     const box = el.closest('.phx-rule-ed, .phx-cast-edit, .phx-sec, .phx-mbody') || el.parentElement;
-    return [...box.querySelectorAll('input.text_pole, textarea, select')].filter(x => x !== el && x.value && x.type !== 'file').slice(0, 30).map(x => `${labelOf(x)}: ${x.value}`).join('\n');
+    return [...box.querySelectorAll('input.text_pole, textarea, select')].filter(x => x !== el && x.value && x.type !== 'file' && !x.matches(PRIVATE_FIELD) && !inClosedSpoiler(x)).slice(0, 30).map(x => `${labelOf(x)}: ${x.value}`).join('\n');
 }
 export function enhanceAssist(root, api) {
     root.querySelectorAll('textarea.text_pole').forEach(el => {

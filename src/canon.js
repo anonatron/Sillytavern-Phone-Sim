@@ -27,8 +27,8 @@ export const winner = (c, a, b) => rankOf(c, a) <= rankOf(c, b) ? a : b;
 
 const tok = t => Math.ceil(String(t || '').length / 4);
 const low = t => String(t || '').toLowerCase();
-const STOP = new Set(['the', 'and', 'with', 'from', 'that', 'this', 'their', 'they', 'them', 'have', 'has', 'was', 'were', 'is', 'are', 'now', 'not', 'for', 'about', 'who', 'what', 'into', 'been', 'being', 'very', 'just', 'still']);
-export const words = t => low(t).split(/[^a-z0-9']+/).filter(w => w.length > 3 && !STOP.has(w));
+const STOP = new Set(['the', 'and', 'with', 'from', 'that', 'this', 'their', 'they', 'them', 'have', 'has', 'had', 'was', 'were', 'are', 'now', 'not', 'for', 'but', 'can', 'did', 'get', 'got', 'her', 'him', 'his', 'its', 'let', 'may', 'new', 'old', 'one', 'our', 'out', 'own', 'put', 'say', 'see', 'she', 'too', 'two', 'use', 'way', 'why', 'yet', 'you', 'all', 'any', 'how', 'about', 'who', 'what', 'into', 'been', 'being', 'very', 'just', 'still']);
+export const words = t => low(t).split(/[^a-z0-9']+/).filter(w => w.length >= 3 && !STOP.has(w));
 
 /** Topic words for a fact the watcher recorded (what a matching lorebook line would talk about). */
 const REL_WORDS = { partner: ['partner', 'dating', 'boyfriend', 'girlfriend', 'married', 'wife', 'husband', 'lover', 'together', 'relationship'], ex: ['broke', 'breakup', 'dating', 'boyfriend', 'girlfriend', 'partner', 'together', 'relationship'], crush: ['crush', 'likes', 'feelings', 'love'], enemy: ['enemy', 'hates', 'rival', 'feud'], rival: ['rival', 'compete', 'rivalry'], family: ['sister', 'brother', 'mother', 'father', 'family', 'cousin', 'parent'], friend: ['friend', 'friends', 'friendship'], close: ['best', 'close', 'friend'], work: ['works', 'colleague', 'coworker', 'boss', 'team', 'partner'], boss: ['boss', 'manager', 'works'], employee: ['works', 'employee', 'boss'], teacher: ['teacher', 'mentor', 'student'], student: ['student', 'teacher', 'mentor'] };
@@ -39,9 +39,13 @@ export function topicWords(e) {
     if (e.kind === 'know' || e.kind === 'thread') return words(e.value);
     return [];
 }
-/** Is this lorebook entry probably a Memory Books summary (history that stays true)? */
+/** Is this lorebook entry a Memory Books summary or a Phone Sim character memory (history/perspective, never edited as a factual conflict)? */
 export function isMemoryEntry(book, e) {
-    return /memory|memories|summary|recap|chronicle/i.test(String(book || '')) || /^\s*(\[?\s*(memory|summary|recap)\b)/i.test(String((e && e.comment) || '')) || !!(e && e.extensions && (e.extensions.memoryBooks || e.extensions.memory_books || e.extensions.stmb));
+    const comment = String((e && e.comment) || '');
+    return /memory|memories|summary|recap|chronicle/i.test(String(book || ''))
+        || /^\s*(\[?\s*(memory|summary|recap)\b)/i.test(comment)
+        || /^\s*(?:\d{4}-\d{2}-\d{2}|Day\s+\d+)(?:\s+\d{1,2}:\d{2})?:\s+.+\s+remembers\s+/i.test(comment)
+        || !!(e && e.extensions && (e.extensions.memoryBooks || e.extensions.memory_books || e.extensions.stmb));
 }
 const mentions = (text, names) => { const t = ' ' + low(text).replace(/[^a-z0-9']+/g, ' ') + ' '; return names.some(n => n && n.length > 1 && t.includes(' ' + low(n).replace(/[^a-z0-9']+/g, ' ').trim() + ' ')); };
 
@@ -59,14 +63,22 @@ export function candidatePairs(facts, texts, namesOf, max = 6) {
             if (!mentions(body + ' ' + (t.comment || ''), na)) continue;
             if (nb.length && !mentions(body, nb)) continue;
             const tw = new Set(words(body)); if (f.topic.length && !f.topic.some(w => tw.has(w))) continue;
-            out.push({ id: 'p' + out.length, fact: f, text: Object.assign({}, t, { excerpt: excerpt(body, [...na, ...nb]) }) });
+            const sp = excerptSpan(body, [...na, ...nb]);
+            out.push({ id: 'p' + out.length, fact: f, text: Object.assign({}, t, { excerpt: sp.text, excerptStart: sp.start, excerptEnd: sp.end, excerptFull: sp.full }) });
         }
     }
     return out;
 }
-function excerpt(body, names) {
-    const b = String(body); const i = Math.max(0, Math.min(...names.map(n => { const k = low(b).indexOf(low(n)); return k < 0 ? Infinity : k; }).concat([0]).filter(Number.isFinite)) - 200);
-    return b.slice(i, i + 700);
+/** Return a 700-char excerpt centered near the first mentioned name, plus its span in `body` so edits never truncate longer entries. */
+export function excerptSpan(body, names, size = 700) {
+    const b = String(body || '');
+    if (b.length <= size) return { text: b, start: 0, end: b.length, full: true };
+    const lb = low(b);
+    const hits = (names || []).map(n => { const q = low(n).trim(); if (!q) return Infinity; const k = lb.indexOf(q); return k < 0 ? Infinity : k; }).filter(Number.isFinite);
+    const pos = hits.length ? Math.min(...hits) : 0;
+    const start = Math.max(0, Math.min(pos - Math.min(200, Math.floor(size / 3)), b.length - size));
+    const end = Math.min(b.length, start + size);
+    return { text: b.slice(start, end), start, end, full: false };
 }
 
 /** A logged change is only canon while the profile still says the same (a later change or undo replaces it). */
@@ -74,7 +86,10 @@ function stillTrue(m, e) {
     const c = (m.cast || {})[e.a]; if (!c) return false;
     if (e.kind === 'rel') return (c.rel || {})[e.b] === e.value;
     if (e.kind === 'num') return !!((c.num || {})[e.b]) === !!e.value;
-    if (e.kind === 'detail') return e.field === 'look' && c.look === e.value;
+    if (e.kind === 'detail') {
+        if (e.field === 'aliases') return Array.isArray(c.aliases) && c.aliases.includes(e.value);
+        return ['look', 'bio', 'texting', 'kind', 'emoji'].includes(e.field) && c[e.field] === e.value;
+    }
     if (e.kind === 'network') return !!((c.networks || {})[e.net]) === (e.value === 'join');
     if (e.kind === 'thread') return e.action === 'open' && (m.threads || []).some(t => t.open && t.text === e.value);
     return false;
@@ -94,7 +109,11 @@ export function canonBlock(m, ids, nameOf, cap = 250, w = null, describe = null)
     }
     for (const a of set) {
         const c = cast[a]; if (!c) continue;
-        for (const [b, type] of Object.entries(c.rel || {})) if (set.has(b) && type) { const t = `${nameOf(a)} is ${type} to ${nameOf(b)}`; if (!lines.some(x => x.startsWith(`${nameOf(a)} is `) && x.endsWith(` to ${nameOf(b)}`))) lines.push(t); }
+        for (const [b, type] of Object.entries(c.rel || {})) if (set.has(b) && type) {
+            const na = nameOf(a), nb = nameOf(b);
+            const t = `${nb} is ${na}'s ${type}`;
+            if (!lines.some(x => x.startsWith(`${nb} is ${na}'s `) || x.startsWith(`${nb} is now ${na}'s `))) lines.push(t);
+        }
         if (c.status) lines.push(`${nameOf(a)}: ${c.status}`);
     }
     const head = '[Canon: current facts for this scene. Where lorebook entries or the card say otherwise, these are the current truth. Older history (what happened before) still stands.';

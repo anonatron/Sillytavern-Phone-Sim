@@ -95,7 +95,7 @@ export function renderAppsTab(host, api, ui) {
         if (a === 'aiedit') { const v = host.querySelector('[data-aedit]').value.trim(); if (!v) return; await api.editAppAI(p.id, v); draw(); }
         if (a === 'savecode') { const g = k => host.querySelector(`[data-acode="${k}"]`).value; api.saveAppProfile(p.id, { html: g('html'), css: g('css'), js: g('js') }); toastr.success('Saved on every phone that has it.', 'Phone Sim'); }
         if (a === 'savedata') { try { api.saveAppProfile(p.id, { data: JSON.parse(host.querySelector('[data-adata]').value) }); toastr.success('Data saved.', 'Phone Sim'); draw(); } catch (err) { toastr.error('That JSON has an error: ' + err.message); } }
-        if (a === 'delete' && await ctx().callGenericPopup(`Delete ${p.label} from every phone in this chat?`, ctx().POPUP_TYPE.CONFIRM)) {
+        if (a === 'delete' && await ctx().callGenericPopup(`Delete ${esc(p.label)} from every phone in this chat?`, ctx().POPUP_TYPE.CONFIRM)) {
             installedFor(p, m).forEach(id => api.setAppInstalled(p.id, id, false)); delete m.appProfiles[p.id]; M.save(); api.rebuildEngine(); ui.appSel = null; draw();
         }
     });

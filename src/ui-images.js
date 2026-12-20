@@ -2,6 +2,7 @@
 // photo ids the phones used that still need a picture; event pictures; and generated pictures.
 import { esc } from './engine.js';
 import { MEDIA_KINDS, SHARE_LEVELS, KIND_TYPE, schemaName } from './media.js';
+import { fileSafe } from './images.js';
 import { newRule, ruleSummary } from './rules.js';
 
 const ctx = () => SillyTavern.getContext();
@@ -41,7 +42,7 @@ export function renderImagesTab(host, api, ui) {
             ${it.role === 'event' ? (() => { const r = (m.rules || []).find(x => x.then && x.then.action === 'photo' && x.then.photo === it.key); const nm = Object.fromEntries([...Object.values(m.cast).map(c => [c.id, c.name || c.id]), ...(m.networks || []).map(n => [n.id, n.name])]); return `<div class="phx-prule">${r ? `<small>⚡ ${esc(ruleSummary(r, nm))}</small>` : '<small class="phx-warn">No rule yet: it is never sent.</small>'}<button class="menu_button phx-mini" data-mi="photorule">${r ? 'Edit rule' : '⚡ Add rule'}</button>${r ? '<button class="menu_button phx-mini" data-mi="unrule" title="Take this photo out of its rule (the rule is turned off)">Remove from rule</button>' : ''}</div>`; })() : ''}
             <small title="${esc(it.path || it.url)}">${esc(it.id)} · ${esc(usesText(uses, it.id))}</small>
             <small class="phx-dim">${esc(it.src === 'folder' ? it.folder + '/' + it.file : it.src === 'phonesim' ? it.folder + '/' + it.file : ({ card: 'Character card', persona: 'Persona', des: 'DES portrait', sprite: 'Sprite' })[it.src] + ': ' + (it.label || it.file))}${it.why ? ' · matched by ' + esc(it.why) : ''}${it.alt ? ' · could also be ' + esc(nameOf(it.alt)) : ''}${it.tidiedTo ? ' · copied by Tidy' : ''}</small>
-            <div class="phx-row phx-rmrow">${ownerFirst ? `<label class="checkbox_label" title="Tick to give several at once"><input type="checkbox" data-pick="${esc(it.key)}" ${ui.picked && ui.picked.has(it.key) ? 'checked' : ''}> pick</label>` : ''}${(it.hidden && it.kind !== 'ignore') || it.notHere ? '<button class="menu_button phx-mini" data-mi="unhide" title="Use it on the phones again">↩ Show again</button>' : `<button class="menu_button phx-mini" data-mi="hide" title="Hidden in every chat. The file stays.">🚫 Hide</button>${it.circuit === 'chat' ? '' : '<button class="menu_button phx-mini" data-mi="nothere" title="Not offered in this chat. Other chats keep it. The file stays.">⊘ Not in this chat</button>'}`}${it.src === 'folder' || it.src === 'phonesim' ? '<button class="menu_button phx-mini phx-danger" data-mi="delfile" title="Delete the file from user/images">🗑 Delete file</button>' : ''}${it.manual ? '<button class="menu_button phx-mini" data-mi="reset" title="Forget your changes to this picture">↺ Reset</button>' : ''}</div>
+            <div class="phx-row phx-rmrow">${ownerFirst ? `<label class="checkbox_label" title="Tick to give several at once"><input type="checkbox" data-pick="${esc(it.key)}" ${ui.picked && ui.picked.has(it.key) ? 'checked' : ''}> pick</label>` : ''}${(it.hidden && it.kind !== 'ignore') || it.notHere ? '<button class="menu_button phx-mini" data-mi="unhide" title="Use it on the phones again">↩ Show again</button>' : `<button class="menu_button phx-mini" data-mi="hide" title="Hidden in every chat. The file stays.">🚫 Hide</button>${it.circuit === 'chat' ? '' : '<button class="menu_button phx-mini" data-mi="nothere" title="Not offered in this chat. Other chats keep it. The file stays.">⊘ Not in this chat</button>'}`}${it.src === 'phonesim' ? '<button class="menu_button phx-mini phx-danger" data-mi="delfile" title="Delete the file from user/images">🗑 Delete file</button>' : ''}${it.manual ? '<button class="menu_button phx-mini" data-mi="reset" title="Forget your changes to this picture">↺ Reset</button>' : ''}</div>
           </div></div>`;
     };
 
@@ -76,7 +77,7 @@ export function renderImagesTab(host, api, ui) {
           <select class="text_pole" data-pf="ev">${opt('', f.ev, 'any event')}${(m.events || []).map(e => opt(e.id, f.ev, '📣 ' + e.name)).join('')}</select>
           <select class="text_pole" data-pf="show">${opt('all', f.show, 'in use + unused')}${opt('unused', f.show, 'not used yet')}${opt('hidden', f.show, 'hidden / removed')}</select></div>`;
     };
-    const dropZone = (who, role, kind, label) => `<label class="phx-drop" data-drop="${esc(who)}" data-role="${role}" data-kind="${kind}">⬇ Drop pictures here or click to add ${label}<input type="file" accept="image/*" multiple hidden data-up="${esc(who)}" data-role="${role}" data-kind="${kind}"></label>`;
+    const dropZone = (who, role, kind, label) => `<label class="phx-drop" data-drop="${esc(who)}" data-role="${esc(role)}" data-kind="${esc(kind)}">⬇ Drop pictures here or click to add ${esc(label)}<input type="file" accept="image/*" multiple hidden data-up="${esc(who)}" data-role="${esc(role)}" data-kind="${esc(kind)}"></label>`;
     const viewPeople = uses => {
         const ids = ['shared', ...castIds()];
         const live = id => allOf(id).filter(it => !it.hidden);
@@ -158,7 +159,8 @@ export function renderImagesTab(host, api, ui) {
         const owners = new Set(matched.map(it => it.owner).filter(o => o !== 'shared'));
         const inbox = lib.inbox.length, needed = api.neededPhotos().length;
         const tidyable = lib.items.filter(it => it.src === 'folder' && it.owner && !it.hidden && !it.dupOf && !it.tidiedTo && it.kind !== 'expression').length;
-        const copiesFromYours = Object.values(lib.store.items || {}).some(v => v && v.from && !/^\/?user\/images\/PhoneSim/i.test(decodeURIComponent(String(v.from))));
+        const safeDec = s0 => { try { return decodeURIComponent(String(s0)); } catch (e) { return String(s0); } };
+        const copiesFromYours = Object.values(lib.store.items || {}).some(v => v && v.from && !/^\/?user\/images\/PhoneSim/i.test(safeDec(v.from)));
         const unnamed = lib.items.filter(it => !it.named && !it.hidden && !it.dupOf && (it.src === 'folder' || it.src === 'phonesim') && it.kind !== 'expression' && !/^profile__|^ui__/.test(it.file)).length;
         const v = ui.picView;
         const tabs = [['people', `👤 People`], ['inbox', `📥 Inbox (${inbox})`], ['needed', `📷 Needed (${needed})`], ['events', '📣 Event pictures'], ['generated', '🎨 Generated']];
@@ -217,7 +219,7 @@ export function renderImagesTab(host, api, ui) {
               </ul>${p.moves.length ? '<button class="menu_button" data-mi="reorgapply">✓ Reorganize now</button>' : '<small>Nothing to move for this chat.</small>'}</div>`
             : '<button class="menu_button" data-mi="reorgplan">🔍 Preview Reorganize</button>'}` : '<div><small>✓ No files left in the old layout.</small></div>'}
           ${st.last && st.last.errors && st.last.errors.length ? `<details><summary class="phx-warn">${st.last.errors.length} files could not be moved</summary><small>${st.last.errors.map(esc).join('<br>')}</small></details>` : ''}
-          ${(r.others || []).length ? `<h4>Other chats' folders</h4>${r.others.map(o => `<div class="phx-row"><span style="flex:1"><code>${esc(o.folder)}</code> · ${o.files} files · ${esc(o.name)}${o.exists === false ? ' · <b class="phx-warn">chat not found</b>' : o.exists ? ' · chat exists' : ''}</span>${o.exists === true ? '' : `<button class="menu_button phx-mini phx-danger" data-mi="delchatfolder" data-folder="${esc(o.folder)}">🗑 Delete</button>`}</div>`).join('')}` : ''}
+          ${(r.others || []).length ? `<h4>Other chats' folders</h4>${r.others.map(o => `<div class="phx-row"><span style="flex:1"><code>${esc(o.folder)}</code> · ${o.files} files · ${esc(o.name)}${o.exists === false ? ' · <b class="phx-warn">chat not found</b>' : o.exists === true ? ' · chat exists' : ' · <small>status unknown</small>'}</span>${o.exists === true ? '' : `<button class="menu_button phx-mini phx-danger" data-mi="delchatfolder" data-folder="${esc(o.folder)}" ${o.exists === false ? '' : 'disabled title="Could not verify whether this chat still exists"'}>🗑 Delete</button>`}</div>`).join('')}` : ''}
           <div class="phx-row"><button class="menu_button phx-mini" data-mi="split" title="For a branch: copy the shared pictures into a folder for this chat only">✂ Split this chat's pictures from its branch family</button></div>
           ${st.busy ? `<div class="phx-stbusy">⏳ ${esc(st.busy)}</div>` : ''}
         </div>`;
@@ -292,7 +294,7 @@ export function renderImagesTab(host, api, ui) {
         try {
             busy = `Uploading ${files.length}…`; draw();
             if ('up' in t.dataset) { busy = ''; draw(); const rows = await uploadDetails(files, t.dataset.up, api, m, { role: t.dataset.role || 'saved', kind: t.dataset.kind || '' }); if (!rows) return; busy = `Uploading ${rows.length}…`; draw(); for (const r of rows) await api.uploadPicture(r.file, Object.assign({ owner: t.dataset.up }, r)); }
-            else if (t.dataset.need) await api.uploadPicture(files[0], { owner: t.dataset.owner || 'shared', name: `photo__${t.dataset.need}` });
+            else if (t.dataset.need) { const safe = fileSafe(t.dataset.need); const url = await api.uploadPicture(files[0], { owner: t.dataset.owner || 'shared', name: `photo__${safe}` }); if (url && safe !== t.dataset.need) await lib.setOverride(url, { id: t.dataset.need }); }
             else if (t.dataset.evup) {
                 for (const f of files) {
                     const base = 'news__' + String(f.name || 'picture').replace(/\.[a-z0-9]+$/i, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -334,7 +336,7 @@ export function renderImagesTab(host, api, ui) {
             if (a === 'unhide' && cardEl) { const o = lib.store.items[cardEl.dataset.key] || {}; await lib.setOverride(cardEl.dataset.key, { hidden: false, notIn: (o.notIn || []).filter(k => k !== lib.chatKey), kind: o.kind === 'ignore' ? undefined : o.kind }); return after(); }
             if (a === 'nothere' && cardEl) { const o = lib.store.items[cardEl.dataset.key] || {}; await lib.setOverride(cardEl.dataset.key, { notIn: [...new Set([...(o.notIn || []), lib.chatKey])] }); toastr.info('Not offered in this chat any more. Find it again under “hidden / removed”.', 'Phone Sim'); return after(); }
             if (a === 'delfile' && cardEl) {
-                const it = lib.byKey.get(cardEl.dataset.key); if (!it) return;
+                const it = lib.byKey.get(cardEl.dataset.key); if (!it || it.src !== 'phonesim') return;
                 const ok = await ctx().callGenericPopup(`<h3>Delete this file?</h3><p><code>${esc(it.folder + '/' + it.file)}</code></p><p>It is removed from user/images for every chat and can't be undone. Photos the phones already showed go back to a placeholder. A photo rule using it is turned off.</p>`, ctx().POPUP_TYPE.CONFIRM);
                 if (!ok) return;
                 busy = 'Deleting…'; draw();
@@ -362,7 +364,7 @@ export function renderImagesTab(host, api, ui) {
                 const it = lib.byKey.get(cardEl.dataset.key); if (!it) return;
                 m.rules = m.rules || []; let r = m.rules.find(x => x.then && x.then.action === 'photo' && x.then.photo === it.key);
                 if (!r) { r = newRule({ name: 'Share: ' + String(it.desc).replace(/^[^:]*:\s*/, '').slice(0, 40), when: { event: it.eventId || '', chance: 100 }, often: { mode: 'once', n: 1 }, then: { action: 'photo', photo: it.key, photoLabel: String(it.desc).replace(/^[^:]*:\s*/, ''), who: 'owner', where: 'dm' } }); m.rules.push(r); api.state.memory.save(); }
-                ui.openRule = r.id; const tb = document.querySelector('.phx-manager [data-tab="rules"]'); if (tb) tb.click(); return;
+                ui.openRule = r.id; ui.focusEvent = 'rule:' + r.id; const tb = (host.closest('.phx-manager') || document).querySelector('.phx-mtabs [data-tab="events"]'); if (tb) tb.click(); return;
             }
             if (a === 'moveev') { busy = 'Moving event pictures…'; draw(); try { const r = await api.moveEventPictures(); toastr.success(`${r.moved} moved${r.left ? `; ${r.left} need a description first` : ''}.`, 'Phone Sim'); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } busy = ''; return after(); }
             if (a === 'create') { ui.picCreate = true; return draw(); }
@@ -468,11 +470,13 @@ async function uploadDetails(files, owner, api, m, { role = 'saved', kind = '' }
     const ownWords = new Set(owner && owner !== 'shared' ? [owner, ...String((api.E().charById(owner) || {}).name || '').toLowerCase().split(/[^a-z]+/)] : []);
     const guess = f => String(f.name || '').replace(/\.[a-z0-9]+$/i, '').toLowerCase().split(/[^a-z]+/).filter(w => w.length > 2 && !ownWords.has(w) && !/^(img|image|photo|pic|dsc|screenshot|copy|final|edit)$/.test(w)).slice(0, 4).join(' ');
     const box = document.createElement('div'); box.className = 'phx-namerev';
-    box.innerHTML = `<h3>⬆ Add ${files.length} picture${files.length === 1 ? '' : 's'} ${owner === '' ? 'to the Inbox' : 'for ' + esc(owner === 'shared' ? 'anyone' : api.E().charById(owner).name)}</h3><small>${owner === '' ? 'They go to the Phone_inbox folder until you pick whose they are. ' : ''}A few words on what each shows gives it a name the phone AI understands. Leave blank to describe later.</small>
-      ${files.map((f, i) => `<div class="phx-nrow" data-n="${i}"><img src="${esc(URL.createObjectURL(f))}" alt=""><div class="phx-ncol"><small class="phx-dim">${esc(f.name)}</small>
+    const previews = files.map(f => URL.createObjectURL(f));
+    box.innerHTML = `<h3>⬆ Add ${files.length} picture${files.length === 1 ? '' : 's'} ${owner === '' ? 'to the Inbox' : 'for ' + esc(owner === 'shared' ? 'anyone' : api.E().charById(owner).name)}</h3><small>${owner === '' ? 'They go to the PhoneSim_inbox folder until you pick whose they are. ' : ''}A few words on what each shows gives it a name the phone AI understands. Leave blank to describe later.</small>
+      ${files.map((f, i) => `<div class="phx-nrow" data-n="${i}"><img src="${esc(previews[i])}" alt=""><div class="phx-ncol"><small class="phx-dim">${esc(f.name)}</small>
         <div class="phx-row"><input class="text_pole" data-nf="desc" value="${esc(guess(f))}" placeholder="what it shows (2-4 words)"><select class="text_pole" data-nf="kind">${MEDIA_KINDS.filter(([k]) => k !== 'ignore').map(([k, l]) => o(k, kind || (owner === 'shared' ? 'meme' : 'photo'), l)).join('')}</select></div>
         <div class="phx-row"><input class="text_pole" data-nf="situation" placeholder="when / where (optional)"><select class="text_pole" data-nf="role">${o('saved', role, '📁 Camera roll')}${o('event', role, '⏳ Event photo')}</select><select class="text_pole" data-nf="eventId">${o('', '', 'no event')}${evs.map(e => o(e.id, '', '📣 ' + e.name)).join('')}</select></div></div></div>`).join('')}`;
     const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Upload', cancelButton: 'Cancel', wide: true, allowVerticalScrolling: true });
+    previews.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
     if (!ok) return null;
     return [...box.querySelectorAll('[data-n]')].map(el => { const v = k => el.querySelector(`[data-nf="${k}"]`).value; return { file: files[Number(el.dataset.n)], desc: v('desc').trim(), kind: v('kind'), role: v('role'), eventId: v('eventId'), situation: v('situation').split(',').map(x => x.trim()).filter(Boolean).slice(0, 3) }; });
 }

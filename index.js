@@ -10,7 +10,7 @@
  *      text people, call them, browse their apps (incl. AI-built apps), run custom actions.
  * Old ```[[PHONE:…]]``` and ```[[INTERNAL:…]]``` blocks from the v3 userscript keep working, no AI needed.
  */
-import { createEngine, hash32, slug, esc, HEADER_RE, DEFAULT_PATHS } from './src/engine.js';
+import { createEngine, hash32, slug, esc, cssUrl, HEADER_RE, DEFAULT_PATHS } from './src/engine.js';
 import { DEFAULT_LIBRARY } from './src/preset-default.js';
 import { ImageStore, chatKeyFor, folderFor } from './src/imagestore.js';
 import * as V from './src/vault.js';
@@ -102,29 +102,49 @@ const DEFAULTS = {
     actAs: false,      // 🎭 record significant phone actions as the phone owner's
 };
 
+const numOr = (v, d) => { if (v === '' || v == null) return d; const n = Number(v); return Number.isFinite(n) ? n : d; };
+class ChatChangedError extends Error { constructor() { super('Chat changed'); this.chatChanged = true; this.aborted = true; } }
+const isChatAbort = e => !!(e && (e.chatChanged || e.aborted || e.name === 'AbortError'));
+function combineSignals(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') return AbortSignal.any([a, b]);
+    const c = new AbortController();
+    const fire = () => c.abort();
+    if (a.aborted || b.aborted) c.abort();
+    else { a.addEventListener('abort', fire, { once: true }); b.addEventListener('abort', fire, { once: true }); }
+    return c.signal;
+}
+
 export const state = {
     memory: new PhoneMemory(), store: new ImageStore(), media: new MediaLibrary(), engine: null, generating: new Set(), attempted: new Set(), scriptCache: new Map(),
     pop: { pov: null, ckey: null, key: null, screen: null }, popFrame: null, settingsScope: 'global',
     handoff: { ids: [], text: '' }, inflight: null, woven: { sig: '', text: '' }, sceneCache: null, trayOpen: false,
+    chatEpoch: 0, chatAbort: null, askStartTimer: null, decorateTimer: null,
 };
 
 /* ------------------------------------------------------------------ phone AI calls: usage meter + undo snapshots */
-const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'cast', 'groups', 'notes', 'eventLog', 'queue'];
+const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appSkins', 'networks', 'worldSheet', 'quests', 'clock', 'weather', 'loreInbox', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'lockedThreads', 'conflicts', 'watcher'];
 function snapshot(label) {
     const m = mem(); if (!m) return;
-    const snap = { label, at: Date.now(), data: JSON.parse(JSON.stringify(Object.fromEntries(UNDO_FIELDS.map(k => [k, m[k]])))) };
+    const snap = { label, at: Date.now(), chatId: m.chatId || '', data: JSON.parse(JSON.stringify(Object.fromEntries(UNDO_FIELDS.map(k => [k, m[k]])))) };
     state.undo = [...(state.undo || []), snap].slice(-5);
 }
 export function undoLast() {
-    const m = mem(); const snap = (state.undo || []).pop(); if (!m || !snap) { toastr.info('Nothing to undo.', 'Phone Sim'); return false; }
-    Object.assign(m, JSON.parse(JSON.stringify(snap.data))); state.scriptCache.clear();
+    const m = mem(); if (!m) { toastr.info('Nothing to undo.', 'Phone Sim'); return false; }
+    const list = state.undo || []; let snap = null;
+    while (list.length) { const cand = list.pop(); if (!cand.chatId || !m.chatId || cand.chatId === m.chatId) { snap = cand; break; } }
+    if (!snap) { toastr.info('Nothing to undo.', 'Phone Sim'); return false; }
+    const restored = JSON.parse(JSON.stringify(snap.data || {}));
+    for (const k of UNDO_FIELDS) { if (Object.prototype.hasOwnProperty.call(restored, k)) m[k] = restored[k]; else delete m[k]; }
+    state.scriptCache.clear();
     state.memory.save(); rebuildEngine(); updateInjection(); refreshQueueUi(); renderPopout(); decorateAll();
     toastr.info(`Undid: ${snap.label}`, 'Phone Sim'); return true;
 }
 const tokGuess = t => Math.ceil(String(t || '').length / 4);
-const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules', 'actions', 'appfill', 'calls', 'combined', 'cadence', 'offscreen', 'presence']);
+const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules', 'actions', 'appfill', 'calls', 'combined', 'cadence', 'offscreen', 'offscreen-life', 'presence']);
 /* v4.33 Budget center: every call is logged; background calls wait for the next turn when a message's total would pass the ceiling. */
-export const BACKGROUND_KINDS = new Set(['memories', 'mystery', 'presence', 'feed:social', 'feed:calendar', 'feed:jobs', 'combined', 'events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'canon', 'weave', 'lore', 'other']);
+export const BACKGROUND_KINDS = new Set(['memories', 'mystery', 'presence', 'feed:social', 'feed:calendar', 'feed:jobs', 'combined', 'events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'offscreen-life', 'backlog', 'canon', 'weave', 'lore', 'other']);
 class BudgetWait extends Error { constructor(msg) { super(msg); this.budget = true; } }
 function turnSpend() { const m = mem(); const t = (m && m.turn) || 0; if (!state.spend || state.spend.turn !== t) state.spend = { turn: t, tokens: 0, calls: 0, waited: 0 }; return state.spend; }
 function budgetGate(kind, estimate, label) {
@@ -137,14 +157,18 @@ function budgetGate(kind, estimate, label) {
 }
 function logCall(x) { const m = mem(); if (!m) return; m.callLog = [...(m.callLog || []), Object.assign({ at: Date.now(), turn: m.turn || 0 }, x)].slice(-50); }
 async function callPhoneAI(p, s, o = {}) {
+    const epoch = state.chatEpoch;
+    const sig = combineSignals(o.signal, state.chatAbort && state.chatAbort.signal);
+    if (sig) o = Object.assign({}, o, { signal: sig });
     { const kind = o.kind || callKind(p.system); const cap = Number(((s && s.ai && s.ai.tokensByKind) || {})[kind]); if (cap > 0) o = Object.assign({}, o, { maxTokens: cap }); }
     { const kind = o.kind || callKind(p.system); budgetGate(kind, tokGuess(p.system) + tokGuess(p.user) + (Number(o.maxTokens) || Number(s.ai.maxTokens) || 1600), o.label); }
-    if (!o.noUndo) snapshot(o.label || 'phone AI result');
+    if (!o.noUndo && !o.preview) snapshot(o.label || 'phone AI result');
     { try { const nn = mem() ? NAMES.namesNote(mem(), nameOf, { tellReal: (S().names || {}).tellReal !== false, phone: true }) : ''; if (nn) p = Object.assign({}, p, { user: p.user + '\n\n' + nn }); } catch (e) { console.warn('[Phone Sim] names', e); } }
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = psycheSheet(p.user, o.ids, !!o.isolated); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] psyche', e); } }
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = o.isolated ? '' : npcSheet(o.pov); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] npc list', e); } }
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = photoSheet({ eventId: o.eventId, text: p.user }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
     let out = await callPhoneAIRaw(p, s, o);
+    if (epoch !== state.chatEpoch) throw new ChatChangedError();
     // JSON calls: a reply with no JSON at all (prose, or a reasoning model that spent the budget thinking) gets one stricter retry with more room
     const wantsJson = /JSON/.test(p.system || '') && (o.kind || callKind(p.system)) !== 'apps' && !o.noJsonRetry;
     let bad = ''; if (wantsJson) { const vis = String(out).replace(/<think>[\s\S]*?(<\/think>|$)/gi, ''); if (!/[{[]/.test(vis)) bad = 'had no JSON'; else { try { parseJsonLoose(out); } catch (e) { bad = 'was not valid JSON'; } } }
@@ -152,6 +176,7 @@ async function callPhoneAI(p, s, o = {}) {
         console.warn(`[Phone Sim] reply ${bad}, retrying once. It began:`, String(out).slice(0, 600));
         const more = Math.min(200000, Math.max(2000, (o.maxTokens || Number(s.ai.maxTokens) || 1600) * 2));
         out = await callPhoneAIRaw(Object.assign({}, p, { user: p.user + '\n\nIMPORTANT: Reply with ONLY the JSON object described above, starting with { and ending with }. Valid JSON: double quotes around every key and string, \\" for quotes inside text, no line breaks inside strings. No thinking out loud, no prose, no code fences.' }), s, Object.assign({}, o, { maxTokens: more }));
+        if (epoch !== state.chatEpoch) throw new ChatChangedError();
     }
     const m = mem();
     if (m) {
@@ -165,7 +190,7 @@ async function callPhoneAI(p, s, o = {}) {
     return out;
 }
 const CALL_KINDS = () => new Map([[P.EXPAND_SYSTEM, 'expand'], [P.REPLY_SYSTEM, 'replies'], [P.CALL_SYSTEM, 'calls'], [P.SEARCH_SYSTEM, 'search'], [P.SCAN_SYSTEM, 'scan'], [P.APP_SYSTEM, 'apps'], [P.APP_EDIT_SYSTEM, 'apps'], [P.KIT_EDIT_SYSTEM, 'apps'], [P.APP_CONTENT_SYSTEM, 'appfill'], [P.KIT_FILL_SYSTEM, 'appfill'], [P.KIT_PROFILE_SYSTEM, 'apps'], [P.ACTION_SYSTEM, 'actions'], [P.WEAVE_SYSTEM, 'weave'], [P.WORLD_SYSTEM, 'world'], [P.SUGGEST_EVENTS_SYSTEM, 'suggest'], [P.SUGGEST_RULES_SYSTEM, 'suggest'], [P.LORE_SYSTEM, 'lore'], [P.QUEST_BRIEF_SYSTEM, 'quests'], [P.IMAGE_SYSTEM, 'pictures'], [P.PROFILE_FILL_SYSTEM, 'profiles'], [P.CONTACTS_SYSTEM, 'profiles'], [P.ASSIST_SYSTEM, 'suggest'], [P.COPILOT_SYSTEM, 'copilot'], [P.WATCHER_SYSTEM, 'watcher'], [P.NEWS_SYSTEM, 'appfill'], [P.FORUM_SYSTEM, 'appfill'], [P.SOCIAL_POST_SYSTEM, 'actions']]);
-let _ck = null; function callKind(sys) { _ck = _ck || [...CALL_KINDS()].map(([k, v]) => [String(k).split('{{')[0].slice(0, 80), v]); const t = String(sys || ''); const hit = _ck.find(([k]) => k && t.startsWith(k)); return hit ? hit[1] : 'other'; }
+let _ck = null; function callKind(sys) { _ck = _ck || [...CALL_KINDS()].map(([k, v]) => [String(k).split('{{')[0].slice(0, 200), v]).sort((a, b) => b[0].length - a[0].length); const t = String(sys || ''); const hit = _ck.find(([k]) => k && t.startsWith(k)); return hit ? hit[1] : 'other'; }
 export function usageText() {
     const m = mem(); const u = (m && m.usage) || { calls: 0, inTok: 0, outTok: 0, images: 0 }; const pr = S().usage || {};
     const cost = (u.inTok * (Number(pr.inPrice) || 0) + u.outTok * (Number(pr.outPrice) || 0)) / 1e6 + u.images * (Number(pr.imagePrice) || 0);
@@ -173,24 +198,38 @@ export function usageText() {
 }
 
 /* ------------------------------------------------------------------ settings + story */
+const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SECRET_KEY_RE = /^(customKey|apiKey)$/;
+const isSecretPath = p => p.some(k => SECRET_KEY_RE.test(String(k)));
+const UNWRAP = Symbol('phx.unwrap');
+const _migratedSettings = new WeakSet();
+function mergeDefaults(dst, defs) {
+    let changed = false;
+    for (const [k, v] of Object.entries(defs)) {
+        if (dst[k] === undefined) { dst[k] = JSON.parse(JSON.stringify(v)); changed = true; }
+        else if (isPlain(v) && isPlain(dst[k])) { if (mergeDefaults(dst[k], v)) changed = true; }
+    }
+    return changed;
+}
 export function S() {
     const es = ctx().extensionSettings;
     if (!es[MODULE]) es[MODULE] = {};
     const s = es[MODULE];
-    for (const [k, v] of Object.entries(DEFAULTS)) {
-        if (s[k] === undefined) s[k] = JSON.parse(JSON.stringify(v));
-        else if (v && typeof v === 'object' && !Array.isArray(v) && s[k] && typeof s[k] === 'object') for (const [k2, v2] of Object.entries(v)) if (s[k][k2] === undefined) s[k][k2] = JSON.parse(JSON.stringify(v2));
+    if (!_migratedSettings.has(s)) {
+        _migratedSettings.add(s);
+        let changed = mergeDefaults(s, DEFAULTS);
+        if (s.weather && !s.weather._v436) { s.weather.units = 'C'; s.weather._v436 = true; changed = true; } // v4.36: °C is the default
+        if (s.feeds && !s.feeds._v435) { const sc = s.feeds.schedule; if (sc && sc.news) sc.news.mode = s.feeds.newsDaily === false ? 'off' : 'day'; if (sc && sc.forum) sc.forum.mode = s.feeds.forumDaily ? 'day' : 'off'; s.feeds._v435 = true; changed = true; }
+        // v4.7: new image layout (PhoneSim_shared / PhoneSim_<character>) and a fresh default library
+        if ((s.layoutV || 0) < 2) { s.paths = { ...DEFAULT_PATHS }; if (s.library !== 'custom') s.library = 'default'; s.layoutV = 2; changed = true; }
+        if (!s.paths.socialShared) { s.paths.socialShared = DEFAULT_PATHS.socialShared; changed = true; }
+        // v4.19: saved photos default to all chats, event photos to this chat; a shorter photo list for the phone AI (must precede v4.26 layoutV 3)
+        if ((s.photosV || 0) < 1) { s.photos.scope = 'story'; s.photos.eventScope = 'chat'; if (Number(s.photos.maxOffered) === 30) s.photos.maxOffered = 15; s.photosV = 1; changed = true; }
+        // v4.26: one folder per chat + an opt-in library; chats are closed by default
+        if ((s.layoutV || 0) < 3) { s.paths = { ...DEFAULT_PATHS }; s.photos = Object.assign({}, s.photos, { scope: 'chat', eventScope: 'chat' }); s.layoutV = 3; changed = true; }
+        if (changed && typeof ctx().saveSettingsDebounced === 'function') saveSettings();
     }
-    if (s.weather && !s.weather._v436) { s.weather.units = 'C'; s.weather._v436 = true; } // v4.36: °C is the default
-    if (s.feeds && !s.feeds._v435) { const sc = s.feeds.schedule; sc.news.mode = s.feeds.newsDaily === false ? 'off' : 'day'; sc.forum.mode = s.feeds.forumDaily ? 'day' : 'off'; s.feeds._v435 = true; }
-    if (s.feeds && s.feeds.schedule) for (const [k, v] of Object.entries(DEFAULTS.feeds.schedule)) s.feeds.schedule[k] = Object.assign({}, v, s.feeds.schedule[k] || {});
-    // v4.7: new image layout (PhoneSim_shared / PhoneSim_<character>) and a fresh default library
-    if ((s.layoutV || 0) < 2) { s.paths = { ...DEFAULT_PATHS }; if (s.library !== 'custom') s.library = 'default'; s.layoutV = 2; }
-    if (!s.paths.socialShared) s.paths.socialShared = DEFAULT_PATHS.socialShared;
-    // v4.26: one folder per chat + an opt-in library; chats are closed by default
-    if ((s.layoutV || 0) < 3) { s.paths = { ...DEFAULT_PATHS }; s.photos = Object.assign({}, s.photos, { scope: 'chat', eventScope: 'chat' }); s.layoutV = 3; }
-    // v4.19: saved photos default to all chats, event photos to this chat; a shorter photo list for the phone AI
-    if ((s.photosV || 0) < 1) { s.photos.scope = 'story'; s.photos.eventScope = 'chat'; if (Number(s.photos.maxOffered) === 30) s.photos.maxOffered = 15; s.photosV = 1; }
     return settingsView(s);
 }
 /* ---------- per-chat setting overrides
@@ -198,20 +237,45 @@ export function S() {
    mem.settingsOverride) wins when read. Writes go to this chat while the settings scope is "This chat", or when the
    value is already overridden here; otherwise to the global settings. */
 export const rawSettings = () => { const es = ctx().extensionSettings; return es[MODULE] || (es[MODULE] = {}); };
-const isPlain = v => v && typeof v === 'object' && !Array.isArray(v);
+function unwrap(v, seen = new WeakSet()) {
+    if (!v || typeof v !== 'object') return v;
+    if (v[UNWRAP]) v = v[UNWRAP];
+    if (seen.has(v)) return v;
+    if (Array.isArray(v)) { seen.add(v); return v.map(x => unwrap(x, seen)); }
+    if (isPlain(v)) { seen.add(v); const o = {}; for (const k of Object.keys(v)) if (!BAD_KEYS.has(k)) o[k] = unwrap(v[k], seen); return o; }
+    return v;
+}
+function stripSecrets(v) {
+    if (Array.isArray(v)) return v.map(stripSecrets);
+    if (!isPlain(v)) return v;
+    const o = {};
+    for (const [k, x] of Object.entries(v)) if (!BAD_KEYS.has(k) && !SECRET_KEY_RE.test(k)) o[k] = stripSecrets(x);
+    return o;
+}
+function syncSecretsToRaw(rawObj, val) {
+    if (!isPlain(rawObj) || !isPlain(val)) return;
+    for (const [k, x] of Object.entries(val)) {
+        if (BAD_KEYS.has(k)) continue;
+        if (SECRET_KEY_RE.test(k)) rawObj[k] = x;
+        else if (isPlain(x) && isPlain(rawObj[k])) syncSecretsToRaw(rawObj[k], x);
+    }
+}
 const OV = () => { const m = state.memory && state.memory.mem; return m && isPlain(m.settingsOverride) ? m.settingsOverride : null; };
-function ovHas(path) { let o = OV(); for (const k of path) { if (!isPlain(o) || !Object.prototype.hasOwnProperty.call(o, k)) return false; o = o[k]; } return true; }
+function ovHas(path) { let o = OV(); for (const k of path) { if (BAD_KEYS.has(String(k)) || !isPlain(o) || !Object.prototype.hasOwnProperty.call(o, k)) return false; o = o[k]; } return true; }
 function ovGet(path) { let o = OV(); for (const k of path) o = o[k]; return o; }
 export function ovSet(path, val) {
-    const m = state.memory && state.memory.mem; if (!m) return;
+    const m = state.memory && state.memory.mem;
+    if (!m || !Array.isArray(path) || !path.length || path.some(k => BAD_KEYS.has(String(k))) || isSecretPath(path)) return;
+    const cleaned = val === undefined ? undefined : stripSecrets(JSON.parse(JSON.stringify(unwrap(val))));
     let o = isPlain(m.settingsOverride) ? m.settingsOverride : (m.settingsOverride = {});
     path.slice(0, -1).forEach(k => { if (!isPlain(o[k])) o[k] = {}; o = o[k]; });
-    o[path[path.length - 1]] = val === undefined ? val : JSON.parse(JSON.stringify(val));
+    o[path[path.length - 1]] = cleaned;
     state.memory.save();
 }
 export function ovClear(path) {
     const m = state.memory && state.memory.mem; if (!m || !isPlain(m.settingsOverride)) return;
     if (!path || !path.length) { m.settingsOverride = {}; state.memory.save(); return; }
+    if (path.some(k => BAD_KEYS.has(String(k)))) return;
     let o = m.settingsOverride; for (const k of path.slice(0, -1)) { if (!isPlain(o[k])) return; o = o[k]; }
     delete o[path[path.length - 1]];
     // drop empty parents
@@ -220,18 +284,90 @@ export function ovClear(path) {
 }
 export const overrideCount = () => { const n = o => isPlain(o) ? Object.values(o).reduce((a, v) => a + (isPlain(v) ? n(v) : 1), 0) : 0; return n(OV()); };
 export const isOverridden = key => ovHas(String(key).split('.'));
-function viewOf(target, path) {
+function assignWithOverrides(rawObj, path, next) {
+    const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+    for (const ck of Object.keys(rawObj)) {
+        if (!hasOwn(next, ck) && !ovHas([...path, ck])) delete rawObj[ck];
+    }
+    for (const [ck, cv] of Object.entries(next)) {
+        if (BAD_KEYS.has(ck)) continue;
+        const cp = [...path, ck];
+        if (isSecretPath(cp)) { rawObj[ck] = cv; continue; }
+        if (ovHas(cp)) {
+            const ov = ovGet(cp);
+            if (isPlain(rawObj[ck]) && isPlain(cv) && isPlain(ov)) assignWithOverrides(rawObj[ck], cp, cv);
+            else if (JSON.stringify(cv) !== JSON.stringify(ov)) ovSet(cp, cv);
+        } else {
+            rawObj[ck] = cv;
+        }
+    }
+}
+function viewOf(target, path, inOv = false) {
+    const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
     return new Proxy(target, {
         get(t, k) {
-            if (typeof k === 'symbol') return t[k];
-            const p = [...path, k]; const raw = t[k];
-            if (isPlain(raw)) return viewOf(raw, p);
-            return ovHas(p) ? ovGet(p) : raw;
+            if (k === UNWRAP) return t;
+            if (typeof k === 'symbol' || BAD_KEYS.has(k)) return t[k];
+            const p = [...path, k];
+            if (isSecretPath(p)) return inOv ? undefined : t[k];
+            const raw = t[k];
+            if (!inOv && hasOwn(t, k) && isPlain(raw)) return viewOf(raw, p, false);
+            if (ovHas(p)) { const ov = ovGet(p); return isPlain(ov) ? viewOf(ov, p, true) : ov; }
+            return inOv && isPlain(raw) ? viewOf(raw, p, true) : raw;
         },
         set(t, k, v) {
+            if (typeof k === 'symbol') { t[k] = v; return true; }
+            if (BAD_KEYS.has(k)) return true;
             const p = [...path, k];
-            if (state.settingsScope === 'chat' || ovHas(p)) ovSet(p, v); else t[k] = v;
+            const cleanVal = unwrap(v);
+            if (isSecretPath(p)) { if (!inOv) t[k] = cleanVal; return true; }
+            if (inOv || state.settingsScope === 'chat') {
+                if (!inOv && isPlain(t[k]) && isPlain(cleanVal)) syncSecretsToRaw(t[k], cleanVal);
+                ovSet(p, cleanVal);
+            } else if (ovHas(p)) {
+                if (isPlain(t[k]) && isPlain(cleanVal) && isPlain(ovGet(p))) assignWithOverrides(t[k], p, cleanVal);
+                else { if (isPlain(t[k]) && isPlain(cleanVal)) syncSecretsToRaw(t[k], cleanVal); ovSet(p, cleanVal); }
+            } else {
+                t[k] = cleanVal;
+            }
             return true;
+        },
+        deleteProperty(t, k) {
+            if (typeof k === 'symbol') return Reflect.deleteProperty(t, k);
+            if (BAD_KEYS.has(k)) return true;
+            const p = [...path, k];
+            if (isSecretPath(p)) { if (!inOv) delete t[k]; return true; }
+            if (inOv || state.settingsScope === 'chat' || ovHas(p)) ovClear(p);
+            else delete t[k];
+            return true;
+        },
+        has(t, k) {
+            if (typeof k === 'string' && !BAD_KEYS.has(k)) {
+                const p = [...path, k];
+                if (isSecretPath(p)) return inOv ? false : Reflect.has(t, k);
+                if (ovHas(p)) return true;
+            }
+            return Reflect.has(t, k);
+        },
+        ownKeys(t) {
+            const keys = new Set(Reflect.ownKeys(t).filter(k => !(inOv && typeof k === 'string' && isSecretPath([...path, k]))));
+            if (ovHas(path)) {
+                const ov = ovGet(path);
+                if (isPlain(ov)) for (const k of Object.keys(ov)) if (!BAD_KEYS.has(k) && !isSecretPath([...path, k])) keys.add(k);
+            }
+            return [...keys];
+        },
+        getOwnPropertyDescriptor(t, k) {
+            if (typeof k === 'symbol' || BAD_KEYS.has(k)) return Reflect.getOwnPropertyDescriptor(t, k);
+            const p = [...path, k];
+            if (isSecretPath(p)) return inOv ? undefined : Reflect.getOwnPropertyDescriptor(t, k);
+            if (hasOwn(t, k)) {
+                const d = Reflect.getOwnPropertyDescriptor(t, k);
+                if (d && d.configurable && !isPlain(t[k]) && ovHas(p)) return Object.assign({}, d, { value: ovGet(p) });
+                return d;
+            }
+            if (ovHas(p)) return { value: ovGet(p), writable: true, enumerable: true, configurable: true };
+            return undefined;
         },
     });
 }
@@ -261,7 +397,7 @@ export function buildStory() {
     const own = (mem && mem.groups) || []; const ownKeys = new Set(own.map(g => String(g.name).toLowerCase()));
     const groups = [...(lib.groups || []).filter(g => !ownKeys.has(String(g.name).toLowerCase())), ...own];
     const apps = withBuiltinApps(lib.apps);
-    return Object.assign({}, lib, { weather: weatherModel(), renamedIds: (mem && mem.renamedIds) || {}, networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, appSkins: appSkinsNow(), look: Object.assign({ textSize: 1.15, frost: 0.55 }, S().phoneLook || {}), clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
+    return Object.assign({}, lib, { weather: weatherModel(), renamedIds: (mem && mem.renamedIds) || {}, mergedIds: (mem && mem.mergedIds) || {}, networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, appSkins: appSkinsNow(), look: Object.assign({ textSize: 1.15, frost: 0.55 }, S().phoneLook || {}), clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
 }
 /** Library apps plus the built-ins every phone has (Mail, and from v4.27 the Forum). */
 function withBuiltinApps(apps) {
@@ -277,10 +413,12 @@ function withBuiltinApps(apps) {
 function sharedFeedIds() { return withBuiltinApps(library().apps).filter(a => a.type === 'news' || a.type === 'forum' || a.type === 'calendar').map(a => slug(a.id)); }
 /* ------------------------------------------------------------------ v4.24 home screen: app names, icons and colours per story */
 const SYSTEM_HOME_APPS = [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }, { id: 'phxplot', label: 'Plot', icon: '🎬', color: '#b45309', type: 'plot' }, { id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#6b7280', type: 'settings' }];
+const SKIN_KEYS = ['label', 'icon', 'color'];
+const pickSkin = o => { const r = {}; if (o && typeof o === 'object') for (const k of SKIN_KEYS) if (o[k]) r[k] = o[k]; return r; };
 function appSkinsNow() {
     const m = mem(); if (!m) return {}; const out = {};
-    for (const [k, p] of Object.entries(m.appProfiles || {})) if (p && !k.startsWith('x-') && (p.label || p.icon || p.color)) out[k] = clean({ label: p.label, icon: p.icon, color: p.color });
-    for (const [k, v] of Object.entries(m.appSkins || {})) out[k] = Object.assign(out[k] || {}, clean(v || {}));
+    for (const [k, p] of Object.entries(m.appProfiles || {})) if (p && !BAD_KEYS.has(k) && !k.startsWith('x-') && (p.label || p.icon || p.color)) out[k] = pickSkin(p);
+    for (const [k, v] of Object.entries(m.appSkins || {})) if (!BAD_KEYS.has(k)) out[k] = Object.assign(out[k] || {}, pickSkin(v));
     return out;
 }
 /** Built-in apps as they show on the home screen: [{ id, type, label, icon, color, base:{label,icon,color} }]. */
@@ -290,25 +428,28 @@ export function homeApps() {
     return [...apps0, ...SYSTEM_HOME_APPS.filter(x => !apps0.some(a => a.id === x.id))].map(a => Object.assign({ id: a.id, type: a.type, base: { label: a.label, icon: a.icon, color: a.color } }, { label: a.label, icon: a.icon, color: a.color }, sk[a.id] || {}));
 }
 export function setAppSkin(id, patch) {
-    const m = mem(); if (!m) return; m.appSkins = m.appSkins || {}; const cur = Object.assign({}, m.appSkins[id] || {}, patch);
-    for (const k of Object.keys(cur)) if (!cur[k]) delete cur[k];
+    const m = mem(); if (!m || !id || BAD_KEYS.has(String(id))) return;
+    m.appSkins = m.appSkins || {}; const cur = pickSkin(m.appSkins[id]);
+    const p = patch && typeof patch === 'object' ? patch : {};
+    for (const k of SKIN_KEYS) if (Object.prototype.hasOwnProperty.call(p, k)) { if (p[k]) cur[k] = p[k]; else delete cur[k]; }
     if (Object.keys(cur).length) m.appSkins[id] = cur; else delete m.appSkins[id];
-    if (m.appProfiles && m.appProfiles[id]) for (const k of Object.keys(patch)) delete m.appProfiles[id][k]; // the home screen editor is the one place for names/icons
+    if (!String(id).startsWith('x-') && m.appProfiles && m.appProfiles[id]) for (const k of SKIN_KEYS) if (Object.prototype.hasOwnProperty.call(p, k)) delete m.appProfiles[id][k]; // the home screen editor is the one place for names/icons
     state.memory.save(); rebuildEngine(); refreshPopout();
 }
-export function resetAppSkins() { const m = mem(); if (!m) return; m.appSkins = {}; for (const p of Object.values(m.appProfiles || {})) if (p) { delete p.label; delete p.icon; delete p.color; } state.memory.save(); rebuildEngine(); refreshPopout(); }
+export function resetAppSkins() { const m = mem(); if (!m) return; m.appSkins = {}; for (const [k, p] of Object.entries(m.appProfiles || {})) if (p && !k.startsWith('x-')) { delete p.label; delete p.icon; delete p.color; } state.memory.save(); rebuildEngine(); refreshPopout(); }
 /** The phone AI renames and re-icons the built-in apps to fit the story's world. */
 export async function themeAppsAI(note = '') {
-    const s = S(); const list = homeApps();
+    const epoch = state.chatEpoch; const s = S(); const list = homeApps();
     const user = `WORLD:\n${worldFor('apps')}\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nAPPS (id | what it does | current name | icon):\n${list.map(a => `${a.id} | ${APP_PURPOSE[a.type] || a.type} | ${a.label} | ${a.icon}`).join('\n')}${note ? `\n\nTHE USER WANTS: ${note}` : ''}`;
     const t = toastr.info('Theming the home screen…', 'Phone Sim', { timeOut: 0 });
     try {
         const j = parseJsonLoose(await callPhoneAI({ system: P.APP_THEME_SYSTEM, user }, s, { maxTokens: 1500, label: 'theme apps', kind: 'suggest', noPhotos: true }));
-        const m = mem(); m.appSkins = m.appSkins || {}; let n = 0;
-        for (const x of Array.isArray(j.apps) ? j.apps : []) { const a = list.find(y => y.id === x.id); if (!a) continue; const v = clean({ label: String(x.label || '').trim().slice(0, 16) || undefined, icon: String(x.icon || '').trim().slice(0, 4) || undefined, color: hexColor(x.color) || undefined }); if (Object.keys(v).length) { m.appSkins[a.id] = Object.assign({}, m.appSkins[a.id] || {}, v); n++; } }
+        if (epoch !== state.chatEpoch) return 0;
+        const m = mem(); if (!m) return 0; m.appSkins = m.appSkins || {}; let n = 0;
+        for (const x of Array.isArray(j.apps) ? j.apps : []) { const a = list.find(y => y.id === x.id); if (!a || BAD_KEYS.has(a.id)) continue; const v = clean({ label: String(x.label || '').trim().slice(0, 16) || undefined, icon: String(x.icon || '').trim().slice(0, 4) || undefined, color: hexColor(x.color) || undefined }); if (Object.keys(v).length) { m.appSkins[a.id] = Object.assign({}, pickSkin(m.appSkins[a.id]), v); n++; } }
         state.memory.save(); rebuildEngine(); refreshPopout();
         toastr.success(`${n} app${n === 1 ? '' : 's'} renamed for this story.`, 'Phone Sim'); return n;
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: theme failed'); return 0; } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: theme failed'); return 0; } finally { toastr.clear(t); }
 }
 const APP_PURPOSE = { chats: 'text messaging', contacts: 'address book', phone: 'calls and voicemail', news: 'news headlines', feed: 'news/feed', board: 'job or quest postings', social: 'social media feed', browser: 'web search', login: 'secure work portal', notes: 'notes', gallery: 'photo library', camera: 'camera', mail: 'email inbox', forum: 'discussion boards (like Reddit)', plot: "the author's story-direction tool (out of world)", settings: 'phone settings' };
 /* ---------- SillyTavern's own images as defaults: card/persona avatars and the chat background */
@@ -362,7 +503,8 @@ export async function writePicture(blob, { folder, name, format, meta = null, ke
     const hash = await V.sha256(blob);
     const files = lib.store.files || (lib.store.files = {});
     if (!replace) for (const [k, f] of Object.entries(files)) {
-        if (f.hash !== hash || k === skipKey) continue; const c = lib.circuitOf(k); if (c !== 'chat' && c !== 'library') continue;
+        if (!f || f.hash !== hash || k === skipKey) continue; const c = lib.circuitOf(k); if (c !== 'chat' && c !== 'library') continue;
+        if (folder === V.LIB_FOLDER && c !== 'library') continue;
         const pk = V.splitKey(k); if (pk && state.store.ready && !state.store.has(pk.folder, pk.file)) { delete files[k]; continue; }
         if (meta) await lib.setOverride(k, Object.assign({}, meta, lib.store.items[k] || {}));
         addAlias(k, name + '.' + fmt); await lib.saveStore();
@@ -461,7 +603,7 @@ export function validRecords() {
     const out = [];
     for (const r of Object.values(m.blocks)) {
         if (r.cleared) continue;
-        if (r.kind === 'user' || r.kind === 'action') { out.push(Object.assign({}, r, { _order: r.order })); continue; }
+        if (r.kind === 'user' || r.kind === 'action' || r.kind === 'event' || r.kind === 'rule' || String(r.key || '').startsWith('u:')) { out.push(Object.assign({}, r, { _order: r.order })); continue; }
         const hit = byKey.get(r.key); if (!hit || hit.b.srcHash !== r.srcHash) continue;
         out.push(Object.assign({}, r, { _order: hit.i + hit.b.idx / 100 }));
     }
@@ -587,7 +729,7 @@ function adoptCast(scripts) {
 }
 
 export async function generateForMessage(mesId, { force = false, quiet = false } = {}) {
-    const s = S(); const c = ctx(); const msg = c.chat[mesId]; if (!msg || !mem()) return;
+    const epoch = state.chatEpoch; const s = S(); const c = ctx(); const msg = c.chat[mesId]; if (!msg || !mem()) return;
     const blocks = extractBlocks(msg.mes).filter(b => b.kind === 'tag');
     const todo = blocks.filter(b => force || !(mem().blocks[mesKey(msg, b.idx)] && mem().blocks[mesKey(msg, b.idx)].srcHash === b.srcHash && !mem().blocks[mesKey(msg, b.idx)].fallback));
     if (!todo.length) return;
@@ -605,7 +747,8 @@ export async function generateForMessage(mesId, { force = false, quiet = false }
             scene: sceneSheet(), clock: clockText(), world: worldFor('texts'), mind: [...new Set(povIds)].map(id => `${nameOf(id)}:\n${mindSheet(id)}`).join('\n'),
         });
         const seed = questSeed('expand');
-        const text = await callPhoneAI({ system: sys, user: user + seed.text }, s);
+        const text = await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'expand', label: 'expand phone' });
+        if (epoch !== state.chatEpoch || !mem()) return;
         const j = parseJsonLoose(text);
         seed.done(j);
         applyWorldUpdates(j);
@@ -622,16 +765,19 @@ export async function generateForMessage(mesId, { force = false, quiet = false }
         state.memory.save();
         imagesPass({ scripts, j });
     } catch (err) {
+        if (isChatAbort(err) || epoch !== state.chatEpoch || !mem()) return;
         console.error('[Phone Sim] phone AI failed', err);
         if (!quiet) toastr.warning(String(err.message || err), 'Phone Sim: phone AI failed, showing the plain version');
         todo.forEach(b => { if (!mem().blocks[mesKey(msg, b.idx)]) saveRecord(msg, b, tagToScript(b), { fallback: true }); });
         state.memory.save();
     } finally {
         state.generating.delete(gKey);
-        decorateMessage(mesId);
-        if (S().autoPopout && isNewestAssistant(mesId)) { const r = mem() && mem().blocks[mesKey(msg, todo[todo.length - 1].idx)]; if (r) openPopout({ key: r.key, lock: true }); }
-        else refreshPopout();
-        updateInjection();
+        if (epoch === state.chatEpoch) {
+            decorateMessage(mesId);
+            if (S().autoPopout && isNewestAssistant(mesId)) { const r = mem() && mem().blocks[mesKey(msg, todo[todo.length - 1].idx)]; if (r) openPopout({ key: r.key, lock: true }); }
+            else refreshPopout();
+            updateInjection();
+        }
     }
 }
 function saveRecord(msg, b, script, extra = {}) {
@@ -733,12 +879,13 @@ function phoneOf(id) {
     return Object.assign({}, ph, { feeds });
 }
 /* ------------------------------------------------------------------ v4.32 weather */
-function storyDate() { const m = mem(); return (m && m.clock && /^\d{4}-\d{2}-\d{2}$/.test(m.clock.date || '')) ? m.clock.date : ''; }
+function storyDate() { const m = mem(); const d = (m && m.clock && m.clock.date) || ''; return /^\d{4}-\d{2}-\d{2}$/.test(d) && WX.parseIso(d) ? d : ''; }
 function weatherClimate() {
     const s = S(); const m = mem(); const w = (m && m.weather) || {};
     if (s.weather.climate && s.weather.climate !== 'auto') return s.weather.climate;
     if (w.climate) return w.climate;
-    const g = WX.guessClimate([(state.des && state.des.location) || '', JSON.stringify((m && m.world) || {}).slice(0, 2000)].join(' ')); return g || 'temperate';
+    const ws = Object.entries((m && m.worldSheet && m.worldSheet.sections) || {}).filter(([k, v]) => k !== 'offlimits' && v && v.text).map(([, v]) => String(v.text)).join(' ').slice(0, 2000);
+    const g = WX.guessClimate([(state.des && state.des.location) || '', ws, JSON.stringify((m && m.world) || {}).slice(0, 2000)].join(' ')); return g || 'temperate';
 }
 /** Recompute today's weather and the forecast (no AI call). force = ignore the every-N-turns setting. */
 export function runWeather(force = false) {
@@ -763,22 +910,29 @@ function todayWeather() {
     const d = (m.weather.days || {})[today]; if (!d) return null;
     return { cond: d.cond || '', f: d.hi != null ? Number(d.hi) : d.temp != null ? Number(d.temp) : null };
 }
-function weatherInjection() { const s = S(); const m = mem(); const today = storyDate(); if (!m || !s.weather || s.weather.enabled === false || s.weather.inject === false || !today || !m.weather) return ''; return WX.weatherNote(m.weather, today, s.weather.units || 'C', Number(s.weather.ahead) || 3); }
+function weatherInjection() { const s = S(); const m = mem(); const today = storyDate(); if (!m || !s.weather || s.weather.enabled === false || s.weather.inject === false || !today || !m.weather) return ''; return WX.weatherNote(m.weather, today, s.weather.units || 'C', Math.max(0, numOr(s.weather.ahead, 3))); }
 /** Set the story's start date: mmdd 'MM-DD', time 'HH:MM', weekday, optional year. */
 export function setStoryStart({ mmdd, time, weekday, year } = {}) {
     const m = mem(); if (!m) return false;
     const mm = /^(\d{1,2})-(\d{1,2})$/.exec(String(mmdd || '').trim()); if (!mm) throw new Error('Use MM-DD, for example 03-14.');
     const y = Number(year) || WX.yearFor(`${mm[1]}-${mm[2]}`, weekday);
     const date = `${y}-${String(mm[1]).padStart(2, '0')}-${String(mm[2]).padStart(2, '0')}`;
+    if (!WX.parseIso(date)) throw new Error(`"${date}" is not a valid calendar date.`);
+    const ts = String(time || '').trim(); let normTime = '';
+    if (ts) {
+        const tm = /^(\d{1,2}):(\d{2})$/.exec(ts);
+        if (!tm || Number(tm[1]) > 23 || Number(tm[2]) > 59) throw new Error('Use 24-hour HH:MM between 00:00 and 23:59.');
+        normTime = `${tm[1].padStart(2, '0')}:${tm[2]}`;
+    }
     m.clock = m.clock || {}; m.clock.date = date; m.clock.dateText = null; if (!m.clock.day) m.clock.day = 1;
-    if (/^\d{1,2}:\d{2}$/.test(String(time || '').trim())) m.clock.time = String(time).trim().padStart(5, '0');
+    if (normTime) m.clock.time = normTime;
     m.startSet = true; if (m.weather) { m.weather.days = {}; m.weather.lastTurn = null; }
     state.memory.save(); runWeather(true); rebuildEngine(); updateInjection(); refreshPopout();
     return date;
 }
 /** Ask once per chat for the start date (new chats, or chats without a date). */
 async function askStoryStart(force = false) {
-    const m = mem(); const s = S(); if (!m) return;
+    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !s.enabled) return;
     if (!force && (storyDate() || m.startSet || m.startAsked || !s.weather || s.weather.askStart === false)) return;
     m.startAsked = true; state.memory.save();
     const box = document.createElement('div');
@@ -787,7 +941,7 @@ async function askStoryStart(force = false) {
       <div class="phx-grid2"><label>Date (MM-DD) <input class="text_pole" data-sd="mmdd" placeholder="03-14"></label><label>Time (24 h, HH:MM) <input class="text_pole" data-sd="time" placeholder="08:30"></label>
       <label>Day of the week <select class="text_pole" data-sd="weekday">${wd}</select></label><label>Year <small>(optional)</small><input class="text_pole" data-sd="year" placeholder="picked to match the weekday"></label></div>`;
     const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Set start', cancelButton: 'Not now' });
-    if (!ok) return;
+    if (!ok || epoch !== state.chatEpoch || mem() !== m) return;
     const v = k => (box.querySelector(`[data-sd="${k}"]`) || {}).value || '';
     try { const d = setStoryStart({ mmdd: v('mmdd'), time: v('time'), weekday: v('weekday'), year: v('year') }); toastr.success(`Story starts ${WX.weekdayOf(d)}, ${d}${v('time') ? ' at ' + v('time') : ''}.`, 'Phone Sim'); }
     catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); m.startAsked = false; state.memory.save(); }
@@ -898,7 +1052,7 @@ function computeHandoff(extraIds = []) {
     const extra = new Set(extraIds);
     const items = m.queue.filter(q => q.status === 'new' || q.status === 'retract' || (extra.has(q.id) && q.checked));
     const r = scene();
-    return selectHandoff(items, r.ranked.map(x => x.id), Math.max(1, Number(S().story.queueBudget) || 6));
+    return selectHandoff(items, r.ranked.map(x => x.id), Math.max(0, numOr(S().story.queueBudget, 6)));
 }
 /**
  * Group-chat beat: every N story replies, the most scene-relevant group chat (a member is in the scene, and it has
@@ -985,8 +1139,9 @@ export function updateInjection() {
             if (s.story.recapScope !== 'all' && inScene.size) sums = sums.filter(su => su.members.some(id => inScene.has(id)));
             if (gb) sums = sums.filter(su => su.ckey !== gb.ckey); // the beat already shows that chat
             sums = sums.slice(-4); const lines = [];
-            const per = Math.ceil(s.narrator.recapLines / Math.max(1, sums.length));
-            sums.forEach(su => {
+            const rl = Math.max(0, numOr(s.narrator.recapLines, 12));
+            const per = rl > 0 ? Math.ceil(rl / Math.max(1, sums.length)) : 0;
+            if (per > 0) sums.forEach(su => {
                 const who = su.members.filter(id => !E().SYSTEM_IDS.has(id)).map(nameOf);
                 lines.push(`Chat "${su.title}" (known only to ${who.join(', ')}):`);
                 su.lines.slice(-per).forEach(l => lines.push(`  ${nameOf(l.sid)}: ${l.text}`));
@@ -1033,22 +1188,34 @@ async function weaveHandoff() {
     const h = computeHandoff(state.forceHandoff || []); if (!h.chosen.length) return;
     const sig = hash32(h.chosen.map(q => q.id).join(','));
     if (state.woven.sig === sig && state.woven.text) return;
+    const epoch = state.chatEpoch; let t = null;
     try {
-        const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 20000);
-        const out = await callPhoneAI({ system: P.WEAVE_SYSTEM, user: P.fillTemplate(P.WEAVE_USER, { items: compactHandoff(h.chosen, nameOf), context: storyContext(2) }) }, s, { maxTokens: 300, signal: ctrl.signal });
-        clearTimeout(t);
-        const text = String(out || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+        const ctrl = new AbortController(); t = setTimeout(() => ctrl.abort(), 20000);
+        const out = await callPhoneAI({ system: P.WEAVE_SYSTEM, user: P.fillTemplate(P.WEAVE_USER, { items: compactHandoff(h.chosen, nameOf), context: storyContext(2) }) }, s, { maxTokens: 300, signal: ctrl.signal, kind: 'weave', noUndo: true });
+        if (epoch !== state.chatEpoch) return;
+        const text = String(out || '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim();
         if (text) state.woven = { sig, text };
-    } catch (e) { console.warn('[Phone Sim] weave failed, using compact notes', e); }
+    } catch (e) { if (!isChatAbort(e) && !(e && e.budget)) console.warn('[Phone Sim] weave failed, using compact notes', e); }
+    finally { if (t) clearTimeout(t); }
 }
 async function onBeforeGenerate(type, _opts, dryRun) {
     if (!S().enabled || !mem()) return;
+    const epoch = state.chatEpoch;
     if (dryRun || type === 'quiet' || type === 'impersonate') { state.forceHandoff = null; updateInjection(); return; }
     // a swipe/regenerate re-sends what the replaced reply was told, so continuity survives rerolls
     state.forceHandoff = (type === 'swipe' || type === 'regenerate') && mem().lastHandoff ? mem().lastHandoff.ids : null;
     scene({ adopt: true });
-    if (!type || type === 'normal') { mem().turn = (mem().turn || 0) + 1; syncDES(); try { runWeather(); } catch (e) { console.warn('[Phone Sim] weather', e); } if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {}); await runAutomations(); try { api.redrawBudget && api.redrawBudget(); api.redrawAutos && api.redrawAutos(); } catch (e) { /* */ } try { await runCopilot(); } catch (e) { console.error('[Phone Sim] co-pilot', e); } }
+    if (!type || type === 'normal') {
+        mem().turn = (mem().turn || 0) + 1; syncDES(); try { runWeather(); } catch (e) { console.warn('[Phone Sim] weather', e); }
+        if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {});
+        await runAutomations();
+        if (epoch !== state.chatEpoch || !mem()) return;
+        try { api.redrawBudget && api.redrawBudget(); api.redrawAutos && api.redrawAutos(); } catch (e) { /* */ }
+        try { await runCopilot(); } catch (e) { if (!isChatAbort(e)) console.error('[Phone Sim] co-pilot', e); }
+        if (epoch !== state.chatEpoch || !mem()) return;
+    }
     await weaveHandoff();
+    if (epoch !== state.chatEpoch || !mem()) return;
     updateInjection();
     state.inflight = state.handoff.ids.slice();
 }
@@ -1058,7 +1225,7 @@ function onReplyDone() {
     if (ids.length) { state.memory.markSent(ids); mem().lastHandoff = { ids, at: Date.now() }; state.memory.save(); }
     (state.hintQuests || []).forEach(id => { const q = mem().quests.find(x => x.id === id); if (q) q.lastHintStage = q.stage; }); state.hintQuests = [];
     markOffscreenShown();
-    if (state.groupBeat) { const gbs = mem().groupBeat; const su = threadSummaries().find(x => x.ckey === state.groupBeat); gbs.lastTurn = mem().turn || 0; gbs.lastKey = state.groupBeat; if (su) gbs.seen[su.ckey] = hash32(su.lines.slice(-3).map(l => l.sid + l.text).join('|')); state.memory.save(); }
+    if (state.groupBeat) { const gbs = mem().groupBeat || (mem().groupBeat = { lastTurn: 0, seen: {} }); gbs.seen = gbs.seen || {}; const su = threadSummaries().find(x => x.ckey === state.groupBeat); gbs.lastTurn = mem().turn || 0; gbs.lastKey = state.groupBeat; if (su) gbs.seen[su.ckey] = hash32(su.lines.slice(-3).map(l => l.sid + l.text).join('|')); state.memory.save(); }
     updateInjection(); refreshQueueUi();
 }
 
@@ -1103,7 +1270,16 @@ function ckeyFor(pov, otherIds, group) {
 }
 export function renderPopout() {
     const host = document.getElementById('phx-popout'); if (!host) return;
-    if (!mem()) { host.querySelector('.phx-pop-body').innerHTML = '<div class="phx-empty">Open a chat to use the phone.</div>'; return; }
+    const body = host.querySelector('.phx-pop-body');
+    if (!mem()) {
+        if (body) {
+            const f0 = body.querySelector('iframe.phx-pop-frame');
+            if (f0) { f0.srcdoc = ''; f0.hidden = true; }
+            if (!body.querySelector('.phx-empty')) { const emp = document.createElement('div'); emp.className = 'phx-empty'; emp.textContent = 'Open a chat to use the phone.'; body.appendChild(emp); }
+        }
+        state.popFrame = null;
+        return;
+    }
     const e = E(); const s = S();
     let pov = defaultPov();
     if (state.pop.key) { const r = mem().blocks[state.pop.key]; if (r) { pov = r.pov || pov; const th = parseCached(r.script); if (th) state.pop.ckey = th.ckey; } }
@@ -1130,7 +1306,11 @@ export function renderPopout() {
     if (s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !state.memory.noPhoneContent(pov) && !ph.backlogAt && !(state.backlogBusy || {})[pov] && s.ai && s.ai.enabled) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
     const html = e.renderPhone(th, { plotModel: plotModel(pov), settingsModel: settingsModel(pov), noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, seen: seenOf(pov), extraFeeds: ph.feeds, photoRoll: photoRoll(pov), backlog: backlogView(pov), hiddenChats: Object.keys(hiddenFor(pov)), ...appsFor(pov), appState: ph.appState, openPhoto: state.pop.openPhoto || '', picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: state.pop.screen || (sums.length || state.pop.fresh ? 'chat' : 'chats') });
     state.pop.screen = null; state.pop.openPhoto = null; state.pop.lockOnce = false; state.pop.event = false; state.pop.key = null;
-    const f = host.querySelector('iframe.phx-pop-frame');
+    const emp = body && body.querySelector('.phx-empty'); if (emp) emp.remove();
+    let f = host.querySelector('iframe.phx-pop-frame');
+    if (!f && body) { f = document.createElement('iframe'); f.className = 'phx-pop-frame'; f.setAttribute('allowtransparency', 'true'); body.appendChild(f); }
+    if (!f) return;
+    f.hidden = false; state.popFrame = f;
     f.srcdoc = e.buildSrcdoc('PHONE', html, 'popout');
     host.querySelector('.phx-pop-title').textContent = `${e.charById(pov).name}'s phone`;
     const actions = host.querySelector('.phx-pop-actions');
@@ -1197,7 +1377,7 @@ function buildPopout() {
         if (what === 'manage') openManager(state.pop.pov);
         if (what === 'ai') { menu.hidden = !menu.hidden; return; }
         menu.hidden = true;
-        if (what === 'newapp') { const req = await ctx().callGenericPopup(`What app should ${E().charById(state.pop.pov).name}'s phone get? (leave blank to let the AI decide from their personality and the plot)`, ctx().POPUP_TYPE.INPUT, ''); if (req !== false && req != null) buildAppFor(state.pop.pov, String(req)); }
+        if (what === 'newapp') { const epoch = state.chatEpoch; const pov = state.pop.pov; const req = await ctx().callGenericPopup(`What app should ${esc(E().charById(pov).name)}'s phone get? (leave blank to let the AI decide from their personality and the plot)`, ctx().POPUP_TYPE.INPUT, ''); if (epoch === state.chatEpoch && req !== false && req != null) buildAppFor(pov, String(req)); }
         if (what === 'refreshapps') refreshAppContent(state.pop.pov);
         if (what === 'scan') scanCast();
         if (what === 'gen') { const id = lastPhoneMessageId(); if (id >= 0) generateForMessage(id, { force: true }); else toastr.info('No <phone> tag in the chat yet.', 'Phone Sim'); }
@@ -1373,17 +1553,28 @@ async function flushBatch() {
 }
 /** v4.34 the one scheduler: events, outreach, rules and app activity, then one combined call, then the change snapshot. */
 async function runAutomations() {
+    const epoch = state.chatEpoch; const alive = () => epoch === state.chatEpoch && !!mem();
     state.batch = [];
-    try { await runEvents(); } catch (e) { console.error('[Phone Sim] events', e); }
-    try { await runOutreach(); } catch (e) { console.error('[Phone Sim] outreach', e); }
-    try { await runRules(); } catch (e) { console.error('[Phone Sim] rules', e); }
-    try { await runCadence(); } catch (e) { console.error('[Phone Sim] app activity', e); }
-    try { await flushBatch(); } catch (e) { console.error('[Phone Sim] combined call', e); } finally { state.batch = null; }
+    try {
+        try { await runEvents(); } catch (e) { if (!isChatAbort(e)) console.error('[Phone Sim] events', e); }
+        if (!alive()) return;
+        try { await runOutreach(); } catch (e) { if (!isChatAbort(e)) console.error('[Phone Sim] outreach', e); }
+        if (!alive()) return;
+        try { await runRules(); } catch (e) { if (!isChatAbort(e)) console.error('[Phone Sim] rules', e); }
+        if (!alive()) return;
+        try { await runCadence(); } catch (e) { if (!isChatAbort(e)) console.error('[Phone Sim] app activity', e); }
+        if (!alive()) return;
+        try { await flushBatch(); } catch (e) { if (!isChatAbort(e)) console.error('[Phone Sim] combined call', e); }
+    } finally { if (epoch === state.chatEpoch) state.batch = null; }
+    if (!alive()) return;
     try { runQuestTriggers(); } catch (e) { console.warn('[Phone Sim] quest triggers', e); }
-    try { await runOffscreenLife(); } catch (e) { console.warn('[Phone Sim] off-screen life', e); }
+    try { await runOffscreenLife(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] off-screen life', e); }
+    if (!alive()) return;
     try { sceneSeenTick(); } catch (e) { /* */ }
-    try { await runMemories(); } catch (e) { console.warn('[Phone Sim] memories', e); }
-    try { await runSharedFeeds(); } catch (e) { console.warn('[Phone Sim] shared feeds', e); }
+    try { await runMemories(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] memories', e); }
+    if (!alive()) return;
+    try { await runSharedFeeds(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] shared feeds', e); }
+    if (!alive()) return;
     const m = mem(); if (m) { const wx = todayWeather(); m.trigPrev = triggerSnapshot(m.cast, wx && wx.cond); state.memory.save(); }
 }
 /** v4.37: who was in the scene when (m.sceneSeen[id] = last message they were in the scene). */
@@ -1424,7 +1615,7 @@ function memoryEntry(x, stamp) {
 }
 /** One call for everyone with memories on who may have been there; writes the chat's lorebook, or the approval list in the Memory tab. */
 export async function runMemories({ force = false, ids = null } = {}) {
-    const s = S(); const m = mem(); const o = s.memories || {}; if (!m) return 0;
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); const o = s.memories || {}; if (!m) return 0;
     if (!force && (!o.enabled || !s.ai.enabled || !s.ai.auto)) return 0;
     const chat = ctx().chat || []; m.memCursor = Math.min(m.memCursor ?? Math.max(0, chat.length - 1), chat.length);
     if (!force && chat.length - m.memCursor < Math.max(1, Number(o.every) || 6)) return 0;
@@ -1434,25 +1625,29 @@ export async function runMemories({ force = false, ids = null } = {}) {
     const recent = storyContext(span); const hay = recent.toLowerCase();
     const people = memoryPeople().filter(c => ids ? ids.includes(c.id) : (top.has(c.id) || memNames(c.id).some(n => hay.includes(n.toLowerCase())))).slice(0, 8);
     if (!people.length) { m.memCursor = chat.length; state.memory.save(); return 0; }
-    const sheet = people.map(c => { const p = c.persona || {}; return `- ${c.id}: ${c.name || c.id}${(c.aliases || []).length ? ' (aka ' + c.aliases.join(', ') + ')' : ''}${c.bio ? ' | ' + String(c.bio).slice(0, 240) : ''}${p.outer ? ' | comes across as: ' + p.outer : ''}${p.inner ? ' | inside: ' + p.inner : ''}${c.beliefs ? ' | believes: ' + String(c.beliefs).slice(0, 200) : ''} | memory budget: about ${Math.max(40, Math.round((Number(c.memories.tokens) || 400) * 0.7))} words in total`; }).join('\n');
+    const sheet = people.map(c => { const p = c.persona || {}; const bel = Array.isArray(c.beliefs) ? c.beliefs.map(b => typeof b === 'string' ? b : (b && b.text) || '').filter(Boolean).join('; ') : String(c.beliefs || ''); return `- ${c.id}: ${c.name || c.id}${(c.aliases || []).length ? ' (aka ' + c.aliases.join(', ') + ')' : ''}${c.bio ? ' | ' + String(c.bio).slice(0, 240) : ''}${p.outer ? ' | comes across as: ' + p.outer : ''}${p.inner ? ' | inside: ' + p.inner : ''}${bel ? ' | believes: ' + bel.slice(0, 200) : ''} | memory budget: about ${Math.max(40, Math.round((Number(c.memories.tokens) || 400) * 0.7))} words in total`; }).join('\n');
     const others = Object.values(m.cast).filter(c => !people.includes(c) && (c.kind || 'character') !== 'entity' && memNames(c.id).some(n => hay.includes(n.toLowerCase()))).slice(0, 12).map(c => `- ${c.id}: ${c.name || c.id}`).join('\n');
     const stamp = memoryStamp();
     const user = `WHEN: ${stamp} (${clockText()})\n\nWHO MAY REMEMBER (write memories only for these, and only if they were physically there and aware):\n${sheet}\n\nOTHER PEOPLE WHO APPEAR (ids for "about"; they get no memories here):\n${others || '(none)'}\n\nWHAT HAPPENED (the story text since the last memories; the narration knows more than any one character did):\n${recent}`;
     let j;
     try { j = parseJsonLoose(await callPhoneAI({ system: P.MEMORIES_SYSTEM, user }, s, { maxTokens: memoryTokens(people.map(c => c.id)), label: 'memories', kind: 'memories', noPhotos: true })); }
-    catch (err) { if (!err.budget) console.warn('[Phone Sim] memories', err); return 0; }
+    catch (err) { if (!(err && err.budget) && !isChatAbort(err)) console.warn('[Phone Sim] memories', err); return 0; }
+    if (epoch !== state.chatEpoch || mem() !== m) return 0;
     m.memCursor = chat.length;
     const okIds = new Set(people.map(c => c.id));
     const list = ((j && j.memories) || []).filter(x => x && x.content && okIds.has(state.memory.resolveId(x.who) || x.who)).map(x => Object.assign(x, { who: state.memory.resolveId(x.who) || x.who, about: (x.about || []).map(a => state.memory.resolveId(a) || a) }));
     const items = list.map(x => ({ id: 'mm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), who: x.who, entry: memoryEntry(x, stamp), at: Date.now() }));
     if (o.approve) { m.memoryInbox = [...(m.memoryInbox || []), ...items].slice(-200); if (items.length) toastr.info(`${items.length} memor${items.length === 1 ? 'y' : 'ies'} waiting in the Memory tab.`, '🧠 Phone Sim', { timeOut: 3000 }); }
-    else { for (const it of items) { try { await writeMemory(it); } catch (err) { console.warn('[Phone Sim] memory write', err); } } }
+    else { for (const it of items) { if (epoch !== state.chatEpoch || mem() !== m) return 0; try { await writeMemory(it); } catch (err) { if (!isChatAbort(err)) console.warn('[Phone Sim] memory write', err); } } }
+    if (epoch !== state.chatEpoch || mem() !== m) return 0;
     state.memory.save();
     return items.length;
 }
 export async function writeMemory(it) {
-    const book = await chatLoreBook(); const m = mem();
+    const epoch = state.chatEpoch; const book = await chatLoreBook(); const m = mem();
+    if (epoch !== state.chatEpoch || !m) return;
     await writeLore({ id: it.id, book, entry: it.entry, source: 'memories', charId: it.who, knowers: [it.who], ref: null });
+    if (epoch !== state.chatEpoch || mem() !== m) return;
     m.memoryInbox = (m.memoryInbox || []).filter(x => x.id !== it.id);
     m.memoryLog = [...(m.memoryLog || []), { who: it.who, title: it.entry.comment, at: Date.now() }].slice(-200);
     state.memory.save();
@@ -1488,7 +1683,7 @@ function runQuestTriggers() {
     }
 }
 async function runEvents() {
-    const s = S(); const m = mem(); if (!m || !s.events.enabled || !(m.events || []).length) return;
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !s.events.enabled || !(m.events || []).length) return;
     const env = eventEnv(); let fired = 0;
     for (const ev of m.events) {
         if (fired >= (Number(s.events.perTurn) || 1)) break;
@@ -1505,11 +1700,13 @@ async function runEvents() {
         let prompt = ev.prompt;
         if (ev.mode === 'approve') {
             const ans = await approveEvent(ev, env);
+            if (epoch !== state.chatEpoch || mem() !== m) return;
             if (ans.action === 'skip') { ev.enabled = ev.recurring; ev.state.lastTurn = env.turn; continue; }
             if (ans.action === 'delay') { ev.state.delayedUntil = env.turn + ans.turns; continue; }
             prompt = ans.prompt;
         }
         const ok = await fireEvent(ev, { prompt, env, quiet: ev.mode === 'surprise' });
+        if (epoch !== state.chatEpoch || mem() !== m) return;
         if (ok) fired++;
     }
     state.memory.save();
@@ -1550,7 +1747,7 @@ function eventExtras(ev) {
 }
 /** One event call. Saves phone screens, public feed items and a Story Queue item; logs everything so it can be undone. */
 export async function fireEvent(ev, { prompt, env, quiet = false, preview = false, noBatch = false } = {}) {
-    const s = S(); const m = mem(); if (!m) return false;
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return false;
     env = env || eventEnv();
     // v4.34: automations that come due on the same message share one call (see flushBatch)
     if (state.batch && !noBatch && !preview && !ev.photoId && !ev.isolated && S().automations.combine !== false) { state.batch.push({ ev, prompt, env, quiet }); return true; }
@@ -1569,10 +1766,11 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         const seed = preview ? { text: '', done: () => {} } : questSeed('event');
         let extras = eventExtras(ev);
         if (ev.isolated) { const who = (ev.knowIds || tg.ids).filter(id => m.cast[id] && (m.cast[id].kind || 'character') !== 'entity').slice(0, 5); extras += `\n\nPUBLIC EVENTS (the only shared news):\n${publicEventsSheet(6)}${who.length ? '\n\nWHAT THEY KNOW (each person knows ONLY their own list; never let anyone mention, react to or hint at anything outside it):\n' + who.map(id => `${nameOf(id)}:\n${knowledgeSheet(id)}`).join('\n\n') : ''}`; }
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + extras + seed.text }, s, { maxTokens: Number(ev.tokens) || s.events.tokens || 1200, kind: ev.batchOf ? 'combined' : ev.offscreenLife ? 'offscreen' : ev.presence ? 'presence' : ev.outreachFrom ? 'outreach' : ev.cadence ? 'cadence' : ev.routine ? 'rules' : 'events', label: ev.name, eventId: ev.id, isolated: !!ev.isolated, ids: ev.isolated ? (ev.knowIds || tg.ids) : undefined }));
-        seed.done(j);
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + extras + seed.text }, s, { maxTokens: Number(ev.tokens) || s.events.tokens || 1200, kind: ev.batchOf ? 'combined' : ev.offscreenLife ? 'offscreen-life' : ev.presence ? 'presence' : ev.outreachFrom ? 'outreach' : ev.cadence ? 'cadence' : ev.routine ? 'rules' : 'events', label: ev.name, eventId: ev.id, isolated: !!ev.isolated, ids: ev.isolated ? (ev.knowIds || tg.ids) : undefined, noUndo: !!preview, preview: !!preview }));
+        if (epoch !== state.chatEpoch || mem() !== m) return false;
         const scripts = (j.phones || []).map(p => typeof p === 'string' ? p : p && p.script).filter(x => x && HEADER_RE.test(x));
         if (preview) return { scripts, j };
+        seed.done(j);
         applyWorldUpdates(Object.assign({}, j, { phones: [] })); rebuildEngine();
         const log = { id: 'el' + Date.now().toString(36), eventId: ev.id, name: ev.name, at: Date.now(), turn: env.turn, day: m.clock && m.clock.day, summary: j.summary || ev.name, recordKeys: [], publicIds: [], queueId: null };
         scripts.forEach(sc => { const r = addUserRecord('event', sc, { eventLog: log.id }); log.recordKeys.push(r.key); });
@@ -1580,7 +1778,7 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
             if (!pf || !Array.isArray(pf.items)) return; const k = slug(pf.app === 'alert' ? 'news' : pf.app || 'news') || 'news';
             const list = m.publicFeeds[k] || (m.publicFeeds[k] = []);
             pf.items.forEach(it => { const id = 'pf' + Math.random().toString(36).slice(2, 8); list.push(Object.assign({}, it, { _id: id, _ev: log.id })); log.publicIds.push(id); });
-            m.publicFeeds[k] = list.slice(-40);
+            m.publicFeeds[k] = list.slice(k === 'forum' ? -120 : -60);
         });
         adoptCast(scripts); rebuildEngine();
         const who = [...new Set(scripts.flatMap(sc => { const th = parseCached(sc); return th ? [th.owner.id, ...th.chat.members] : []; }))].filter(id => !e.SYSTEM_IDS.has(id));
@@ -1603,7 +1801,7 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         decorateAll();
         return true;
     } catch (err) {
-        if (err && err.budget) return false; // waits for the next message
+        if ((err && err.budget) || isChatAbort(err) || epoch !== state.chatEpoch) return false; // waits for the next message or chat changed
         console.error('[Phone Sim] event failed', err); toastr.warning(String(err.message || err), `Phone Sim: event "${ev.name}" failed`);
         return false;
     } finally { if (t) toastr.clear(t); }
@@ -1617,15 +1815,16 @@ export function undoEvent(logId) {
     state.memory.save(); rebuildEngine(); updateInjection(); refreshPopout(); decorateAll();
 }
 export async function suggestEvents() {
-    const s = S(); const m = mem(); if (!m) return [];
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return [];
     const t = toastr.info('Thinking up events…', 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseJsonLoose(await callPhoneAI({ system: P.SUGGEST_EVENTS_SYSTEM, user: `STORY SO FAR:\n${storyContext(Math.max(10, s.ai.contextMessages))}\n\n${worldFor('events')}\n\nCAST:\n${relevantCastSheet(storyContext(6))}\n\nWrite the JSON now.` }, s, { maxTokens: 1200 }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.SUGGEST_EVENTS_SYSTEM, user: `STORY SO FAR:\n${storyContext(Math.max(10, s.ai.contextMessages))}\n\n${worldFor('events')}\n\nCAST:\n${relevantCastSheet(storyContext(6))}\n\nWrite the JSON now.` }, s, { maxTokens: 1200, kind: 'suggest', label: 'Suggest events' }));
+        if (epoch !== state.chatEpoch || mem() !== m) return [];
         const out = (j.events || []).map(x => newEvent({ name: x.name, type: x.type || 'world', reach: x.reach || 'mixed', outputs: Array.isArray(x.outputs) && x.outputs.length ? x.outputs : ['alert', 'news', 'group'], prompt: x.prompt || '', chance: Math.max(1, Math.min(100, Number(x.chance) || s.events.chance)), conditions: { keywords: x.keywords || '' }, enabled: false, mode: s.events.mode, tokens: s.events.tokens }));
         m.events.push(...out); state.memory.save();
         toastr.success(`${out.length} event ideas added (switched off until you enable them).`, 'Phone Sim');
         return out;
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: suggest failed'); return []; } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: suggest failed'); return []; } finally { toastr.clear(t); }
 }
 /* v4.34 AI help for automations: fill one from plain words, or offer ideas. */
 function automationLists() {
@@ -1651,27 +1850,29 @@ function cleanAutomation(x) {
 const newTriggerFor = type => newTrigger(type);
 /** Fill (or refill) one event from the user's words. Returns the changed event, or null. */
 export async function fillAutomation(ev, direction) {
-    const s = S(); if (!mem() || !String(direction || '').trim()) return null;
+    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !String(direction || '').trim()) return null;
     const t = toastr.info('Setting it up…', 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_FILL_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR (short):\n${storyContext(6)}\n\nCURRENT SETTINGS (keep what the direction does not change):\n${JSON.stringify({ name: ev.name, prompt: ev.prompt, triggers: ev.triggers || [], targets: ev.targets, outputs: ev.outputs })}\n\nTHE USER WANTS:\n${direction}\n\nWrite the JSON now.` }, s, { maxTokens: 900, kind: 'assist', label: 'Fill automation' }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_FILL_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR (short):\n${storyContext(6)}\n\nCURRENT SETTINGS (keep what the direction does not change):\n${JSON.stringify({ name: ev.name, prompt: ev.prompt, triggers: ev.triggers || [], targets: ev.targets, outputs: ev.outputs })}\n\nTHE USER WANTS:\n${direction}\n\nWrite the JSON now.` }, s, { maxTokens: 900, kind: 'suggest', label: 'Fill automation' }));
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
         const c = cleanAutomation(j.automation || j); const why = j.why || '';
         Object.assign(ev, c); ev.state = ev.state || {}; state.memory.save();
         if (why) toastr.success(why, 'Phone Sim', { timeOut: 4000 });
         return ev;
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: fill failed'); return null; } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: fill failed'); return null; } finally { toastr.clear(t); }
 }
 /** Ideas for new automations (added switched off). */
 export async function automationIdeas(direction = '') {
-    const s = S(); const m = mem(); if (!m) return [];
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return [];
     const t = toastr.info('Thinking up automations…', 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_IDEAS_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR:\n${storyContext(Math.max(10, s.ai.contextMessages))}\n\n${worldFor('events')}\n\n${direction ? 'THE USER WANTS IDEAS ABOUT: ' + direction + '\n\n' : ''}Write the JSON now.` }, s, { maxTokens: 1800, kind: 'assist', label: 'Automation ideas' }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_IDEAS_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR:\n${storyContext(Math.max(10, s.ai.contextMessages))}\n\n${worldFor('events')}\n\n${direction ? 'THE USER WANTS IDEAS ABOUT: ' + direction + '\n\n' : ''}Write the JSON now.` }, s, { maxTokens: 1800, kind: 'suggest', label: 'Automation ideas' }));
+        if (epoch !== state.chatEpoch || mem() !== m) return [];
         const out = (j.automations || j.events || []).map(x => newEvent(Object.assign(cleanAutomation(x), { enabled: false, why: x.why || '' })));
         m.events.push(...out); state.memory.save();
         toastr.success(`${out.length} ideas added, switched off until you turn them on.`, 'Phone Sim');
         return out;
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: ideas failed'); return []; } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: ideas failed'); return []; } finally { toastr.clear(t); }
 }
 /** v4.35 switch one automation on or off from the overview. key = 'kind|id'. */
 export function setAutomationOn(key, on) {
@@ -1826,7 +2027,7 @@ export function worldLoreFacts(only) {
 }
 export function charLoreFacts(id) {
     const m = mem(); const c = E().charById(id); const cm = m.cast[id] || {};
-    const rel = Object.entries(c.rel || {}).map(([k, v]) => `${v} to ${nameOf(k)}`).join('; ');
+    const rel = Object.entries(c.rel || {}).map(([k, v]) => `${nameOf(k)} is their ${v}`).join('; ');
     const nick = Object.entries(c.nick || {}).map(([k, v]) => `saves ${nameOf(k)} as "${v}"`).join('; ');
     const facts = ((m.minds[id] || {}).facts || []).slice(-12).map(f => '- ' + f.text).join('\n');
     return [`${c.name} (${c.handle})${cm.bio ? ': ' + cm.bio : ''}`, rel ? 'Relationships: ' + rel : '', nick ? 'Phone contacts: ' + nick : '', facts ? 'Learned on their phone:\n' + facts : ''].filter(Boolean).join('\n');
@@ -1848,7 +2049,8 @@ export async function imagesPass({ scripts = [], j = {}, event = null } = {}) {
         (j.apps || []).forEach(a => { if (a && a.owner && Array.isArray(a.items)) { const o = feeds[slug(a.owner)] || (feeds[slug(a.owner)] = {}); o[a.app] = [...(o[a.app] || []), ...a.items]; } });
         (j.public || []).forEach(pf => { if (pf && Array.isArray(pf.items)) { const o = feeds.public || (feeds.public = {}); const k = pf.app === 'alert' ? 'news' : pf.app || 'news'; o[k] = [...(o[k] || []), ...pf.items]; } });
         const waiting = new Set((m.imageSlots || []).map(x => x.id));
-        const slots = findSlots({ threads, feeds, images: m.images, uses: im.uses }).filter(x => !waiting.has(x.id)).map(x => event ? Object.assign(x, event) : x);
+        const exists = (k, owner) => { const ow = owner === 'public' ? 'shared' : (owner || 'shared'); const toks = storyTokens(); return !!(state.media && state.media.byId && state.media.byId.has(k)) || !!(state.store && state.store.find && (state.store.find(ow, ['photo', k], toks) || state.store.find('shared', ['photo', k], toks))); };
+        const slots = findSlots({ threads, feeds, images: m.images, uses: im.uses, exists }).filter(x => !waiting.has(x.id)).map(x => event ? Object.assign(x, event) : x);
         if (!slots.length) return [];
         const env = { turn: m.turn, day: (m.clock && m.clock.day) || 0 };
         const go = [];
@@ -1924,7 +2126,8 @@ async function renderImage(prompt, negative, slot) {
     if (im.backend === 'custom') {
         if (!im.customUrl) throw new Error('Set the image endpoint URL in Phone Sim settings → Pictures.');
         const [w, h] = String(im.size || '768x1024').split('x');
-        const reqInit = { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, im.customKey ? { Authorization: 'Bearer ' + im.customKey } : {}), body: JSON.stringify(Object.assign({ prompt: negative ? `${prompt}. Avoid: ${negative}` : prompt, n: 1, size: `${w}x${h}`, response_format: 'b64_json' }, im.customModel ? { model: im.customModel } : {})) };
+        const imgKey = String(im.customKey || '').replace(/[\r\n]+/g, '').trim();
+        const reqInit = { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, imgKey ? { Authorization: 'Bearer ' + imgKey } : {}), body: JSON.stringify(Object.assign({ prompt: negative ? `${prompt}. Avoid: ${negative}` : prompt, n: 1, size: `${w}x${h}`, response_format: 'b64_json' }, im.customModel ? { model: im.customModel } : {})) };
         let res;
         try { res = await fetch(customEndpoint(im.customUrl), reqInit); } catch (netErr) {
             // the endpoint blocks browser calls (CORS): retry through SillyTavern's CORS proxy if it is enabled
@@ -1948,23 +2151,29 @@ async function renderImage(prompt, negative, slot) {
     if (!url) throw new Error('No picture came back. Check SillyTavern\'s Image Generation extension (Extensions → Image Generation) is set up.');
     // move it from SillyTavern's gallery folder into the phone layout (PhoneSim_<character>/…)
     try {
-        const blob = await (await fetch(url)).blob();
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
         const fmt = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
         const mine = await saveImageB64(await blobToB64(blob), fmt, slot);
         const rel = decodeURIComponent(url.split('?')[0]).replace(/^\/+/, '');
-        if (V.safePath(rel)) V.deleteFile(rel).catch(() => {}); // only ever inside PhoneSim folders
+        const mineRel = String(mine || '').split('?')[0].replace(/^\/+/, '');
+        if (V.safePath(rel) && rel !== mineRel && (!slot || rel !== slot._key)) V.deleteFile(rel).catch(() => {}); // only ever inside PhoneSim folders
         return mine;
     } catch (e) { console.warn('[Phone Sim] could not move the picture into the phone folders, keeping SillyTavern\'s copy', e); return url; }
 }
 /** Generate pictures for slots. ask=true shows the prompt first. Returns the ids that got a picture. */
 export async function generateImages(slots, { ask = false, force = false, promptMode = '' } = {}) {
-    const m = mem(); if (!m || !slots.length) return [];
+    const epoch = state.chatEpoch; const m = mem(); if (!m || !slots.length) return [];
     const done = [];
     const withPrompts = await imagePrompts(slots, promptMode);
+    if (epoch !== state.chatEpoch || mem() !== m) return done;
     for (const sl of withPrompts) {
+        if (epoch !== state.chatEpoch || mem() !== m) return done;
         let prompt = sl.prompt;
         if (ask) {
             const a = await askImage(sl);
+            if (epoch !== state.chatEpoch || mem() !== m) return done;
             if (!a.go) { if (a.later && !m.imageSlots.some(x => x.id === sl.id)) m.imageSlots.push(Object.assign({}, sl, { at: Date.now(), reason: 'later' })); continue; }
             prompt = a.prompt || prompt;
         }
@@ -1975,7 +2184,9 @@ export async function generateImages(slots, { ask = false, force = false, prompt
                 sl.fileName = schemaName({ kind, eventId: sl.event || '', situation: np.situation || [], owner: sl.owner, desc: np.desc || sl.desc });
             }
             const url = await renderImage(prompt, sl.negative, sl);
+            if (epoch !== state.chatEpoch || mem() !== m) return done;
             if (sl._key) { try { await state.media.setOverride(sl._key, { id: sl.id, generated: true }); } catch (e) { /* ignore */ } }
+            if (epoch !== state.chatEpoch || mem() !== m) return done;
             m.images[sl.id] = { url, prompt, negative: sl.negative || '', use: sl.use, owner: sl.owner, desc: sl.desc, at: Date.now(), day: (m.clock && m.clock.day) || 0, turn: m.turn };
             m.imageSlots = (m.imageSlots || []).filter(x => x.id !== sl.id);
             if (m.usage) m.usage.images++; else m.usage = { calls: 0, inTok: 0, outTok: 0, images: 1, since: Date.now() };
@@ -1984,10 +2195,12 @@ export async function generateImages(slots, { ask = false, force = false, prompt
             if (S().images.queue && sl.use !== 'portraits' && sl.use !== 'wallpapers') queueStory({ kind: 'image', text: `${nameOf(sl.owner)}'s phone shows a photo: ${sl.desc}`, chars: [sl.owner], knowers: [sl.owner], by: sl.owner, minor: false });
             done.push(sl.id);
         } catch (err) {
+            if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return done;
             console.warn('[Phone Sim] picture failed', err); toastr.warning(String(err.message || err), 'Phone Sim: picture failed');
             if (!m.imageSlots.some(x => x.id === sl.id)) m.imageSlots.push(Object.assign({}, sl, { at: Date.now(), reason: 'failed' }));
         } finally { toastr.clear(t); }
     }
+    if (epoch !== state.chatEpoch || mem() !== m) return done;
     state.memory.save();
     if (done.length) { rebuildEngine(); refreshPopout(); decorateAll(); }
     return done;
@@ -2007,17 +2220,34 @@ export async function applySchemaName(key, { scope = null, force = false } = {})
     const folder = imageFolder(owner, sc); const name = imageName(owner, keepName ? rest0 : it.schemaName);
     const newKey0 = V.keyOf(folder, name + '.' + ext);
     if (newKey0 === key) return '';
-    const blob = await (await fetch(it.url)).blob();
+    const resp = await fetch(it.url);
+    if (!resp.ok) throw new Error(`Could not read ${key} (${resp.status})`);
+    const blob = await resp.blob();
+    const srcHash = await V.sha256(blob);
     const old = lib.store.items[key] || {};
     const used = photoUses().has(it.id);
     const w = await writePicture(blob, { folder, name, format: ext, keepOriginal: true, skipKey: key });
     const newKey = w.key; if (newKey === key) return '';
+    const fp = await fingerprint(newKey);
+    if (fp.hash !== srcHash) throw new Error(`Copy check failed for ${newKey}; original kept.`);
+    const files = lib.store.files || (lib.store.files = {});
+    const oldAliases = (files[key] && Array.isArray(files[key].aliases)) ? files[key].aliases : [];
+    if (oldAliases.length) {
+        const nf = files[newKey] || (files[newKey] = { hash: fp.hash, size: fp.size, at: Date.now() });
+        nf.aliases = [...new Set([...(nf.aliases || []), ...oldAliases])];
+        state.store.setAliases(files);
+    }
     lib.store.items[newKey] = clean(Object.assign({}, lib.store.items[newKey] || {}, { kind: it.kind, desc: old.desc, share: old.share, eventId: it.eventId || undefined, situation: old.situation, owner: old.owner, holders: old.holders, released: old.released, notBefore: old.notBefore, notIn: old.notIn, role: role === 'event' ? 'event' : undefined, id: used || old.id ? it.id : undefined, from: it.src === 'phonesim' ? old.from : (it.path || key), at: Date.now() }));
     if (it.src === 'phonesim' && V.safePath(key)) { // our own folder: a move, never a second copy
-        await V.deleteFile(key).catch(() => {}); const pk = V.splitKey(key); if (pk) state.store.remove(pk.folder, pk.file);
-        delete lib.store.items[key]; delete (lib.store.files || {})[key]; lib.store.redirects[key] = newKey;
+        let removed = false;
+        try { const dr = await V.deleteFile(key); removed = dr !== false; } catch (e) { console.warn('[Phone Sim] could not delete original after move', key, e); }
+        if (removed) {
+            const pk = V.splitKey(key); if (pk) state.store.remove(pk.folder, pk.file);
+            delete lib.store.items[key]; delete files[key]; lib.store.redirects[key] = newKey;
+        }
     } else lib.store.tidied[key] = newKey;
     await lib.saveStore();
+    if (rewriteRefs(new Map([[key, newKey]]))) state.memory.save();
     return newKey;
 }
 /** Small JPEG copy of a picture for the picture reader (GIFs: first frame). */
@@ -2118,12 +2348,43 @@ async function paintMedia(j, { request = '', owner = '', kind = '', eventId = ''
     await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
     return slot._key || '';
 }
+async function remapCharMediaAndState(oldId, newId, label) {
+    if (state.pop) {
+        if (state.pop.pov === oldId) state.pop.pov = newId;
+        if (typeof state.pop.ckey === 'string' && state.pop.ckey.startsWith('D:')) {
+            const parts = [...new Set(state.pop.ckey.slice(2).split('+').map(x => x === oldId ? newId : x))].sort();
+            state.pop.ckey = 'D:' + parts.join('+');
+        }
+        if (state.pop.fresh === 'WITH=' + oldId) state.pop.fresh = 'WITH=' + newId;
+    }
+    state.npcHint = null; state.sceneCache = null; state.undo = []; state.scriptCache.clear();
+    if (S().defaultPov === oldId) { S().defaultPov = newId; saveSettings(); }
+    try {
+        const lib = state.media; await lib.loadStore(); let n = 0;
+        for (const [k, o] of Object.entries(lib.store.items || {})) {
+            if (!o) continue;
+            if (o.owner === oldId && lib.circuitOf(k) !== 'library') { o.owner = newId; n++; }
+            if (Array.isArray(o.holders)) {
+                const seen = new Set(); const next = []; let changed = false;
+                for (const h of o.holders) {
+                    const isStr = typeof h === 'string';
+                    const hid = isStr ? h : (h && h.id);
+                    const mapped = hid === oldId ? newId : hid;
+                    if (hid === oldId) changed = true;
+                    if (mapped && seen.has(mapped)) { changed = true; continue; }
+                    if (mapped) seen.add(mapped);
+                    next.push(hid === oldId ? (isStr ? newId : Object.assign({}, h, { id: newId })) : h);
+                }
+                if (changed) { o.holders = next; n++; }
+            }
+        }
+        if (n) await lib.saveStore();
+    } catch (e) { console.warn(`[Phone Sim] ${label} pictures`, e); }
+}
 /** Give a character a new id that matches their (changed) name. Pictures they own follow them. */
 export async function renameCharacterId(oldId, newId) {
     const M = state.memory; const id = M.rekeyChar(oldId, newId || ((M.mem.cast[oldId] || {}).name || '').split(/\s+/)[0]); if (!id || id === oldId) return id;
-    try { const lib = state.media; await lib.loadStore(); let n = 0;
-        for (const o of Object.values(lib.store.items || {})) { if (!o) continue; if (o.owner === oldId) { o.owner = id; n++; } (o.holders || []).forEach(h => { if (h && h.id === oldId) { h.id = id; n++; } }); }
-        if (n) await lib.saveStore(); } catch (e) { console.warn('[Phone Sim] rename pictures', e); }
+    await remapCharMediaAndState(oldId, id, 'rename');
     M.save(); rebuildEngine(); updateInjection(); await scanMedia(); refreshPopout(); decorateAll();
     return id;
 }
@@ -2131,7 +2392,7 @@ export const staleIds = () => state.memory.staleIds();
 /** Merge two cast entries that are the same person (Phones & cast → "Same person?"). */
 export async function mergeCharacters(keep, drop) {
     const M = state.memory; if (!M.mergeChar(keep, drop)) return false;
-    try { const lib = state.media; await lib.loadStore(); let n = 0; for (const o of Object.values(lib.store.items || {})) if (o && o.owner === drop) { o.owner = keep; n++; } if (n) await lib.saveStore(); } catch (e) { console.warn('[Phone Sim] merge pictures', e); }
+    await remapCharMediaAndState(drop, keep, 'merge');
     M.save(); rebuildEngine(); updateInjection(); await scanMedia(); refreshPopout(); decorateAll();
     return true;
 }
@@ -2165,7 +2426,7 @@ function backlogView(pov) {
 }
 /** Older, everyday text history: one phone AI call writes a short thread for each contact that has no shared history yet (and one group), in their voices. */
 export async function generateBacklog(pov, { force = false } = {}) {
-    const m = mem(); const s = S(); if (!m || !pov || !m.cast[pov]) return null;
+    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !pov || !m.cast[pov]) return null;
     const ph = state.memory.phone(pov); const store = backlogStore(); if (ph.backlogAt && !force) return backlogView(pov);
     state.backlogBusy = state.backlogBusy || {}; if (state.backlogBusy[pov]) return null; state.backlogBusy[pov] = true;
     try {
@@ -2176,13 +2437,14 @@ export async function generateBacklog(pov, { force = false } = {}) {
         if (!contacts.length && !groupList.length) { ph.backlogAt = Date.now(); state.memory.save(); return backlogView(pov); }
         const who = id => { const x = e.charById(id); const cc = m.cast[id] || {}; return `${id} | ${x.name} | saved as "${(c.nick || {})[id] || x.name}" | they are the owner's ${(c.rel || {})[id] || 'contact'}${cc.bio ? ' | ' + cc.bio : ''}${cc.texting ? ' | texts: ' + cc.texting : ''}`; };
         const groups = groupList.map(({ key, g }) => `${key} | ${g.name} | members: ${(g.members || []).map(slug).filter(x => x !== pov).join(', ')}`);
-        const user = `OWNER: ${pov} | ${me.name}${c.bio ? ' | ' + c.bio : ''}${c.texting ? ' | texts: ' + c.texting : ''}${c.tags ? ' | traits: ' + String(c.tags).slice(0, 200) : ''}\n\nWHAT THE OWNER KNOWS:\n${mindSheet(pov)}\n\nCONTACTS (id | name | saved as | what the owner is to them | about | texting):\n${contacts.map(who).join('\n') || '(none)'}\n\nGROUPS (key | name | members):\n${groups.join('\n') || '(none)'}\n\nWORLD:\n${worldFor('phone')}\n\nThese threads are shared: the same chat also appears on the other person's phone, so write them as a real two-sided conversation.\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.BACKLOG_SYSTEM, user }, s, { maxTokens: 1600, label: `older chats for ${me.name}`, noUndo: true, kind: 'expand', noPhotos: true }));
+        const user = `OWNER: ${pov} | ${me.name}${c.bio ? ' | ' + c.bio : ''}${c.texting ? ' | texts: ' + c.texting : ''}${c.tags ? ' | traits: ' + String(c.tags).slice(0, 200) : ''}\n\nWHAT THE OWNER KNOWS:\n${mindSheet(pov)}\n\nCONTACTS (id | name | saved as | what they are to the owner | about | texting):\n${contacts.map(who).join('\n') || '(none)'}\n\nGROUPS (key | name | members):\n${groups.join('\n') || '(none)'}\n\nWORLD:\n${worldFor('texts')}\n\nThese threads are shared: the same chat also appears on the other person's phone, so write them as a real two-sided conversation.\n\nWrite the JSON now.`;
+        const j = parseJsonLoose(await callPhoneAI({ system: P.BACKLOG_SYSTEM, user }, s, { maxTokens: 1600, label: `older chats for ${me.name}`, noUndo: true, kind: 'backlog', noPhotos: true }));
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
         for (const [k, v] of Object.entries((j && j.dms) || {})) { const id = state.memory.resolveId(k); if (id && contacts.includes(id) && Array.isArray(v)) { const lines = v.filter(x => x && x.text).slice(0, 8).map(x => ({ by: x.from === 'me' ? pov : id, text: x.text })); if (lines.length) store.pairs[pairKey(pov, id)] = datedThread(pairKey(pov, id), lines); } }
         for (const [k, v] of Object.entries((j && j.groups) || {})) { const key = String(k).toUpperCase().replace(/[^A-Z0-9]+/g, ''); if (!Array.isArray(v) || !groupList.some(x => x.key === key)) continue; const lines = v.filter(x => x && x.text).slice(0, 10).map(x => ({ by: state.memory.resolveId(x.by) || '', text: x.text })); if (lines.length) store.groups[key] = datedThread('G:' + key, lines); }
         ph.backlogAt = Date.now(); state.memory.save();
         return backlogView(pov);
-    } catch (err) { console.warn('[Phone Sim] older chats', err); return null; } finally { state.backlogBusy[pov] = false; }
+    } catch (err) { if (!isChatAbort(err) && !(err && err.budget)) console.warn('[Phone Sim] older chats', err); return null; } finally { if (epoch === state.chatEpoch && state.backlogBusy) state.backlogBusy[pov] = false; }
 }
 /** Camera app: the phone's owner takes a photo of the moment. One phone AI call decides what they would shoot and writes the prompt, one image call makes it; it lands in their Camera and Photos apps. */
 export async function takePhoto(pov, hint = '') {
@@ -2319,15 +2581,37 @@ function settingsModel(pov) {
         ] },
     ];
 }
+const PHONE_CHAR_SETTINGS = {
+    fxMode: v => (v == null || v === '' || v === 'on' || v === 'off') ? (v || '') : undefined,
+    countTexts: v => (v == null || v === '' || v === 'yes' || v === 'no') ? (v || '') : undefined,
+    bgDay: v => { if (v != null && typeof v !== 'string') return undefined; const t = String(v || '').trim().slice(0, 500); return (/^(?:javascript|vbscript):/i.test(t) || /^data:(?!image\/)/i.test(t) || t.startsWith('//')) ? undefined : t; },
+    texting: v => (v == null || typeof v === 'string') ? String(v || '').slice(0, 300) : undefined,
+    area: v => (v == null || typeof v === 'string') ? String(v || '').slice(0, 120) : undefined,
+};
+const PHONE_BOOL_SETTINGS = new Set(['actAs', 'story.queue', 'story.countMinor', 'ai.replies', 'ai.calls', 'ai.search', 'fx', 'images.enabled', 'inline', 'liveReveal', 'autoPopout']);
+const PHONE_ENUM_SETTINGS = {
+    'npcs.privacy': new Set(['auto', 'private', 'semi', 'public']),
+    'ai.expansion': new Set(['faithful', 'light', 'rich']),
+};
 function applyPhoneSetting(key, value) {
+    if (typeof key !== 'string') return;
+    const ks = key.split('.'); if (ks.some(k => BAD_KEYS.has(k))) return;
     const s = S(); const pov = state.pop.pov;
     if (key.startsWith('char.')) {
+        const f = key.slice(5);
+        if (!Object.prototype.hasOwnProperty.call(PHONE_CHAR_SETTINGS, f)) return;
+        const nv = PHONE_CHAR_SETTINGS[f](value); if (nv === undefined) return;
         const c = mem() && mem().cast[pov]; if (!c) return;
-        const f = key.slice(5); if (value === '' || value == null) delete c[f]; else c[f] = value;
+        if (nv === '') delete c[f]; else c[f] = nv;
         if (['texting', 'bgDay'].includes(f)) c.locked = true;
         state.memory.save(); rebuildEngine();
     } else {
-        const ks = key.split('.'); let o = s; ks.slice(0, -1).forEach(k => { o = o[k]; }); o[ks[ks.length - 1]] = value;
+        if (PHONE_BOOL_SETTINGS.has(key)) { if (typeof value !== 'boolean') return; }
+        else if (Object.prototype.hasOwnProperty.call(PHONE_ENUM_SETTINGS, key)) { if (typeof value !== 'string' || !PHONE_ENUM_SETTINGS[key].has(value)) return; }
+        else return;
+        let o = s; for (const k of ks.slice(0, -1)) { if (!o || typeof o !== 'object') return; o = o[k]; }
+        if (!o || typeof o !== 'object') return;
+        o[ks[ks.length - 1]] = value;
         saveSettings(); syncSettingsUi();
         if (/^(inline|liveReveal)$/.test(key)) { rebuildEngine(); decorateAll(); }
     }
@@ -2335,20 +2619,20 @@ function applyPhoneSetting(key, value) {
     if (/fx|bgDay|actAs/i.test(key)) { state.pop.screen = 'phxsettings'; renderPopout(); decorateAll(); } else refreshQueueUi();
 }
 async function phoneSettingAction(a) {
-    const pov = state.pop.pov; const name = nameOf(pov); const c = ctx();
-    if (a === 'buildapp') { const req = await c.callGenericPopup(`What app should ${name}'s phone get? (blank = the AI decides)`, c.POPUP_TYPE.INPUT, ''); if (req !== false && req != null) buildAppFor(pov, String(req)); return; }
+    const epoch = state.chatEpoch; const pov = state.pop.pov; const name = nameOf(pov); const c = ctx();
+    if (a === 'buildapp') { const req = await c.callGenericPopup(`What app should ${esc(name)}'s phone get? (blank = the AI decides)`, c.POPUP_TYPE.INPUT, ''); if (epoch === state.chatEpoch && req !== false && req != null) buildAppFor(pov, String(req)); return; }
     if (a === 'refreshapps') return refreshAppContent(pov);
     if (a === 'setstart') return askStoryStart(true);
     if (a === 'homereset') { const m = mem(); if (m) { delete m.homeLayout; state.memory.save(); rebuildEngine(); state.pop.screen = 'apps'; renderPopout(); } return; }
     if (a === 'manage') return openManager(pov);
     if (a === 'extsettings') { try { document.querySelector('#extensions-settings-button .drawer-toggle')?.click(); setTimeout(() => document.getElementById('phx-settings-root')?.scrollIntoView(), 400); } catch (e) { /* ignore */ } return; }
     const resets = { 'reset-history': ['history', 'texts and calls'], 'reset-apps': ['apps', 'apps and app content'], 'reset-all': ['all', 'everything except the profile'] };
-    if (resets[a]) {
-        if (!await c.callGenericPopup(`Clear ${resets[a][1]} on ${name}'s phone in this chat? Your story messages stay as they are.`, c.POPUP_TYPE.CONFIRM)) return;
+    if (Object.prototype.hasOwnProperty.call(resets, a)) {
+        if (!await c.callGenericPopup(`Clear ${resets[a][1]} on ${esc(name)}'s phone in this chat? Your story messages stay as they are.`, c.POPUP_TYPE.CONFIRM) || epoch !== state.chatEpoch) return;
         state.memory.resetChar(pov, resets[a][0]); state.memory.save(); rebuildEngine(); updateInjection(); state.pop.screen = 'phxsettings'; renderPopout(); decorateAll(); return;
     }
     if (a === 'delete') {
-        const ok = await c.callGenericPopup(`Delete ${name} and their phone from this chat? They can join again if the story brings them back (or block that in Phones & cast).`, c.POPUP_TYPE.CONFIRM); if (!ok) return;
+        const ok = await c.callGenericPopup(`Delete ${esc(name)} and their phone from this chat? They can join again if the story brings them back (or block that in Phones & cast).`, c.POPUP_TYPE.CONFIRM); if (!ok || epoch !== state.chatEpoch) return;
         state.memory.deleteChar(pov, false); state.memory.save(); state.pop.pov = null; rebuildEngine(); updateInjection(); renderPopout(); decorateAll();
     }
 }
@@ -2370,7 +2654,7 @@ async function onPhoneMessage(d) {
         if (d.phx === 'newchat') { const ck = ckeyFor(state.pop.pov, [d.cid]); state.pop.ckey = ck; state.pop.key = null; state.pop.fresh = 'WITH=' + d.cid; return renderPopout(); }
         if (d.phx === 'send') return phoneSend(d.text);
         if (d.phx === 'msgop') return messageOp(d);
-        if (d.phx === 'delchat' && d.ckey) { const pov = state.pop.pov; const ok = await ctx().callGenericPopup(d.everyone ? `Delete “${d.name}” from every phone in it? Texts made on the phones are removed; narrator-written ones are only hidden (your story messages never change).` : `Delete “${d.name}” from ${e.charById(pov).name}'s phone? Other people keep their copy. New texts start a fresh chat.`, ctx().POPUP_TYPE.CONFIRM); if (ok) { deleteChat(pov, d.ckey, !!d.everyone); toastr.success('Chat deleted.', 'Phone Sim'); } return; }
+        if (d.phx === 'delchat' && d.ckey) { const epoch = state.chatEpoch; const pov = state.pop.pov; const ok = await ctx().callGenericPopup(d.everyone ? `Delete “${esc(d.name || '')}” from every phone in it? Texts made on the phones are removed; narrator-written ones are only hidden (your story messages never change).` : `Delete “${esc(d.name || '')}” from ${esc(e.charById(pov).name)}'s phone? Other people keep their copy. New texts start a fresh chat.`, ctx().POPUP_TYPE.CONFIRM); if (ok && epoch === state.chatEpoch) { deleteChat(pov, d.ckey, !!d.everyone); toastr.success('Chat deleted.', 'Phone Sim'); } return; }
         if (d.phx === 'setting') return applyPhoneSetting(d.key, d.value);
         if (d.phx === 'setaction') return phoneSettingAction(d.a);
         if (d.phx === 'plot') return onPlotAction(d);
@@ -2381,7 +2665,7 @@ async function onPhoneMessage(d) {
         if (d.phx === 'postattach') return pickPostPhoto(state.pop.pov, d.app, d.text);
         if (d.phx === 'refreshfeed') { state.pop.screen = d.app; return d.kind === 'forum' ? refreshForum(state.pop.pov) : refreshNews(); }
         if (d.phx === 'forumfav') { setForumFav(state.pop.pov, d.board, !!d.on); return; }
-        if (d.phx === 'seen' && d.key) { const sn = seenOf(state.pop.pov); sn[d.key] = Math.max(Number(d.n) || 0, 0); state.memory.save(); return; }
+        if (d.phx === 'seen' && typeof d.key === 'string' && d.key && !BAD_KEYS.has(d.key)) { const sn = seenOf(state.pop.pov); sn[d.key] = Math.max(Number(d.n) || 0, 0); state.memory.save(); return; }
         if (d.phx === 'homelayout') { const m = mem(); if (m) { m.homeLayout = d.layout; state.memory.save(); rebuildEngine(); } return; }
         if (d.phx === 'snap') return takePhoto(state.pop.pov, d.hint);
         if (d.phx === 'note') {
@@ -2393,6 +2677,7 @@ async function onPhoneMessage(d) {
         }
         if (d.phx === 'action') { const it = queueStory({ kind: 'act', minor: true, text: `${e.charById(state.pop.pov).name} ${d.text} on their phone.`, chars: [state.pop.pov], knowers: [state.pop.pov] }); if (it) toastr.info(it.text, '🎭 Added to the Story Queue', { timeOut: 2500 }); return; }
         if (d.phx === 'app') {
+            if (typeof d.appId !== 'string' || !d.appId || BAD_KEYS.has(d.appId)) return;
             const ph = state.memory.phone(state.pop.pov);
             if (d.kind === 'save') { ph.appState[d.appId] = d.state; state.memory.save(); }
             if (['post', 'score', 'order'].includes(d.kind)) onKitAction(state.pop.pov, d);
@@ -2432,6 +2717,7 @@ async function messageOp(d) {
     }
 }
 async function phoneSend(text) {
+    const epoch = state.chatEpoch; const m = mem(); if (!m) return;
     const s = S(), e = E(); const { pov, th, su } = currentChatInfo();
     const time = nextTime(su.lines);
     const head = headerFor(pov, th);
@@ -2440,15 +2726,16 @@ async function phoneSend(text) {
     const others = (th ? th.chat.members : []).filter(x => x !== pov);
     const members = th ? th.chat.members : [pov];
     if (!s.ai.enabled || !s.ai.replies || !others.length) { queueStory({ kind: 'text', text: `${e.charById(pov).name} texted ${th ? th.chat.title : 'someone'}: "${text}".`, chars: members, knowers: members }); postToPop({ phxStatus: 'Delivered' }); return; }
-    postToPop({ phxStatus: 'Delivered' }); let replied = false; setTimeout(() => { if (!replied) postToPop({ phxTyping: true }); }, 900);
+    postToPop({ phxStatus: 'Delivered' }); let replied = false; setTimeout(() => { if (!replied && epoch === state.chatEpoch) postToPop({ phxTyping: true }); }, 900);
     try {
         const sys = P.fillTemplate(P.REPLY_SYSTEM, { dsl: P.PHONE_DSL, userName: ctx().name1 || 'The user', povName: e.charById(pov).name });
         const user = P.fillTemplate(P.REPLY_USER, {
             context: storyContext(s.ai.contextMessages), cast: relevantCastSheet(storyContext(4) + ' ' + others.join(' ')), chatTitle: th.chat.title, members: th.chat.members.join(', '),
             world: worldFor('texts'), history: (threadSummaries().find(x => x.ckey === th.ckey) || { lines: [] }).lines.slice(-20).map(l => `[${l.sid}] ${l.time} ${l.text}`).join('\n'), povName: e.charById(pov).name, sent: `[${pov}] ${time}** ${text}`,
         });
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 700 }));
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 700, kind: 'replies', label: `reply in ${th.chat.title}` }));
         replied = true;
+        if (epoch !== state.chatEpoch || mem() !== m) return;
         applyWorldUpdates(j);
         let body = String(j.script || '').replace(HEADER_RE, '').trim();
         body = body.split('\n').filter(l => !new RegExp('^\\[' + pov + '\\]\\s*' + time.replace(':', '\\:') + '\\*\\*\\s*' + text.slice(0, 12).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(l.trim())).join('\n');
@@ -2456,52 +2743,60 @@ async function phoneSend(text) {
         queueStory({ kind: 'text', text: `${e.charById(pov).name} texted ${th.chat.title}: "${text}".${j.summary ? ' ' + j.summary : ''}`, detail: body, chars: members, knowers: members });
     } catch (err) {
         replied = true;
+        if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return;
         console.error('[Phone Sim] reply failed', err); toastr.warning(String(err.message || err), 'Phone Sim: no reply');
         queueStory({ kind: 'text', text: `${e.charById(pov).name} texted ${th.chat.title}: "${text}" (no answer yet).`, chars: members, knowers: members });
     }
     rebuildEngine(); state.memory.save(); updateInjection(); renderPopout();
 }
 async function phoneCall(cid) {
+    const epoch = state.chatEpoch; const m = mem(); if (!m) return;
     const s = S(), e = E(); const pov = state.pop.pov; const callee = e.charById(cid);
     if (!s.ai.enabled || !s.ai.calls) return;
     try {
         const sys = P.fillTemplate(P.CALL_SYSTEM, { povName: e.charById(pov).name, calleeName: callee.name });
         const user = `STORY SO FAR:\n${storyContext(s.ai.contextMessages)}\n\nCAST:\n${relevantCastSheet(callee.name)}\n\nRecent texts between them:\n${historySheet([pov, cid], 2, 10)}\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 400 }));
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 400, kind: 'calls', label: `call ${callee.name}` }));
+        if (epoch !== state.chatEpoch || mem() !== m) return;
         postToPop({ phxCall: true, answered: j.answered !== false, transcript: j.transcript || '' });
         const su = threadSummaries().find(x => x.members.length === 2 && x.members.includes(pov) && x.members.includes(cid)) || { lines: [] };
         addUserRecord('user', `[[PHONE:${pov.toUpperCase()}:WITH=${cid}]]\n[${pov}] ${nextTime(su.lines)}** [CALL:${cid}:outgoing|"${String(j.answered === false ? '(no answer)' : j.transcript || '').replace(/"/g, '\'')}"]`);
         queueStory({ kind: 'call', text: `${e.charById(pov).name} called ${callee.name}. ${j.answered === false ? 'No answer.' : 'They picked up: "' + (j.transcript || '') + '".'} ${j.summary || ''}`.trim(), chars: [pov, cid], knowers: [pov, cid] });
         state.memory.save();
-    } catch (err) { postToPop({ phxCall: true, answered: false }); toastr.warning(String(err.message || err), 'Phone Sim: call failed'); }
+    } catch (err) { if (isChatAbort(err) || epoch !== state.chatEpoch) return; postToPop({ phxCall: true, answered: false }); toastr.warning(String(err.message || err), 'Phone Sim: call failed'); }
 }
 async function phoneSearch(q, app) {
+    const epoch = state.chatEpoch; const m = mem(); if (!m) return;
     const s = S(); const e = E(); const pov = state.pop.pov;
     if (!s.ai.enabled || !s.ai.search) { postToPop({ phxSearch: true, app, answer: 'No results.', results: [] }); return; }
     const seedS = questSeed('search');
     try {
-        const sys = P.fillTemplate(P.SEARCH_SYSTEM, { setting: (library().name || '') + ' / ' + (buildStory().world.locations || [{}]).slice(-1)[0].label });
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: `STORY SO FAR:\n${storyContext(4)}\n\n${worldFor('search')}\n\n${e.charById(pov).name} searches for: ${q}${seedS.text}\nWrite the JSON now.` }, s, { maxTokens: 600 }));
+        const locs = (buildStory().world || {}).locations;
+        const lastLoc = Array.isArray(locs) && locs.length && locs[locs.length - 1] ? (locs[locs.length - 1].label || '') : '';
+        const sys = P.fillTemplate(P.SEARCH_SYSTEM, { setting: [library().name || '', lastLoc].filter(Boolean).join(' / ') });
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: `STORY SO FAR:\n${storyContext(4)}\n\n${worldFor('search')}\n\n${e.charById(pov).name} searches for: ${q}${seedS.text}\nWrite the JSON now.` }, s, { maxTokens: 600, kind: 'search', label: `search: ${String(q).slice(0, 40)}` }));
+        if (epoch !== state.chatEpoch || mem() !== m) return;
         seedS.done(j);
         postToPop({ phxSearch: true, app, answer: j.answer || '', results: j.results || [] });
         state.memory.addFeed(pov, app, { q, answer: j.answer || '', results: j.results || [] });
         queueStory({ kind: 'search', minor: true, text: `${e.charById(pov).name} searched their phone for "${q}".`, chars: [pov], knowers: [pov] });
         state.memory.save();
-    } catch (err) { postToPop({ phxSearch: true, app, answer: 'Search failed: ' + (err.message || err), results: [] }); }
+    } catch (err) { if (isChatAbort(err) || epoch !== state.chatEpoch) return; postToPop({ phxSearch: true, app, answer: 'Search failed: ' + (err.message || err), results: [] }); }
 }
 
 /* ------------------------------------------------------------------ AI tools: cast scan, apps, custom actions */
 function charSheetFor(id) {
     const c = E().charById(id); const m = mem().cast[id] || {};
     return [`id: ${c.id}`, `name: ${c.name}`, `handle: ${c.handle}`, m.bio || c.bio ? `who: ${m.bio || c.bio}` : '', c.texting ? `texts like: ${c.texting}` : '', c.work ? `work portal: ${c.work}` : '',
-        `relationships (what they are to each): ${Object.entries(c.rel || {}).map(([k, v]) => v + ' to ' + k).join(', ') || 'unknown'}`, `existing apps: ${phoneOf(id).apps.map(a => a.label).join(', ') || 'none'}`].filter(Boolean).join('\n');
+        `relationships (what each is to them): ${Object.entries(c.rel || {}).map(([k, v]) => k + ' is their ' + v).join(', ') || 'unknown'}`, `existing apps: ${phoneOf(id).apps.map(a => a.label).join(', ') || 'none'}`].filter(Boolean).join('\n');
 }
 export async function scanCast() {
-    const s = S(); if (!mem()) return;
+    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m) return;
     const t = toastr.info('Reading the story for characters…', 'Phone Sim', { timeOut: 0 });
     try {
         const context = storyContext(Math.max(20, s.ai.contextMessages * 3));
-        const j = parseJsonLoose(await callPhoneAI({ system: P.SCAN_SYSTEM, user: P.fillTemplate(P.SCAN_USER, { cast: relevantCastSheet(context, { all: true }), context }) }, s, { maxTokens: 2500 }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.SCAN_SYSTEM, user: P.fillTemplate(P.SCAN_USER, { cast: relevantCastSheet(context, { all: true }), context }) }, s, { maxTokens: 2500, kind: 'scan', label: 'scan cast' }));
+        if (epoch !== state.chatEpoch || mem() !== m) return;
         // pull library details for known names before applying
         const lib = library();
         (j.cast || []).forEach(c => { const known = (lib.characters || []).find(k => k.id === slug(c.id)); if (known && !mem().cast[known.id]) state.memory.upsertChar(Object.assign({}, known, { hasPhone: c.hasPhone !== false }), 'library'); });
@@ -2509,7 +2804,7 @@ export async function scanCast() {
         if (j.world && j.world.location) mem().world.locations = [{ fromDay: 1, label: j.world.location }];
         rebuildEngine(); state.memory.save(); refreshPopout(); decorateAll();
         toastr.success(`${(j.cast || []).length} characters, ${(j.relationships || []).length} relationships found.`, 'Phone Sim');
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: scan failed'); } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: scan failed'); } finally { toastr.clear(t); }
 }
 /** App code replies come as ===META=== / ===HTML=== / ===CSS=== / ===JS=== / ===END=== sections (older replies: JSON). */
 /** SEARCH/REPLACE blocks from a ===PATCH X=== section. */
@@ -2581,10 +2876,11 @@ async function callAppAI(p, s, o = {}) {
 const APP_TOKENS = () => Math.max(1000, Number((S().ai.tokensByKind || {}).apps) || Number(S().ai.appTokens) || 8000);
 const appSys = sys => sys.split('{{appKB}}').join(String(Math.max(8, Math.round(APP_TOKENS() * 3 / 1000)))); // ~3 bytes of code per token
 export async function buildAppFor(id, request) {
-    const s = S(); if (!mem() || !id) return;
+    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !id) return;
     const t = toastr.info(`Building an app for ${E().charById(id).name}…`, 'Phone Sim', { timeOut: 0 });
     try {
-        const j = (await callAppAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: charSheetFor(id), context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent the one app this character would obviously have that nobody else would, tied to their personality and the current plot.' }) }, s, { maxTokens: APP_TOKENS() }));
+        const j = (await callAppAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: charSheetFor(id), context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent the one app this character would obviously have that nobody else would, tied to their personality and the current plot.' }) }, s, { maxTokens: APP_TOKENS(), kind: 'apps', label: `build app for ${E().charById(id).name}` }));
+        if (epoch !== state.chatEpoch || mem() !== m) return;
         if (!j.html) throw new Error('The AI did not return app HTML.');
         const app = { id: slug(j.id || j.label) || 'app' + Date.now(), label: String(j.label || 'App').slice(0, 18), icon: j.icon || '✨', color: j.color || '#8b5cf6', html: j.html, css: j.css || '', js: j.js || '', about: j.about || '', request: request || '', created: Date.now() };
         const ph = state.memory.phone(id); ph.apps = ph.apps.filter(a => a.id !== app.id); ph.apps.push(app);
@@ -2592,20 +2888,21 @@ export async function buildAppFor(id, request) {
         queueStory({ kind: 'app', text: `${E().charById(id).name}'s phone has a new app: ${app.label}${app.about ? ' (' + app.about + ')' : ''}.`, chars: [id], knowers: [id], by: id });
         state.pop.pov = id; state.pop.screen = 'x-' + app.id; if (document.getElementById('phx-popout')?.classList.contains('is-open')) renderPopout(); else openPopout({ pov: id });
         toastr.success(`${app.icon} ${app.label} installed on ${E().charById(id).name}'s phone.`, 'Phone Sim');
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: app build failed'); } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: app build failed'); } finally { toastr.clear(t); }
 }
 export async function refreshAppContent(id) {
-    const s = S(); if (!mem() || !id) return;
+    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !id) return;
     if (state.memory.noPhoneContent(id)) { toastr.info(`${E().charById(id).name} is an NPC or has no phone profile, so their apps get no content of their own.`, 'Phone Sim'); return; }
     const t = toastr.info(`Refreshing ${E().charById(id).name}'s apps…`, 'Phone Sim', { timeOut: 0 });
     try {
         const context = storyContext(s.ai.contextMessages); const seedA = questSeed('apps');
-        const j = parseJsonLoose(await callPhoneAI({ system: P.APP_CONTENT_SYSTEM, user: P.fillTemplate(P.APP_CONTENT_USER, { character: charSheetFor(id), cast: relevantCastSheet(context), context: context + '\n\n' + worldFor('news'), request: `Fill the built-in apps (news, jobs, social, browser, notes, work) for owner "${id}".` }) + seedA.text }, s, { maxTokens: 2500 }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.APP_CONTENT_SYSTEM, user: P.fillTemplate(P.APP_CONTENT_USER, { character: charSheetFor(id), cast: relevantCastSheet(context), context: context + '\n\n' + worldFor('news'), request: `Fill the built-in apps (news, jobs, social, browser, notes, work) for owner "${id}".` }) + seedA.text }, s, { maxTokens: 2500, kind: 'appfill', label: `refresh apps for ${E().charById(id).name}` }));
+        if (epoch !== state.chatEpoch || mem() !== m) return;
         seedA.done(j);
         (j.apps || []).forEach(a => { if (a && Array.isArray(a.items)) state.memory.addFeed(slug(a.owner || id), a.app, a.items); });
         state.memory.save(); refreshPopout(); imagesPass({ j });
         toastr.success('Apps updated.', 'Phone Sim');
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: refresh failed'); } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: refresh failed'); } finally { toastr.clear(t); }
 }
 /* ------------------------------------------------------------------ v4.27 shared News + Forum, Social posts with pictures */
 /** v4.37: networks the characters in the scene belong to, with their members, so feeds reflect the world around them. */
@@ -2630,7 +2927,7 @@ const feedRules = f => `\n\nFEED RULES: Keep it immersive, everyday and world-bu
 function sharedFeedApp(kind) { const type = (SHARED_FEEDS.find(x => x[0] === kind) || [])[2] || kind; const a = withBuiltinApps(library().apps).find(x => x.type === type || slug(x.id) === kind); return a || null; }
 /** Social, Calendar and Jobs: one call adds shared items every phone sees. */
 export async function refreshSharedFeed(kind, { quiet = false } = {}) {
-    const s = S(); const m = mem(); if (!m) return 0; const app = sharedFeedApp(kind); if (!app) return 0; const id = slug(app.id);
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return 0; const app = sharedFeedApp(kind); if (!app) return 0; const id = slug(app.id);
     const busy = 'feedBusy_' + kind; if (state[busy]) return 0; state[busy] = true;
     const t = quiet ? null : toastr.info(`Updating ${app.label}…`, 'Phone Sim', { timeOut: 0 });
     try {
@@ -2639,11 +2936,12 @@ export async function refreshSharedFeed(kind, { quiet = false } = {}) {
         const what = { social: 'public social media posts (each { "by": "id from PEOPLE or a new public account handle", "text": "", "comments": [{ "by": "", "text": "" }] }) from public figures, organisations and the people below, about everyday life and public happenings', calendar: `public dates in this world (each { "date": "YYYY-MM-DD", "title": "", "body": "one line", "kind": "holiday|sports|school|work|local|culture|deadline" }) from ${storyDate() || 'now'} to about six weeks ahead: holidays, matches, festivals, term dates, public deadlines`, jobs: 'job or task postings (each { "title": "", "body": "", "where": "place", "reward": "pay", "rank": "S|A|B|C|D|E if the world ranks jobs, else omit", "area": "optional" }) that fit this world' }[kind];
         const user = `WORLD:\n${worldFor('news')}\n\nCLOCK: ${clockText()}${storyDate() ? ' · date ' + storyDate() : ''}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nPEOPLE AND ACCOUNTS:\n${pub || '(none)'}\n\nALREADY IN THE APP (do not repeat):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(Math.min(6, s.ai.contextMessages))}${feedRules(f)}\n\nWrite 3 to 6 new items: ${what}. Reply with ONLY JSON: { "items": [ ... ] }${sceneNetworksFocus()}`;
         const j = parseJsonLoose(await callPhoneAI({ system: P.SHARED_FEED_SYSTEM, user }, s, { maxTokens: Number(f.tokens) || 1000, label: kind, kind: 'feed:' + kind }));
+        if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const items = (j.items || []).filter(x => x && (x.title || x.text)).map(x => clean(Object.assign({}, x, { by: x.by ? slug(x.by) : undefined, day: m.clock && m.clock.day })));
         const added = state.memory.addPublic(id, items); state.memory.save(); rebuildEngine(); refreshPopout(); if (added.length && kind === 'social') imagesPass({ j: { public: [{ app: id, items: added }] } });
         if (!quiet) toastr.success(`${added.length} new in ${app.label}.`, 'Phone Sim');
         return added.length;
-    } catch (err) { if (!quiet && !err.budget) toastr.error(String(err.message || err), `Phone Sim: ${kind} failed`); return 0; } finally { state[busy] = false; if (t) toastr.clear(t); }
+    } catch (err) { if (!quiet && !(err && err.budget) && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), `Phone Sim: ${kind} failed`); return 0; } finally { if (epoch === state.chatEpoch) state[busy] = false; if (t) toastr.clear(t); }
 }
 export async function runSharedFeed(kind, o = {}) {
     if (!appEnabled(slug((sharedFeedApp(kind) || { id: kind }).id))) return 0;
@@ -2652,8 +2950,9 @@ export async function runSharedFeed(kind, o = {}) {
 }
 /** Before each of your messages: feeds set to "every N messages" that are due. */
 async function runSharedFeeds() {
-    const s = S(); const m = mem(); if (!m || !s.ai.enabled || !s.ai.auto) return; m.feedLast = m.feedLast || {};
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !s.ai.enabled || !s.ai.auto) return; m.feedLast = m.feedLast || {};
     for (const [k, f] of Object.entries((s.feeds || {}).schedule || {})) {
+        if (epoch !== state.chatEpoch || mem() !== m) return;
         if (f.mode !== 'every') continue; const n = Math.max(1, Number(f.every) || 10);
         if (m.feedLast[k] == null) { m.feedLast[k] = m.turn || 0; continue; }
         if ((m.turn || 0) - m.feedLast[k] < n) continue;
@@ -2662,7 +2961,7 @@ async function runSharedFeeds() {
 }
 /** One AI call adds fresh articles to the shared News feed (same for every phone). */
 export async function refreshNews({ quiet = false } = {}) {
-    const s = S(); const m = mem(); if (!m) return 0; const id = sharedAppId('news');
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return 0; const id = sharedAppId('news');
     if (state.newsBusy) return 0; state.newsBusy = true;
     const t = quiet ? null : toastr.info('Writing the news…', '📰 Phone Sim', { timeOut: 0 });
     try {
@@ -2670,15 +2969,16 @@ export async function refreshNews({ quiet = false } = {}) {
         const areas = [...new Set(Object.values(m.cast || {}).map(c => c && c.area).filter(Boolean))];
         const user = `WORLD:\n${worldFor('news')}\n\nCLOCK: ${clockText()}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nEARLIER HEADLINES (do not repeat; follow-ups are fine):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(Math.min(6, s.ai.contextMessages))}${areas.length ? `\n\nAREAS PEOPLE LIVE IN: ${areas.join(', ')}` : ''}\n\nWrite 4-6 new articles. Write the JSON now.${sceneNetworksFocus()}`;
         const f = feedCfg('news'); const j = parseJsonLoose(await callPhoneAI({ system: P.NEWS_SYSTEM, user: user + feedRules(f) }, s, { maxTokens: Number(f.tokens) || 1800, label: 'news', kind: 'news' }));
+        if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const items = (j.items || []).filter(x => x && x.title).map(x => clean({ title: String(x.title), body: x.body, source: x.source, tag: x.tag, area: x.area || undefined, day: m.clock && m.clock.day, img: x.img }));
         const added = state.memory.addPublic(id, items); state.memory.save(); rebuildEngine(); refreshPopout(); if (added.length) imagesPass({ j: { public: [{ app: id, items: added }] } });
         if (!quiet) toastr.success(`${added.length} new article${added.length === 1 ? '' : 's'}.`, '📰 Phone Sim');
         return added.length;
-    } catch (err) { if (!quiet && !err.budget) toastr.error(String(err.message || err), 'Phone Sim: news failed'); return 0; } finally { state.newsBusy = false; if (t) toastr.clear(t); }
+    } catch (err) { if (!quiet && !(err && err.budget) && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: news failed'); return 0; } finally { if (epoch === state.chatEpoch) state.newsBusy = false; if (t) toastr.clear(t); }
 }
 /** One AI call adds threads to the shared Forum; boards are remembered per chat. The asking phone's favourite boards get most of the new threads. */
 export async function refreshForum(pov, { quiet = false } = {}) {
-    const s = S(); const m = mem(); if (!m) return 0; const id = sharedAppId('forum');
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return 0; const id = sharedAppId('forum');
     if (state.forumBusy) return 0; state.forumBusy = true;
     const t = quiet ? null : toastr.info('Loading new threads…', '🗨️ Phone Sim', { timeOut: 0 });
     try {
@@ -2688,6 +2988,7 @@ export async function refreshForum(pov, { quiet = false } = {}) {
         const nets = (m.networks || []).map(n => n.name).filter(Boolean); const groups = (buildStory().groups || []).map(g => g.name).filter(Boolean);
         const user = `WORLD:\n${worldFor('news')}\n\nCLOCK: ${clockText()}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nRECENT HEADLINES:\n${((m.publicFeeds || {})[sharedAppId('news')] || []).slice(-6).map(x => '- ' + ((x && x.title) || x)).join('\n') || '(none)'}\n\nBOARDS SO FAR:\n${boards.map(b => `${b.name} | ${b.about || ''}`).join('\n') || '(none: invent 5-8 that fit this world)'}\n\nINTERESTS IN THIS STORY (networks, group chats): ${[...nets, ...groups].slice(0, 20).join(', ') || '(none)'}\n${favs.length ? `\nFOCUS BOARDS (most new threads go here): ${favs.join(', ')}\n` : ''}\nEARLIER THREADS (do not repeat):\n${prev}\n\nCHARACTER IDS (only if they would post publicly): ${Object.keys(m.cast || {}).slice(0, 30).join(', ')}\n\nWrite 5-8 new threads, each with 2-5 comments. Write the JSON now.`;
         const f = feedCfg('forum'); const j = parseJsonLoose(await callPhoneAI({ system: P.FORUM_SYSTEM, user: user + feedRules(f) }, s, { maxTokens: Number(f.tokens) || 2600, label: 'forum', kind: 'forum' }));
+        if (epoch !== state.chatEpoch || mem() !== m) return 0;
         for (const b of j.communities || []) { const name = String((b && b.name) || '').replace(/^r\//i, '').trim(); if (name && !boards.some(x => x.name.toLowerCase() === name.toLowerCase())) boards.push(clean({ name, about: b.about, icon: b.icon })); }
         const items = (j.items || []).filter(x => x && x.title && x.community).map(x => {
             const name = String(x.community).replace(/^r\//i, '').trim(); if (!boards.some(b => b.name.toLowerCase() === name.toLowerCase())) boards.push({ name });
@@ -2697,7 +2998,7 @@ export async function refreshForum(pov, { quiet = false } = {}) {
         const added = state.memory.addPublic(id, items); state.memory.save(); rebuildEngine(); refreshPopout();
         if (!quiet) toastr.success(`${added.length} new thread${added.length === 1 ? '' : 's'}.`, '🗨️ Phone Sim');
         return added.length;
-    } catch (err) { if (!quiet && !err.budget) toastr.error(String(err.message || err), 'Phone Sim: forum failed'); return 0; } finally { state.forumBusy = false; if (t) toastr.clear(t); }
+    } catch (err) { if (!quiet && !(err && err.budget) && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: forum failed'); return 0; } finally { if (epoch === state.chatEpoch) state.forumBusy = false; if (t) toastr.clear(t); }
 }
 /** Boards a character follows: their own stars, plus boards that match their networks, group chats, job or traits (unless they un-starred them). */
 export function forumFavs(pov) {
@@ -2713,10 +3014,11 @@ function setForumFav(pov, board, on) {
 /** Social: the user types what the post is about; the phone AI writes it in the owner's voice and, when pictures are on, paints the photo. */
 /** v4.39: post a photo the character already has (or one from your device) with the caption exactly as typed. No AI call. */
 export async function socialPostPhoto(pov, appId, text, { imgId = '', file = null } = {}) {
-    const m = mem(); if (!m || !pov) return null; const e = E(); const name = e.charById(pov).name;
+    const epoch = state.chatEpoch; const m = mem(); if (!m || !pov) return null; const e = E(); const name = e.charById(pov).name;
     const postId = 'social-' + Date.now().toString(36);
     if (file) {
-        const key = await uploadPicture(file, { owner: pov, kind: 'photo', eventId: postId, desc: text || 'social post' });
+        const key = await uploadPicture(file, { owner: pov, kind: 'post', role: 'saved', share: 'public', released: true, desc: text || 'social post' });
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
         const it = key && (state.media.byKey.get(key) || state.media.byId.get(key)); imgId = it ? it.id : key;
     }
     if (!imgId) return null;
@@ -2733,7 +3035,7 @@ async function pickPostPhoto(pov, appId, text) {
     const box = document.createElement('div'); box.className = 'phx-postpick';
     box.innerHTML = `<h3>📎 Post a photo as ${esc(e.charById(pov).name)}</h3><small>Posted exactly as you write it. No AI call, no new picture.</small>
       <label>Caption <textarea class="text_pole" rows="2" data-pp-cap>${esc(text || '')}</textarea></label>
-      <div class="phx-pp-grid">${roll.map(p => `<button class="phx-pp-cell" data-pp-img="${esc(p.img)}" title="${esc(p.caption || '')}" style="background-image:url('${esc(e.photoUrl(p.img, p.by))}')"></button>`).join('') || '<small>No photos on this phone yet.</small>'}</div>
+      <div class="phx-pp-grid">${roll.map(p => `<button class="phx-pp-cell" data-pp-img="${esc(p.img)}" title="${esc(p.caption || '')}" style="background-image:url('${esc(cssUrl(e.photoUrl(p.img, p.by)))}')"></button>`).join('') || '<small>No photos on this phone yet.</small>'}</div>
       <label class="menu_button" style="display:inline-block">⬆ From my device <input type="file" accept="image/*" data-pp-file hidden></label> <small data-pp-fname></small>`;
     let chosen = '', file = null;
     box.addEventListener('click', ev => { const b = ev.target.closest('[data-pp-img]'); if (!b) return; ev.preventDefault(); chosen = b.dataset.ppImg; file = null; box.querySelectorAll('.phx-pp-cell').forEach(x => x.classList.toggle('is-on', x === b)); box.querySelector('[data-pp-fname]').textContent = ''; });
@@ -2745,21 +3047,26 @@ async function pickPostPhoto(pov, appId, text) {
     try { return await socialPostPhoto(pov, appId, cap, { imgId: chosen, file }); } catch (err) { toastr.error(String(err.message || err), 'Phone Sim'); }
 }
 export async function socialPost(pov, appId, text) {
-    const s = S(); const m = mem(); if (!m || !pov || !text) return null; const e = E(); const name = e.charById(pov).name;
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !pov || !text) return null; const e = E(); const name = e.charById(pov).name;
     const pics = !!(s.images && s.images.enabled && s.images.backend !== 'off');
     const t = toastr.info(pics ? 'Writing the post and taking the picture…' : 'Writing the post…', '📸 Phone Sim', { timeOut: 0 });
     let j = null;
     try {
-        const user = `CHARACTER:\n${charSheetFor(pov)}\n\nWHAT THEY KNOW:\n${mindSheet(pov)}\n\nWORLD:\n${worldFor('social')}\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nPICTURES: ${pics ? 'on' : 'off (text post only, keep it short)'}\nTHE POST IS ABOUT: ${text}\n\nWrite the JSON now.`;
-        j = parseJsonLoose(await callPhoneAI({ system: P.SOCIAL_POST_SYSTEM, user }, s, { maxTokens: 900, label: `post by ${name}`, kind: 'actions', noPhotos: true }));
-    } catch (err) { toastr.warning(String(err.message || err), 'Phone Sim: post written as typed'); }
-    try {
+        try {
+            const user = `CHARACTER:\n${charSheetFor(pov)}\n\nWHAT THEY KNOW:\n${mindSheet(pov)}\n\nWORLD:\n${worldFor('social')}\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nPICTURES: ${pics ? 'on' : 'off (text post only, keep it short)'}\nTHE POST IS ABOUT: ${text}\n\nWrite the JSON now.`;
+            j = parseJsonLoose(await callPhoneAI({ system: P.SOCIAL_POST_SYSTEM, user }, s, { maxTokens: 900, label: `post by ${name}`, kind: 'actions', noPhotos: true }));
+        } catch (err) {
+            if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return null;
+            toastr.warning(String(err.message || err), 'Phone Sim: post written as typed');
+        }
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
         const cap = String((j && j.text) || text).trim(); const item = { by: pov, text: cap, likes: 0 };
         if (j && Array.isArray(j.comments)) item.comments = j.comments.filter(c => c && c.text).slice(0, 4).map(c => ({ by: state.memory.resolveId(c.by) || c.by, text: c.text }));
         if (pics && j && j.image) {
-            try { const key = await paintMedia({ prompt: j.image, desc: cap.slice(0, 60), type: j.type || 'post', share: 'public' }, { request: text, owner: pov, kind: SCHEMA_TYPES[String(j.type || 'post').toLowerCase()] || 'post' }); const it = key && state.media.byKey.get(key); if (it) item.img = it.id; }
-            catch (err) { toastr.warning(String(err.message || err), 'Phone Sim: posted without the picture'); }
+            try { const key = await paintMedia({ prompt: j.image, desc: cap.slice(0, 60), type: j.type || 'post', share: 'public' }, { request: text, owner: pov, kind: SCHEMA_TYPES[String(j.type || 'post').toLowerCase()] || 'post' }); if (epoch !== state.chatEpoch || mem() !== m) return null; const it = key && state.media.byKey.get(key); if (it) item.img = it.id; }
+            catch (err) { if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return null; toastr.warning(String(err.message || err), 'Phone Sim: posted without the picture'); }
         }
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
         state.memory.addFeed(pov, appId, item);
         queueStory({ kind: 'post', text: `${name} posted on social media: "${cap}"${item.img ? ' (with a photo)' : ''}.`, chars: [pov], knowers: ['public'] });
         state.memory.save(); rebuildEngine(); state.pop.screen = appId; renderPopout();
@@ -2767,7 +3074,7 @@ export async function socialPost(pov, appId, text) {
     } finally { toastr.clear(t); }
 }
 export async function runCustomAction(i, povOverride, requestOverride) {
-    const s = S(); const a = s.actions[i] || { label: 'Phone event', prompt: requestOverride || '' }; if (!mem()) return;
+    const epoch = state.chatEpoch; const m = mem(); const s = S(); const a = s.actions[i] || { label: 'Phone event', prompt: requestOverride || '' }; if (!m) return;
     const pov = povOverride || state.pop.pov || defaultPov(); const e = E();
     const request = P.fillTemplate(requestOverride || a.prompt, { pov: e.charById(pov).name, user: ctx().name1, char: ctx().name2 });
     const t = toastr.info(`${a.label}…`, 'Phone Sim', { timeOut: 0 });
@@ -2775,7 +3082,8 @@ export async function runCustomAction(i, povOverride, requestOverride) {
         const sys = P.fillTemplate(P.ACTION_SYSTEM, { dsl: P.PHONE_DSL, povName: e.charById(pov).name });
         const user = P.fillTemplate(P.ACTION_USER, { context: storyContext(s.ai.contextMessages), cast: relevantCastSheet(storyContext(4)), povName: e.charById(pov).name, history: historySheet([pov], 3, 10), request, scene: sceneSheet(), world: worldFor('texts'), mind: mindSheet(pov), notes: (mem().notes || []).slice(-8).map(n => '- ' + n).join('\n') || '(none)' });
         const seed = questSeed('director');
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + seed.text }, s));
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'actions', label: a.label }));
+        if (epoch !== state.chatEpoch || mem() !== m) return;
         seed.done(j);
         applyWorldUpdates(j); rebuildEngine();
         const scripts = (j.phones || []).map(p => typeof p === 'string' ? p : p && p.script).filter(x => x && HEADER_RE.test(x));
@@ -2785,7 +3093,7 @@ export async function runCustomAction(i, povOverride, requestOverride) {
         if (j.summary) queueStory({ kind: 'director', text: j.summary, chars: who.length ? who : [pov], knowers: who.length ? who : [pov], by: pov });
         state.memory.save(); updateInjection();
         if (last) openPopout({ key: last.key }); else refreshPopout();
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: action failed'); } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: action failed'); } finally { toastr.clear(t); }
 }
 
 /* ------------------------------------------------------------------ events */
@@ -2796,24 +3104,49 @@ async function registerChat() {
     const lib = state.media; lib.chatId = id; lib.legacyKey = state.store.chatKey; await lib.loadStore();
     const reg = lib.store.registry || (lib.store.registry = {}); const cur = reg[id] || {};
     const row = { file: c.getCurrentChatId(), avatar: c.groupId ? '' : ((c.characters || [])[c.characterId] || {}).avatar || '', group: c.groupId || '', name: storyNameNow() };
-    if (cur.file === row.file && cur.avatar === row.avatar && cur.group === row.group) return;
-    reg[id] = Object.assign(row, { at: Date.now() }); await lib.saveStore();
+    const prevFiles = Array.isArray(cur.files) ? cur.files : (cur.file ? [cur.file] : []);
+    const files = [...new Set([...prevFiles, row.file].filter(Boolean))];
+    if (cur.file === row.file && cur.avatar === row.avatar && cur.group === row.group && Array.isArray(cur.files) && cur.files.length === files.length) return;
+    reg[id] = Object.assign(row, { files, at: Date.now() }); await lib.saveStore();
 }
 async function onChatChanged() {
+    const epoch = ++state.chatEpoch;
+    if (state.chatAbort) { try { state.chatAbort.abort(); } catch (e) { /* ignore */ } }
+    state.chatAbort = new AbortController();
+    if (state.askStartTimer) { clearTimeout(state.askStartTimer); state.askStartTimer = null; }
+    if (state.decorateTimer) { clearTimeout(state.decorateTimer); state.decorateTimer = null; }
+    state.undo = []; state.spend = null; state.batch = null;
+    state.copilotAi = []; state.copilotDismissed = []; state.activeLore = [];
+    state.desSig = null; state.des = null; state.groupBeat = null; state.hintQuests = [];
+    state.injection = null; state.injectionText = ''; state.npcHint = null;
+    state.generating.clear(); state.attempted.clear(); state.scriptCache.clear(); INLINE_OPEN.clear();
+    state.watching = false; state.backlogBusy = {}; state.newsBusy = false; state.forumBusy = false;
+    state.offscreenBusy = false; state.conflictBusy = false;
+    for (const k of Object.keys(state)) if (k.startsWith('feedBusy_')) state[k] = false;
+    state.pop = { pov: null, ckey: null, key: null, screen: null };
+    state.sceneCache = null; state.inflight = null; state.forceHandoff = null; state.woven = { sig: '', text: '' };
     await state.memory.open();
+    if (epoch !== state.chatEpoch) return;
+    if (state.memory.loadError) toastr.error(`Could not load this chat's Phone Sim memory (${state.memory.loadError.message || state.memory.loadError}). Your saved file was left untouched.`, 'Phone Sim', { timeOut: 10000 });
     try { if (mem() && state.memory.shareFeeds(sharedFeedIds())) state.memory.save(); } catch (e) { console.warn('[Phone Sim] shared feeds', e); }
     state.settingsScope = 'global'; try { syncSettingsUi(); } catch (e) { /* ignore */ }
-    try { const cid = ctx().getCurrentChatId(); state.store.setChat(chatKeyFor(cid), cid ? V.chatIdNow(storyNameNow()) : ''); state.store.refresh(); registerChat(); } catch (e) { /* ignore */ }
-    if (mem() && S().photos.autoScan) scanMedia().then(() => { rebuildEngine(); refreshPopout(); }).catch(() => {});
-    state.pop = { pov: null, ckey: null, key: null };
-    state.sceneCache = null; state.inflight = null; state.forceHandoff = null; state.woven = { sig: '', text: '' };
+    try {
+        const cid = ctx().getCurrentChatId();
+        state.store.setChat(chatKeyFor(cid), cid ? V.chatIdNow(storyNameNow()) : '');
+        await state.store.refresh();
+        if (epoch !== state.chatEpoch) return;
+        await registerChat();
+        if (epoch !== state.chatEpoch) return;
+    } catch (e) { /* ignore */ }
+    if (epoch !== state.chatEpoch) return;
+    if (mem() && S().photos.autoScan) scanMedia().then(() => { if (epoch === state.chatEpoch) { rebuildEngine(); refreshPopout(); } }).catch(() => {});
     syncDES();
     try { if (mem() && !(mem().weather && mem().weather.today === storyDate())) runWeather(true); } catch (e) { console.warn('[Phone Sim] weather', e); }
     rebuildEngine();
     if (mem()) syncRecords();
-    if (mem()) setTimeout(() => askStoryStart().catch(() => {}), 1500);
+    if (mem()) state.askStartTimer = setTimeout(() => { state.askStartTimer = null; if (epoch === state.chatEpoch) askStoryStart().catch(() => {}); }, 1500);
     updateInjection();
-    setTimeout(decorateAll, 50);
+    state.decorateTimer = setTimeout(() => { state.decorateTimer = null; if (epoch === state.chatEpoch) decorateAll(); }, 50);
     if (mem() && S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach) attachBunnyTags().catch(() => {});
     if (S().popout.open && mem()) openPopout(); else refreshPopout();
     try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
@@ -2861,7 +3194,7 @@ function watcherTick(mesId) {
 }
 /** Reads the story since the last check and updates relationships/profiles. Returns { applied, asked } or null. */
 export async function runWatcher({ upTo, quiet = false } = {}) {
-    const s = S(), m = mem(); if (!m || state.watching) return null;
+    const epoch = state.chatEpoch; const s = S(), m = mem(); if (!m || state.watching) return null;
     const chat = ctx().chat || []; const w = W.watchState(m);
     const hi = Math.min(upTo == null ? chat.length - 1 : Number(upTo), chat.length - 1);
     const lo = Math.max(w.lastMes + 1, hi - 11, 0);
@@ -2874,6 +3207,7 @@ export async function runWatcher({ upTo, quiet = false } = {}) {
         const ids = mentionedIds(text);
         const sys = P.WATCHER_SYSTEM + (psychologyOn(styleOf(s)) ? P.WATCHER_PSYCH : '');
         const out = await callPhoneAI({ system: sys, user: P.fillTemplate(P.WATCHER_USER, { cast: relevantCastSheet(text), messages: text, links: WEB.linksSheet(m, ids, nameOf) || '(none yet)' }) }, s, { kind: 'watcher', noUndo: true, noPhotos: true, label: 'continuity watcher' });
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
         const j = parseJsonLoose(out);
         const res = W.intake(state.memory, W.normalizeChanges(j.changes, state.memory, [lo, hi]), (s.watcher || {}).mode || 'auto');
         w.lastMes = hi; w.since = 0; w.lastRun = Date.now();
@@ -2884,8 +3218,8 @@ export async function runWatcher({ upTo, quiet = false } = {}) {
         else if (!quiet) toastr.info('No relationship or profile changes found.', 'Phone Sim');
         syncSettingsUi();
         return res;
-    } catch (err) { console.warn('[Phone Sim] watcher', err); if (!quiet && !err.budget) toastr.error(String(err.message || err), 'Phone Sim: continuity check failed'); return null; }
-    finally { state.watching = false; if (t0) toastr.clear(t0); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) { console.warn('[Phone Sim] watcher', err); if (!quiet && !(err && err.budget)) toastr.error(String(err.message || err), 'Phone Sim: continuity check failed'); } return null; }
+    finally { if (epoch === state.chatEpoch) state.watching = false; if (t0) toastr.clear(t0); }
 }
 /** A message was swiped, edited or deleted: undo the watcher's automatic changes from it on. */
 function watcherRollback(mesId, why) {
@@ -2925,7 +3259,7 @@ const npcLine = (id, short) => { const c = mem().cast[id] || {}; const nm = name
 /** Added to content-writing phone AI calls: the few NPCs who fit right now (feeds, group chats, news), instead of random ones. */
 function npcSheet(pov) {
     const ns = npcS(); if (!ns.enabled || !mem()) return '';
-    const top = npcPicks(pov).slice(0, Math.max(0, Number(ns.phoneMax) || 3)); if (!top.length) return '';
+    const top = npcPicks(pov).slice(0, Math.max(0, numOr(ns.phoneMax, 3))); if (!top.length) return '';
     return `\n\nNPCS WHO FIT THIS MOMENT (optional flavour on phones: feed posts, comments, group chat members, people quoted in news. They only text people they know):\n${top.map(x => `${x.id} | ${npcLine(x.id)} | ${x.why.join(', ')}`).join('\n')}`;
 }
 function npcNarratorOn() { const ns = npcS(); if (!ns.enabled || ns.narrator === 'off') return false; if (ns.narrator === 'on') return true; const st = styleOf(S()); return st.world !== 'concentrated' && st.plot !== 'roleplay' && st.plot !== 'nonprose'; }
@@ -2944,18 +3278,19 @@ function npcNarratorHint() {
 /* off-screen life: Immersive (or switched on) gives absent core characters one short line per story day */
 function offscreenOn() { const o = npcS().offscreen; return o === 'on' || (o !== 'off' && styleOf(S()).world === 'immersive'); }
 async function offscreenDay(day) {
-    const m = mem(); const s = S(); if (!m || !s.ai.enabled || state.offscreenBusy) return 0; state.offscreenBusy = true;
+    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !s.ai.enabled || state.offscreenBusy) return 0; state.offscreenBusy = true;
     try {
         const present = new Set(scene().top || []); const pov = defaultPov();
-        const ids = Object.entries(m.cast).filter(([id, c]) => c && !c.pending && (c.kind || 'character') === 'character' && c.hasPhone !== false && !present.has(id) && id !== pov && !((c.offscreen || []).some(o => o.day === day - 1))).map(([id]) => id).slice(0, Math.max(0, Number(npcS().offscreenMax) || 3));
+        const ids = Object.entries(m.cast).filter(([id, c]) => c && !c.pending && (c.kind || 'character') === 'character' && c.hasPhone !== false && !present.has(id) && id !== pov && !((c.offscreen || []).some(o => o.day === day - 1))).map(([id]) => id).slice(0, Math.max(0, numOr(npcS().offscreenMax, 3)));
         let n = 0;
         for (const id of ids) {
+            if (epoch !== state.chatEpoch || mem() !== m) return n;
             const user = `CHARACTER:\n${charSheetFor(id)}\n\nWHAT THEY KNOW:\n${mindSheet(id)}\n\nWORLD:\n${worldFor('texts')}\n\nPUBLIC EVENTS:\n${publicEventsSheet(4)}\n\nDAY THAT JUST ENDED: ${day - 1}\n\nWrite the JSON now.`;
-            try { const j = parseJsonLoose(await callPhoneAI({ system: P.OFFSCREEN_SYSTEM, user }, s, { maxTokens: 400, label: `off-screen: ${nameOf(id)}`, kind: 'offscreen', noUndo: true, noPhotos: true })); const t = String(j.text || '').trim(); if (t) { const c = m.cast[id]; c.offscreen = [...(c.offscreen || []), { day: day - 1, text: t.slice(0, 300), at: Date.now() }].slice(-10); n++; } } catch (e) { console.warn('[Phone Sim] off-screen', e); }
+            try { const j = parseJsonLoose(await callPhoneAI({ system: P.OFFSCREEN_SYSTEM, user }, s, { maxTokens: 400, label: `off-screen: ${nameOf(id)}`, kind: 'offscreen', noUndo: true, noPhotos: true })); if (epoch !== state.chatEpoch || mem() !== m) return n; const t = String(j.text || '').trim(); if (t && m.cast[id]) { const c = m.cast[id]; c.offscreen = [...(c.offscreen || []), { day: day - 1, text: t.slice(0, 300), at: Date.now() }].slice(-10); n++; } } catch (e) { if (isChatAbort(e) || epoch !== state.chatEpoch) return n; if (!(e && e.budget)) console.warn('[Phone Sim] off-screen', e); }
         }
-        if (n) { state.memory.save(); updateInjection(); }
+        if (n && epoch === state.chatEpoch && mem() === m) { state.memory.save(); updateInjection(); }
         return n;
-    } finally { state.offscreenBusy = false; }
+    } finally { if (epoch === state.chatEpoch) state.offscreenBusy = false; }
 }
 /** When an absent character comes back into the scene, the narrator sees what they did while away (once). */
 function offscreenHint() {
@@ -2984,7 +3319,8 @@ const loreText = e => String((e && e.content) || '');
 async function conflictTexts(ids) {
     const c = ctx(); const out = []; const seen = new Set();
     const names = ids.flatMap(id => namesFor(id)).map(x => String(x).toLowerCase());
-    const push = (book, e) => { const k = book + '::' + e.uid; if (seen.has(k) || e.disable || !loreText(e).trim()) return; seen.add(k); out.push({ src: 'lore', book, uid: e.uid, comment: e.comment || '', content: loreText(e).slice(0, 4000), memory: CANON.isMemoryEntry(book, e), override: !!(e.comment && /^Phone Sim canon:/.test(e.comment)) }); };
+    const lm = (mem() && mem().loreMap) || {};
+    const push = (book, e) => { const k = book + '::' + e.uid; const raw = loreText(e); if (seen.has(k) || e.disable || !raw.trim() || (lm[k] && lm[k].source === 'memories')) return; seen.add(k); out.push({ src: 'lore', book, uid: e.uid, comment: e.comment || '', content: raw.slice(0, 4000), truncated: raw.length > 4000, memory: CANON.isMemoryEntry(book, e), override: !!(e.comment && /^Phone Sim canon:/.test(e.comment)) }); };
     for (const e of state.activeLore || []) push(e.world, e);
     for (const b of activeBooks()) { try { const book = await c.loadWorldInfo(b); Object.values((book && book.entries) || {}).forEach(e => { if (names.some(n => n && loreText(e).toLowerCase().includes(n))) push(b, e); }); } catch (e) { /* skip */ } }
     try { const f = c.getCharacterCardFields(); const t = [f.description, f.personality, f.scenario].filter(Boolean).join('\n'); if (t) out.push({ src: 'card', book: '', uid: '', comment: 'Character card', content: t.slice(0, 8000) }); } catch (e) { /* no card */ }
@@ -2995,34 +3331,36 @@ function namesFor(id) { const m = mem(); const c = (m && m.cast[id]) || {}; let 
 const conflictList = () => { const m = mem(); if (!m) return []; return m.conflicts || (m.conflicts = []); };
 /** Check facts against older notes. entries = watcher log entries (what the story just changed); with none, checks the scene's current relationships. */
 export async function checkConflicts(entries, { quiet = true } = {}) {
-    const s = S(); const m = mem(); if (!m || state.conflictBusy) return 0; const cs = CANON.canonSettings(s);
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || state.conflictBusy) return 0; const cs = CANON.canonSettings(s);
     const desc = e => W.describe(state.memory, e, nameOf);
-    let facts = (entries || []).filter(e => ['rel', 'detail', 'network', 'know', 'thread'].includes(e.kind) && e.a).map(e => ({ id: e.id, wid: e.id, text: desc(e), a: e.a, b: e.b || '', kind: e.kind, topic: CANON.topicWords(e), src: 'story' }));
-    if (!entries) { const ids = scene().top.filter(id => m.cast[id]); facts = []; for (const a of ids) { const c = m.cast[a]; for (const [b, type] of Object.entries(c.rel || {})) if (ids.includes(b) && type) facts.push({ id: `rel:${a}:${b}`, text: `${nameOf(a)} is ${type} to ${nameOf(b)}`, a, b, kind: 'rel', topic: CANON.topicWords({ kind: 'rel', value: type }), src: 'phonesim' }); } }
+    let facts = (entries || []).filter(e => ['rel', 'detail', 'network', 'know', 'thread'].includes(e.kind) && e.a).map(e => ({ id: e.id, wid: e.id, text: desc(e), a: e.a, b: e.b || '', kind: e.kind, mesId: e.mesId, topic: CANON.topicWords(e), src: 'story' }));
+    if (!entries) { const ids = scene().top.filter(id => m.cast[id]); facts = []; for (const a of ids) { const c = m.cast[a]; for (const [b, type] of Object.entries(c.rel || {})) if (ids.includes(b) && type) facts.push({ id: `rel:${a}:${b}`, text: `${nameOf(b)} is ${nameOf(a)}'s ${type}`, a, b, kind: 'rel', topic: CANON.topicWords({ kind: 'rel', value: type }), src: 'phonesim' }); } }
     if (!facts.length) { if (!quiet) toastr.info('No current facts to check for this scene.', 'Phone Sim'); return 0; }
     state.conflictBusy = true; const t0 = quiet ? null : toastr.info('Looking for older notes that disagree…', '⚖ Phone Sim', { timeOut: 0 });
     try {
         const ids = [...new Set(facts.flatMap(f => [f.a, f.b]).filter(Boolean))];
         const texts = (await conflictTexts(ids)).filter(t => !t.memory);
+        if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const known = new Set(conflictList().map(x => x.key));
         const pairs = CANON.candidatePairs(facts, texts, namesFor, 6).filter(p => !known.has(conflictKey(p)));
         if (!pairs.length) { if (!quiet) toastr.success('No disagreements found.', '⚖ Phone Sim'); return 0; }
         const user = `CLOCK: ${clockText()}\n\n${pairs.map(p => `PAIR ${p.id}\nFACT: ${p.fact.text}\nTEXT (${p.text.src === 'lore' ? `lorebook "${p.text.book}", entry "${p.text.comment || p.text.uid}"` : p.text.comment}):\n${p.text.excerpt}`).join('\n\n')}\n\nWrite the JSON now.`;
         const j = parseJsonLoose(await callPhoneAI({ system: P.CONFLICT_SYSTEM, user }, s, { maxTokens: 1500, label: 'conflict check', kind: 'canon', noUndo: true, noPhotos: true }));
+        if (epoch !== state.chatEpoch || mem() !== m) return 0;
         let n = 0;
         for (const r of (j.results || [])) {
             const p = pairs.find(x => x.id === r.id); if (!p || !r.conflict || r.past) continue;
             const win = CANON.winner(cs, p.fact.src, p.text.src);
-            const item = { id: 'cf' + Date.now().toString(36) + n, key: conflictKey(p), at: Date.now(), day: (m.clock || {}).day || null, fact: p.fact.text, factSrc: p.fact.src, wid: p.fact.wid || '', a: p.fact.a, b: p.fact.b,
-                src: p.text.src, book: p.text.book, uid: p.text.uid, comment: p.text.comment, excerpt: p.text.excerpt.slice(0, 600), why: String(r.why || '').slice(0, 240), fix: String(r.fix || p.fact.text).slice(0, 400), rewrite: String(r.rewrite || '').slice(0, 8000), winner: win, status: 'open' };
+            const item = { id: 'cf' + Date.now().toString(36) + n, key: conflictKey(p), at: Date.now(), day: (m.clock || {}).day || null, fact: p.fact.text, factSrc: p.fact.src, wid: p.fact.wid || '', a: p.fact.a, b: p.fact.b, kind: p.fact.kind, mesId: p.fact.mesId,
+                src: p.text.src, book: p.text.book, uid: p.text.uid, comment: p.text.comment, excerpt: p.text.excerpt, excerptStart: p.text.excerptStart, excerptEnd: p.text.excerptEnd, excerptFull: !!(p.text.excerptFull && !p.text.truncated), why: String(r.why || '').slice(0, 240), fix: String(r.fix || p.fact.text).slice(0, 400), rewrite: String(r.rewrite || '').slice(0, 8000), winner: win, status: 'open' };
             conflictList().push(item); n++;
-            if (win === item.factSrc) { const bk = cs.books[item.book] || {}; if (item.src === 'lore' && bk.auto) await conflictAction(item.id, bk.mode === 'edit' ? 'edit' : 'override', { quiet: true }); }
+            if (win === item.factSrc) { const bk = cs.books[item.book] || {}; if (item.src === 'lore' && bk.auto) { await conflictAction(item.id, bk.mode === 'edit' ? 'edit' : 'override', { quiet: true }); if (epoch !== state.chatEpoch || mem() !== m) return n; } }
         }
         m.conflicts = conflictList().slice(-60); state.memory.save();
         if (n) toastr.info(`${n} older note${n === 1 ? '' : 's'} disagree${n === 1 ? 's' : ''} with the story. See ⚖ Canon & conflicts in Characters.`, '⚖ Phone Sim', { timeOut: 6000 }); else if (!quiet) toastr.success('No disagreements found.', '⚖ Phone Sim');
         syncSettingsUi(); return n;
-    } catch (err) { console.warn('[Phone Sim] conflicts', err); if (!quiet && !err.budget) toastr.error(String(err.message || err), 'Phone Sim: conflict check failed'); return 0; }
-    finally { state.conflictBusy = false; if (t0) toastr.clear(t0); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) { console.warn('[Phone Sim] conflicts', err); if (!quiet && !(err && err.budget)) toastr.error(String(err.message || err), 'Phone Sim: conflict check failed'); } return 0; }
+    finally { if (epoch === state.chatEpoch) state.conflictBusy = false; if (t0) toastr.clear(t0); }
 }
 const conflictKey = p => `${p.fact.text}|${p.text.src}|${p.text.book}|${p.text.uid}`.toLowerCase();
 /** The chat's own lorebook (made and bound on first use), so overrides never touch books other chats use. */
@@ -3049,9 +3387,24 @@ export async function conflictAction(id, act, { quiet = false } = {}) {
         }
         else if (act === 'edit') {
             if (it.src !== 'lore' || !it.rewrite) throw new Error('No rewrite for this entry. Use the chat override instead.');
+            const allowEdit = /^(true|1)$/.test(String(((CANON.canonSettings(S()).books[it.book]) || {}).allowEdit));
+            if (!allowEdit && quiet) return false;
             const data = await c.loadWorldInfo(it.book); const e = data && data.entries && data.entries[it.uid]; if (!e) throw new Error('That entry no longer exists.');
-            if (!/^(true|1)$/.test(String(((CANON.canonSettings(S()).books[it.book]) || {}).allowEdit)) && !quiet) { if (!await c.callGenericPopup(`Edit the entry “${it.comment || it.uid}” in “${it.book}”? Every chat that uses this book will see the change.`, c.POPUP_TYPE.CONFIRM)) return false; }
-            it.before = e.content; e.content = it.rewrite; await c.saveWorldInfo(it.book, data, true); it.status = 'fixed'; it.fixedIn = it.book;
+            if (!allowEdit) { if (!await c.callGenericPopup(`Edit the entry “${esc(it.comment || it.uid)}” in “${esc(it.book)}”? Every chat that uses this book will see the change.`, c.POPUP_TYPE.CONFIRM)) return false; }
+            const cur = String(e.content || ''); const ex = String(it.excerpt || '');
+            let next;
+            if (it.excerptFull && cur === ex) {
+                next = it.rewrite;
+            } else if (ex && Number.isInteger(it.excerptStart) && Number.isInteger(it.excerptEnd) && it.excerptStart >= 0 && it.excerptEnd >= it.excerptStart && cur.slice(it.excerptStart, it.excerptEnd) === ex) {
+                next = cur.slice(0, it.excerptStart) + it.rewrite + cur.slice(it.excerptEnd);
+            } else if (ex) {
+                const idx = cur.indexOf(ex);
+                if (idx >= 0 && cur.indexOf(ex, idx + 1) === -1) next = cur.slice(0, idx) + it.rewrite + cur.slice(idx + ex.length);
+                else throw new Error('The entry changed or the matched passage is no longer unique, so it was not overwritten. Use the chat override or copy the rewrite instead.');
+            } else {
+                throw new Error('Missing matched passage for this entry, so it was not overwritten. Use the chat override instead.');
+            }
+            it.before = e.content; e.content = next; await c.saveWorldInfo(it.book, data, true); it.status = 'fixed'; it.fixedIn = it.book;
         }
         state.memory.save(); if (!quiet && act !== 'copy' && act !== 'dismiss') toastr.success(act === 'keep' ? 'Kept the older note and undid the story update.' : `Fixed in “${it.fixedIn}”.`, '⚖ Phone Sim', { timeOut: 2500 });
         updateInjection(); return true;
@@ -3081,7 +3434,11 @@ window.addEventListener('message', ev => {
         document.querySelectorAll('iframe.phx-inline-frame').forEach(f => { if (f.contentWindow === ev.source) { try { const doc = f.contentDocument; const el = doc.querySelector('.qt-phone-frame') || doc.body; f.style.height = (Math.ceil(el.offsetHeight) + 30) + 'px'; } catch (x) { /* ignore */ } } });
         return;
     }
-    if (d.phx && d.frameId === 'popout') onPhoneMessage(d);
+    if (d.phx && d.frameId === 'popout') {
+        const pop = document.querySelector('#phx-popout iframe.phx-pop-frame') || state.popFrame;
+        if (!pop || !pop.contentWindow || ev.source !== pop.contentWindow || ev.origin !== location.origin) return;
+        onPhoneMessage(d);
+    }
 });
 
 /* ------------------------------------------------------------------ slash commands */
@@ -3164,7 +3521,7 @@ export async function sendOutreach(id, { env, prompt } = {}) {
 }
 /** v4.38: plan who a mystery really is, what they want and the next clue. Writer-level call: sees the story, never shown to characters. */
 export async function developMystery(id, { quiet = false } = {}) {
-    const s = S(); const m = mem(); const c = m && m.cast[id]; if (!c) return null;
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); const c = m && m.cast[id]; if (!c) return null;
     const y = c.mystery = Object.assign(defaultMystery(), c.mystery || {});
     const cands = Object.values(m.cast).filter(x => x.id !== id && ['character', 'npc'].includes(x.kind || 'character') && !x.pending).slice(0, 40).map(x => `- ${x.id}: ${x.name || x.id}${x.bio ? ' – ' + String(x.bio).slice(0, 160) : ''}`).join('\n');
     const user = `MYSTERY PROFILE: ${c.name || id} (${id})${c.bio ? '\nAbout: ' + c.bio : ''}
@@ -3177,7 +3534,7 @@ WORLD:\n${worldFor('events')}\n\nCAST (possible identities):\n${cands || '(none)
     const t = quiet ? null : toastr.info(`Developing ${c.name || id}…`, '🎭 Phone Sim', { timeOut: 0 });
     try {
         const j = parseJsonLoose(await callPhoneAI({ system: P.MYSTERY_DEVELOP_SYSTEM, user }, s, { maxTokens: 900, label: 'mystery: ' + (c.name || id), kind: 'mystery' }));
-        if (!j) return null;
+        if (epoch !== state.chatEpoch || mem() !== m || !j) return null;
         const fixed = !!y.linkedTo || (y.decide === 'me' && y.truth);
         if (!fixed && j.truth) y.truth = String(j.truth);
         if (!fixed && j.leaning && m.cast[slug(j.leaning)]) y.leaning = slug(j.leaning);
@@ -3187,7 +3544,7 @@ WORLD:\n${worldFor('events')}\n\nCAST (possible identities):\n${cands || '(none)
         state.memory.save();
         if (!quiet) toastr.success(y.hideFromMe ? 'Updated (kept hidden from you).' : String(j.note || 'Updated.'), '🎭 ' + (c.name || id));
         return y;
-    } finally { if (t) toastr.clear(t); }
+    } catch (err) { if (isChatAbort(err) || epoch !== state.chatEpoch) return null; throw err; } finally { if (t) toastr.clear(t); }
 }
 export function outreachStatus(id) { const m = mem(); const c = m && m.cast[id]; if (!c || !c.outreach) return 'off'; const d = outreachDue(c, outreachEnv(), matchKeywords); return d.due ? (c.outreach.schedule === 'every' ? 'due this turn' : `due (rolls ${c.outreach.chance}% each turn)`) : d.why; }
 
@@ -3206,7 +3563,7 @@ function activeBooks() {
 }
 async function profileSources(id, src) {
     const m = mem(); const c = m.cast[id] || {}; const parts = []; const names = [c.name, c.handle, ...(c.aliases || [])].filter(Boolean);
-    if (src.messages) parts.push('RECENT STORY:\n' + storyContext(Number(S().outreach.fillMessages) || 20));
+    if (src.messages) { const fm = Math.max(0, numOr(S().outreach.fillMessages, 20)); if (fm > 0) parts.push('RECENT STORY:\n' + storyContext(fm)); }
     if (src.card) { try { const f = ctx().getCharacterCardFields(); parts.push('CHARACTER CARD:\n' + [f.description, f.personality, f.scenario].filter(Boolean).join('\n').slice(0, 6000)); } catch (e) { /* */ } }
     if (src.lore) for (const b of activeBooks()) { try { const book = await ctx().loadWorldInfo(b); const hits = Object.values((book && book.entries) || {}).filter(e => !e.disable && names.some(n => (String(e.content) + ' ' + (e.key || []).join(' ') + ' ' + (e.comment || '')).toLowerCase().includes(String(n).toLowerCase()))).slice(0, 12); if (hits.length) parts.push(`LOREBOOK "${b}":\n` + hits.map(e => `- ${(e.comment || '').slice(0, 60)}: ${String(e.content).slice(0, 800)}`).join('\n')); } catch (e) { /* */ } }
     if (src.world) parts.push(worldFor('texts'));
@@ -3216,17 +3573,19 @@ async function profileSources(id, src) {
 }
 /** Ask the AI for profile values. Returns { fields, unsure, why } for the user to tick; nothing is changed yet. */
 export async function fillProfile(id, { sources = {}, fields = [], prompt = '' } = {}) {
-    const s = S(); const m = mem(); const c = m.cast[id]; if (!c) return null;
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); const c = m && m.cast[id]; if (!c) return null;
     const t = toastr.info(`Reading the story for ${c.name || id}…`, 'Phone Sim', { timeOut: 0 });
     try {
         const ctxText = await profileSources(id, sources);
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
         const cur = JSON.stringify(Object.fromEntries(FILL_FIELDS.map(([k]) => [k, k === 'bubbles' ? bubblesOf(c) : ['outer', 'inner', 'secrets'].includes(k) ? (c.persona || {})[k] : k === 'beliefs' ? (c.beliefs || []).map(b => (b.wrong ? '(mistaken) ' : '') + b.text) : c[k]]).filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length))));
         const taken = Object.values(m.cast).filter(x => x.id !== id && bubblesOf(x)).map(x => `${x.id} ${bubblesOf(x).own}`).join(', ');
         const user = `PROFILE: ${id}\nCURRENT VALUES: ${cur}\nFIELDS TO FILL: ${(fields.length ? fields : FILL_FIELDS.map(f => f[0])).join(', ')}\nEXISTING NETWORKS: ${(m.networks || []).map(n => n.id + ' (' + n.name + ')').join(', ') || 'none'}\nOTHER PEOPLE: ${Object.values(m.cast).filter(x => x.id !== id).map(x => `${x.id} (${x.name || x.id}, ${kindOf(x)})`).join(', ') || 'none'}\n${taken ? 'OTHER PEOPLE\'S BUBBLE COLOURS: ' + taken + '\n' : ''}${prompt ? 'USER REQUEST: ' + prompt + '\n' : ''}\nSOURCES:\n${ctxText || '(none selected)'}\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.PROFILE_FILL_SYSTEM, user }, s, { maxTokens: 1200, label: `AI fill for ${c.name || id}` }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.PROFILE_FILL_SYSTEM, user }, s, { maxTokens: 1200, kind: 'profiles', noUndo: true, label: `AI fill for ${c.name || id}` }));
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
         const f = (j && j.fields) || {}; if (fields.length) Object.keys(f).forEach(k => { if (!fields.includes(k)) delete f[k]; });
         return { fields: f, unsure: j.unsure || [], why: j.why || '' };
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: AI fill failed'); return null; } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: AI fill failed'); return null; } finally { toastr.clear(t); }
 }
 /** Apply the ticked values from fillProfile (or the contact generator) to a profile. */
 export function applyProfile(id, vals) {
@@ -3532,27 +3891,29 @@ function appsSheet() {
 }
 /** Create an app with AI: custom HTML (kit '') or a kit app; installs on the given phones and makes its profile. */
 export async function createApp({ request = '', kit = '', installOn = [], label = '' } = {}) {
-    const s = S(); const m = mem(); if (!m) return null;
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return null;
     const t = toastr.info('Building the app…', 'Phone Sim', { timeOut: 0 });
     try {
         let def;
         if (kit) {
-            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_PROFILE_SYSTEM, user: `KIT: ${kit}\nREQUEST: ${request || 'fits the story'}\n\nSTORY:\n${storyContext(s.ai.contextMessages)}\n\n${worldFor('apps')}\n\nWrite the JSON now.` }, s, { maxTokens: 900, label: 'new app' }));
+            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_PROFILE_SYSTEM, user: `KIT: ${kit}\nREQUEST: ${request || 'fits the story'}\n\nSTORY:\n${storyContext(s.ai.contextMessages)}\n\n${worldFor('apps')}\n\nWrite the JSON now.` }, s, { maxTokens: 900, kind: 'apps', label: 'new app' }));
+            if (epoch !== state.chatEpoch || mem() !== m) return null;
             def = { id: slug(j.id || j.label || label || kit) || kit + Date.now().toString(36), label: String(label || j.label || kit).slice(0, 18), icon: j.icon || '📱', color: j.color || '#8b5cf6', about: j.about || '', kit, context: j.context || '', triggers: j.triggers || '', levers: Object.assign({}, KIT_LEVERS[kit], j.levers || {}) };
         } else {
             const owner = installOn[0]; const who = owner ? charSheetFor(owner) : '(an app for this story world; several characters may have it)';
-            const j = (await callAppAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: who, context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent an app that fits this story world.' }) }, s, { maxTokens: APP_TOKENS(), label: 'new app' }));
+            const j = (await callAppAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: who, context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent an app that fits this story world.' }) }, s, { maxTokens: APP_TOKENS(), kind: 'apps', label: 'new app' }));
+            if (epoch !== state.chatEpoch || mem() !== m) return null;
             if (!j.html) throw new Error('The AI did not return app HTML.');
             def = { id: slug(j.id || j.label) || 'app' + Date.now().toString(36), label: String(label || j.label || 'App').slice(0, 18), icon: j.icon || '✨', color: j.color || '#8b5cf6', html: j.html, css: j.css || '', js: j.js || '', about: j.about || '' };
         }
-        const key = 'x-' + def.id; const m2 = mem(); // memory may have been reloaded while the AI was working
+        const key = 'x-' + def.id; const m2 = mem(); if (epoch !== state.chatEpoch || m2 !== m) return null;
         (m2.appProfiles = m2.appProfiles || {})[key] = Object.assign({ source: 'custom', request, feedsStory: kit === 'shop' ? 'story' : 'minor', data: kit ? kitDefaults(kit) : null }, def);
         installOn.forEach(id => setAppInstalled(key, id, true));
-        if (kit) await fillApp(key);
+        if (kit) { await fillApp(key); if (epoch !== state.chatEpoch || mem() !== m) return null; }
         state.memory.save(); rebuildEngine(); refreshPopout();
         toastr.success(`${def.icon} ${def.label} created${installOn.length ? ' and installed on ' + installOn.length + ' phone' + (installOn.length > 1 ? 's' : '') : ''}.`, 'Phone Sim');
         return key;
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: app build failed'); return null; } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: app build failed'); return null; } finally { toastr.clear(t); }
 }
 /** Edit an app with AI from a described change. Custom apps: the AI returns only the code sections it changes.
  *  Kit apps (forum / game / shop): the AI adjusts the description, story context and levers. */
@@ -3735,10 +4096,10 @@ export function budgetModel() {
         ((m && m.appCadence) || []).filter(c => c.enabled).forEach(c => add('cadence:' + c.id, `App activity: ${c.space}${c.who && c.who !== 'ai' ? ' · ' + c.who.replace(/^(net|grp):/, '') : ''}`, Number(c.every) || 5, 1, avgIn('cadence', 3000), Number(tk.cadence) > 0 ? Number(tk.cadence) : Number(c.tokens) || 900, { cadence: c.id }));
         if (s.copilot && s.copilot.ai) add('copilot', 'Co-pilot ideas (AI)', Number(s.copilot.every) || 3, 1, avgIn('copilot', 2500), cap('copilot', 800));
         { const mo = s.memories || {}; const n = memoryPeople().length; if (mo.enabled && n) add('memories', `Character memories (${n} ${n === 1 ? 'person' : 'people'})`, Number(mo.every) || 6, 1, avgIn('memories', 3000), memoryTokens(), { memOff: true }); }
-        { const ol = s.offscreenLife || {}; if (ol.enabled) add('offscreen-life', `Off-screen life (${ol.maxPeople || 2} people away from the scene)`, Number(ol.every) || 6, 1, avgIn('offscreen', 3500), Number(ol.tokens) || 1500, { feedOff: true }); }
+        { const ol = s.offscreenLife || {}; if (ol.enabled) add('offscreen-life', `Off-screen life (${ol.maxPeople || 2} people away from the scene)`, Number(ol.every) || 6, 1, avgIn('offscreen-life', 3500), Number(ol.tokens) || 1500, { feedOff: true }); }
         for (const [k, lab] of SHARED_FEEDS) { const f = ((s.feeds || {}).schedule || {})[k]; if (!f || f.mode === 'off') continue; const kk = k === 'news' || k === 'forum' ? k : 'feed:' + k;
             add(kk, `${lab} (${f.mode === 'day' ? 'once per story day' : 'every ' + f.every + ' messages'})`, f.mode === 'day' ? dayTurns : Number(f.every) || 10, 1, avgIn(kk, 2500), Number(f.tokens) || 1000, Object.assign({ feed: k }, f.mode === 'day' ? { note: `counted as every ${dayTurns} messages` } : {})); }
-        try { if (offscreenOn()) add('offscreen', 'Off-screen life (once per story day)', dayTurns, Number(NPC.npcSettings(s).offscreenMax) || 3, avgIn('offscreen', 1200), cap('offscreen', 400), { note: `counted as every ${dayTurns} messages` }); } catch (e) { /* */ }
+        try { if (offscreenOn()) add('offscreen', 'Off-screen life (once per story day)', dayTurns, Math.max(0, numOr(NPC.npcSettings(s).offscreenMax, 3)), avgIn('offscreen', 1200), cap('offscreen', 400), { note: `counted as every ${dayTurns} messages` }); } catch (e) { /* */ }
         if (s.story && s.story.queueStyle === 'woven') add('weave', 'Woven hand-off', 1, 1, avgIn('weave', 1500), cap('weave', 600), { note: 'when the queue changes' });
     }
     const horizon = Math.min(60, Math.max(Number((s.budget || {}).horizon) || 12, rows.reduce((n, r) => Math.min(60, lcm(n, r.period)), 1)));
@@ -3803,7 +4164,7 @@ export function copilotIdeas() {
     const q = pickSeed(m.quests || [], { turn: m.turn || 0, day: m.clock && m.clock.day, kind: 'director' });
     if (q) ideas.push({ id: 'quest:' + q.id, icon: '🧩', text: 'A quiet background moment could carry a quest clue now.', run: { kind: 'action', pov, prompt: 'A small, ordinary background phone moment: a notification, an ad, a group chat aside or a wrong-number text. Nothing dramatic.' }, weight: 1 });
     // AI ideas from the last co-pilot call
-    (state.copilotAi || []).forEach((x, i) => ideas.push({ id: 'ai:' + i, icon: '🧭', text: x.text, run: { kind: 'action', pov: slug(x.pov || pov), prompt: x.prompt || x.text }, weight: 2 }));
+    (state.copilotAi || []).forEach((x, i) => ideas.push({ id: x._id || ('ai:' + hash32(String(x.text || '') + '|' + String(x.prompt || '') + '|' + i)), icon: '🧭', text: x.text, run: { kind: 'action', pov: slug(x.pov || pov), prompt: x.prompt || x.text }, weight: 2 }));
     const dismissed = new Set(state.copilotDismissed || []);
     return ideas.filter(x => !dismissed.has(x.id)).sort((a, b) => b.weight - a.weight).slice(0, 8);
 }
@@ -3817,17 +4178,20 @@ export async function runIdea(idea) {
 }
 export function dismissIdea(id) { state.copilotDismissed = [...(state.copilotDismissed || []), id].slice(-50); }
 export async function copilotAskAI() {
-    const s = S(); const m = mem(); if (!m) return [];
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return [];
     try {
         const user = `STORY SO FAR:\n${storyContext(Math.max(8, s.ai.contextMessages))}\n\nSTORY CLOCK: ${clockText()}\n\nCAST:\n${relevantCastSheet(storyContext(6))}\n\nRECENT PHONE TEXTS:\n${historySheet(null, 3, 6)}\n\nPOV: ${defaultPov()}\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.COPILOT_SYSTEM, user }, s, { maxTokens: 700, noUndo: true }));
-        state.copilotAi = (j.moves || []).slice(0, 3); return state.copilotAi;
-    } catch (err) { console.warn('[Phone Sim] co-pilot', err); return []; }
+        const j = parseJsonLoose(await callPhoneAI({ system: P.COPILOT_SYSTEM, user }, s, { maxTokens: 700, kind: 'copilot', noUndo: true, label: 'co-pilot ideas' }));
+        if (epoch !== state.chatEpoch || mem() !== m) return [];
+        const stamp = Date.now().toString(36);
+        state.copilotAi = (j.moves || []).slice(0, 3).map((x, i) => Object.assign({}, x, { _id: `ai:${stamp}:${i}:${Math.random().toString(36).slice(2, 6)}` }));
+        return state.copilotAi;
+    } catch (err) { if (!isChatAbort(err) && !(err && err.budget)) console.warn('[Phone Sim] co-pilot', err); return []; }
 }
 async function runCopilot() {
-    const s = S(); const m = mem(); if (!m || s.copilot.mode === 'off') return;
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || s.copilot.mode === 'off') return;
     if ((m.turn || 0) % Math.max(1, Number(s.copilot.every) || 3) !== 0) return;
-    if (s.copilot.ai) await copilotAskAI();
+    if (s.copilot.ai) { await copilotAskAI(); if (epoch !== state.chatEpoch || mem() !== m) return; }
     const ideas = copilotIdeas(); if (!ideas.length) return;
     if (s.copilot.mode === 'auto') { const top = ideas[0]; dismissIdea(top.id); toastr.info(`${top.icon} ${top.text}`, '🧭 Co-pilot', { timeOut: 3000 }); await runIdea(top); return; }
     toastr.info(`${ideas.length} idea${ideas.length > 1 ? 's' : ''}: ${ideas[0].icon} ${ideas[0].text} Click to see them.`, '🧭 Phone co-pilot', { timeOut: 7000, onclick: () => openManager(defaultPov(), { tab: 'copilot' }) });
@@ -3839,19 +4203,20 @@ export async function assistField({ label, value = '', form = '', mode = 'sugges
     const t = toastr.info(mode === 'suggest' ? 'Thinking of options…' : 'Writing…', 'Phone Sim', { timeOut: 0 });
     try {
         const user = `FIELD: ${label}\nCURRENT VALUE: ${value || '(empty)'}\nTHE REST OF THIS FORM:\n${String(form).slice(0, 2500)}\n${direction ? 'USER DIRECTION: ' + direction + '\n' : ''}${picks.length ? 'COMBINE THESE CHOSEN IDEAS:\n' + picks.map(x => '- ' + x).join('\n') + '\n' : ''}MODE: ${picks.length ? 'merge' : mode}\n\nSTORY SO FAR:\n${storyContext(Math.max(6, Math.min(12, s.ai.contextMessages)))}\n\nCAST:\n${relevantCastSheet(storyContext(4))}\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.ASSIST_SYSTEM, user }, s, { maxTokens: 700, noUndo: true }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.ASSIST_SYSTEM, user }, s, { maxTokens: 700, kind: 'suggest', noUndo: true, label: `assist: ${String(label || '').slice(0, 30)}` }));
         return mode === 'suggest' && !picks.length ? (j.options || []).map(String).filter(Boolean) : String(j.value || (j.options || [])[0] || '');
-    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim'); return mode === 'suggest' ? [] : ''; } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err)) toastr.error(String(err.message || err), 'Phone Sim'); return mode === 'suggest' ? [] : ''; } finally { toastr.clear(t); }
 }
 
 /* ------------------------------------------------------------------ delete one chat from a phone */
 function hiddenFor(pov) { const m = mem(); return (m && m.hiddenChats && m.hiddenChats[pov]) || {}; }
+const isStoryRecord = r => r.kind === 'tag' || r.kind === 'phone' || r.kind === 'legacy';
 /** Chats on one phone: [{ ckey, title, kind, members, count, last, stamp, userMade }] newest first. */
 export function phoneChats(pov) {
     const recs = validRecords(); const hid = hiddenFor(pov);
     return threadSummaries(Infinity, pov).filter(su => su.members.includes(pov) || su.owner === pov).map(su => {
         const mine = recs.filter(r => recordScripts(r).some(sc => { const th = parseCached(sc); return th && th.ckey === su.ckey; }) && !(hid[su.ckey] != null && r._order <= hid[su.ckey]));
-        return { ckey: su.ckey, title: su.title, kind: su.kind, members: su.members, count: su.lines.length, last: su.lines[su.lines.length - 1] || null, stamp: (su.lines[su.lines.length - 1] || {}).stamp || '', userMade: mine.filter(r => r.kind !== 'tag' && r.kind !== 'legacy').length, story: mine.filter(r => r.kind === 'tag' || r.kind === 'legacy').length };
+        return { ckey: su.ckey, title: su.title, kind: su.kind, members: su.members, count: su.lines.length, last: su.lines[su.lines.length - 1] || null, stamp: (su.lines[su.lines.length - 1] || {}).stamp || '', userMade: mine.filter(r => !isStoryRecord(r)).length, story: mine.filter(isStoryRecord).length };
     }).reverse();
 }
 /** Delete a chat from one phone (everyone = from every member's phone, and drop phone-made messages for good). New texts in it start a fresh chat. */
@@ -3863,7 +4228,7 @@ export function deleteChat(pov, ckey, everyone = false) {
     const who = everyone ? [...new Set([pov, ...((sum && sum.members) || [])])] : [pov];
     m.hiddenChats = m.hiddenChats || {};
     who.forEach(id => { (m.hiddenChats[id] = m.hiddenChats[id] || {})[ckey] = cutoff; });
-    if (everyone) recs.forEach(r => { if (r.kind !== 'tag' && r.kind !== 'legacy' && recordScripts(r).length === 1) delete m.blocks[r.key]; });
+    if (everyone) recs.forEach(r => { if (!isStoryRecord(r) && recordScripts(r).length === 1) delete m.blocks[r.key]; });
     if (state.pop.ckey === ckey && who.includes(state.pop.pov)) state.pop.ckey = null;
     state.scriptCache.clear(); state.memory.save(); rebuildEngine(); updateInjection(); refreshPopout(); decorateAll();
 }
@@ -4034,24 +4399,25 @@ function photoSheet(o = {}) {
         .filter(it => pictureGate(it, o.ids || [], 'ai', { eventId: evId, neverMap }).ok)
         .map(it => ({ it, used: (uses.get(it.id) || []).length, ev: evId && it.eventId && it.eventId.toLowerCase() === evId ? 1 : 0, rank: top.indexOf(it.owner) < 0 ? 99 : top.indexOf(it.owner), fit: (it.tags || []).filter(t => t.length > 2 && sceneWords.has(t)).length }))
         .sort((a, b) => (b.ev - a.ev) || ((a.it.share === 'private') - (b.it.share === 'private')) || (b.fit - a.fit) || (a.used - b.used) || (a.rank - b.rank));
-    const lines = list.slice(0, Number(s.photos.maxOffered) || 30).map(({ it, used, ev }) => `- ${it.id} | ${it.owner === 'shared' ? 'anyone' : nameOf(it.owner)} | ${it.kind} | ${it.desc}${it.situation && it.situation.length ? ' | when/where: ' + it.situation.join(', ') : ''} | ${it.share}${used ? ` | used ${used}x` : ''}${ev ? ' | FOR THIS EVENT' : it.eventId ? ` | from event ${it.eventId}` : ''}`);
+    const lines = list.slice(0, Math.max(0, numOr(s.photos.maxOffered, 15))).map(({ it, used, ev }) => `- ${it.id} | ${it.owner === 'shared' ? 'anyone' : nameOf(it.owner)} | ${it.kind} | ${it.desc}${it.situation && it.situation.length ? ' | when/where: ' + it.situation.join(', ') : ''} | ${it.share}${used ? ` | used ${used}x` : ''}${ev ? ' | FOR THIS EVENT' : it.eventId ? ` | from event ${it.eventId}` : ''}`);
     if (!lines.length) return '';
     return `\n\nPHOTOS THAT ALREADY EXIST (id | whose | kind | what it shows | who may see it). When someone sends, posts or saves a photo that fits the moment, use its id exactly: [SOCIAL:id] as its own line in texts, "img":"id" on posts and news items (never write [SOCIAL:…] inside a post's text). Prefer ones not used yet. "private" = stays in the owner's camera roll unless the story shows them sending it; "friends" = DMs and close group chats only, never public posts. Pictures marked FOR THIS EVENT belong in this event's news or messages. If nothing fits, invent a new short descriptive id as usual.\n${lines.join('\n')}`;
 }
 /** Save an uploaded file into the phone layout (this chat's folder unless scope is 'library'). name: file name without owner or extension. */
-export async function uploadPicture(file, { owner = 'shared', name = '', scope = '', desc = '', kind = '', role = '', eventId = '', situation = [], keepOriginal = false, replace = false } = {}) {
+export async function uploadPicture(file, { owner = 'shared', name = '', scope = '', desc = '', kind = '', role = '', eventId = '', situation = [], share = '', released = false, keepOriginal = false, replace = false } = {}) {
     const fmt = (String(file.type || '').split('/')[1] || String(file.name || '').split('.').pop() || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg').toLowerCase();
     role = role === 'event' || eventId ? 'event' : '';
     const words = String(desc || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
     const base = name || (words.length ? schemaName({ kind: kind || 'photo', eventId, situation, owner, desc: words }) : `photo__${fileSafe(String(file.name || 'picture').replace(/\.[a-z0-9]+$/i, '')).toLowerCase()}`);
-    const meta = clean({ desc: desc || undefined, kind: kind || undefined, eventId: eventId || undefined, situation: (situation || []).length ? situation : undefined, role: role || undefined, keepOriginal: keepOriginal || undefined });
+    const meta = clean({ desc: desc || undefined, kind: kind || undefined, eventId: eventId || undefined, situation: (situation || []).length ? situation : undefined, role: role || undefined, share: share || undefined, released: released ? true : undefined, keepOriginal: keepOriginal || undefined });
     let key;
-    if (owner === '') { // the inbox: your own upload folder, outside the phone layout
-        const r = await fetch('/api/images/upload', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ image: await blobToB64(file), format: fmt, ch_name: 'Phone_inbox', filename: base }) });
-        if (!r.ok) throw new Error('Upload failed: ' + r.status); key = V.keyOf('Phone_inbox', base + '.' + fmt);
+    if (owner === '') { // the inbox: your own upload folder, inside PhoneSim_inbox
+        key = await V.uploadBlob(file, V.INBOX_FOLDER, base, fmt);
         if (Object.keys(meta).length) await state.media.setOverride(key, meta);
     } else {
-        const w = await writePicture(file, { folder: imageFolder(owner || 'shared', scope === 'story' || scope === 'library' ? 'library' : scope === 'chat' ? 'chat' : (S().photos.scope === 'story' ? 'library' : 'chat')), name: imageName(owner || 'shared', base), format: fmt, meta: Object.keys(meta).length ? meta : null, keepOriginal, replace });
+        const prefScope = role === 'event' ? S().photos.eventScope : S().photos.scope;
+        const resolvedScope = (scope === 'story' || scope === 'library') ? 'library' : scope === 'chat' ? 'chat' : ((prefScope === 'story' || prefScope === 'library') ? 'library' : 'chat');
+        const w = await writePicture(file, { folder: imageFolder(owner || 'shared', resolvedScope), name: imageName(owner || 'shared', base), format: fmt, meta: Object.keys(meta).length ? meta : null, keepOriginal, replace });
         key = w.key; if (w.dedup) toastr.info('That picture is already saved, so it was reused instead of stored twice.', 'Phone Sim', { timeOut: 3000 });
     }
     await scanMedia(); rebuildEngine(); refreshPopout();
@@ -4068,7 +4434,7 @@ export async function deleteMediaFile(key) {
     for (const [k, v] of Object.entries(lib.store.tidied || {})) if (k === key || v === key) delete lib.store.tidied[k];
     await lib.saveStore();
     const m = state.memory.mem; let rules = 0;
-    for (const rl of m.rules || []) if (rl.then && rl.then.action === 'photo' && rl.then.photo === key) { rl.then.photo = ''; rl.enabled = false; rules++; }
+    for (const rl of (m && m.rules) || []) if (rl.then && rl.then.action === 'photo' && rl.then.photo === key) { rl.then.photo = ''; rl.enabled = false; rules++; }
     if (rules) state.memory.save();
     await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
     return { rules };
@@ -4086,7 +4452,9 @@ export async function tidyMedia({ dry = false, scope = 'chat' } = {}) {
             if (it.kind === 'profile' && !hasProfile.has(it.owner)) { name = 'profile__avatar'; hasProfile.add(it.owner); }
             else if (it.kind === 'wallpaper' && !hasWall.has(it.owner)) { name = it.tags.includes('night') ? 'profile__wallpaper-night' : 'profile__wallpaper-day'; hasWall.add(it.owner); }
             else name = it.needsDesc ? `${{ news: 'news', meme: 'meme', overlay: 'overlay', post: 'post' }[it.kind] || 'photo'}__${it.id}` : it.schemaName;
-            const blob = await (await fetch(it.url)).blob();
+            const resp = await fetch(it.url);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const blob = await resp.blob();
             const ext = String(it.file).split('.').pop().toLowerCase();
             const w = await writePicture(blob, { folder: imageFolder(it.owner, scope), name: imageName(it.owner, name), format: ext });
             lib.store.tidied[it.key] = w.key;
@@ -4109,14 +4477,16 @@ export async function restoreOriginals({ dry = false } = {}) {
         const pk = V.splitKey(from); if (!pk || /^PhoneSim/i.test(pk.folder)) continue;
         seen.add(from);
         const head = await fetch(V.keyOf(pk.folder, pk.file), { method: 'HEAD', cache: 'no-store' }).catch(() => null);
-        if (head && head.ok) continue; // still there
+        if (!head || head.status !== 404) continue; // still there or unverifiable
         todo.push({ copy: key, folder: pk.folder, file: pk.file });
     }
     if (dry) return todo;
     let n = 0; const errors = [];
     for (const t of todo) {
         try {
-            let blob = await (await fetch(t.copy.split('?')[0], { cache: 'no-store' })).blob();
+            const resp = await fetch(t.copy.split('?')[0], { cache: 'no-store' });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            let blob = await resp.blob();
             const ext = t.file.split('.').pop().toLowerCase(); const base = t.file.slice(0, -(ext.length + 1));
             const want = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' }[ext];
             if (want && blob.type !== want) blob = await reencode(blob, want) || blob;
@@ -4170,8 +4540,10 @@ export async function reorganizePlan() {
     ok.sort((a, b) => (a.scope === 'library' ? 0 : 1) - (b.scope === 'library' ? 0 : 1));
     const firstOf = new Map();
     for (const mv of ok) {
-        if (keep.has(mv.hash)) { mv.mergeInto = keep.get(mv.hash); continue; }
-        if (firstOf.has(mv.hash)) { mv.mergeWith = firstOf.get(mv.hash); continue; }
+        const kk = keep.get(mv.hash);
+        if (kk && (mv.scope !== 'library' || lib.circuitOf(kk) === 'library')) { mv.mergeInto = kk; continue; }
+        const fo = firstOf.get(mv.hash);
+        if (fo && (mv.scope !== 'library' || fo.scope === 'library')) { mv.mergeWith = fo; continue; }
         firstOf.set(mv.hash, mv);
     }
     const merged = ok.filter(mv => mv.mergeInto || mv.mergeWith);
@@ -4182,17 +4554,39 @@ export async function reorganizePlan() {
         skipped, idFixes: [...idFixes], noOwner: [...noOwner], refs, chatFolder: state.store.chatFolder,
     };
 }
+function replaceStringsDeep(val, pairs) {
+    const swap = s => { let out = s; for (const [a, b] of pairs) if (a && a !== b && out.includes(a)) out = out.split(a).join(b); return out; };
+    const seen = new WeakSet(); let changed = false;
+    const walk = v => {
+        if (typeof v === 'string') { const nv = swap(v); if (nv !== v) changed = true; return nv; }
+        if (!v || typeof v !== 'object' || seen.has(v)) return v;
+        if (Array.isArray(v)) { seen.add(v); return v.map(walk); }
+        if (isPlain(v)) {
+            seen.add(v); const o = {};
+            for (const [k, x] of Object.entries(v)) {
+                const nk = swap(k); if (nk !== k) changed = true;
+                if (!BAD_KEYS.has(nk)) o[nk] = walk(x);
+            }
+            return o;
+        }
+        return v;
+    };
+    return { value: walk(val), changed };
+}
 /** Point every saved reference (phone memory, picture index) from old keys to new ones. */
 function rewriteRefs(map) {
     const m = state.memory.mem; if (!m || !map.size) return 0;
-    let str = JSON.stringify(m); const before = str;
+    const pairs = [];
     for (const [from, to] of map) {
         const a = V.splitKey(from), b = V.splitKey(to); if (!a || !b) continue;
-        str = str.split(`${encodeURIComponent(a.folder)}/${encodeURIComponent(a.file)}`).join(`${encodeURIComponent(b.folder)}/${encodeURIComponent(b.file)}`);
-        str = str.split(`${a.folder}/${a.file}`).join(`${b.folder}/${b.file}`);
+        pairs.push([`${encodeURIComponent(a.folder)}/${encodeURIComponent(a.file)}`, `${encodeURIComponent(b.folder)}/${encodeURIComponent(b.file)}`]);
+        pairs.push([`${a.folder}/${a.file}`, `${b.folder}/${b.file}`]);
     }
-    if (str === before) return 0;
-    const neu = JSON.parse(str); for (const k of Object.keys(m)) delete m[k]; Object.assign(m, neu);
+    if (!pairs.length) return 0;
+    const res = replaceStringsDeep(m, pairs);
+    if (!res.changed) return 0;
+    for (const k of Object.keys(m)) delete m[k];
+    Object.assign(m, res.value);
     return 1;
 }
 /** Run the plan: write each file into the new layout, read it back, then remove the old copy. Duplicates become one file. */
@@ -4202,17 +4596,33 @@ export async function reorganizeApply(plan, onStep = null) {
     const live = new Map(); // first move of a hash -> its new key
     const finish = async (mv, to) => {
         const old = st.items[mv.from] || {}; const it = lib.byKey.get(mv.from);
-        st.items[to] = clean(Object.assign({}, st.items[to] || {}, old, { id: old.id || (it && it.id) || undefined, role: old.role || (mv.role === 'event' ? 'event' : undefined), at: Date.now() }));
-        delete st.items[mv.from];
+        const existing = st.items[to] || {};
+        const keepExisting = lib.circuitOf(to) === 'library' && Object.keys(existing).length > 0;
+        const nextMeta = keepExisting
+            ? clean(Object.assign({}, old, existing, { id: existing.id || old.id || (it && it.id) || undefined, role: existing.role || old.role || (mv.role === 'event' ? 'event' : undefined), at: Date.now() }))
+            : clean(Object.assign({}, existing, old, { id: old.id || existing.id || (it && it.id) || undefined, role: old.role || existing.role || (mv.role === 'event' ? 'event' : undefined), at: Date.now() }));
+        const oldAliases = (files[mv.from] && Array.isArray(files[mv.from].aliases)) ? files[mv.from].aliases : [];
+        await V.deleteFile(mv.from);
+        state.store.remove(mv.folder, mv.file);
+        st.items[to] = nextMeta;
+        if (oldAliases.length) {
+            const tf = files[to] || (files[to] = { hash: mv.hash, size: mv.size || 0, at: Date.now() });
+            tf.aliases = [...new Set([...(tf.aliases || []), ...oldAliases])];
+            state.store.setAliases(files);
+        }
+        delete st.items[mv.from]; delete files[mv.from];
         for (const [k, v] of Object.entries(st.tidied || {})) if (v === mv.from) st.tidied[k] = to;
         st.redirects[mv.from] = to; map.set(mv.from, to);
-        await V.deleteFile(mv.from); state.store.remove(mv.folder, mv.file);
     };
     for (let i = 0; i < plan.moves.length; i++) {
         const mv = plan.moves[i]; if (onStep) onStep(i + 1, plan.moves.length);
         try {
             const into = mv.mergeInto || (mv.mergeWith && live.get(mv.hash));
-            if (into) { if (mv.toName) addAlias(into, mv.toName + '.' + mv.ext); await finish(mv, into); merged++; freed += mv.size || 0; continue; }
+            if (into) {
+                const check = await fingerprint(into); if (check.hash !== mv.hash) throw new Error('target duplicate did not match expected hash');
+                if (mv.toName) addAlias(into, mv.toName + '.' + mv.ext);
+                await finish(mv, into); merged++; freed += mv.size || 0; continue;
+            }
             const fp = await fingerprint(mv.from); if (fp.hash !== mv.hash) throw new Error('changed since the preview');
             let name = mv.toName; const tf = name + '.' + mv.ext;
             if (state.store.has(mv.toFolder, tf)) { const k0 = V.keyOf(mv.toFolder, tf); if ((files[k0] || {}).hash !== mv.hash) name = `${mv.toName}-${mv.hash.slice(0, 6)}`; }
@@ -4231,12 +4641,21 @@ export async function reorganizeApply(plan, onStep = null) {
 }
 async function chatExists(row) {
     const c = ctx();
+    const want = [...new Set([...(Array.isArray(row && row.files) ? row.files : []), row && row.file].filter(Boolean).map(String))];
+    if (!want.length) return null;
     try {
-        if (row.group) { const g = (c.groups || []).find(x => x.id === row.group); return !!(g && (g.chats || []).includes(row.file)); }
+        if (row.group) {
+            if (!Array.isArray(c.groups)) return null;
+            const g = c.groups.find(x => x.id === row.group);
+            if (!g) return false;
+            const chats = g.chats || [];
+            return want.some(f => chats.includes(f));
+        }
         if (!row.avatar) return null;
         const r = await fetch('/api/characters/chats', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ avatar_url: row.avatar }) });
         if (!r.ok) return null; const j = await r.json(); const list = Array.isArray(j) ? j : Object.values(j || {});
-        return list.some(x => String(x.file_name || '').replace(/\.jsonl$/, '') === row.file);
+        const have = new Set(list.map(x => String((x && x.file_name) || '').replace(/\.jsonl$/, '')));
+        return want.some(f => have.has(f));
     } catch (e) { return null; }
 }
 /** Sizes and housekeeping for the Pictures page. */
@@ -4264,11 +4683,11 @@ export async function storageReport() {
 export async function mergeDuplicates() {
     const lib = state.media; await lib.loadStore(); await trackNewFolders(); const files = lib.store.files;
     const groups = new Map();
-    for (const [k, f] of Object.entries(files)) { const c = lib.circuitOf(k); if ((c === 'chat' || c === 'library') && f.hash) groups.set(f.hash, [...(groups.get(f.hash) || []), k]); }
+    for (const [k, f] of Object.entries(files || {})) { const c = lib.circuitOf(k); if ((c === 'chat' || c === 'library') && f && f.hash) groups.set(f.hash, [...(groups.get(f.hash) || []), k]); }
     const moves = [];
     for (const g of groups.values()) {
         if (g.length < 2) continue; g.sort((a, b) => (lib.circuitOf(a) === 'library' ? 0 : 1) - (lib.circuitOf(b) === 'library' ? 0 : 1));
-        g.slice(1).forEach(k => { const pk = V.splitKey(k); moves.push({ from: k, folder: pk.folder, file: pk.file, mergeInto: g[0], hash: files[k].hash, size: files[k].size, toName: pk.file.replace(V.IMG_EXT_RE, ''), ext: pk.file.split('.').pop().toLowerCase() }); delete files[k]; });
+        g.slice(1).forEach(k => { const pk = V.splitKey(k); if (!pk) return; moves.push({ from: k, folder: pk.folder, file: pk.file, mergeInto: g[0], hash: files[k].hash, size: files[k].size, toName: pk.file.replace(V.IMG_EXT_RE, ''), ext: pk.file.split('.').pop().toLowerCase() }); });
     }
     if (!moves.length) return { merged: 0, freed: 0 };
     const r = await reorganizeApply({ moves });
@@ -4277,9 +4696,10 @@ export async function mergeDuplicates() {
 /** Delete the picture folder (and index) of a chat that no longer exists. Never the open chat's. */
 export async function deleteChatFolder(folder) {
     if (!String(folder).startsWith(V.CHAT_PREFIX) || folder === state.store.chatFolder) throw new Error('Only another chat\'s folder can be removed here.');
+    const id = String(folder).slice(V.CHAT_PREFIX.length);
+    if (!V.isSafeChatId(id)) throw new Error('Invalid chat folder id.');
     const list = state.store.files.get(folder) || []; let n = 0;
     for (const f of list) { try { await V.deleteFile(V.keyOf(folder, f)); n++; } catch (e) { console.warn('[Phone Sim] delete', f, e); } }
-    const id = folder.slice(V.CHAT_PREFIX.length);
     try { await fetch('/api/files/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path: `user/files/${V.indexFile(id)}` }) }); } catch (e) { /* ignore */ }
     const lib = state.media; await lib.loadStore(); if (lib.store.registry) delete lib.store.registry[id]; await lib.saveStore();
     await state.store.refresh(); return n;
@@ -4287,14 +4707,32 @@ export async function deleteChatFolder(folder) {
 /** Give this chat (usually a branch) its own copy of the pictures it shares with the chat it was branched from. */
 export async function splitPictures() {
     const c = ctx(); const from = state.store.chatFolder; if (!from) throw new Error('Open a chat first.');
+    await state.store.refresh();
     const oldId = state.store.chatId; const newId = V.newChatId(storyNameNow()); const to = V.chatFolder(newId);
     const list = (state.store.files.get(from) || []).filter(f => V.IMG_EXT_RE.test(f));
     const lib = state.media; await lib.loadStore(); const files = {};
-    await pool(list, 3, async f => { const fp = await fingerprint(V.keyOf(from, f)); const ext = f.split('.').pop().toLowerCase(); const k = await V.uploadBlob(fp.blob, to, f.replace(V.IMG_EXT_RE, ''), ext); files[k] = { hash: fp.hash, size: fp.size, at: Date.now() }; });
-    const idx = (await V.readJson(V.indexFile(oldId))) || {}; const re = x => JSON.parse(JSON.stringify(x || {}).split(encodeURIComponent(from)).join(encodeURIComponent(to)).split(from + '/').join(to + '/'));
-    await V.writeJson(V.indexFile(newId), Object.assign({}, idx, { chat: newId, items: re(idx.items), files: Object.assign(re(idx.files), files), redirects: re(idx.redirects) }));
+    const copied = await pool(list, 3, async f => { const fp = await fingerprint(V.keyOf(from, f)); const ext = f.split('.').pop().toLowerCase(); const k = await V.uploadBlob(fp.blob, to, f.replace(V.IMG_EXT_RE, ''), ext); files[k] = { hash: fp.hash, size: fp.size, at: Date.now() }; return k; });
+    const failed = (copied || []).filter(r => r && r.error);
+    if (failed.length) throw new Error(`Could not copy ${failed.length} picture${failed.length === 1 ? '' : 's'}: ${failed[0].error.message || failed[0].error}`);
+    const idx = (await V.readJson(V.indexFile(oldId))) || {};
+    const pairs = [[encodeURIComponent(from), encodeURIComponent(to)], [from + '/', to + '/']];
+    const re = (x, d = {}) => replaceStringsDeep(x == null ? d : x, pairs).value;
+    const prevFiles = re(idx.files, {}); const mergedFiles = Object.assign({}, prevFiles);
+    for (const [k, nf] of Object.entries(files)) {
+        const pf = prevFiles[k];
+        mergedFiles[k] = pf && Array.isArray(pf.aliases) && pf.aliases.length ? Object.assign({}, nf, { aliases: [...new Set([...pf.aliases, ...(nf.aliases || [])])] }) : nf;
+    }
+    const nextItems = re(idx.items, {});
+    for (const it of Object.values(nextItems)) {
+        if (it && Array.isArray(it.notIn) && oldId && it.notIn.includes(oldId)) it.notIn = [...new Set(it.notIn.map(x => x === oldId ? newId : x))];
+    }
+    const nextIdx = Object.assign({}, idx, { chat: newId, items: nextItems, files: mergedFiles, redirects: re(idx.redirects, {}) });
+    if (idx.tidied != null) nextIdx.tidied = re(idx.tidied, {});
+    if (idx.dismissed != null) { nextIdx.dismissed = re(idx.dismissed, Array.isArray(idx.dismissed) ? [] : {}); if (isPlain(nextIdx.dismissed) && oldId && nextIdx.dismissed[oldId] && !nextIdx.dismissed[newId]) nextIdx.dismissed[newId] = nextIdx.dismissed[oldId]; }
+    if (idx.notIn != null) nextIdx.notIn = re(idx.notIn, Array.isArray(idx.notIn) ? [] : {});
+    await V.writeJson(V.indexFile(newId), nextIdx);
     c.chatMetadata.phonesim_pictures = newId; await (c.saveMetadata || c.saveMetadataDebounced)();
-    const m = state.memory.mem; rewriteRefs(new Map(list.map(f => [V.keyOf(from, f), V.keyOf(to, f)]))); state.memory.save(); void m;
+    rewriteRefs(new Map(list.map(f => [V.keyOf(from, f), V.keyOf(to, f)]))); state.memory.save();
     state.store.setChat(state.store.chatKey, newId); lib.chatId = newId; lib.storeLoaded = false; await registerChat();
     await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
     return list.length;
@@ -4366,7 +4804,7 @@ jQuery(async () => {
     if (et.MORE_MESSAGES_LOADED) c.eventSource.on(et.MORE_MESSAGES_LOADED, () => setTimeout(decorateAll, 50));
     if (et.GENERATION_AFTER_COMMANDS) c.eventSource.on(et.GENERATION_AFTER_COMMANDS, onBeforeGenerate);
     if (et.WORLDINFO_ENTRIES_LOADED) c.eventSource.on(et.WORLDINFO_ENTRIES_LOADED, onWorldInfoLoaded);
-    c.eventSource.on(DES_EVENT, () => { if (syncDES()) { rebuildEngine(); updateInjection(); refreshPopout(); } });
+    c.eventSource.on(DES_EVENT, () => { if (!S().enabled) return; if (syncDES()) { rebuildEngine(); updateInjection(); refreshPopout(); } });
     if (et.GENERATION_STOPPED) c.eventSource.on(et.GENERATION_STOPPED, () => { state.inflight = null; state.forceHandoff = null; });
     registerCommands();
     if (c.getCurrentChatId && c.getCurrentChatId()) onChatChanged();

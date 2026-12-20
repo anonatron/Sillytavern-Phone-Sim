@@ -51,11 +51,18 @@ export function desTracker() {
     const src = [t.committedTrackerData, t.lastGeneratedData, t].find(x => x && (x.infoBox || x.characterThoughts)) || {};
     const ib = asObj(src.infoBox) || {}; const th = asObj(src.characterThoughts) || {};
     const time = ib.time ? (val(ib.time.end) || val(ib.time.start) || val(ib.time)) : null;
-    const hm = /(\d{1,2}):(\d{2})/.exec(String(time || ''));
+    const hm = /(\d{1,2}):(\d{2})(?:\s*(a\.?m\.?|p\.?m\.?))?/i.exec(String(time || ''));
+    let time24 = null;
+    if (hm) {
+        let hh = +hm[1]; const mm = +hm[2]; const ap = (hm[3] || '').replace(/\./g, '').toLowerCase();
+        if (ap === 'pm' && hh < 12) hh += 12;
+        else if (ap === 'am' && hh === 12) hh = 0;
+        if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) time24 = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    }
     const w = ib.weather ? [val(ib.weather.emoji), val(ib.weather.forecast) || val(ib.weather)].filter(x => typeof x === 'string').join(' ') : '';
     const present = (Array.isArray(th.characters) ? th.characters : []).map(c => (typeof c === 'string' ? c : c && (c.name || c.character))).filter(Boolean);
     return {
-        time: hm ? `${hm[1].padStart(2, '0')}:${hm[2]}` : null, date: val(ib.date) || null, weather: w.trim(), temperature: ib.temperature ? `${val(ib.temperature)}${ib.temperature.unit ? '°' + ib.temperature.unit : ''}` : '',
+        time: time24, date: val(ib.date) || null, weather: w.trim(), temperature: ib.temperature ? `${val(ib.temperature)}${ib.temperature.unit ? '°' + ib.temperature.unit : ''}` : '',
         location: val(ib.location) || '', present,
     };
 }

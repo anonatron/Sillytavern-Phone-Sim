@@ -82,11 +82,13 @@ export function selectHandoff(items, rankedIds, budget) {
     rest.forEach(q => { const k = lead(q); if (!buckets.has(k)) buckets.set(k, []); buckets.get(k).push(q); });
     const order = [...buckets.keys()].sort((a, b) => a - b);
     order.forEach(k => buckets.get(k).sort((a, b) => b.at - a.at));
-    const chosen = [...manual.slice(-budget)];
+    const cap = Math.max(0, Number.isFinite(Number(budget)) ? Number(budget) : 0);
+    if (cap <= 0) return { chosen: [], deferred: pick };
+    const chosen = [...manual.slice(-cap)];
     let more = true;
-    while (chosen.length < budget && more) {
+    while (chosen.length < cap && more) {
         more = false;
-        for (const k of order) { const b = buckets.get(k); if (b.length && chosen.length < budget) { chosen.push(b.shift()); more = true; } }
+        for (const k of order) { const b = buckets.get(k); if (b.length && chosen.length < cap) { chosen.push(b.shift()); more = true; } }
     }
     const ids = new Set(chosen.map(q => q.id));
     return { chosen: chosen.sort((a, b) => a.at - b.at), deferred: pick.filter(q => !ids.has(q.id)) };

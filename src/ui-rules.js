@@ -108,7 +108,7 @@ export function renderRulesTab(host, api, ui) {
         if (!r) return;
         if (a === 'test') { await api.runRule(r, { force: true }); draw(); }
         if (a === 'dup') { const x = newRule(Object.assign(JSON.parse(JSON.stringify(r)), { id: undefined, name: r.name + ' (copy)', state: {} })); x.id = 'ru' + Date.now().toString(36); m.rules.push(x); ui.openRule = x.id; M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule('rule:' + x.id); return; } draw(); }
-        if (a === 'del' && await ctx().callGenericPopup(`Delete the rule “${r.name}”?`, ctx().POPUP_TYPE.CONFIRM)) { m.rules = m.rules.filter(x => x !== r); M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule(null); return; } draw(); }
+        if (a === 'del' && await ctx().callGenericPopup(`Delete the rule “${esc(r.name)}”?`, ctx().POPUP_TYPE.CONFIRM)) { m.rules = m.rules.filter(x => x !== r); M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule(null); return; } draw(); }
     });
     bindTriggers(host, key => ({ holder: key.startsWith('rule:') ? m.rules.find(x => x.id === key.slice(5)) : null, save: () => M.save(), redraw: draw }));
     draw();

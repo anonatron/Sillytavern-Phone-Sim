@@ -161,7 +161,7 @@ STORY SO FAR (most recent last):
 
 REQUEST: {{request}}
 
-Write the JSON now.`;
+Write the app now using the exact ===META=== ... ===END=== format.`;
 
 export const APP_CONTENT_SYSTEM = `You fill a story character's phone apps with fresh, story-relevant content (as of right now in the story). Each built-in app gets 2-5 items. Content must fit the setting, the character's job/interests and current plot threads; mix big plot hints with mundane everyday items.
 Apps and item shapes:
@@ -370,7 +370,7 @@ PICTURES TO WRITE PROMPTS FOR:
 export const PROFILE_FILL_SYSTEM = `You fill in ONE profile for an interactive story's phone simulation from the sources given. Only use what the sources support or strongly imply; for anything else, make a fitting, modest choice and mark it in "unsure". Base it on who this person is in the world (their lore and card), not on passing moments in one chat unless those sources are given. Never reveal hidden facts in any field except "secrets".
 Reply with ONLY JSON:
 { "fields": { only the requested fields:
-   "name": "", "handle": "chat username", "aliases": ["other names"], "kind": "character|npc|entity", "bio": "one line: who they are to the story",
+   "name": "", "handle": "chat username", "aliases": ["other names"], "kind": "character|npc|entity|mystery", "bio": "one line: who they are to the story",
    "texting": "how they text: caps, punctuation, emoji/kaomoji habits (entities: house style)", "look": "appearance for pictures", "emoji": "one emoji",
    "rel": { "other id": "what that person is TO this person, from this person's side: close|friend|family|parent|child|partner|crush|ex|work|rival|teacher|student|mentor|boss|employee|enemy" }, "num": { "other id": true }, (true = they have that person's phone number; false = they know them but cannot text or call them)
    "nick": { "other id": "how they saved that person in their phone (only people they have the number of)" },
@@ -382,8 +382,8 @@ Reply with ONLY JSON:
    "secrets": "narrative guidance that must never be revealed or hinted at directly: a hidden agenda, a true identity, what they really want or did. Take it from the sources; if they have none, suggest one subtle, story-rich possibility and list \"secrets\" in unsure",
    "beliefs": ["things they hold true about themselves, others or the world; mark a misunderstanding with a leading '(mistaken) '"],
    "bubbles": { "own": "#hex for the texts THEY send (their signature colour: favourite colour, aesthetic, personality, powers, team colours)", "theirs": "#hex for texts others send them, a colour that pairs with theirs and fits their taste", "why": "a few words" } },
-Bubble colours: mid-tone or darker so white text stays readable (no pastels or near-white), the two clearly different, and not the same as other cast members' when avoidable.
-  "unsure": ["field names you guessed"], "why": "one line on what you based it on" }`;
+  "unsure": ["field names you guessed"], "why": "one line on what you based it on" }
+Bubble colours: mid-tone or darker so white text stays readable (no pastels or near-white), the two clearly different, and not the same as other cast members' when avoidable.`;
 
 export const CONTACTS_SYSTEM = `You invent background contacts for an interactive story's phone simulation: businesses, organisations, admin accounts, services, group identities and minor NPCs that would plausibly text, email, post or send newsletters to the characters. They must fit the setting and current plot, add texture, and never steal focus from the main cast. No duplicates of existing ids.
 Reply with ONLY JSON:
@@ -476,7 +476,7 @@ export const WATCHER_SYSTEM = `You keep the cast records of an interactive story
 - rel: what A now is TO B (one or two words, e.g. "friend", "ex", "rival", "mentor"; if A is B's teacher, type is "teacher"). Add typeBA only when B's side is not the plain reverse.
 - num: A got (value "yes") or lost (value "no") B's phone number.
 - nick: what A saved B as in their phone, or a new pet name A uses for B.
-- detail: a profile fact that changed for A. field is one of bio (who they are: job, role, situation), texting (how they text), look (appearance), aliases (a new name), kind (character, npc or entity), emoji. For bio, texting and look give the whole updated text, keeping what is still true.
+- detail: a profile fact that changed for A. field is one of bio (who they are: job, role, situation), texting (how they text), look (appearance), aliases (a new name), kind (character, npc, entity or mystery), emoji. For bio, texting and look give the whole updated text, keeping what is still true.
 - network: A joined or left a network from the NETWORKS list (net = its id, value "join" or "leave").
 - person: a new named person who matters and is not on the sheet (value = name, bio = one line, npc = true unless they are central).
 - feel: how A's feelings toward B moved, as small changes: "trust", "warmth", "tension", each a number from -15 to 15 (leave out what did not move). Only for a real moment between them on screen.
@@ -523,7 +523,7 @@ export const CONFLICT_SYSTEM = `You check an interactive story's notes for contr
 - "past": true if the TEXT describes history (what happened before, a summary of earlier events). History stays true even after things change, so past text is never a conflict.
 - "why": one short sentence.
 - "fix": for a conflict, ONE short sentence stating the current fact in the TEXT's own style, usable as a lorebook override line (e.g. "Since Day 14, Alex and Sam are no longer together.").
-- "rewrite": for a conflict in a lorebook TEXT, the full TEXT rewritten with only the outdated part changed (keep everything else word for word).
+- "rewrite": for a conflict in a lorebook TEXT, rewrite ONLY the exact TEXT passage shown above with only the outdated part changed (keep everything else in that passage word for word; it may be an excerpt spliced back into a longer entry).
 Reply with ONLY JSON: { "results": [ { "id": "p0", "conflict": false, "past": false, "why": "", "fix": "", "rewrite": "" } ] }`;
 
 /* v4.29: off-screen life for absent core characters (Immersive) */

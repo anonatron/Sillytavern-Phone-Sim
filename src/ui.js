@@ -1,5 +1,6 @@
 // Settings drawer + the Phones manager (cast, portraits, wallpapers, colors, relationships, apps, memory, library).
 import { esc, slug, GROUP_VIBES } from './engine.js';
+import { emptyMemory } from './memory.js';
 import { DEFAULT_NARRATOR_DIRECTION } from './prompts.js';
 import { renderWorldTab, renderEventsTab } from './ui-plot.js';
 import { renderQuestsTab, renderLoreTab } from './ui-lore.js';
@@ -352,7 +353,7 @@ export async function initSettingsUi(api) {
     });
     wrap.addEventListener('click', e => {
         const f = e.target.closest('[data-feedrun]'); if (f) { e.preventDefault(); api.runSharedFeed(f.dataset.feedrun, {}).then(() => API.redrawBudget && API.redrawBudget()); return; }
-        const ae = e.target.closest('[data-autoopen]'); if (ae) { e.preventDefault(); const [k, id] = ae.dataset.autoopen.split('|'); if (k === 'offlife') { const h = [...wrap.querySelectorAll('h4')].find(x => /Off-screen life/.test(x.textContent)); if (h) h.scrollIntoView({ behavior: 'smooth' }); return; } if (k === 'outreach') openManager(id); else openManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' }); return; }
+        const ae = e.target.closest('[data-autoopen]'); if (ae) { e.preventDefault(); const [k, id] = ae.dataset.autoopen.split('|'); if (k === 'offlife') { const h = [...wrap.querySelectorAll('summary, h4')].find(x => /Off-screen life/.test(x.textContent)); if (h) { const d = h.closest('details'); if (d) d.open = true; h.scrollIntoView({ behavior: 'smooth' }); } return; } if (k === 'outreach') openManager(id); else openManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' }); return; }
         if (e.target.closest('[data-ui="autoedit"]')) { openManager(null, { tab: 'events' }); }
         if (e.target.closest('#phx-autos [data-ui="autorefresh"]')) autosDraw();
         if (e.target.closest('[data-ui="memrun"]')) { e.preventDefault(); api.runMemories({ force: true }).then(n => { const w = wrap.querySelector('[data-memwho]'); if (w) w.textContent = n ? `${n} memor${n === 1 ? 'y' : 'ies'} ${api.S().memories.approve ? 'waiting for approval' : 'written'}.` : 'Nothing new to remember (switch Memories on for someone in the scene first).'; }); }
@@ -487,7 +488,7 @@ export async function openManager(focusId, opts = {}) {
           ${psychSection(c, m, api, api.styleInfo ? api.psychologyOn() : false)}
           <div>
           </div>
-          <label>Always-on screen effects <span class="phx-chips">${[...FX, ...Object.keys(lib().overlayFiles || {})].filter((v, i, a) => a.indexOf(v) === i).map(f => `<label><input type="checkbox" data-fx="${f}" ${(c.overlays || []).includes(f) ? 'checked' : ''}>${f}</label>`).join('')}</span></label>
+          <label>Always-on screen effects <span class="phx-chips">${[...FX, ...Object.keys(lib().overlayFiles || {})].filter((v, i, a) => a.indexOf(v) === i).map(f => `<label><input type="checkbox" data-fx="${esc(f)}" ${(c.overlays || []).includes(f) ? 'checked' : ''}>${esc(f)}</label>`).join('')}</span></label>
           <h4>Apps on ${esc(full.name)}'s phone</h4>
           ${c.hasPhone !== false && kindOf(c) !== 'entity' ? installedChips(api, sel) : '<small>Entities have no phone, so no apps.</small>'}
           <div class="phx-apps">${(ph.apps || []).map((a, i) => `<div class="phx-app-row"><span class="phx-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</span><b>${esc(a.label)}</b><small>${esc(a.about || (a.html ? 'AI app' : a.type || ''))}</small>
@@ -553,7 +554,7 @@ export async function openManager(focusId, opts = {}) {
         <label>Continuity notes (the phone AI and narrator see these) <textarea class="text_pole" rows="6" data-notes>${esc(m.notes.join('\n'))}</textarea></label>
         <label>Story Queue (waiting for the narrator) <small>Check/uncheck these in the tray under the pop-out phone.</small></label>
         <pre class="phx-pre">${esc((m.queue || []).filter(q => q.status === 'new').map(q => (q.checked ? '☑ ' : '☐ ') + q.text).join('\n') || '(empty)')}</pre>
-        <h4>Chats</h4><div class="phx-chatlist">${sums.slice().reverse().map(su => `<details><summary>${esc(su.title)} <small>(${su.members.join(', ')}) · ${su.lines.length} texts</small></summary><pre class="phx-pre">${esc(su.lines.map(l => `[${l.sid}] ${l.time} ${l.text}`).join('\n'))}</pre></details>`).join('')}</div>
+        <h4>Chats</h4><div class="phx-chatlist">${sums.slice().reverse().map(su => `<details><summary>${esc(su.title)} <small>(${esc(su.members.join(', '))}) · ${su.lines.length} texts</small></summary><pre class="phx-pre">${esc(su.lines.map(l => `[${l.sid}] ${l.time} ${l.text}`).join('\n'))}</pre></details>`).join('')}</div>
         ${(() => { const inbox = api.memoryInbox(); const log = api.memoryLog(); const by = {}; inbox.forEach(x => (by[x.who] = by[x.who] || []).push(x));
           return `<h4>🧠 Character memories ${inbox.length ? `<small>${inbox.length} waiting for approval</small>` : ''}</h4>${Object.keys(by).length ? Object.entries(by).map(([who, list]) => `<details open class="phx-memgrp"><summary><b>${esc((m.cast[who] || {}).name || who)}</b> <small>${list.length}</small> <button class="menu_button phx-mini" data-memall="${esc(who)}">✔ Approve all</button></summary>${list.map(x => `<div class="phx-memitem" data-memid="${esc(x.id)}"><b>${esc(x.entry.comment)}</b><textarea class="text_pole" rows="2" data-memtext>${esc(x.entry.content)}</textarea><small class="phx-dim">Keys: ${esc(x.entry.key.join(', '))} · AND ANY: ${esc(x.entry.keysecondary.join(', '))}</small><div class="phx-row"><button class="menu_button phx-mini" data-memact="ok">✔ Add to lorebook</button><button class="menu_button phx-mini" data-memact="drop">✕ Discard</button></div></div>`).join('')}</details>`).join('') : `<small>${api.S().memories.approve ? 'No memories waiting.' : 'Memories go straight into the lorebook. Tick “Ask me first” in the Extensions panel to review them here.'}${log.length ? ` ${log.length} written in this chat so far.` : ''}</small>`}`; })()}
         <div class="phx-row"><button class="menu_button" data-act="export">⬇ Export memory</button><label class="menu_button">⬆ Import<input type="file" accept=".json" data-import hidden></label><button class="menu_button" data-act="prune">🧹 Drop screens from deleted messages</button><button class="menu_button redWarningBG" data-act="wipe">Wipe this chat's phone memory</button></div>`;
@@ -625,13 +626,13 @@ export async function openManager(focusId, opts = {}) {
         const dc = t.closest('[data-delchat],[data-delchatall]');
         if (dc && sel) {
             const all = dc.dataset.delchatall !== undefined; const ck = all ? dc.dataset.delchatall : dc.dataset.delchat; const ch = api.phoneChats(sel).find(x => x.ckey === ck);
-            if (await ctx().callGenericPopup(all ? `Delete “${ch ? ch.title : ck}” from every phone in it? Texts made on the phones are removed; narrator-written ones are only hidden.` : `Delete “${ch ? ch.title : ck}” from ${api.E().charById(sel).name}'s phone? Others keep their copy.`, ctx().POPUP_TYPE.CONFIRM)) { api.deleteChat(sel, ck, all); draw(); }
+            if (await ctx().callGenericPopup(all ? `Delete “${esc(ch ? ch.title : ck)}” from every phone in it? Texts made on the phones are removed; narrator-written ones are only hidden.` : `Delete “${esc(ch ? ch.title : ck)}” from ${esc(api.E().charById(sel).name)}'s phone? Others keep their copy.`, ctx().POPUP_TYPE.CONFIRM)) { api.deleteChat(sel, ck, all); draw(); }
             return;
         }
         const rs = t.closest('[data-reset]');
         if (rs && sel) {
             const what = { history: 'texts and calls', apps: 'apps and app content', all: 'everything except the profile' }[rs.dataset.reset];
-            if (await ctx().callGenericPopup(`Clear ${what} on ${api.E().charById(sel).name}'s phone in this chat?`, ctx().POPUP_TYPE.CONFIRM)) { M.resetChar(sel, rs.dataset.reset); save(); api.updateInjection(); draw(); toastr.success('Done.', 'Phone Sim'); }
+            if (await ctx().callGenericPopup(`Clear ${esc(what || 'data')} on ${esc(api.E().charById(sel).name)}'s phone in this chat?`, ctx().POPUP_TYPE.CONFIRM)) { M.resetChar(sel, rs.dataset.reset); save(); api.updateInjection(); draw(); toastr.success('Done.', 'Phone Sim'); }
             return;
         }
         const act = t.closest('[data-act]'); if (!act) return;
@@ -639,7 +640,7 @@ export async function openManager(focusId, opts = {}) {
         if (await profileClick(a, root, sel, M, api, () => { save(); draw(); })) return;
         if (a === 'delete' && sel) {
             const block = !!root.querySelector('[data-blockrejoin]')?.checked; const nm = api.E().charById(sel).name;
-            if (await ctx().callGenericPopup(`Delete ${nm} and their phone from this chat? ${block ? 'They will not be added back automatically.' : 'They can join again if the story brings them back.'}`, ctx().POPUP_TYPE.CONFIRM)) { M.deleteChar(sel, block); sel = Object.keys(M.mem.cast)[0] || null; save(); api.updateInjection(); draw(); }
+            if (await ctx().callGenericPopup(`Delete ${esc(nm)} and their phone from this chat? ${block ? 'They will not be added back automatically.' : 'They can join again if the story brings them back.'}`, ctx().POPUP_TYPE.CONFIRM)) { M.deleteChar(sel, block); sel = Object.keys(M.mem.cast)[0] || null; save(); api.updateInjection(); draw(); }
             return;
         }
         if ((a === 'genportrait' || a === 'genwall') && sel) { api.generateCharImage(sel, a === 'genportrait' ? 'portraits' : 'wallpapers').then(() => draw()); return; }
@@ -669,16 +670,16 @@ export async function openManager(focusId, opts = {}) {
             if ((gdraft.members || []).length < 2) { toastr.warning('A group needs at least two members.', 'Phone Sim'); return; }
             const v = M.setGroup(gdraft, gdraft._old); gsel = v.name; gdraft = null; save(); draw(); toastr.success('Group saved.', 'Phone Sim'); return;
         }
-        if (a === 'gdel' && gdraft) { if (await ctx().callGenericPopup(`Delete the group "${gdraft._old}" from this chat? Its messages stay in the story.`, ctx().POPUP_TYPE.CONFIRM)) { M.removeGroup(gdraft._old); gsel = null; gdraft = null; save(); draw(); } return; }
-        if (a === 'add') { const n = root.querySelector('[data-new]').value.trim(); if (!n) return; const c = M.upsertChar({ id: slug(n), name: n, handle: n, hasPhone: true }, 'user'); c.locked = true; sel = c.id; save(); draw(); }
+        if (a === 'gdel' && gdraft) { if (await ctx().callGenericPopup(`Delete the group "${esc(gdraft._old)}" from this chat? Its messages stay in the story.`, ctx().POPUP_TYPE.CONFIRM)) { M.removeGroup(gdraft._old); gsel = null; gdraft = null; save(); draw(); } return; }
+        if (a === 'add') { const n = root.querySelector('[data-new]').value.trim(); if (!n) return; const id = slug(n); if (!id) { toastr.warning('Include at least one letter or number in the name.', 'Phone Sim'); return; } const c = M.upsertChar({ id, name: n, handle: n, hasPhone: true }, 'user'); if (!c) return; c.locked = true; sel = c.id; save(); draw(); }
         if (a === 'scan') { await api.scanCast(); draw(); }
         if (a === 'buildapp') { await api.buildAppFor(sel, root.querySelector('[data-appreq]').value); draw(); }
         if (a === 'refreshapps') await api.refreshAppContent(sel);
         if (a === 'openphone') api.openPopout({ pov: sel });
         if (a === 'remove') { delete M.mem.cast[sel]; sel = Object.keys(M.mem.cast)[0] || null; save(); draw(); }
-        if (a === 'export') { const blob = new Blob([JSON.stringify(M.mem, null, 1)], { type: 'application/json' }); const u = URL.createObjectURL(blob); const l = document.createElement('a'); l.href = u; l.download = M.file; l.click(); setTimeout(() => URL.revokeObjectURL(u), 2000); }
-        if (a === 'prune') { const keep = new Set(api.validRecords().map(r => r.key)); let n = 0; Object.keys(M.mem.blocks).forEach(k => { if (!keep.has(k)) { delete M.mem.blocks[k]; n++; } }); save(); draw(); toastr.info(`${n} old screens dropped.`, 'Phone Sim'); }
-        if (a === 'wipe') { const ok = await ctx().callGenericPopup('Wipe all phone memory for this chat? Texts, characters, apps and notes in it are deleted. Your chat messages stay.', ctx().POPUP_TYPE.CONFIRM); if (ok) { const id = M.mem.chatId; Object.assign(M.mem, { cast: {}, groups: [], blocks: {}, phones: {}, notes: [], pending: [], queue: [], minds: {}, scene: { pins: [], excludes: [] }, world: {} }); M.mem.chatId = id; save(); draw(); } }
+        if (a === 'export') { const copy = JSON.parse(JSON.stringify(M.mem)); const stripKeys = o => { if (!o || typeof o !== 'object') return; for (const k of Object.keys(o)) { if (k === 'customKey' || k === 'apiKey') delete o[k]; else stripKeys(o[k]); } }; stripKeys(copy.settingsOverride); const blob = new Blob([JSON.stringify(copy, null, 1)], { type: 'application/json' }); const u = URL.createObjectURL(blob); const l = document.createElement('a'); l.href = u; l.download = M.file; l.click(); setTimeout(() => URL.revokeObjectURL(u), 2000); }
+        if (a === 'prune') { const keep = new Set(api.validRecords().map(r => r.key)); const drop = Object.keys(M.mem.blocks || {}).filter(k => !keep.has(k)); if (!drop.length) { toastr.info('No old screens to drop.', 'Phone Sim'); return; } if (!(await ctx().callGenericPopup(`Drop ${drop.length} phone screen${drop.length === 1 ? '' : 's'} from deleted or swiped-away messages? This cannot be undone.`, ctx().POPUP_TYPE.CONFIRM))) return; drop.forEach(k => delete M.mem.blocks[k]); save(); draw(); toastr.info(`${drop.length} old screens dropped.`, 'Phone Sim'); }
+        if (a === 'wipe') { const ok = await ctx().callGenericPopup('Wipe all phone memory for this chat? Texts, characters, apps, events, rules, quests and notes in it are deleted. Your chat messages stay.', ctx().POPUP_TYPE.CONFIRM); if (ok) { const fresh = emptyMemory(M.mem.chatId); Object.keys(M.mem).forEach(k => delete M.mem[k]); Object.assign(M.mem, fresh); sel = null; save(); api.updateInjection(); draw(); } }
         if (a === 'savelib') { try { api.S().customLibrary = JSON.parse(root.querySelector('[data-libjson]').value); api.S().library = 'custom'; api.saveSettings(); save(); draw(); toastr.success('Custom library saved.', 'Phone Sim'); } catch (err) { toastr.error('That JSON has an error: ' + err.message); } }
         if (a === 'exportlib') { const j = api.library(); const b = new Blob([JSON.stringify(j, null, 1)], { type: 'application/json' }); const u = URL.createObjectURL(b); const l = document.createElement('a'); l.href = u; l.download = `phonesim-library-${(j.id || 'custom')}.json`; l.click(); setTimeout(() => URL.revokeObjectURL(u), 2000); return; }
         if (a === 'castToLib') {
@@ -692,7 +693,7 @@ export async function openManager(focusId, opts = {}) {
         const t = e.target;
         if (t.closest('[data-plot-host]')) return; const c = sel && M.mem.cast[sel];
         if (t.dataset.addlib !== undefined && t.value) { const x = (api.library().characters || []).find(k => k.id === t.value); if (x) { M.upsertChar(Object.assign({}, x, { hasPhone: true }), 'library'); sel = x.id; save(); draw(); } return; }
-        if (t.dataset.import !== undefined) { try { const j = JSON.parse(await t.files[0].text()); const id = M.mem.chatId; Object.assign(M.mem, j); M.mem.chatId = id; save(); draw(); toastr.success('Memory imported.', 'Phone Sim'); } catch (err) { toastr.error(String(err.message || err)); } return; }
+        if (t.dataset.import !== undefined) { try { const j = JSON.parse(await t.files[0].text()); const stripKeys = o => { if (!o || typeof o !== 'object') return; for (const k of Object.keys(o)) { if (k === 'customKey' || k === 'apiKey') delete o[k]; else stripKeys(o[k]); } }; stripKeys(j && j.settingsOverride); const id = M.mem.chatId; Object.assign(M.mem, j); M.mem.chatId = id; save(); api.updateInjection(); draw(); toastr.success('Memory imported.', 'Phone Sim'); } catch (err) { toastr.error(String(err.message || err)); } return; }
         if (t.dataset.libfile !== undefined && t.files && t.files[0]) { t.files[0].text().then(txt => { try { const j = JSON.parse(txt); if (!Array.isArray(j.characters)) throw new Error('no characters list'); api.S().customLibrary = j; api.S().library = 'custom'; api.saveSettings(); save(); draw(); toastr.success(`Imported “${j.name || 'library'}” as your custom library.`, 'Phone Sim'); } catch (err) { toastr.error('Not a Phone Sim library file: ' + err.message); } }); return; }
         if (t.dataset.lib !== undefined) { api.S().library = t.value; api.saveSettings(); save(); draw(); return; }
         if (t.dataset.notes !== undefined) { M.mem.notes = t.value.split('\n').map(x => x.trim()).filter(Boolean); save(); api.updateInjection(); return; }

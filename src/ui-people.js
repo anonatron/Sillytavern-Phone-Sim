@@ -96,7 +96,7 @@ export async function peopleChange(t, c, M, api) {
         const name = await ctx().callGenericPopup('New relationship type (one or two words). It is added to this chat\'s list.', ctx().POPUP_TYPE.INPUT, '');
         const v = String(name || '').trim().toLowerCase().slice(0, 30);
         if (!v) { t.value = ''; return false; }
-        const all = await ctx().callGenericPopup(`Also offer “${v}” in all your other chats?`, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'All chats', cancelButton: 'This chat only' });
+        const all = await ctx().callGenericPopup(`Also offer “${esc(v)}” in all your other chats?`, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'All chats', cancelButton: 'This chat only' });
         if (all) { const s = api.S(); s.relTypes = [...new Set([...(s.relTypes || []), v])]; api.saveSettings(); }
         else M.mem.relTypes = [...new Set([...(M.mem.relTypes || []), v])];
         const o = document.createElement('option'); o.value = v; o.textContent = v; t.insertBefore(o, t.lastElementChild); t.value = v;

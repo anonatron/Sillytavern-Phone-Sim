@@ -105,10 +105,10 @@ export function inQuiet(o, clock) {
  */
 export function outreachDue(c, env, matchKeywords) {
     const o = c && c.outreach; if (!o || !o.enabled) return { due: false, why: 'off' };
-    const st = o.state || (o.state = defaultOutreach().state);
+    const st = o.state || defaultOutreach().state;
     const day = env.clock && env.clock.day != null ? env.clock.day : 'real-' + new Date().toDateString();
-    if (st.day !== day) { st.day = day; st.today = 0; }
-    if (Number(o.perDay) > 0 && st.today >= Number(o.perDay)) return { due: false, why: 'daily limit reached' };
+    const today = st.day === day ? (st.today || 0) : 0;
+    if (Number(o.perDay) > 0 && today >= Number(o.perDay)) return { due: false, why: 'daily limit reached' };
     if (o.schedule === 'every') { const n = Math.max(1, Number(o.every) || 6); if (st.lastTurn != null && env.turn - st.lastTurn < n) return { due: false, why: `next in ${n - (env.turn - st.lastTurn)} turn${n - (env.turn - st.lastTurn) === 1 ? '' : 's'}` }; }
     else if (st.lastTurn != null && env.turn - st.lastTurn < (Number(o.cooldownTurns) || 0)) return { due: false, why: 'cooling down' };
     if (inQuiet(o, env.clock)) return { due: false, why: 'quiet hours' };
@@ -119,7 +119,10 @@ export function outreachDue(c, env, matchKeywords) {
     return { due: true, why: '' };
 }
 export function markOutreach(c, env) {
-    const st = c.outreach.state; st.lastTurn = env.turn; st.today = (st.today || 0) + 1; st.runs = (st.runs || 0) + 1; st.lastAt = Date.now();
+    const st = c.outreach.state || (c.outreach.state = defaultOutreach().state);
+    const day = env.clock && env.clock.day != null ? env.clock.day : 'real-' + new Date().toDateString();
+    if (st.day !== day) { st.day = day; st.today = 0; }
+    st.lastTurn = env.turn; st.today = (st.today || 0) + 1; st.runs = (st.runs || 0) + 1; st.lastAt = Date.now();
 }
 
 /** Who an outreach goes to. */
@@ -132,8 +135,9 @@ export function outreachTargets(c, cast, { pov, scene }) {
         const nets = (o.nets && o.nets.length ? o.nets : Object.keys(c.networks || {}));
         ids = Object.values(cast).filter(x => x.id !== c.id && nets.some(n => x.networks && x.networks[n])).map(x => x.id);
     }
-    // only people who have a phone can receive anything
-    return [...new Set(ids)].filter(id => id && id !== c.id && cast[id] && cast[id].hasPhone !== false && !['entity', 'mystery'].includes(kindOf(cast[id])));
+    // only people who have a phone can receive anything; a mystery profile never texts its own alter ego
+    const selfLink = kindOf(c) === 'mystery' && c.mystery && c.mystery.linkedTo ? c.mystery.linkedTo : '';
+    return [...new Set(ids)].filter(id => id && id !== c.id && id !== selfLink && cast[id] && cast[id].hasPhone !== false && !['entity', 'mystery'].includes(kindOf(cast[id])));
 }
 
 /** Short activity hint for the cast sheet. */
@@ -163,8 +167,17 @@ export function bubblesOf(c) { return c && c.colors && c.colors.leftBorder ? { o
 /* ---------- people & contacts (v4.18) ---------- */
 export const REL_TYPES = ['close', 'friend', 'family', 'parent', 'child', 'partner', 'crush', 'ex', 'work', 'classmate', 'neighbour', 'rival', 'teacher', 'student', 'mentor', 'mentee', 'boss', 'employee', 'enemy', 'acquaintance'];
 export const REL_REVERSE = { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' };
+/** One-sided relationship labels that must not be automatically mirrored onto the other person's profile. */
+export const REL_ONE_WAY = new Set(['crush', 'enemy', 'stalker', 'admirer', 'idol', 'suspect', 'nemesis', 'threat']);
+export function mirrorRel(type) {
+    const t = String(type || '').trim().toLowerCase();
+    if (!t) return '';
+    if (REL_REVERSE[t]) return REL_REVERSE[t];
+    if (REL_ONE_WAY.has(t)) return '';
+    return t;
+}
 /** v4.36: c.rel[other] = what other is TO c, from c's side ("Leo is Maya's teacher" = maya.rel.leo = 'teacher'). */
-export const relOf = (c, other, otherProfile) => (c.rel || {})[other] || (otherProfile && (REL_REVERSE[(otherProfile.rel || {})[c.id]] || (otherProfile.rel || {})[c.id])) || '';
+export const relOf = (c, other, otherProfile) => (c.rel || {})[other] || (otherProfile ? mirrorRel((otherProfile.rel || {})[c.id]) : '') || '';
 /** Relationship types where people usually do NOT swap numbers (new rows start with "has their number" off). */
 export const REL_NO_NUMBER = ['enemy', 'rival', 'acquaintance'];
 /** Does `c` have `otherId`'s number? Explicit switch first; older profiles (before v4.18) treated every relationship and nickname as a contact. */

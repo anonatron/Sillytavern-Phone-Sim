@@ -22,7 +22,13 @@ export const CLIMATES = {
 const WEEK = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 export const WEEKDAYS = WEEK;
 const iso = d => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
-export const parseIso = s => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || '')); return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])) : null; };
+export const parseIso = s => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || '')); if (!m) return null;
+    const y = +m[1], mo = +m[2], da = +m[3];
+    if (mo < 1 || mo > 12 || da < 1 || da > 31) return null;
+    const d = new Date(Date.UTC(y, mo - 1, da));
+    return d.getUTCFullYear() === y && d.getUTCMonth() === mo - 1 && d.getUTCDate() === da ? d : null;
+};
 export const addDays = (s, n) => { const d = parseIso(s); if (!d) return s; d.setUTCDate(d.getUTCDate() + n); return iso(d); };
 export const weekdayOf = s => { const d = parseIso(s); return d ? WEEK[d.getUTCDay()] : ''; };
 const seeded = str => { let h = 2166136261; for (const ch of String(str)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return () => { h ^= h << 13; h ^= h >>> 17; h ^= h << 5; return ((h >>> 0) % 100000) / 100000; }; };
@@ -31,13 +37,14 @@ const seeded = str => { let h = 2166136261; for (const ch of String(str)) { h ^=
 export function yearFor(mmdd, weekday, near = new Date().getUTCFullYear()) {
     const m = /^(\d{1,2})-(\d{1,2})$/.exec(String(mmdd || '').trim()); if (!m) return near;
     const want = WEEK.findIndex(w => w.toLowerCase().startsWith(String(weekday || '').toLowerCase().slice(0, 3))); if (want < 0) return near;
-    for (let k = 0; k < 12; k++) for (const y of [near + k, near - k]) { const d = new Date(Date.UTC(y, +m[1] - 1, +m[2])); if (d.getUTCDay() === want) return y; }
+    const mo = +m[1], da = +m[2];
+    for (let k = 0; k < 29; k++) for (const y of [near + k, near - k]) { const d = new Date(Date.UTC(y, mo - 1, da)); if (d.getUTCMonth() === mo - 1 && d.getUTCDate() === da && d.getUTCDay() === want) return y; }
     return near;
 }
 /** DES / free text -> condition id. */
 export function parseCond(text) {
     const t = String(text || '').toLowerCase(); if (!t.trim()) return '';
-    const rules = [['storm', /thunder|lightning|⛈|storm/], ['hail', /hail/], ['sleet', /sleet|freezing rain|ice pellet/], ['snow', /snow|blizzard|flurr|❄|🌨/], ['drizzle', /drizzle|sprinkl|light rain|🌦/], ['rain', /rain|shower|downpour|pour|🌧/],
+    const rules = [['hail', /hail/], ['storm', /thunder|lightning|⛈|storm/], ['sleet', /sleet|freezing rain|ice pellet/], ['snow', /snow|blizzard|flurr|❄|🌨/], ['drizzle', /drizzle|sprinkl|light rain|🌦/], ['rain', /rain|shower|downpour|pour|🌧/],
         ['fog', /fog|mist|haze|🌫/], ['windy', /wind|gust|breez|🌬/], ['heat', /heat ?wave|scorch|swelter|hot\b/], ['cold', /bitter|frigid|freez/], ['cloudy', /overcast|cloud|gray|grey|☁/], ['partly', /partly|scattered|⛅|🌤/], ['sunny', /sun|clear|bright|☀/]];
     for (const [id, re] of rules) if (re.test(t)) return id === 'cloudy' && /partly|scattered/.test(t) ? 'partly' : id;
     return '';
@@ -74,7 +81,7 @@ function nextDay(prev, date, cl, rnd) {
     else if (r < wet * 0.55) cond = prev && prev.cond === 'sunny' ? 'cloudy' : 'rain'; // weather changes in steps: sun -> clouds -> rain
     else if (r < wet * 0.75) cond = 'drizzle';
     else { const r2 = rnd(); cond = r2 < .4 ? 'sunny' : r2 < .7 ? 'partly' : r2 < .92 ? 'cloudy' : r2 < .96 && cl.fog ? 'fog' : 'windy'; }
-    if (cond === 'rain') { const r3 = rnd(); if (mo >= 4 && mo <= 8 && r3 < .3) cond = 'storm'; else if (hi <= cl.snowBelow) cond = r3 < .7 ? 'snow' : 'sleet'; else if (r3 < .04 && mo >= 3 && mo <= 7) cond = 'hail'; }
+    if (cond === 'rain') { const r3 = rnd(); if (hi <= cl.snowBelow) cond = r3 < .7 ? 'snow' : 'sleet'; else if (r3 < .04 && mo >= 3 && mo <= 7) cond = 'hail'; else if (mo >= 4 && mo <= 8 && r3 < .3) cond = 'storm'; }
     if (cond === 'drizzle' && hi <= cl.snowBelow - 4) cond = 'snow';
     if ((cond === 'sunny' || cond === 'partly') && hi >= nh + 12 && hi >= 90) cond = 'heat';
     if ((cond === 'sunny' || cond === 'partly' || cond === 'cloudy') && hi <= 15) cond = 'cold';
@@ -91,22 +98,23 @@ function nextDay(prev, date, cl, rnd) {
  */
 export function updateWeather(w, today, { des = null, climate = 'temperate', seed = '' } = {}) {
     w.days = w.days || {};
+    const todayDate = parseIso(today); if (!todayDate) return w;
     const cl = CLIMATES[climate] || CLIMATES.temperate;
     const rndFor = d => seeded(seed + '|' + d + '|' + climate);
     let changed = false;
     // today from the tracker
     const dc = des ? parseCond(des.weather) : ''; const dt = des ? parseTempF(des.temperature) : null;
     // the start of this week, if nothing was recorded yet (so the forecast reads Sunday to Saturday)
-    const wkStart = addDays(today, -((parseIso(today) || new Date()).getUTCDay()));
-    for (let d = wkStart; d < today; d = addDays(d, 1)) if (!w.days[d]) w.days[d] = nextDay(w.days[addDays(d, -1)], d, cl, rndFor(d));
+    const wkStart = addDays(today, -todayDate.getUTCDay());
+    for (let d = wkStart, g = 0; d < today && g < 14; d = addDays(d, 1), g++) if (!w.days[d]) w.days[d] = nextDay(w.days[addDays(d, -1)], d, cl, rndFor(d));
     const cur = w.days[today];
     if (!cur) { const prev = w.days[addDays(today, -1)]; w.days[today] = nextDay(prev, today, cl, rndFor(today)); changed = true; }
     const t = w.days[today];
     if (dc && t.cond !== dc) { t.cond = dc; t.src = 'des'; changed = true; }
-    if (dt != null) { t.now = dt; if (t.hi == null || dt > t.hi) t.hi = dt; if (t.lo == null || dt < t.lo) t.lo = Math.min(dt, t.lo); t.src = 'des'; }
+    if (dt != null) { t.now = dt; if (t.hi == null || dt > t.hi) t.hi = dt; if (t.lo == null || dt < t.lo) t.lo = t.lo == null ? dt : Math.min(dt, t.lo); t.src = 'des'; }
     // the rest of this week and the next 6 days at least
-    const start = addDays(today, -((parseIso(today) || new Date()).getUTCDay())); const end = addDays(start, 13);
-    for (let d = addDays(today, 1); d <= end; d = addDays(d, 1)) {
+    const start = wkStart; const end = addDays(start, 13);
+    for (let d = addDays(today, 1), g = 0; d <= end && g < 21; d = addDays(d, 1), g++) {
         const prev = w.days[addDays(d, -1)];
         if (!w.days[d] || changed && w.days[d].src === 'model') { w.days[d] = nextDay(prev, d, cl, rndFor(d)); }
     }
@@ -117,13 +125,16 @@ export function updateWeather(w, today, { des = null, climate = 'temperate', see
 }
 /** The week (Sunday..Saturday) containing today, for the app. */
 export function weekView(w, today, offset = 0) {
-    if (!w || !today || !w.days) return [];
-    const start = addDays(today, -((parseIso(today) || new Date()).getUTCDay()) + 7 * offset);
+    const td = parseIso(today);
+    if (!w || !td || !w.days) return [];
+    const start = addDays(today, -td.getUTCDay() + 7 * offset);
     return Array.from({ length: 7 }, (_, i) => { const d = addDays(start, i); const x = w.days[d] || {}; return { date: d, day: WEEK[i], cond: x.cond || '', hi: x.hi, lo: x.lo, now: x.now, past: d < today, today: d === today }; });
 }
 /** One line for the narrator: today plus the next few days. */
 export function weatherNote(w, today, units = 'F', ahead = 3) {
-    const t = w && w.days && w.days[today]; if (!t) return '';
-    const nx = Array.from({ length: ahead }, (_, i) => { const d = addDays(today, i + 1); const x = w.days[d]; return x ? `${WEEK[(parseIso(d) || new Date()).getUTCDay()].slice(0, 3)} ${CONDS[x.cond].label.toLowerCase()} ${fmtTemp(x.hi, units)}` : ''; }).filter(Boolean);
-    return `[Weather (keep the story consistent with it; weather changes gradually, not back and forth): today, ${weekdayOf(today)}: ${CONDS[t.cond].label.toLowerCase()}${t.now != null ? ', ' + fmtTemp(t.now, units) + ' now' : ''}, high ${fmtTemp(t.hi, units)}, low ${fmtTemp(t.lo, units)}.${nx.length ? ' Coming days: ' + nx.join('; ') + '.' : ''}]`;
+    const t = w && w.days && w.days[today]; if (!t || !parseIso(today)) return '';
+    const lab = c => ((CONDS[c] && CONDS[c].label) || String(c || 'clear')).toLowerCase();
+    const count = Math.max(0, Math.min(14, Number.isFinite(Number(ahead)) ? Math.round(Number(ahead)) : 3));
+    const nx = Array.from({ length: count }, (_, i) => { const d = addDays(today, i + 1); const x = w.days[d]; const pd = parseIso(d); return x && pd ? `${WEEK[pd.getUTCDay()].slice(0, 3)} ${lab(x.cond)} ${fmtTemp(x.hi, units)}` : ''; }).filter(Boolean);
+    return `[Weather (keep the story consistent with it; weather changes gradually, not back and forth): today, ${weekdayOf(today)}: ${lab(t.cond)}${t.now != null ? ', ' + fmtTemp(t.now, units) + ' now' : ''}, high ${fmtTemp(t.hi, units)}, low ${fmtTemp(t.lo, units)}.${nx.length ? ' Coming days: ' + nx.join('; ') + '.' : ''}]`;
 }

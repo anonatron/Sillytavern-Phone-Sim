@@ -27,7 +27,7 @@ export function profileSection(c, m, api) {
         <small>Tick the networks ${esc(c.name || id)} belongs to. Members are linked to each other automatically, get the network's group texts, emails and newsletters, and the phone AI sees who belongs together.</small>
         <div class="phx-netlist">${nets.map(n => { const on = !!(c.networks || {})[n.id]; return `<div class="phx-netrow"><label class="checkbox_label"><input type="checkbox" data-net="${esc(n.id)}" ${on ? 'checked' : ''}><span class="phx-netdot" style="background:${esc(n.color)}"></span>${esc(n.name)} <small>${esc(n.type)}</small></label>${on ? `<input class="text_pole" data-netrole="${esc(n.id)}" placeholder="role (optional)" value="${esc((c.networks[n.id] || {}).role || '')}">` : ''}</div>`; }).join('') || '<small>No networks yet.</small>'}</div>
         <div class="phx-row"><input class="text_pole" data-newnet placeholder="New network (e.g. Riverside Book Club)"><select class="text_pole" data-newnettype>${NETWORK_TYPES.map(t => `<option>${t}</option>`).join('')}</select><button class="menu_button" data-act="addnet">＋ Add and join</button></div>
-        ${shared.length ? `<small>Linked through networks: ${shared.map(x => `${esc((m.cast[x.id] || {}).name || x.id)} (${x.nets.join(', ')})`).join(' · ')}</small>` : ''}
+        ${shared.length ? `<small>Linked through networks: ${shared.map(x => `${esc((m.cast[x.id] || {}).name || x.id)} (${esc(x.nets.join(', '))})`).join(' · ')}</small>` : ''}
       </details>
       <details class="phx-sec"><summary><b>📶 Activity</b> <small>how often they show up in shared spaces</small></summary>
         <div class="phx-grid2">${slider('groups', 'Joins group chats')}${slider('social', 'Posts and comments on social')}${slider('reacts', 'Reacts to texts and posts')}</div>
@@ -160,19 +160,21 @@ async function reviewFill(id, res, api) {
     if (!keys.length) { toastr.info('The AI had nothing to add.', 'Phone Sim'); return; }
     const box = document.createElement('div'); box.className = 'phx-fill';
     box.innerHTML = `<h3>Keep which values?</h3>${res.why ? `<small>${esc(res.why)}</small>` : ''}
-      ${keys.map(k => { const v = res.fields[k]; const guess = (res.unsure || []).includes(k); const big = typeof v === 'object' || String(v).length > 60;
+      ${keys.map(k => { const v = res.fields[k]; const isObj = v !== null && typeof v === 'object'; const guess = (res.unsure || []).includes(k); const big = isObj || String(v ?? '').length > 60;
         return `<div class="phx-fillrow"><label class="checkbox_label"><input type="checkbox" data-keep="${esc(k)}" ${guess ? '' : 'checked'}><b>${esc((FILL_FIELDS.find(f => f[0] === k) || [k, k])[1])}</b>${guess ? ' <small>(a guess)</small>' : ''}</label>
           ${(() => { const now = k === 'bubbles' ? bubblesOf(c) : ['outer', 'inner', 'secrets'].includes(k) ? (c.persona || {})[k] : k === 'beliefs' ? (c.beliefs || []).map(b => b.text).join('; ') : c[k]; return now != null && now !== '' ? `<small>now: ${esc(show(now).slice(0, 140))}</small>` : ''; })()}
-          ${['rel', 'nick', 'num'].includes(k) && v && typeof v === 'object' ? `<div class="phx-kvrows" data-val="${esc(k)}">${Object.entries(v).map(([oid, x]) => { const id = api.state.memory.resolveId(oid); return id ? `<label class="phx-row"><span style="min-width:9em">${esc(api.E().charById(id).name)}</span>${k === 'num' ? `<input type="checkbox" data-kvid="${esc(id)}" ${x === true || /^(y|yes|true|1)$/i.test(String(x)) ? 'checked' : ''}> has their number` : `<input class="text_pole" data-kvid="${esc(id)}" value="${esc(String(x))}">`}</label>` : `<small>skipped “${esc(oid)}”: not in the cast</small>`; }).join('')}</div>` : k === 'bubbles' ? `<div class="phx-row" data-val="bubbles"><label>Own <input type="color" data-bub="own" value="${esc(hexColor(v && v.own) || '#3b82f6')}"></label><label>Theirs <input type="color" data-bub="theirs" value="${esc(hexColor(v && v.theirs) || '#64748b')}"></label>${v && v.why ? `<small>${esc(v.why)}</small>` : ''}</div>` : big ? `<textarea class="text_pole phx-mono" rows="3" data-val="${esc(k)}">${esc(typeof v === 'object' ? JSON.stringify(v, null, 1) : v)}</textarea>` : `<input class="text_pole" data-val="${esc(k)}" value="${esc(show(v))}">`}</div>`; }).join('')}`;
+          ${['rel', 'nick', 'num'].includes(k) && v && typeof v === 'object' ? `<div class="phx-kvrows" data-val="${esc(k)}">${Object.entries(v).map(([oid, x]) => { const id = api.state.memory.resolveId(oid); return id ? `<label class="phx-row"><span style="min-width:9em">${esc(api.E().charById(id).name)}</span>${k === 'num' ? `<input type="checkbox" data-kvid="${esc(id)}" ${x === true || /^(y|yes|true|1)$/i.test(String(x)) ? 'checked' : ''}> has their number` : `<input class="text_pole" data-kvid="${esc(id)}" value="${esc(String(x))}">`}</label>` : `<small>skipped “${esc(oid)}”: not in the cast</small>`; }).join('')}</div>` : k === 'bubbles' ? `<div class="phx-row" data-val="bubbles"><label>Own <input type="color" data-bub="own" value="${esc(hexColor(v && v.own) || '#3b82f6')}"></label><label>Theirs <input type="color" data-bub="theirs" value="${esc(hexColor(v && v.theirs) || '#64748b')}"></label>${v && v.why ? `<small>${esc(v.why)}</small>` : ''}</div>` : big ? `<textarea class="text_pole phx-mono" rows="3" data-val="${esc(k)}">${esc(isObj ? JSON.stringify(v, null, 1) : show(v))}</textarea>` : `<input class="text_pole" data-val="${esc(k)}" value="${esc(show(v))}">`}</div>`; }).join('')}`;
     const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Apply ticked', cancelButton: 'Discard', wide: true, allowVerticalScrolling: true });
     if (!ok) return;
     const vals = {};
     box.querySelectorAll('[data-keep]:checked').forEach(x => {
-        const k = x.dataset.keep;
-        if (['rel', 'nick', 'num'].includes(k) && box.querySelector(`.phx-kvrows[data-val="${k}"]`)) { vals[k] = Object.fromEntries([...box.querySelectorAll(`.phx-kvrows[data-val="${k}"] [data-kvid]`)].map(i => [i.dataset.kvid, k === 'num' ? i.checked : i.value.trim()]).filter(([, x]) => x !== '')); return; }
-        if (k === 'bubbles') { vals.bubbles = { own: box.querySelector('[data-bub="own"]').value, theirs: box.querySelector('[data-bub="theirs"]').value }; return; }
-        const raw = box.querySelector(`[data-val="${k}"]`).value;
-        try { vals[k] = typeof res.fields[k] === 'object' ? JSON.parse(raw) : raw; } catch (e) { toastr.warning(`${k}: not valid JSON, skipped.`); }
+        const k = x.dataset.keep; const row = x.closest('.phx-fillrow'); if (!row) return;
+        const kv = row.querySelector('.phx-kvrows');
+        if (['rel', 'nick', 'num'].includes(k) && kv) { vals[k] = Object.fromEntries([...kv.querySelectorAll('[data-kvid]')].map(i => [i.dataset.kvid, k === 'num' ? i.checked : i.value.trim()]).filter(([, x]) => x !== '')); return; }
+        if (k === 'bubbles') { vals.bubbles = { own: row.querySelector('[data-bub="own"]').value, theirs: row.querySelector('[data-bub="theirs"]').value }; return; }
+        const el = row.querySelector('[data-val]'); if (!el) return;
+        const raw = el.value; const orig = res.fields[k];
+        try { vals[k] = (orig !== null && typeof orig === 'object') ? JSON.parse(raw) : raw; } catch (e) { toastr.warning(`${k}: not valid JSON, skipped.`); }
     });
     api.applyProfile(id, vals); toastr.success(`${Object.keys(vals).length} fields updated.`, 'Phone Sim');
 }
@@ -242,7 +244,7 @@ export function renderNetworksTab(host, api, ui) {
         if (b.dataset.na === 'newgroup') { const inp = b.closest('[data-nid]').querySelector('[data-nglnew]'); const name = (inp.value || '').trim() || n.name; const members = M.netMembers(n.id); if (!M.mem.groups.some(g => String(g.name).toLowerCase() === name.toLowerCase())) M.setGroup({ name, members, vibe: 'open', desc: n.about || '', _fromNet: true }); M.linkGroup(n.id, name, true); M.save(); api.rebuildEngine(); toastr.success(`“${name}” linked to ${n.name}.`, 'Phone Sim'); draw(); return; }
         if (b.dataset.na === 'group') { const g = api.networkGroup(n.id); if (g) toastr.success(`Group chat “${g.name}” has ${g.members.length} members.`, 'Phone Sim'); draw(); }
         if (b.dataset.na === 'contacts') { await openContactsPopupFor(api, n.id); draw(); }
-        if (b.dataset.na === 'del' && await ctx().callGenericPopup(`Delete the network “${n.name}”? Members stay; they just stop being linked through it.`, ctx().POPUP_TYPE.CONFIRM)) { M.removeNetwork(n.id); M.save(); api.rebuildEngine(); draw(); }
+        if (b.dataset.na === 'del' && await ctx().callGenericPopup(`Delete the network “${esc(n.name)}”? Members stay; they just stop being linked through it.`, ctx().POPUP_TYPE.CONFIRM)) { M.removeNetwork(n.id); M.save(); api.rebuildEngine(); draw(); }
     });
     draw();
 }

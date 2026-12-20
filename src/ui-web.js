@@ -8,6 +8,7 @@ const FAMILY_COLOR = { love: '#e0679b', family: '#e0a030', conflict: '#d9534f', 
 const FAMILY_LABEL = { love: 'romance', family: 'family', conflict: 'conflict', work: 'work', friend: 'friends', other: 'other', none: 'no type yet' };
 const kindOf = c => (c && c.kind) || 'character';
 const newId = () => 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+const safeImgHref = u => { const s = String(u || '').trim(); if (!s || s.startsWith('//')) return ''; return /^(https?:|data:image\/|blob:|\/)/i.test(s) || !/^[a-z][a-z0-9+.-]*:/i.test(s) ? s : ''; };
 
 /* ---------------------------------------------------------------- psychology section on a profile */
 export function psychSection(c, m, api, on) {
@@ -75,7 +76,7 @@ export function renderWebTab(host, api, ui) {
             return `<g class="phx-web-edge ${on ? 'is-on' : ''}" data-edge="${esc(e.a)}|${esc(e.b)}"><line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" class="hit"/><line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${FAMILY_COLOR[fam]}" stroke-width="${w}" ${e.open ? 'stroke-dasharray="6 4"' : ''}/>${e.open ? `<circle cx="${((x1 + x2) / 2).toFixed(1)}" cy="${((y1 + y2) / 2).toFixed(1)}" r="7" class="phx-web-thr"/><text x="${((x1 + x2) / 2).toFixed(1)}" y="${((y1 + y2) / 2 + 3.5).toFixed(1)}" text-anchor="middle" class="phx-web-thrn">${e.open}</text>` : ''}</g>`;
         }).join('');
         const nodes = ids.map(id => {
-            const [x, y] = pos[id]; const r = isMain(id) ? 22 : 15; const on = pick && pick.node === id; const u = ava(id);
+            const [x, y] = pos[id]; const r = isMain(id) ? 22 : 15; const on = pick && pick.node === id; const u = safeImgHref(ava(id));
             return `<g class="phx-web-node ${on ? 'is-on' : ''} ${isMain(id) ? 'is-main' : ''}" data-node="${esc(id)}" transform="translate(${x.toFixed(1)},${y.toFixed(1)})"><clipPath id="phxwc-${esc(id)}"><circle r="${r}"/></clipPath><circle r="${r + 2}" class="ring"/><circle r="${r}" class="bg"/><text class="ini" text-anchor="middle" y="${r > 18 ? 6 : 4}">${esc((nm(id) || '?').slice(0, 1).toUpperCase())}</text>${u ? `<image href="${esc(u)}" x="${-r}" y="${-r}" width="${2 * r}" height="${2 * r}" clip-path="url(#phxwc-${esc(id)})" preserveAspectRatio="xMidYMid slice" onerror="this.remove()"/>` : ''}<text class="lbl" text-anchor="middle" y="${r + 14}">${esc(nm(id))}</text></g>`;
         }).join('');
         const P = Object.values(pos); const pad = outer.length ? 80 : 60;
@@ -100,8 +101,9 @@ export function renderWebTab(host, api, ui) {
         const ta = t.closest('[data-wthradd]');
         if (ta) {
             const [a, b] = ta.dataset.wthradd.split('|'); const inp = host.querySelector('[data-wthrtext]'); const v = inp && inp.value.trim(); if (!v) return;
-            (m.threads = m.threads || []).push({ id: newId(), a, b, text: v.slice(0, 160), open: true, since: (m.clock || {}).day || null, by: 'you' }); save(); draw(); return;
+            (m.threads = m.threads || []).push({ id: newId(), a, b, text: v.slice(0, 160), open: true, since: (m.clock || {}).day || null, by: 'you', userSet: true }); save(); draw(); return;
         }
+        const fc = t.closest('[data-wfeelclear]'); if (fc) { e.preventDefault(); const [a, b] = fc.dataset.wfeelclear.split('|'); const c = m.cast[a]; if (c && c.feel) { delete c.feel[b]; save(); draw(); } return; }
         const kd = t.closest('[data-wknowdel]'); if (kd) { const [a, b, i] = kd.dataset.wknowdel.split('|'); const l = ((m.cast[a] || {}).knows || {})[b]; if (l) { l.splice(Number(i), 1); pin(m.cast[a], 'know:' + b); save(); draw(); } return; }
     });
     host.addEventListener('change', e => {
@@ -112,7 +114,6 @@ export function renderWebTab(host, api, ui) {
             c.feel = c.feel || {}; c.feel[b] = Object.assign({}, FEEL_BASE, c.feel[b], { [k]: Math.max(0, Math.min(100, Number(t.value) || 0)) });
             pin(c, 'feel:' + b); save(); draw(); return;
         }
-        if (t.dataset.wfeelclear) { const [a, b] = t.dataset.wfeelclear.split('|'); const c = m.cast[a]; if (c && c.feel) { delete c.feel[b]; save(); draw(); } }
     });
     draw();
 }

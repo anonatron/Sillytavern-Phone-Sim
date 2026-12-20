@@ -21,11 +21,11 @@ export function iframeMain() {
 
   // ---- navigation
   function show(name, push) {
-    if (!$('.qt-screen[data-screen="' + name + '"]')) return;
+    if (!$$('.qt-screen').some(s => s.dataset.screen === name)) return;
     $$('.qt-folder-pop').forEach(p => p.remove());
     $$('.qt-screen').forEach(s => s.classList.toggle('is-active', s.dataset.screen === name));
     if (push !== false && stack[stack.length - 1] !== name) stack.push(name);
-    if (interactive) { const tile = $('.qt-app[data-go="' + name + '"][data-total]'); if (tile && tile.dataset.total !== '' && +tile.dataset.badge) { post('seen', { key: tile.dataset.seen, n: +tile.dataset.total }); tile.dataset.badge = '0'; const b = tile.querySelector('.qt-badge'); if (b) b.remove(); } } // v4.31: opening an app clears its badge
+    if (interactive) { const tile = $$('.qt-app[data-total]').find(x => x.dataset.go === name); if (tile && tile.dataset.total !== '' && +tile.dataset.badge) { post('seen', { key: tile.dataset.seen, n: +tile.dataset.total }); tile.dataset.badge = '0'; const b = tile.querySelector('.qt-badge'); if (b) b.remove(); } } // v4.31: opening an app clears its badge
     if (name === 'chat') { toBottom(); if (scroller) scroller.dispatchEvent(new Event('scroll')); startReveal(); }
   }
   document.addEventListener('click', e => {
@@ -56,7 +56,7 @@ export function iframeMain() {
     const openChatMenu = li => {
       $$('.qt-msgmenu').forEach(x => x.remove());
       const m = document.createElement('div'); m.className = 'qt-msgmenu glass';
-      m.innerHTML = `<b style="padding:4px 6px">${li.dataset.chatname || 'Chat'}</b><button data-cop="mine">🗑 Delete chat on this phone</button><button data-cop="all">🗑 Delete for everyone in it</button><button data-cop="close">Cancel</button>`;
+      m.innerHTML = `<b style="padding:4px 6px">${escH(li.dataset.chatname || 'Chat')}</b><button data-cop="mine">🗑 Delete chat on this phone</button><button data-cop="all">🗑 Delete for everyone in it</button><button data-cop="close">Cancel</button>`;
       m.addEventListener('click', ev => { const o = ev.target.closest('[data-cop]'); if (!o) return; ev.stopPropagation(); if (o.dataset.cop !== 'close') post('delchat', { ckey: li.dataset.ckey, everyone: o.dataset.cop === 'all', name: li.dataset.chatname || '' }); m.remove(); });
       $('.qt-phone-shell').appendChild(m);
     };
@@ -248,17 +248,36 @@ export function iframeMain() {
   }
   // custom apps run in a sandbox that SillyTavern's image headers block: pictures from SillyTavern are fetched here and handed over as data
   const IMG_CACHE = new Map();
-  function imgData(url) {
-    if (!/^https?:/i.test(url) || new URL(url).origin !== location.origin && new URL(url).origin !== (parent && parent.location && parent.location.origin)) return Promise.resolve('');
-    if (!IMG_CACHE.has(url)) IMG_CACHE.set(url, fetch(url).then(r => r.ok ? r.blob() : null).then(b => !b || !/^image\//.test(b.type) ? '' : new Promise(res => { const fr = new FileReader(); fr.onload = () => res(String(fr.result || '')); fr.onerror = () => res(''); fr.readAsDataURL(b); })).catch(() => ''));
-    return IMG_CACHE.get(url);
+  function allowSet(appFrame) {
+    if (!appFrame._allowImgs) {
+      let arr = []; try { arr = JSON.parse(appFrame.dataset.allowImgs || '[]'); } catch (e) { arr = []; }
+      appFrame._allowImgs = new Set(Array.isArray(arr) ? arr : []);
+    }
+    return appFrame._allowImgs;
+  }
+  function imgData(url, appFrame) {
+    if (typeof url !== 'string' || !/^https?:/i.test(url) || !appFrame) return Promise.resolve('');
+    let u; try { u = new URL(url); } catch (e) { return Promise.resolve(''); }
+    if (!u.origin || u.origin === 'null' || /^\/proxy(\/|$)/i.test(u.pathname)) return Promise.resolve('');
+    let same = false;
+    try { same = u.origin === location.origin; } catch (e) {}
+    if (!same) { try { same = !!(parent && parent.location && u.origin === parent.location.origin); } catch (e) {} }
+    if (!same || !allowSet(appFrame).has(u.href)) return Promise.resolve('');
+    const key = u.href;
+    if (!IMG_CACHE.has(key)) IMG_CACHE.set(key, fetch(key).then(r => r.ok ? r.blob() : null).then(b => !b || !/^image\/(?!svg)/i.test(b.type) ? '' : new Promise(res => { const fr = new FileReader(); fr.onload = () => res(String(fr.result || '')); fr.onerror = () => res(''); fr.readAsDataURL(b); })).catch(() => ''));
+    return IMG_CACHE.get(key);
   }
   // messages from SillyTavern (replies) and from nested AI apps
   window.addEventListener('message', ev => {
-    const d = ev.data || {};
-    if (d.phxImg) { const src = ev.source; imgData(d.phxImg).then(data => { try { src.postMessage({ phxImgUrl: d.phxImg, data }, '*'); } catch (e) { /* frame gone */ } }); return; }
-    if (d.phxApp) { post('app', { appId: d.appId, kind: d.phxApp, state: d.state, text: d.text, data: d.data }); return; }
-    if (d.phxSearch) { const out = $('[data-results="' + d.app + '"]'); if (out) out.innerHTML = (d.answer ? '<div class="qb-result" style="background:rgba(232,240,254,.95)"><div>' + escH(d.answer) + '</div></div>' : '') + (d.results || []).map(r => '<div class="qb-result"><small>' + escH(r.url || '') + '</small><b>' + escH(r.title || '') + '</b><div>' + escH(r.snippet || '') + '</div></div>').join(''); }
+    const d = ev.data; if (!d || typeof d !== 'object') return;
+    if (d.phxImg || d.phxApp) {
+      const appFrame = $$('iframe.qt-appframe').find(f => f.contentWindow && f.contentWindow === ev.source);
+      if (!appFrame) return;
+      if (d.phxImg) { const src = ev.source; const reqUrl = d.phxImg; imgData(reqUrl, appFrame).then(data => { try { src.postMessage({ phxImgUrl: reqUrl, data }, '*'); } catch (e) { /* frame gone */ } }); return; }
+      post('app', { appId: appFrame.dataset.appid || '', kind: String(d.phxApp), state: d.state, text: d.text, data: d.data }); return;
+    }
+    if (ev.source !== parent) return;
+    if (d.phxSearch) { const out = $$('[data-results]').find(x => x.dataset.results === String(d.app || '')); if (out) out.innerHTML = (d.answer ? '<div class="qb-result" style="background:rgba(232,240,254,.95)"><div>' + escH(d.answer) + '</div></div>' : '') + (d.results || []).map(r => '<div class="qb-result"><small>' + escH(r.url || '') + '</small><b>' + escH(r.title || '') + '</b><div>' + escH(r.snippet || '') + '</div></div>').join(''); }
     if (d.phxCall) { if (cs.dataset.state === 'dial') { cs.dataset.transcript = d.transcript || ''; if (d.answered === false) { st0('No answer'); setTimeout(() => call.end('No answer'), 1200); } else call.answer(); } }
     if (d.phxStatus) { $$('.qt-sending').forEach(r => r.classList.remove('qt-sending')); const m = $$('.qt-row-meta--right').pop(); if (m) m.textContent = d.phxStatus; }
     if (d.phxTyping) { let t = $('.qt-remote-typing'); if (!t) { t = document.createElement('div'); t.className = 'qt-row qt-row--left qt-remote-typing'; t.innerHTML = '<div class="qt-dots"><i></i><i></i><i></i></div>'; scroller.appendChild(t); } toBottom(); }
@@ -399,7 +418,7 @@ export function iframeMain() {
   $$('.qt-txtt-block[data-txtt-id]').forEach(initBlock);
 
   toBottom(); setTimeout(toBottom, 250);
-  if (frame.dataset.start && !$('.qt-screen.is-active[data-screen="lock"]') && $('.qt-screen[data-screen="' + frame.dataset.start + '"]')) { stack.length = 0; stack.push('apps'); show(frame.dataset.start); }
+  if (frame.dataset.start && !$('.qt-screen.is-active[data-screen="lock"]') && $$('.qt-screen').some(s => s.dataset.screen === frame.dataset.start)) { stack.length = 0; stack.push('apps'); show(frame.dataset.start); }
   { const av = $('.qt-screen.is-active [data-autoview]'); if (av) setTimeout(() => av.click(), 300); }
   if ($('.qt-screen.is-active[data-screen="chat"]')) startReveal();
   else if ($('.qt-screen.is-active[data-screen="lock"]')) { [400, 1500].forEach(t => setTimeout(buzz, t)); }

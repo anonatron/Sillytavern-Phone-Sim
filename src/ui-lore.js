@@ -51,8 +51,8 @@ export function renderQuestsTab(host, api, ui) {
         if (a === 'delstage' && q.stages.length > 1) { q.stages.splice(+b.dataset.i, 1); q.stage = Math.min(q.stage, q.stages.length - 1); M.save(); draw(); }
         if (a === 'goto') { q.stage = +b.dataset.i; M.save(); draw(); }
         if (a === 'advance') { if (q.stage < q.stages.length - 1) { q.stage++; M.save(); draw(); } else toastr.info('Already at the last stage.', 'Phone Sim'); }
-        if (a === 'lore') { const facts = q.stages.map((st, i) => `Stage ${i + 1}${i === q.stage ? ' (current)' : ''}: background texture — ${st.brief}`).join('\n'); await api.draftLore('quests', facts, { knowers: ['narrator'], ref: q.id, force: true }); }
-        if (a === 'del') { if (await ctx().callGenericPopup(`Delete the quest "${q.name}"?`, ctx().POPUP_TYPE.CONFIRM)) { m.quests = m.quests.filter(x => x.id !== q.id); sel = ui.questSel = m.quests[0] ? m.quests[0].id : null; M.save(); draw(); } }
+        if (a === 'lore') { const facts = q.stages.slice(0, (Number(q.stage) || 0) + 1).map((st, i) => `Stage ${i + 1}${i === q.stage ? ' (current)' : ''}: background texture — ${st.brief}`).join('\n'); await api.draftLore('quests', facts, { knowers: ['narrator'], ref: q.id, force: true }); }
+        if (a === 'del') { if (await ctx().callGenericPopup(`Delete the quest "${esc(q.name)}"?`, ctx().POPUP_TYPE.CONFIRM)) { m.quests = m.quests.filter(x => x.id !== q.id); sel = ui.questSel = m.quests[0] ? m.quests[0].id : null; M.save(); draw(); } }
     };
     host.onchange = e => {
         const t = e.target; const q = cur(); if (!q) return;

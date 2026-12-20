@@ -58,6 +58,9 @@ export const TAG_ALIASES = {
 
 /* ---------------- B – helpers (pure) ---------------- */
 export const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+export const safeColor = (c, dflt = '#4aa3ff') => { const s = String(c == null ? '' : c).trim(); return /^(#[0-9a-f]{3,8}|(?:rgba?|hsla?)\(\s*[\d.]+%?(?:\s*[,/]\s*|\s+)[\d.]+%?(?:\s*[,/]\s*|\s+)[\d.]+%?(?:\s*[,/]\s*[\d.]+%?)?\s*\)|[a-z]{3,20})$/i.test(s) ? s : dflt; };
+export const cssUrl = u => { const s = String(u == null ? '' : u).trim(); if (!s || /^(?:javascript|vbscript):/i.test(s)) return ''; return s.replace(/[\r\n\f\0]/g, '').replace(/(['"\\()])/g, '\\$1'); };
+const jsJson = v => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 export const norm = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]+/g, '');
 /** An app item whose text carries a photo tag ("… [SOCIAL:beach-selfie]"): move the photo into its img field. */
 const PHOTO_TAG_RE = /\s*\[(?:SOCIAL|PHOTO|IMG|IMAGE)\s*:\s*([^\]]+)\]\s*/gi;
@@ -98,9 +101,9 @@ export function createEngine(story, opts = {}) {
     const BASE = opts.baseImgPath || 'user/images/';
     const absUrl = u => { try { return u ? new URL(u, (typeof location !== 'undefined' && location.href) || 'http://localhost/').href : ''; } catch (e) { return u || ''; } };
     const REDIRECT = opts.redirect || (p => p); // pictures moved by Reorganize keep working under their old paths
-    const imgUrl = p0 => { const p = p0 ? REDIRECT(p0) : p0; return !p ? '' : /^(https?:|data:|blob:|\/)/i.test(p) ? p : BASE + p; };
+    const imgUrl = p0 => { const p = p0 ? String(REDIRECT(p0)).trim() : ''; if (!p || /^(?:javascript|vbscript):/i.test(p)) return ''; if (/^data:/i.test(p)) return /^data:image\//i.test(p) ? p : ''; return /^(https?:|blob:|\/(?!\/))/i.test(p) ? p : BASE + p; };
     // generated pictures (Phase 5): photo id (lowercase) -> image path/url; wins over the Social_Images folder
-    const IMAGES = opts.images || {};
+    const IMAGES = Object.assign(Object.create(null), opts.images || {});
     // a photo: generated picture > PhoneSim_<owner>/photo__<id> > PhoneSim_shared/photo__<id>
     const photoUrls = (id, owner) => { const k = String(id || '').trim().toLowerCase(); const g = IMAGES[k]; if (g) return [imgUrl(g)]; if (/[/.]/.test(k)) return [imgUrl(id)]; const st = FIND(owner || 'shared', ['photo', k], toks()); if (st) return [st]; return [...new Set([owner ? imgUrl(fill(PATH.social, k, owner)) : null, imgUrl(fill(PATH.socialShared || PATH.social, k, 'shared'))].filter(Boolean))]; };
     const photoUrl = (id, owner) => photoUrls(id, owner)[0];
@@ -110,14 +113,14 @@ export function createEngine(story, opts = {}) {
     let CUR_TOKENS = [], CUR_APP = '', CUR_SKIN = '';
     const toks = () => CUR_APP ? [...CUR_TOKENS, ...CUR_APP.split(' ')] : CUR_TOKENS;
     const ST_BG = opts.stBackground || '';
-    const TAG_ALIASES_ALL = Object.assign({}, TAG_ALIASES, story.tagAliases || {}); // a library can add its own, e.g. { FEATHER: 'MYFX' }
+    const TAG_ALIASES_ALL = Object.assign(Object.create(null), TAG_ALIASES, story.tagAliases || {}); // a library can add its own, e.g. { FEATHER: 'MYFX' }
     const TXTT = Object.assign({ typingMs: 180000, messageMs: 180000, interMs: 30000 }, story.txtt || {});
-    const EMOJI_BANK = story.emojiBank || {};
-    const EMOJI_TRIGGERS = Object.assign({}, story.emojiTriggers || {});
+    const EMOJI_BANK = Object.assign(Object.create(null), story.emojiBank || {});
+    const EMOJI_TRIGGERS = Object.assign(Object.create(null), story.emojiTriggers || {});
     Object.keys(EMOJI_BANK).forEach(k => { if (!EMOJI_TRIGGERS[k]) EMOJI_TRIGGERS[k] = k; });
-    const REACTIONS = story.reactions || {};
-    const MEME_ALIASES = story.memeAliases || {};
-    const OVERLAY_FILES = story.overlayFiles || {};
+    const REACTIONS = Object.assign(Object.create(null), story.reactions || {});
+    const MEME_ALIASES = Object.assign(Object.create(null), story.memeAliases || {});
+    const OVERLAY_FILES = Object.assign(Object.create(null), story.overlayFiles || {});
     const APPS = (story.apps || []).filter(a => !a.disabled);
     const APP_SHORTCUTS = Object.assign({ NEWS: 'news', SEARCH: 'browser', WORK: 'work', NOTE: 'notes', POST: 'social', JOBS: 'jobs', GUILD: 'jobs' }, story.appShortcuts || {});
     const FLAVOR = story.flavor || {};
@@ -129,12 +132,12 @@ export function createEngine(story, opts = {}) {
 
     /* ---------------- C – character lookup + chat resolver ---------------- */
     const CHARACTERS = (story.characters || []).map(c => Object.assign({ aliases: [], rel: {}, nick: {}, overlays: [] }, JSON.parse(JSON.stringify(c))));
-    const CHAR_BY_KEY = {}, ALIAS = {};
+    const CHAR_BY_KEY = Object.create(null), ALIAS = Object.create(null);
     CHARACTERS.forEach(c => { c.id = slug(c.id) || slug(c.name); if (!c.name) c.name = c.id.charAt(0).toUpperCase() + c.id.slice(1); if (!c.handle) c.handle = c.name; c.key = c.id.toUpperCase(); c.palette = Object.assign({}, DEFAULT_PALETTE, c.colors || {}); CHAR_BY_KEY[c.key] = c; });
     const addAlias = (a, c) => { const n = norm(a); if (n && !ALIAS[n]) ALIAS[n] = c.key; };
     CHARACTERS.forEach(c => [c.id, c.name, c.handle, ...(c.aliases || []), ...((c.secret && Array.isArray(c.secret.names)) ? c.secret.names : [])].forEach(a => addAlias(a, c))); // secret names resolve but are never listed
     CHARACTERS.forEach(c => String(c.name || '').split(/\s+/).forEach(w => { if (w.length >= 4) addAlias(w, c); }));
-    Object.entries(story.renamedIds || {}).forEach(([o, n]) => { const c = CHARACTERS.find(x => x.id === n); if (c) addAlias(o, c); }); // old ids (v4.30.1): only old records use them, real names win
+    Object.entries(Object.assign({}, story.mergedIds || {}, story.renamedIds || {})).forEach(([o, n]) => { const c = CHARACTERS.find(x => x.id === n); if (c) addAlias(o, c); }); // old/merged ids (v4.30.1): only old records use them, real names win
     const DEFAULT_CHAR = { key: 'DEFAULT', id: 'unknown', name: 'Chat', handle: 'Chat', aliases: [], rel: {}, nick: {}, overlays: [], palette: DEFAULT_PALETTE };
 
     function getCharKnown(raw) { const k = ALIAS[norm(raw)]; return k ? CHAR_BY_KEY[k] : null; }
@@ -153,10 +156,13 @@ export function createEngine(story, opts = {}) {
     function bgUrls(c) {
         const id = (c && (c.avatarId || c.id)) || 'unknown';
         // wallpaper layers: set/phone-folder wallpaper over the current SillyTavern chat background
-        const tail = ST_BG ? `'),url('${ST_BG}` : '';
+        const bgTail = cssUrl(ST_BG);
         const fd = c && c.id && !c.bgDay ? FIND(c.id, ['profile', 'wallpaper-day'], toks()) : '';
         const fn = c && c.id && !c.bgNight && !c.bgDay ? (FIND(c.id, ['profile', 'wallpaper-night'], toks()) || fd) : '';
-        return { day: (fd || imgUrl((c && c.bgDay) || fill(PATH.bgDay, id))) + tail, night: (fn || imgUrl((c && (c.bgNight || c.bgDay)) || fill(PATH.bgNight, id))) + tail };
+        const day = fd || imgUrl((c && c.bgDay) || fill(PATH.bgDay, id));
+        const night = fn || imgUrl((c && (c.bgNight || c.bgDay)) || fill(PATH.bgNight, id));
+        const toCss = u => [cssUrl(u), bgTail].filter(Boolean).map(x => `url('${x}')`).join(',') || 'none';
+        return { day, night, dayCss: toCss(day), nightCss: toCss(night) };
     }
     const REL_FLIP = { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' };
     const hasNum = (c, id) => c && c.num && Object.prototype.hasOwnProperty.call(c.num, id) ? !!c.num[id] : !!(c && ((c.nick || {})[id] || (c.rel || {})[id]));
@@ -360,8 +366,8 @@ export function createEngine(story, opts = {}) {
 
         const chat = resolveChat(owner, [...senders, ...withIds], head.flags.GROUP || head.flags.CHAT);
         // a photo rule's "never share with": a picture never shows in a chat that has one of those people in it
-        const NEVER = story.photoNever || {};
-        if (Object.keys(NEVER).length) messages.forEach(mm => { if (mm.kind === 'social' && mm.social && mm.social.trigger) { const nv = NEVER[String(mm.social.trigger).toLowerCase()]; if (nv && nv.some(id => (chat.members || []).includes(id))) mm.social = { type: 'EVENT', trigger: '' }; } });
+        const NEVER = Object.assign(Object.create(null), story.photoNever || {});
+        if (Object.keys(NEVER).length) messages.forEach(mm => { if (mm.kind === 'social' && mm.social && mm.social.trigger) { const nv = NEVER[String(mm.social.trigger).toLowerCase()]; if (Array.isArray(nv) && nv.some(id => (chat.members || []).includes(id))) mm.social = { type: 'EVENT', trigger: '' }; } });
         const day = head.flags.DAY ? parseInt(head.flags.DAY, 10) : extractStoryDay(ctxText || raw);
         const lastTimed = [...messages].reverse().find(x => x.time);
         return { owner, mode, moods: [...moods], flags: head.flags, chat, ckey: chat.ckey, alerts, feeds, txBlocks, messages, draft, raw,
@@ -385,7 +391,7 @@ export function createEngine(story, opts = {}) {
     const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
     const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
     function locationForDay(d) { const L = W.locations && W.locations.length ? W.locations : [{ fromDay: 1, label: '' }]; let label = L[0].label; if (d) L.forEach(l => { if (d >= l.fromDay) label = l.label; }); return label; }
-    const imgFallbackAttr = `onerror="var s=this.dataset;if(!s.a){s.a=1;this.src='${esc(imgUrl(PATH.memeFallback))}'}else if(!s.b){s.b=1;this.src='${esc(imgUrl(PATH.memePlaceholder))}'}else{this.onerror=null}"`;
+    const imgFallbackAttr = `data-fba="${esc(imgUrl(PATH.memeFallback))}" data-fbb="${esc(imgUrl(PATH.memePlaceholder))}" onerror="var s=this.dataset;if(!s.a&&s.fba){s.a=1;this.src=s.fba}else if(!s.b&&s.fbb){s.b=1;this.src=s.fbb}else{this.onerror=null}"`;
     const hideImg = 'onerror="this.style.visibility=\'hidden\'"';
     const ava = (c, cls) => `<div class="${cls}"><img src="${esc(avatarUrl(c))}" alt="" ${hideImg}><b>${esc(c.emoji || String(c.handle || c.name || '?').trim().charAt(0).toUpperCase())}</b></div>`;
 
@@ -394,7 +400,7 @@ export function createEngine(story, opts = {}) {
         const c = mech.code; const desc = mech.label || (c === 'D20' ? 'Roll a D20 check.' : c === 'D100' ? 'Roll a D100 check.' : c === 'STATUS' ? 'Status updated.' : c === 'EVENT' ? 'Event hook active.' : 'Custom mech.');
         return `<div class="qt-mech-chip" data-mech-code="${esc(c)}" data-mech-roll="pending"><span class="qt-mech-code">${esc(c)}</span><span class="qt-mech-text">${esc(desc)}</span></div>`;
     }
-    const innerSocial = (trigger, owner) => { const u = photoUrls(trigger, owner); return `<figure class="qt-social-card"><img class="qt-social-img" src="${esc(u[0])}" data-fb="${esc(u[1] || '')}" alt="${esc(trigger)}" onerror="if(this.dataset.fb){this.src=this.dataset.fb;this.dataset.fb=''}else{this.closest('.qt-bubble').classList.add('qt-photo-missing');this.remove()}"><figcaption>📷 ${esc(String(trigger).replace(/[-_]+/g, ' '))}</figcaption></figure>`; };
+    const innerSocial = (trigger, owner) => { const u = photoUrls(trigger, owner); return `<figure class="qt-social-card"><img class="qt-social-img" src="${esc(u[0] || '')}" data-fb="${esc(u[1] || '')}" alt="${esc(trigger)}" onerror="if(this.dataset.fb){this.src=this.dataset.fb;this.dataset.fb=''}else{var b=this.closest('.qt-bubble');if(b)b.classList.add('qt-photo-missing');this.remove()}"><figcaption>📷 ${esc(String(trigger).replace(/[-_]+/g, ' '))}</figcaption></figure>`; };
     const innerLoc = place => `<div class="qt-map"><div class="qt-map-grid"></div><div class="qt-map-pin">📍</div></div><div class="qt-map-label">${esc(place)}<small>Shared location · Live</small></div>`;
 
     function bubbleRow(ownerKey, msg, inner, cls, meta) {
@@ -517,12 +523,16 @@ export function createEngine(story, opts = {}) {
     }
     // AI-built apps run in their own sandboxed frame (no access to SillyTavern). They can save state with
     //   parent.postMessage({ phxApp: 'save', state: {...} }, '*')   and read it back from window.PHX.state
-    function customAppDoc(app, owner, state) {
+    function customAppDoc(app, owner, state, extraAllow = []) {
         const sched = (story.appSchedule || []).filter(x => x.appId === app.id && x.owner === owner.id);
         const boot = { owner: { id: owner.id, name: owner.name, handle: owner.handle }, app: { id: app.id, label: app.label }, state: state || {}, data: app.data || {}, levers: app.levers || {}, names: Object.fromEntries(CHARACTERS.map(c => [c.id, c.name])), clock: story.clock || {}, cast: CHARACTERS.filter(c => !SYSTEM_IDS.has(c.id)).map(c => ({ id: c.id, name: c.name, handle: c.handle || '', aliases: c.aliases || [], savedAs: (owner.nick || {})[c.id] || '', kind: c.kind || '', emoji: c.emoji || '', avatar: absUrl(avatarUrl(c)) })), scheduled: sched };
         boot.owner.avatar = absUrl(avatarUrl(owner)); boot.origin = (typeof location !== 'undefined' && location.origin) || '';
-        const helper = `window.PHX=${JSON.stringify(boot).replace(/</g, '\\u003c')};(function(){var cache={},wait={},n=0;function abs(u){try{return new URL(u,document.baseURI).href}catch(e){return ''}}function ours(u){try{return new URL(u,document.baseURI).origin===PHX.origin}catch(e){return false}}function fix(img){var s=img.getAttribute('src');if(!s||/^(data:|blob:)/i.test(s)||!ours(s))return;var u=abs(s);if(cache[u]){img.src=cache[u];return}img.removeAttribute('src');(wait[u]=wait[u]||[]).push(img);if(wait[u].length===1){parent.postMessage({phxImg:u},'*')}}window.addEventListener('message',function(ev){var d=ev.data||{};if(d.phxImgUrl&&wait[d.phxImgUrl]){var l=wait[d.phxImgUrl];delete wait[d.phxImgUrl];if(d.data)cache[d.phxImgUrl]=d.data;l.forEach(function(im){im.src=d.data||'data:,'})}});new MutationObserver(function(ms){ms.forEach(function(m){if(m.type==='attributes'){if(m.target.tagName==='IMG')fix(m.target)}else m.addedNodes.forEach(function(nd){if(nd.nodeType!==1)return;if(nd.tagName==='IMG')fix(nd);if(nd.querySelectorAll)nd.querySelectorAll('img').forEach(fix)})})}).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['src']});})();PHX.person=function(x){if(x&&typeof x==='object')x=x.id||x.name;var n=function(v){return String(v==null?'':v).toLowerCase().replace(/[^a-z0-9]+/g,'')};var k=n(x);if(!k)return null;var keys=function(c){return [c.id,c.name,c.handle,c.savedAs].concat(c.aliases||[])};return PHX.cast.find(function(c){return keys(c).some(function(v){return n(v)===k})})||PHX.cast.find(function(c){return keys(c).some(function(v){return String(v||'').toLowerCase().split(/[^a-z0-9]+/).some(function(w){return w.length>2&&w===k})})})||null};PHX.avatar=function(x){var p=PHX.person(x);return p?p.avatar:''};PHX.save=function(st){PHX.state=st;parent.postMessage({phxApp:'save',appId:PHX.app.id,state:st},'*')};PHX.act=function(text){parent.postMessage({phxApp:'act',appId:PHX.app.id,text:String(text)},'*')};PHX.send=function(kind,data){parent.postMessage({phxApp:String(kind),appId:PHX.app.id,data:JSON.parse(JSON.stringify(data||{}))},'*')};PHX.schedule=function(it){it=JSON.parse(JSON.stringify(it||{}));if(!it.id)it.id='s'+Date.now().toString(36);PHX.send('schedule',it);return it.id};PHX.unschedule=function(id){PHX.send('unschedule',{id:String(id)})};`;
-        return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>:root{--accent:${app.color || '#8b5cf6'}}html,body{margin:0;padding:0;background:transparent;color:#f5f5ff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px}*{box-sizing:border-box}${app.css || ''}</style><script>${helper}<\/script></head><body>${app.html || ''}${app.js ? `<script>${String(app.js).replace(/<\/script/gi, '<\\/script')}<\/script>` : ''}</body></html>`;
+        const allowImgs = uniq([boot.owner.avatar, ...boot.cast.map(c => c.avatar), ...(extraAllow || []).map(absUrl)].filter(u => /^https?:/i.test(u)));
+        const helper = `window.PHX=${jsJson(boot)};(function(){var cache={},wait={};function abs(u){try{return new URL(u,document.baseURI).href}catch(e){return ''}}function ours(u){try{return new URL(u,document.baseURI).origin===PHX.origin}catch(e){return false}}function fix(img){var s=img.getAttribute('src');if(!s||/^(data:|blob:)/i.test(s)||!ours(s))return;var u=abs(s);if(cache[u]){img.src=cache[u];return}img.removeAttribute('src');(wait[u]=wait[u]||[]).push(img);if(wait[u].length===1){parent.postMessage({phxImg:u},'*')}}window.addEventListener('message',function(ev){if(ev.source!==parent)return;var d=ev.data||{};if(d.phxImgUrl&&wait[d.phxImgUrl]){var l=wait[d.phxImgUrl];delete wait[d.phxImgUrl];if(d.data)cache[d.phxImgUrl]=d.data;l.forEach(function(im){im.src=d.data||'data:,'})}});new MutationObserver(function(ms){ms.forEach(function(m){if(m.type==='attributes'){if(m.target.tagName==='IMG')fix(m.target)}else m.addedNodes.forEach(function(nd){if(nd.nodeType!==1)return;if(nd.tagName==='IMG')fix(nd);if(nd.querySelectorAll)nd.querySelectorAll('img').forEach(fix)})})}).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['src']});})();PHX.person=function(x){if(x&&typeof x==='object')x=x.id||x.name;var n=function(v){return String(v==null?'':v).toLowerCase().replace(/[^a-z0-9]+/g,'')};var k=n(x);if(!k)return null;var keys=function(c){return [c.id,c.name,c.handle,c.savedAs].concat(c.aliases||[])};return PHX.cast.find(function(c){return keys(c).some(function(v){return n(v)===k})})||PHX.cast.find(function(c){return keys(c).some(function(v){return String(v||'').toLowerCase().split(/[^a-z0-9]+/).some(function(w){return w.length>2&&w===k})})})||null};PHX.avatar=function(x){var p=PHX.person(x);return p?p.avatar:''};PHX.save=function(st){PHX.state=st;parent.postMessage({phxApp:'save',appId:PHX.app.id,state:st},'*')};PHX.act=function(text){parent.postMessage({phxApp:'act',appId:PHX.app.id,text:String(text)},'*')};PHX.send=function(kind,data){parent.postMessage({phxApp:String(kind),appId:PHX.app.id,data:JSON.parse(JSON.stringify(data||{}))},'*')};PHX.schedule=function(it){it=JSON.parse(JSON.stringify(it||{}));if(!it.id)it.id='s'+Date.now().toString(36);PHX.send('schedule',it);return it.id};PHX.unschedule=function(id){PHX.send('unschedule',{id:String(id)})};`;
+        const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none';">`;
+        const safeCss = String(app.css || '').replace(/<\/style/gi, '<\\/style');
+        const doc = `<!doctype html><html><head><meta charset="utf-8">${csp}<style>:root{--accent:${safeColor(app.color, '#8b5cf6')}}html,body{margin:0;padding:0;background:transparent;color:#f5f5ff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px}*{box-sizing:border-box}${safeCss}</style><script>${helper}<\/script></head><body>${app.html || ''}${app.js ? `<script>${String(app.js).replace(/<\/script/gi, '<\\/script')}<\/script>` : ''}</body></html>`;
+        return { doc, allowImgs };
     }
     const asObj = (it, keys) => {
         if (it && typeof it === 'object' && !Array.isArray(it)) return liftPhoto(it);
@@ -530,7 +540,7 @@ export function createEngine(story, opts = {}) {
     };
     const hueOf = s => parseInt(hash32(s).slice(0, 4), 16) % 360;
     const grad = s => { const h = hueOf(s); return `background-image:linear-gradient(135deg,hsl(${h},70%,45%),hsl(${(h + 50) % 360},70%,30%))`; };
-    const imgStyle = (img, seed, owner) => img ? `background-image:${photoUrls(img, owner).map(u => `url('${esc(u)}')`).join(',')},linear-gradient(135deg,#334,#556)` : grad(seed);
+    const imgStyle = (img, seed, owner) => { if (!img) return grad(seed); const us = photoUrls(img, owner).map(cssUrl).filter(Boolean); return us.length ? `background-image:${us.map(u => `url('${esc(u)}')`).join(',')},linear-gradient(135deg,#334,#556)` : grad(seed); };
     const AGO = ['just now', '12m', '1h', '3h', 'Today', 'Yesterday', '2d', 'Last week'];
     const detailScreen = (id, title, body) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(id)}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(title)}</b></div><div class="qt-pane">${body}</div></div>`;
 
@@ -566,12 +576,12 @@ export function createEngine(story, opts = {}) {
         const seen = new Set(); return [...nums, ...nets].filter(c => !seen.has(c.id) && seen.add(c.id));
     }
     function renderApp(app, th, rnd, socials, extraFeeds, ctx) {
-        const owner = th.owner, A = app.id, accent = `--qa-accent:${app.color || '#4aa3ff'}`;
+        const owner = th.owner, A = app.id, appCol = safeColor(app.color, '#4aa3ff'), accent = `--qa-accent:${appCol}`;
         CUR_SKIN = app.custom ? '' : `qx qx-${esc(app.type || 'feed')}`;
-        const bar = `<div class="qt-appbar glass" style="${accent}"><span data-go="back">‹</span><span class="qx-appic" style="background:${esc(app.color || '#4aa3ff')}">${esc(app.icon || '')}</span><b>${esc(app.label)}</b>${app.custom ? '<small>✨</small>' : ''}</div>`;
+        const bar = `<div class="qt-appbar glass" style="${accent}"><span data-go="back">‹</span><span class="qx-appic" style="background:${appCol}">${esc(app.icon || '')}</span><b>${esc(app.label)}</b>${app.custom ? '<small>✨</small>' : ''}</div>`;
         const wrap = (body, extra) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(A)}" style="${accent}">${bar}<div class="qt-pane" style="padding:0">${body}</div></div>${extra || ''}`;
         const search = (ph) => `<div class="qx-search">⌕<input data-filter placeholder="${esc(ph)}"></div>`;
-        if (app.custom) return `<div class="qt-screen" data-screen="${esc(A)}">${bar}<div class="qt-pane qt-pane--app"><iframe class="qt-appframe" sandbox="allow-scripts" srcdoc="${esc(customAppDoc(app, owner, (ctx.appState || {})[app.id]))}"></iframe></div></div>`;
+        if (app.custom) { const built = customAppDoc(app, owner, (ctx.appState || {})[app.id], ctx.allowedAppImgs); return `<div class="qt-screen" data-screen="${esc(A)}">${bar}<div class="qt-pane qt-pane--app"><iframe class="qt-appframe" sandbox="allow-scripts" data-appid="${esc(A)}" data-allow-imgs="${esc(JSON.stringify(built.allowImgs))}" srcdoc="${esc(built.doc)}"></iframe></div></div>`; }
         const { items, fresh } = feedItems(app, th, rnd, extraFeeds);
         const hint = t => `<div class="qt-hint">${t}</div>`;
         const isNew = i => i < fresh ? '<span class="qa-chip is-new">new</span>' : '';
@@ -604,7 +614,7 @@ export function createEngine(story, opts = {}) {
                 const profGo = id => id === owner.id ? `${A}-me` : pIdx.has(id) ? `${A}-u-${pIdx.get(id)}` : '';
                 const likesOf = (p, i) => p.likes != null ? Number(p.likes) || 0 : 12 + Math.floor(seeded((p.text || '') + i)() * 4000);
                 const postHtml = (p, i) => { const c = getChar(p.by); const likes = likesOf(p, i); const coms = (p.comments || []).map(x => asObj(x, ['by', 'text'])); const go = profGo(c.id);
-                    return `<div class="qs-post"><div class="qs-head"${go ? ` data-go="${go}"` : ''}>${ava(c, 'qt-li-ava')}<div class="qs-who"><b>${esc(c.handle)}</b><small>${esc(p.time || (p.day ? 'Day ' + p.day : AGO[(i + 1) % AGO.length]))}</small></div><span class="qs-dots">···</span></div>
+                    return `<div class="qs-post"><div class="qs-head"${go ? ` data-go="${esc(go)}"` : ''}>${ava(c, 'qt-li-ava')}<div class="qs-who"><b>${esc(c.handle)}</b><small>${esc(p.time || (p.day ? 'Day ' + p.day : AGO[(i + 1) % AGO.length]))}</small></div><span class="qs-dots">···</span></div>
             <div class="qs-media${p.img ? '' : ' is-text'}" style="position:relative;${imgStyle(p.img, (p.text || '') + i, p.by)}" data-act="dbl">${p.img ? '' : `<span>${esc(applyEmoji(p.text || '', rnd))}</span>`}<div class="qs-heart">❤️</div></div>
             <div class="qs-acts"><span data-act="like" data-n="${likes}">♡</span><span data-act="comments">💬</span><span data-act="share" data-text="${esc(p.text || '')}">↗</span><span class="qs-save">🔖</span></div>
             <div class="qs-likes" data-likes>${likes.toLocaleString()} likes</div>${p.img ? `<div class="qs-cap"><b>${esc(c.handle)}</b> ${esc(applyEmoji(p.text || '', rnd))}</div>` : ''}
@@ -618,12 +628,12 @@ export function createEngine(story, opts = {}) {
               ${c.id !== owner.id && ctx.interactive ? `<div class="qs-prof-btns"><button class="qs-btn is-on" data-act="like" data-n="0">Follow</button><button class="qs-btn" data-act="newchat" data-cid="${esc(c.id)}">Message</button></div>` : ''}</div>
               <div class="qs-grid">${mine.map(tile).join('') || '<div class="qt-hint" style="grid-column:1/-1">No posts yet.</div>'}</div></div></div></div>`; };
                 const body = `<div class="qa"><div class="qs-top"><span class="qs-brand">${esc(app.label)}</span><span class="qs-top-ic">♡ ✉</span></div>
-          <div class="qa-tabs qs-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-feed">Feed</span><span class="qa-tab" data-tab="${esc(A)}-ppl">People · ${people.length}</span><span class="qa-tab" data-go="${A}-me">Me</span></div>
+          <div class="qa-tabs qs-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-feed">Feed</span><span class="qa-tab" data-tab="${esc(A)}-ppl">People · ${people.length}</span><span class="qa-tab" data-go="${esc(A)}-me">Me</span></div>
           <div class="qa-tabpane is-on" data-pane="${esc(A)}-feed">
-          <div class="qs-stories"><div class="qs-story" data-go="${A}-me">${ava(owner, 'qt-li-ava')}Your story</div>${people.slice(0, 12).map(c => `<div class="qs-story" data-go="${profGo(c.id)}">${ava(c, 'qt-li-ava')}${esc(String(c.handle).slice(0, 9))}</div>`).join('')}</div>
+          <div class="qs-stories"><div class="qs-story" data-go="${esc(A)}-me">${ava(owner, 'qt-li-ava')}Your story</div>${people.slice(0, 12).map(c => `<div class="qs-story" data-go="${esc(profGo(c.id))}">${ava(c, 'qt-li-ava')}${esc(String(c.handle).slice(0, 9))}</div>`).join('')}</div>
           ${ctx.interactive ? `<div class="qs-compose">${ava(owner, 'qt-li-ava')}<input data-compose="${esc(A)}" placeholder="What's this post about? ${ctx.picturesOn ? '(a photo is made for it)' : ''}"><button class="qs-attach" data-act="postattach" data-app="${esc(A)}" title="Post one of your photos with this caption, exactly as written (no AI)">📎</button><button class="qt-send" data-act="post" data-app="${esc(A)}">➤</button></div>` : ''}
           ${posts.length ? posts.map(postHtml).join('') : hint('Your feed is quiet.')}</div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-ppl">${people.length > 6 ? search('Search people') : ''}${people.map(c => `<div class="qs-person" data-fitem data-go="${profGo(c.id)}">${ava(c, 'qt-li-ava')}<div><b>${esc(c.handle)}</b><small>${esc(c.name)}${(owner.rel || {})[c.id] ? ' · ' + esc(REL_LABEL[owner.rel[c.id]] || owner.rel[c.id]) : ''}</small></div><span class="qs-btn">View</span></div>`).join('') || hint('No one yet. People in their networks, and anyone whose number they have, show up here.')}</div></div>`;
+          <div class="qa-tabpane" data-pane="${esc(A)}-ppl">${people.length > 6 ? search('Search people') : ''}${people.map(c => `<div class="qs-person" data-fitem data-go="${esc(profGo(c.id))}">${ava(c, 'qt-li-ava')}<div><b>${esc(c.handle)}</b><small>${esc(c.name)}${(owner.rel || {})[c.id] ? ' · ' + esc(REL_LABEL[owner.rel[c.id]] || owner.rel[c.id]) : ''}</small></div><span class="qs-btn">View</span></div>`).join('') || hint('No one yet. People in their networks, and anyone whose number they have, show up here.')}</div></div>`;
                 extra = profile(owner, `${A}-me`) + people.map((c, i) => profile(c, `${A}-u-${i}`)).join('');
                 return wrap(body, extra);
             }
@@ -824,8 +834,8 @@ export function createEngine(story, opts = {}) {
         const active0 = new Set(th.moods); (owner.overlays || []).forEach(o => active0.add(String(o).toUpperCase()));
         CUR_APP = ''; CUR_TOKENS = [isNight ? 'night' : 'day', ...[...active0].map(x => String(x).toLowerCase()), ...(ctx.tokens || []).map(x => String(x).toLowerCase())];
         const pal = owner.palette || DEFAULT_PALETTE, bg = bgUrls(owner);
-        const style = [`--bg-image-day:url('${bg.day}')`, `--bg-image-night:url('${bg.night}')`, `--bubble-left-bg:${pal.leftBg}`, `--bubble-left-border:${pal.leftBorder}`,
-            `--bubble-left-text:${pal.leftText}`, `--bubble-right-bg:${pal.rightBg}`, `--bubble-right-border:${pal.rightBorder}`, `--bubble-right-text:${pal.rightText}`].join(';');
+        const style = [`--bg-image-day:${bg.dayCss}`, `--bg-image-night:${bg.nightCss}`, `--bubble-left-bg:${safeColor(pal.leftBg, DEFAULT_PALETTE.leftBg)}`, `--bubble-left-border:${safeColor(pal.leftBorder, DEFAULT_PALETTE.leftBorder)}`,
+            `--bubble-left-text:${safeColor(pal.leftText, DEFAULT_PALETTE.leftText)}`, `--bubble-right-bg:${safeColor(pal.rightBg, DEFAULT_PALETTE.rightBg)}`, `--bubble-right-border:${safeColor(pal.rightBorder, DEFAULT_PALETTE.rightBorder)}`, `--bubble-right-text:${safeColor(pal.rightText, DEFAULT_PALETTE.rightText)}`].join(';');
         const day = th.day, dotw = WEEKDAYS[(((day || 1) - 1) + W.startWeekday) % 7];
         const loc = th.flags.LOC || locationForDay(day);
         const headerTime = th.headerTime || (isNight ? '20:00' : '08:23');
@@ -872,7 +882,7 @@ export function createEngine(story, opts = {}) {
             (priorHtml ? `<div class="qt-oldwrap">${priorHtml}</div>` : '') + (topStamp || (priorHtml && !hasDayEv ? `<div class="qt-divider">${esc(dotw)} · ${esc(headerTime)}</div>` : '')) +
             chunks.map((c, k) => k < firstVisible ? `<div class="qt-oldwrap">${c.html}</div>` : k >= liveFrom ? `<div class="qt-live" data-side="${c.side || 'left'}" data-buzz="${c.buzz ? 1 : 0}">${c.html}</div>` : c.html).join('\n');
 
-        const overlayHtml = ctx.noFx ? '' : [...active].filter(m => OVERLAY_FILES[m]).map(m => `<div class="qt-overlay qt-overlay-${m.toLowerCase()}" style="background-image:url('${esc(FIND('shared', ['overlay', String(OVERLAY_FILES[m]).toLowerCase()], []) || imgUrl(fill(PATH.overlay, OVERLAY_FILES[m])))}')"></div>`).join('');
+        const overlayHtml = ctx.noFx ? '' : [...active].filter(m => OVERLAY_FILES[m]).map(m => { const u = cssUrl(FIND('shared', ['overlay', String(OVERLAY_FILES[m]).toLowerCase()], []) || imgUrl(fill(PATH.overlay, OVERLAY_FILES[m]))); const cls = String(m).toLowerCase().replace(/[^a-z0-9_-]/g, ''); return u ? `<div class="qt-overlay qt-overlay-${cls}" style="background-image:url('${esc(u)}')"></div>` : ''; }).join('');
         const fxTokens = ctx.noFx ? '' : [...active].filter(m => FX_TAGS.includes(m)).join(' ');
 
         const chats = buildChatList(th, ctx);
@@ -890,14 +900,15 @@ export function createEngine(story, opts = {}) {
         const socials = th.messages.filter(m => m.kind === 'social' && m.social && m.social.type === 'IMAGE').map(m => m.social.trigger);
         const ownerApps = (ctx.customApps || []).filter(a => a && a.id).map(a => (a.html || a.js) ? Object.assign({ icon: '✨', color: '#8b5cf6' }, a, { custom: true, id: 'x-' + slug(a.id) }) : Object.assign({ icon: '📱', color: '#64748b', type: 'feed' }, a, { id: slug(a.id) })).filter(a => !APPS.some(b => b.id === a.id));
         const hidden = new Set(ctx.hiddenApps || []); const allApps0 = [...APPS.filter(a => !hidden.has(a.id)), ...ownerApps, ...(!APPS.some(a => a.type === 'camera') && !hidden.has('camera') && !ownerApps.some(a => a.id === 'camera') ? [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }] : []), ...(ctx.plotModel ? [{ id: 'phxplot', label: 'Plot', icon: '🎬', color: '#b45309', type: 'plot' }] : []), ...(ctx.settingsModel ? [{ id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#636366', type: 'settings' }] : [])];
-        const SK = story.appSkins || {}; const allApps = allApps0.map(a => SK[a.id] ? Object.assign({}, a, Object.fromEntries(Object.entries(SK[a.id]).filter(([, v]) => v))) : a);
+        const SKIN_KEYS = new Set(['label', 'icon', 'color']);
+        const SK = Object.assign(Object.create(null), story.appSkins || {}); const allApps = allApps0.map(a => SK[a.id] && typeof SK[a.id] === 'object' ? Object.assign({}, a, Object.fromEntries(Object.entries(SK[a.id]).filter(([k, v]) => SKIN_KEYS.has(k) && v).map(([k, v]) => [k, k === 'color' ? safeColor(v, a.color || '#64748b') : v]))) : a);
         const appLabel = (id, d) => { const a = allApps.find(x => x.id === id || x.type === id); return (a && a.label) || (SK[id] && SK[id].label) || d; };
         const totalOf = id => id === 'chats' ? 0 : id === 'gallery' ? (Array.isArray(ctx.photoRoll) ? ctx.photoRoll.filter(p => p.tag !== 'Saved').length : socials.length) : id === 'phone' ? th.messages.filter(m => m.kind === 'event' && m.ev === 'CALL' && /missed|voicemail/.test(m.state)).length : ((ctx.extraFeeds || {})[id] || []).length + (ctx.seen ? 0 : (th.feeds[id] || []).length);
         // v4.31: badges count only what is new since this phone last opened the app (ctx.seen[appId] = how many it had then)
         const badge = id => id === 'chats' ? chats.reduce((s, c) => s + (c.unread || 0), 0) : Math.max(0, totalOf(id) - ((ctx.seen || {})[id] || 0));
-        const tileHtml = a => { const b = badge(a.id); return `<div class="qt-app" data-go="${esc(a.id)}" data-hid="a:${esc(a.id)}" data-badge="${b || 0}" data-seen="${esc(a.id)}" data-total="${a.id === 'chats' ? '' : totalOf(a.id)}"><div class="qt-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge">${b}</span>` : ''}</div>`; };
+        const tileHtml = a => { const b = badge(a.id); return `<div class="qt-app" data-go="${esc(a.id)}" data-hid="a:${esc(a.id)}" data-badge="${b || 0}" data-seen="${esc(a.id)}" data-total="${a.id === 'chats' ? '' : totalOf(a.id)}"><div class="qt-app-ic" style="background:${safeColor(a.color, '#64748b')}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge">${b}</span>` : ''}</div>`; };
         const home = homeModel(allApps); const byId = new Map(allApps.map(a => [a.id, a]));
-        const folderHtml = (f, i) => { const n = f.apps.reduce((s0, id) => s0 + (badge(id) || 0), 0); return `<div class="qt-app qt-folder" data-folder="${i}" data-hid="f:${i}"><div class="qt-app-ic qt-folder-ic">${f.apps.slice(0, 9).map(id => byId.get(id)).map(a => `<i style="background:${esc(a.color)}">${esc(a.icon)}</i>`).join('')}</div><div class="qt-app-lb">${esc(f.name)}</div>${n ? `<span class="qt-badge">${n}</span>` : ''}</div>`; };
+        const folderHtml = (f, i) => { const n = f.apps.reduce((s0, id) => s0 + (badge(id) || 0), 0); return `<div class="qt-app qt-folder" data-folder="${i}" data-hid="f:${i}"><div class="qt-app-ic qt-folder-ic">${f.apps.slice(0, 9).map(id => byId.get(id)).map(a => `<i style="background:${safeColor(a.color, '#64748b')}">${esc(a.icon)}</i>`).join('')}</div><div class="qt-app-lb">${esc(f.name)}</div>${n ? `<span class="qt-badge">${n}</span>` : ''}</div>`; };
         const appsHtml = `<div class="qt-home-time">${esc(headerTime)}</div><div class="qt-home-date">${esc(dateLabel(day))}${loc ? ' · ' + esc(loc) : ''}</div><div class="qt-grid" data-home="${esc(JSON.stringify(home))}">${home.map((x, i) => typeof x === 'string' ? tileHtml(byId.get(x)) : folderHtml(x, i)).join('')}</div><div class="qt-tiles" hidden>${allApps.map(tileHtml).join('')}</div>`;
         const appScreens = allApps.filter(a => !['chats', 'contacts'].includes(a.type)).map(a => { CUR_APP = [a.id, a.type].filter(Boolean).join(' ').toLowerCase(); try { return renderApp(a, th, rnd, socials, ctx.extraFeeds, ctx); } finally { CUR_APP = ''; } }).join('');
 
@@ -996,8 +1007,8 @@ export function createEngine(story, opts = {}) {
     const BASE_CSS = '*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent!important}body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:rgba(250,250,255,.96);-webkit-font-smoothing:antialiased}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.3);border-radius:99px}';
     const lookCss = () => { const l = story.look || {}; const fs = Math.min(1.8, Math.max(0.8, Number(l.textSize) || 1.15)); const fr = Math.min(0.9, Math.max(0, Number(l.frost ?? 0.55))); return `:root{--phx-fs:${fs};--phx-frost:${fr};--phx-blur:${Math.round(8 + fr * 14)}px}`; };
     function buildSrcdoc(type, html, frameId) {
-        if (type === 'INTERNAL') return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}</style></head><body>${html}<script>try{parent.postMessage({type:${JSON.stringify(IFRAME_READY_EVENT)},id:${JSON.stringify(frameId || '')},h:document.body.scrollHeight},'*')}catch(e){}<\/script></body></html>`;
-        return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}${PHONE_CSS_FN()}${lookCss()}</style></head><body>${html}<script>window.__PHX__=${JSON.stringify({ ready: IFRAME_READY_EVENT, id: frameId || '' })};(${iframeMain.toString()})();<\/script></body></html>`;
+        if (type === 'INTERNAL') return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}</style></head><body>${html}<script>try{parent.postMessage({type:${jsJson(IFRAME_READY_EVENT)},id:${jsJson(frameId || '')},h:document.body.scrollHeight},'*')}catch(e){}<\/script></body></html>`;
+        return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}${PHONE_CSS_FN()}${lookCss()}</style></head><body>${html}<script>window.__PHX__=${jsJson({ ready: IFRAME_READY_EVENT, id: frameId || '' })};(${iframeMain.toString()})();<\/script></body></html>`;
     }
 
     /** Character list for prompts: one compact line each. */

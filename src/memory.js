@@ -4,7 +4,7 @@
 import { hash32, slug, liftPhoto } from './engine.js';
 import { secretOwner, isSecretName, scrubAliases, revealedNames } from './names.js';
 const feedKey = it => { const o = it && typeof it === 'object' ? it : { title: it }; const t = String(o.title || o.text || o.q || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); return t ? (o.community ? slug(o.community) + '|' : '') + t.slice(0, 80) : ''; };
-import { normalizeProfile, REL_REVERSE, kindOf } from './profiles.js';
+import { normalizeProfile, REL_REVERSE, mirrorRel, kindOf } from './profiles.js';
 import { newRule } from './rules.js';
 
 const ctx = () => SillyTavern.getContext();
@@ -57,41 +57,279 @@ function toBase64(str) {
     return btoa(bin);
 }
 
-export async function loadMemoryFile(name) {
-    try {
-        const r = await fetch(`/user/files/${encodeURIComponent(name)}?t=${Date.now()}`, { cache: 'no-store', headers: ctx().getRequestHeaders() });
-        if (!r.ok) return null;
-        const j = await r.json();
-        return j && typeof j === 'object' ? j : null;
-    } catch (e) { return null; }
+export class MemoryLoadError extends Error {
+    constructor(message, { status = 0, cause = null } = {}) { super(message); this.name = 'MemoryLoadError'; this.status = status; this.cause = cause; }
 }
 
-export async function saveMemoryFile(name, mem) {
-    mem.updated = Date.now();
+export async function loadMemoryFile(name) {
+    let r;
+    try {
+        r = await fetch(`/user/files/${encodeURIComponent(name)}?t=${Date.now()}`, { cache: 'no-store', headers: ctx().getRequestHeaders() });
+    } catch (e) {
+        throw new MemoryLoadError(`Network error reading ${name}: ${e.message || e}`, { cause: e });
+    }
+    if (r.status === 404) return null;
+    if (!r.ok) throw new MemoryLoadError(`Server returned ${r.status} reading ${name}`, { status: r.status });
+    let j;
+    try { j = await r.json(); } catch (e) { throw new MemoryLoadError(`Invalid JSON in ${name}: ${e.message || e}`, { cause: e }); }
+    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new MemoryLoadError(`Unexpected data in ${name}`);
+    return j;
+}
+
+async function uploadMemoryJson(name, jsonStr) {
     const r = await fetch('/api/files/upload', {
         method: 'POST', headers: ctx().getRequestHeaders(),
-        body: JSON.stringify({ name, data: toBase64(JSON.stringify(mem)) }),
+        body: JSON.stringify({ name, data: toBase64(jsonStr) }),
     });
     if (!r.ok) throw new Error('Saving phone memory failed: ' + r.status + ' ' + (await r.text().catch(() => '')));
 }
 
+export async function saveMemoryFile(name, mem) {
+    mem.updated = Date.now();
+    await uploadMemoryJson(name, JSON.stringify(mem));
+}
+
+/** Schema-aware character ID rewrite shared by rekeyChar and mergeChar. Never touches prose, secret.names, or unrelated config keys. */
+export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
+    if (!m || !oldId || !newId || oldId === newId) return;
+    const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+    const sw = x => (x === oldId ? newId : x);
+    const swArr = arr => Array.isArray(arr) ? [...new Set(arr.map(sw))] : arr;
+    const swPair = s => {
+        const parts = String(s).split('+');
+        return parts.includes(oldId) ? [...new Set(parts.map(sw))].sort().join('+') : s;
+    };
+    const swCkey = k => {
+        if (typeof k !== 'string') return k;
+        const mm = /^(c:)?([DG]):(.*)$/.exec(k);
+        if (!mm) return k;
+        const [, cp = '', typ, rest] = mm;
+        if (typ === 'D') return rest === oldId ? `${cp}D:${newId}` : (rest.includes('+') ? `${cp}D:${swPair(rest)}` : k);
+        if (typ === 'G' && rest.includes('+')) return `${cp}G:${swPair(rest)}`;
+        return k;
+    };
+    const swEventId = s => {
+        if (typeof s !== 'string') return s;
+        if (s.startsWith('fired:')) return 'fired:' + swEventId(s.slice(6));
+        if (s.startsWith('outreach:')) return 'outreach:' + sw(s.slice(9));
+        if (s.startsWith('offlife:')) return 'offlife:' + swPair(s.slice(8));
+        if (s.startsWith('batch:')) return 'batch:' + s.slice(6).split('+').map(swEventId).join('+');
+        return s;
+    };
+    const swUserSet = k => {
+        const mm = /^(rel|num|nick|feel|know):(.+)$/.exec(k);
+        if (mm) return `${mm[1]}:${sw(mm[2])}`;
+        if (k.startsWith('thread:')) return 'thread:' + swPair(k.slice(7));
+        return k;
+    };
+    const swWatchKey = k => {
+        if (typeof k !== 'string') return k;
+        const p = k.split('|'); if (p.length < 5) return k;
+        p[1] = sw(p[1]); p[2] = sw(p[2]);
+        return p.join('|');
+    };
+    const swConflictKey = k => {
+        if (typeof k !== 'string') return k;
+        return k.replace(/^rel:([^:|]+):([^:|]+)/, (_, a, b) => `rel:${sw(a)}:${sw(b)}`);
+    };
+    const swMap = (obj, fn = sw, combine = null) => {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+        for (const k of Object.keys(obj)) {
+            const nk = fn(k); if (nk === k) continue;
+            const val = obj[k]; delete obj[k];
+            if (!has(obj, nk)) obj[nk] = val;
+            else if (combine) obj[nk] = combine(obj[nk], val);
+        }
+    };
+    const swTrig = t => {
+        if (!t || typeof t !== 'object') return;
+        for (const f of ['a', 'b', 'who', 'to', 'char']) if (typeof t[f] === 'string') t[f] = sw(t[f]);
+        if (t.type === 'fired' && typeof t.id === 'string') t.id = swEventId(t.id);
+        for (const f of ['ids', 'present', 'absent']) if (Array.isArray(t[f])) t[f] = swArr(t[f]);
+    };
+    const swFeeds = feeds => {
+        for (const list of Object.values(feeds || {})) {
+            if (!Array.isArray(list)) continue;
+            for (const it of list) {
+                if (!it || typeof it !== 'object') continue;
+                if (typeof it.by === 'string') it.by = sw(it.by);
+                if (typeof it.from === 'string') it.from = sw(it.from);
+                if (typeof it.to === 'string') it.to = sw(it.to); else if (Array.isArray(it.to)) it.to = swArr(it.to);
+                if (Array.isArray(it.comments)) it.comments.forEach(cm => { if (cm && typeof cm.by === 'string') cm.by = sw(cm.by); });
+            }
+        }
+    };
+    if (m.currentPov === oldId) m.currentPov = newId;
+    for (const c of Object.values(m.cast || {})) {
+        if (!c || typeof c !== 'object') continue;
+        for (const f of ['rel', 'nick', 'num', 'feel', 'lastSeen']) swMap(c[f]);
+        swMap(c.knows, sw, (keep, drop) => [...(keep || []), ...(drop || [])].slice(-20));
+        for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => { if (k && Array.isArray(k.with)) k.with = swArr(k.with); });
+        swMap(c.relHistory, sw, (keep, drop) => [...(drop || []), ...(keep || [])].slice(-30));
+        swMap(c.userSet, swUserSet);
+        if (Array.isArray(c.beliefs)) c.beliefs.forEach(b => { if (b && b.about) b.about = sw(b.about); });
+        if (c.secret && Array.isArray(c.secret.knownBy)) c.secret.knownBy = swArr(c.secret.knownBy);
+        if (c.mystery) {
+            if (c.mystery.linkedTo) c.mystery.linkedTo = sw(c.mystery.linkedTo);
+            if (c.mystery.leaning === oldId) c.mystery.leaning = newId;
+            if (Array.isArray(c.mystery.candidates)) c.mystery.candidates.forEach(x => { if (x && x.id) x.id = sw(x.id); });
+        }
+        if (c.outreach && Array.isArray(c.outreach.picked)) c.outreach.picked = swArr(c.outreach.picked);
+        if (c.id === newId) for (const f of ['rel', 'nick', 'num', 'feel', 'knows', 'lastSeen']) if (c[f]) delete c[f][newId];
+    }
+    swMap(m.phones, sw, (pk, pd) => {
+        pk.feeds = pk.feeds || {};
+        for (const [app, items] of Object.entries(pd.feeds || {})) pk.feeds[app] = [...(pk.feeds[app] || []), ...(items || [])];
+        pk.apps = [...(pk.apps || []), ...(pd.apps || []).filter(a => !(pk.apps || []).some(b => b.id === a.id))];
+        pk.appState = Object.assign({}, pd.appState || {}, pk.appState || {});
+        if (pd.seen) pk.seen = Object.assign({}, pd.seen, pk.seen || {});
+        return pk;
+    });
+    for (const ph of Object.values(m.phones || {})) {
+        if (!ph || typeof ph !== 'object') continue;
+        swMap(ph.seen, swCkey, (a, b) => Math.max(Number(a) || 0, Number(b) || 0));
+        swFeeds(ph.feeds);
+    }
+    swFeeds(m.publicFeeds);
+    swMap(m.hiddenChats, sw, (a, b) => Object.assign({}, b, a));
+    for (const hc of Object.values(m.hiddenChats || {})) swMap(hc, swCkey, (a, b) => Math.max(Number(a) || 0, Number(b) || 0));
+    swMap(m.minds, sw, (a, b) => {
+        const fa = (a && a.facts) || [], fb = (b && b.facts) || [];
+        const seen = new Set(fa.map(x => x.from || x.text));
+        return { facts: [...fa, ...fb.filter(x => !seen.has(x.from || x.text))].slice(-40) };
+    });
+    swMap(m.inventory, sw, (a, b) => [...(a || []), ...(b || [])]);
+    if (m.backlog && typeof m.backlog === 'object') {
+        const swLines = v => { const ls = Array.isArray(v) ? v : (v && Array.isArray(v.lines) ? v.lines : null); if (ls) ls.forEach(l => { if (l && l.by) l.by = sw(l.by); }); };
+        const mergeEntry = (a, b) => (a && b && typeof a === 'object' && typeof b === 'object' && (b.at || 0) > (a.at || 0)) ? b : a;
+        if (m.backlog.pairs && typeof m.backlog.pairs === 'object') {
+            swMap(m.backlog.pairs, swPair, mergeEntry);
+            for (const [pk, entry] of Object.entries(m.backlog.pairs)) {
+                const parts = pk.split('+');
+                if (parts.length === 2 && parts[0] === parts[1]) { delete m.backlog.pairs[pk]; continue; }
+                swLines(entry);
+            }
+        }
+        if (m.backlog.groups && typeof m.backlog.groups === 'object') {
+            swMap(m.backlog.groups, swCkey, mergeEntry);
+            for (const entry of Object.values(m.backlog.groups)) swLines(entry);
+        }
+        swMap(m.backlog, k => (k === 'pairs' || k === 'groups') ? k : (k.includes('+') ? swPair(k) : sw(k)), (a, b) => (a && typeof a === 'object' && !Array.isArray(a) && b && typeof b === 'object' && !Array.isArray(b)) ? Object.assign({}, b, a) : a);
+        for (const [bk, bl] of Object.entries(m.backlog)) {
+            if (bk === 'pairs' || bk === 'groups' || !bl || typeof bl !== 'object') continue;
+            if (bl.dms) swMap(bl.dms);
+            if (bl.groups) { swMap(bl.groups, swCkey); for (const lines of Object.values(bl.groups)) swLines(lines); }
+            swLines(bl);
+        }
+    }
+    if (m.scene) { if (m.scene.pins) m.scene.pins = swArr(m.scene.pins); if (m.scene.excludes) m.scene.excludes = swArr(m.scene.excludes); if (m.scene.present) m.scene.present = swArr(m.scene.present); }
+    (m.groups || []).forEach(g => { if (g && Array.isArray(g.members)) g.members = swArr(g.members); });
+    (m.networks || []).forEach(n => { if (n && n.groupOut) for (const k of Object.keys(n.groupOut)) n.groupOut[k] = swArr(n.groupOut[k]); });
+    for (const r of Object.values(m.blocks || {})) {
+        if (!r || typeof r !== 'object') continue;
+        if (r.pov) r.pov = sw(r.pov);
+        if (r.ckey) r.ckey = swCkey(r.ckey);
+    }
+    (m.queue || []).forEach(q => { if (!q) return; if (q.by) q.by = sw(q.by); if (q.chars) q.chars = swArr(q.chars); if (q.knowers) q.knowers = swArr(q.knowers); });
+    (m.threads || []).forEach(t => { if (!t) return; t.a = sw(t.a); t.b = sw(t.b); if (Array.isArray(t.knowers)) t.knowers = swArr(t.knowers); });
+    if (merge && Array.isArray(m.threads)) m.threads = m.threads.filter(t => t && t.a !== t.b);
+    (m.events || []).forEach(ev => {
+        if (!ev) return;
+        if (Array.isArray(ev.targets)) ev.targets = swArr(ev.targets);
+        if (Array.isArray(ev.knowIds)) ev.knowIds = swArr(ev.knowIds);
+        if (ev.conditions) { if (Array.isArray(ev.conditions.present)) ev.conditions.present = swArr(ev.conditions.present); if (Array.isArray(ev.conditions.absent)) ev.conditions.absent = swArr(ev.conditions.absent); }
+        (ev.triggers || []).forEach(swTrig);
+    });
+    (m.eventLog || []).forEach(el => { if (!el) return; if (el.eventId) el.eventId = swEventId(el.eventId); if (Array.isArray(el.knowers)) el.knowers = swArr(el.knowers); });
+    if (Array.isArray(m.flags)) m.flags = [...new Set(m.flags.map(swEventId))];
+    (m.rules || []).forEach(r => {
+        if (!r) return;
+        if (r.scope && r.scope.kind === 'profile') r.scope.id = sw(r.scope.id);
+        if (r.when) { if (Array.isArray(r.when.present)) r.when.present = swArr(r.when.present); if (Array.isArray(r.when.absent)) r.when.absent = swArr(r.when.absent); }
+        if (r.then) {
+            for (const f of ['from', 'sender', 'to']) if (typeof r.then[f] === 'string') r.then[f] = sw(r.then[f]);
+            for (const f of ['whoIds', 'toIds', 'never', 'to']) if (Array.isArray(r.then[f])) r.then[f] = swArr(r.then[f]);
+        }
+        (r.triggers || []).forEach(swTrig);
+    });
+    (m.appCadence || []).forEach(cd => { if (cd && Array.isArray(cd.triggers)) cd.triggers.forEach(swTrig); });
+    (m.quests || []).forEach(q => { if (!q) return; if (Array.isArray(q.targets)) q.targets = swArr(q.targets); (q.stages || []).forEach(st => (st && st.triggers || []).forEach(swTrig)); });
+    const swLore = v => { if (!v || typeof v !== 'object') return; if (v.charId) v.charId = sw(v.charId); if (Array.isArray(v.knowers)) v.knowers = swArr(v.knowers); if (typeof v.ref === 'string' && v.ref === 'char:' + oldId) v.ref = 'char:' + newId; };
+    (m.loreInbox || []).forEach(swLore);
+    Object.values(m.loreMap || {}).forEach(swLore);
+    (m.memoryInbox || []).forEach(x => { if (x && x.who) x.who = sw(x.who); });
+    (m.memoryLog || []).forEach(x => { if (x && x.who) x.who = sw(x.who); });
+    Object.values(m.images || {}).forEach(x => { if (x && x.owner) x.owner = sw(x.owner); });
+    (m.imageSlots || []).forEach(x => { if (x && x.owner) x.owner = sw(x.owner); });
+    (m.outreachLog || []).forEach(x => { if (!x) return; if (x.from) x.from = sw(x.from); if (Array.isArray(x.to)) x.to = swArr(x.to); });
+    (m.ruleLog || []).forEach(x => { if (!x) return; if (x.from) x.from = sw(x.from); if (Array.isArray(x.to)) x.to = swArr(x.to); });
+    for (const ap of Object.values(m.appProfiles || {})) {
+        if (!ap || typeof ap !== 'object') continue;
+        if (Array.isArray(ap.installedOn)) ap.installedOn = swArr(ap.installedOn);
+        if (ap.levers && Array.isArray(ap.levers.activeIds)) ap.levers.activeIds = swArr(ap.levers.activeIds);
+        if (ap.data) {
+            (ap.data.scores || []).forEach(s => { if (s && s.by) s.by = sw(s.by); });
+            (ap.data.orders || []).forEach(o => { if (o && o.by) o.by = sw(o.by); });
+            (ap.data.boards || []).forEach(b => (b && b.threads || []).forEach(th => { if (th.by) th.by = sw(th.by); (th.posts || []).forEach(p => { if (p && p.by) p.by = sw(p.by); }); }));
+        }
+    }
+    if (Array.isArray(m.appSchedule)) m.appSchedule.forEach(s => { if (!s) return; if (s.owner) s.owner = sw(s.owner); if (Array.isArray(s.with)) s.with = swArr(s.with); });
+    if (m.watcher) {
+        const swW = e => {
+            if (!e || typeof e !== 'object') return;
+            if (e.a) e.a = sw(e.a); if (e.b) e.b = sw(e.b);
+            if (Array.isArray(e.with)) e.with = swArr(e.with);
+            if (e.key) e.key = swWatchKey(e.key);
+            (e.before || []).forEach(b => { if (!b) return; if (b.id) b.id = sw(b.id); if (['rel', 'num', 'nick', 'feel', 'knows', 'lastSeen', 'person'].includes(b.field) && b.key) b.key = sw(b.key); });
+        };
+        (m.watcher.log || []).forEach(swW); (m.watcher.pending || []).forEach(swW); (m.watcher.flags || []).forEach(swW);
+        if (Array.isArray(m.watcher.rejected)) m.watcher.rejected = [...new Set(m.watcher.rejected.map(swWatchKey))];
+    }
+    (m.conflicts || []).forEach(x => { if (!x) return; if (x.a) x.a = sw(x.a); if (x.b) x.b = sw(x.b); if (x.key) x.key = swConflictKey(x.key); });
+    for (const f of ['sceneSeen', 'npcSeen', 'npcUsed', 'npcPromoteNo']) swMap(m[f]);
+    if (m.trigPrev && typeof m.trigPrev === 'object') {
+        for (const f of ['rel', 'feel', 'knows', 'nets']) {
+            if (!m.trigPrev[f]) continue;
+            swMap(m.trigPrev[f]);
+            if (f !== 'nets') for (const sub of Object.values(m.trigPrev[f])) swMap(sub);
+        }
+    }
+    (m.acts || []).forEach(a => { if (!a) return; if (a.who) a.who = sw(a.who); if (a.to) a.to = sw(a.to); if (a.pov) a.pov = sw(a.pov); });
+    if (Array.isArray(m.notDupes)) m.notDupes = [...new Set(m.notDupes.map(swPair))].filter(k => k.includes('+'));
+    if (Array.isArray(m.blocked)) m.blocked = swArr(m.blocked);
+    if (m.groupBeat) { if (m.groupBeat.lastKey) m.groupBeat.lastKey = swCkey(m.groupBeat.lastKey); swMap(m.groupBeat.seen, swCkey); }
+}
+
 /** Memory for the active chat. Handles renamed/branched chats by forking the file the metadata points to. */
 export class PhoneMemory {
-    constructor() { this.mem = null; this.chatId = null; this.file = null; this._t = null; this._saving = null; this.listeners = new Set(); this.sharedFeeds = new Set(['news', 'forum']); }
+    constructor() { this.mem = null; this.chatId = null; this.file = null; this.loadError = null; this._t = null; this._saving = Promise.resolve(); this._openEpoch = 0; this.listeners = new Set(); this.sharedFeeds = new Set(['news', 'forum']); }
 
     async open() {
+        const epoch = ++this._openEpoch;
         const c = ctx();
         const chatId = c.getCurrentChatId ? c.getCurrentChatId() : c.chatId;
-        this.flush();
-        this.chatId = chatId || null;
+        await this.flush();
+        if (epoch !== this._openEpoch) return null;
+        this.chatId = chatId || null; this.loadError = null;
         if (!chatId) { this.mem = null; this.file = null; return null; }
         const meta = c.chatMetadata || {};
         const pointer = meta.phonesim || {};
         const file = fileNameFor(chatId);
-        let mem = await loadMemoryFile(file);
-        if (!mem && pointer.file && pointer.file !== file) { // branch or rename: start from the parent's memory
-            const parent = await loadMemoryFile(pointer.file);
-            if (parent) { mem = parent; mem.forkedFrom = pointer.file; mem.chatId = chatId; }
+        let mem = null;
+        try {
+            mem = await loadMemoryFile(file);
+            if (epoch !== this._openEpoch) return null;
+            if (!mem && pointer.file && pointer.file !== file) { // branch or rename: start from the parent's memory
+                const parent = await loadMemoryFile(pointer.file);
+                if (epoch !== this._openEpoch) return null;
+                if (parent) { mem = parent; mem.forkedFrom = pointer.file; mem.chatId = chatId; }
+            }
+        } catch (err) {
+            if (epoch !== this._openEpoch) return null;
+            this.loadError = err; this.mem = null; this.file = null;
+            console.error('[Phone Sim] Could not load memory (leaving file untouched):', err);
+            try { toastr.error(`Could not read ${file} (${err.message}). Your saved file was NOT overwritten; reload or check the server.`, 'Phone Sim', { timeOut: 12000 }); } catch (e) { /* no toastr */ }
+            return null;
         }
         if (!mem) mem = emptyMemory(chatId);
         const relV0 = (mem && mem.relV) || 0;
@@ -119,19 +357,34 @@ export class PhoneMemory {
         // network group chats follow both sides: group members tick the network, network ticks fill the group
         mem.groups = mem.groups || [];
         for (const n of mem.networks || []) { this.netGroups(n); if (!n.noGroup && n.groups.length) this.networkToGroup(n.id); }
+        const wasForked = !!mem.forkedFrom;
+        if (wasForked) delete mem.forkedFrom;
         if (pointer.file !== file) { try { c.updateChatMetadata({ phonesim: { file } }, false); c.saveMetadataDebounced(); } catch (e) { /* older ST */ } }
-        if (mem.forkedFrom) this.save();
+        if (wasForked) this.save();
         return mem;
     }
 
+    _enqueueSave(file, mem) {
+        if (!file || !mem) return this._saving;
+        mem.updated = Date.now();
+        const payload = JSON.stringify(mem);
+        this._saving = (this._saving || Promise.resolve()).catch(() => {}).then(() => uploadMemoryJson(file, payload)).catch(e => {
+            console.error('[Phone Sim]', e);
+            try { toastr.error(String(e.message || e), 'Phone Sim'); } catch (x) { /* no toastr */ }
+        });
+        return this._saving;
+    }
     save(now) {
-        if (!this.mem || !this.file) return;
-        clearTimeout(this._t);
-        const run = () => { const m = this.mem, f = this.file; this._saving = saveMemoryFile(f, m).catch(e => { console.error('[Phone Sim]', e); toastr.error(String(e.message || e), 'Phone Sim'); }); };
+        if (!this.mem || !this.file || this.loadError) return;
+        clearTimeout(this._t); this._t = null;
+        const run = () => { this._t = null; this._enqueueSave(this.file, this.mem); };
         if (now) run(); else this._t = setTimeout(run, 800);
         this.listeners.forEach(fn => { try { fn(); } catch (e) { /* ignore */ } });
     }
-    flush() { if (this._t) { clearTimeout(this._t); this._t = null; if (this.mem && this.file) saveMemoryFile(this.file, this.mem).catch(() => {}); } }
+    flush() {
+        if (this._t) { clearTimeout(this._t); this._t = null; if (this.mem && this.file && !this.loadError) this._enqueueSave(this.file, this.mem); }
+        return this._saving || Promise.resolve();
+    }
     onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
 
     /* ---------- cast ---------- */
@@ -139,7 +392,7 @@ export class PhoneMemory {
     resolveId(raw) {
         const cast = (this.mem && this.mem.cast) || {}; const n = slug(raw); if (!n) return '';
         if (cast[n]) return n;
-        const merged = (this.mem.mergedIds || {})[n]; if (merged && cast[merged]) return merged;
+        const merged = ((this.mem && this.mem.mergedIds) || {})[n]; if (merged && cast[merged]) return merged;
         for (const c of Object.values(cast)) if ([c.name, c.handle, ...(c.aliases || []), ...revealedNames(c)].some(x => slug(x) === n)) return c.id;
         { const sid = secretOwner(cast, raw); if (sid) return sid; } // a secret real name still finds its person
         for (const c of Object.values(cast)) for (const [oid, nk] of Object.entries(c.nick || {})) if (cast[oid] && slug(nk) === n) return oid;
@@ -164,23 +417,32 @@ export class PhoneMemory {
     mergeChar(keep, drop) {
         const m = this.mem; if (!m || !m.cast[keep] || !m.cast[drop] || keep === drop) return false;
         const K = m.cast[keep], D = m.cast[drop];
-        for (const [k, v] of Object.entries(D)) { if (['id', 'rel', 'nick', 'num', 'aliases', 'networks', 'pending', 'firstSeen', 'source'].includes(k)) continue; if ((K[k] == null || K[k] === '') && v != null && v !== '') K[k] = v; }
+        const skip = new Set(['id', 'rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory', 'userSet', 'netRel', 'beliefs', 'persona', 'secret', 'mystery', 'memories', 'offscreen', 'aliases', 'networks', 'pending', 'firstSeen', 'source']);
+        for (const [k, v] of Object.entries(D)) { if (skip.has(k)) continue; if ((K[k] == null || K[k] === '') && v != null && v !== '') K[k] = JSON.parse(JSON.stringify(v)); }
+        for (const f of ['rel', 'nick', 'num', 'feel', 'lastSeen', 'userSet', 'netRel', 'networks']) if (D[f] || K[f]) K[f] = Object.assign({}, D[f] || {}, K[f] || {});
+        if (D.knows) { K.knows = K.knows || {}; for (const [k, list] of Object.entries(D.knows)) K.knows[k] = [...(K.knows[k] || []), ...(list || [])].slice(-20); }
+        if (D.relHistory) { K.relHistory = K.relHistory || {}; for (const [k, list] of Object.entries(D.relHistory)) K.relHistory[k] = [...(list || []), ...(K.relHistory[k] || [])].slice(-30); }
+        if (Array.isArray(D.beliefs) && D.beliefs.length) {
+            const have = new Set((K.beliefs || []).map(b => String((b && b.text) || '').toLowerCase()));
+            K.beliefs = [...(K.beliefs || []), ...D.beliefs.filter(b => b && !have.has(String(b.text || '').toLowerCase()))].slice(-30);
+        }
+        if (D.persona) { K.persona = K.persona || {}; for (const [k, v] of Object.entries(D.persona)) if (!K.persona[k] && v) K.persona[k] = v; }
+        if (D.secret && !K.secret) K.secret = JSON.parse(JSON.stringify(D.secret));
+        else if (D.secret && K.secret) {
+            const toArr = s => Array.isArray(s) ? s : String(s || '').split(',').map(x => x.trim()).filter(Boolean);
+            K.secret.names = [...new Set([...toArr(K.secret.names), ...toArr(D.secret.names)])];
+            K.secret.knownBy = [...new Set([...(K.secret.knownBy || []), ...(D.secret.knownBy || [])])];
+        }
+        if (D.mystery && !K.mystery) K.mystery = JSON.parse(JSON.stringify(D.mystery));
+        if (D.memories && !K.memories) K.memories = JSON.parse(JSON.stringify(D.memories));
+        if (Array.isArray(D.offscreen) && D.offscreen.length) K.offscreen = [...(K.offscreen || []), ...D.offscreen].slice(-20);
         K.aliases = [...new Set([...(K.aliases || []), D.name, D.handle, drop, ...(D.aliases || [])].filter(x => x && slug(x) !== keep))].slice(0, 16);
-        for (const f of ['rel', 'nick', 'num']) K[f] = Object.assign({}, D[f] || {}, K[f] || {});
-        K.networks = Object.assign({}, D.networks || {}, K.networks || {});
-        delete K.rel[keep]; delete K.nick[keep]; if (K.num) delete K.num[keep];
-        for (const c of Object.values(m.cast)) for (const f of ['rel', 'nick', 'num']) if (c[f] && Object.prototype.hasOwnProperty.call(c[f], drop)) { if (!Object.prototype.hasOwnProperty.call(c[f], keep)) c[f][keep] = c[f][drop]; delete c[f][drop]; }
-        const P = m.phones || {}; if (P[drop]) { const pk = this.phone(keep), pd = P[drop];
-            for (const [app, items] of Object.entries(pd.feeds || {})) pk.feeds[app] = [...(pk.feeds[app] || []), ...(items || [])];
-            pk.apps = [...(pk.apps || []), ...(pd.apps || []).filter(a => !(pk.apps || []).some(b => b.id === a.id))];
-            pk.appState = Object.assign({}, pd.appState || {}, pk.appState || {}); delete P[drop]; }
-        if (m.minds && m.minds[drop]) { m.minds[keep] = m.minds[keep] || m.minds[drop]; delete m.minds[drop]; }
-        if (m.scene && m.scene.pins) m.scene.pins = [...new Set(m.scene.pins.map(x => x === drop ? keep : x))];
-        (m.groups || []).forEach(g => { g.members = [...new Set((g.members || []).map(x => x === drop ? keep : x))]; });
-        if (m.hiddenChats && m.hiddenChats[drop]) { m.hiddenChats[keep] = Object.assign({}, m.hiddenChats[drop], m.hiddenChats[keep] || {}); delete m.hiddenChats[drop]; }
+        scrubAliases(K);
+        delete m.cast[drop];
+        rewriteCharId(m, drop, keep, { merge: true });
         (m.mergedIds = m.mergedIds || {})[drop] = keep;
         for (const [k, v] of Object.entries(m.mergedIds)) if (v === drop) m.mergedIds[k] = keep;
-        delete m.cast[drop];
+        for (const [k, v] of Object.entries(m.renamedIds || {})) if (v === drop) m.renamedIds[k] = keep;
         return true;
     }
     /**
@@ -192,24 +454,11 @@ export class PhoneMemory {
         const m = this.mem; if (!m || !m.cast[oldId]) return '';
         let id = slug(newId); if (!id) return ''; if (id === oldId) return oldId;
         if (m.cast[id]) { let i = 2; while (m.cast[id + i]) i++; id = id + i; }
-        const PROSE = new Set(['text', 'desc', 'bio', 'texting', 'look', 'summary', 'title', 'body', 'content', 'prompt', 'name', 'handle', 'label', 'msg', 'caption', 'brief', 'why', 'note', 'notes', 'html', 'css', 'js', 'raw', 'aliases', 'places', 'area', 'role', 'work']);
-        const swapKey = k => { if (k === oldId) return id; if (k.includes('+')) { const pre = k.match(/^[A-Z]:/) ? k.slice(0, 2) : ''; const parts = k.slice(pre.length).split('+'); if (parts.includes(oldId)) return pre + parts.map(x => x === oldId ? id : x).sort().join('+'); } return k; };
-        const walk = (o, depth) => {
-            if (!o || typeof o !== 'object' || depth > 12) return o;
-            if (Array.isArray(o)) { for (let i = 0; i < o.length; i++) { if (o[i] === oldId) o[i] = id; else walk(o[i], depth + 1); } return o; }
-            for (const k of Object.keys(o)) {
-                const v = o[k]; const nk = PROSE.has(k) ? k : swapKey(k);
-                if (typeof v === 'string') { if (!PROSE.has(k) && v === oldId) o[k] = id; else if (!PROSE.has(k) && /^[A-Z]:[^ ]*\+/.test(v)) o[k] = swapKey(v); }
-                else walk(v, depth + 1);
-                if (nk !== k) { if (!(nk in o)) o[nk] = o[k]; delete o[k]; }
-            }
-            return o;
-        };
         const c = m.cast[oldId]; delete m.cast[oldId];
-        for (const [k, v] of Object.entries(m)) if (k !== 'cast' && k !== 'renamedIds' && k !== 'mergedIds') walk(v, 0);
-        walk(m.cast, 0); // other people's rel/nick/num/feel/knows keyed by this id
-        c.id = id; m.cast[id] = c; walk(c, 0);
+        c.id = id; m.cast[id] = c;
+        rewriteCharId(m, oldId, id, { merge: false });
         c.aliases = (c.aliases || []).filter(a => slug(a) !== oldId);
+        scrubAliases(c);
         const R = m.renamedIds = m.renamedIds || {}; R[oldId] = id; for (const [k, v] of Object.entries(R)) if (v === oldId) R[k] = id;
         for (const [k, v] of Object.entries(m.mergedIds || {})) if (v === oldId) m.mergedIds[k] = id;
         return id;
@@ -249,13 +498,13 @@ export class PhoneMemory {
         scrubAliases(cur);
         if (p.rel) cur.rel = Object.assign({}, p.rel, cur.rel || {});
         if (p.nick) cur.nick = Object.assign({}, p.nick, cur.nick || {});
-        if (p.kind && ['character', 'npc', 'entity'].includes(p.kind) && !(userOwned && cur.kind)) cur.kind = p.kind;
+        if (p.kind && ['character', 'npc', 'entity', 'mystery'].includes(p.kind) && !(userOwned && cur.kind) && !(cur.kind === 'mystery' && source !== 'user')) cur.kind = p.kind;
         if (p.networks && typeof p.networks === 'object') { // AI may give ["net-id"] or { "net-id": { role } }
             const add = Array.isArray(p.networks) ? Object.fromEntries(p.networks.map(n => typeof n === 'string' ? [slug(n), {}] : [slug(n.id || n.name), { role: n.role || '' }]).filter(x => x[0])) : p.networks;
             cur.networks = Object.assign({}, add, cur.networks || {});
         }
         if (p.hasPhone != null && !(userOwned && cur.hasPhone != null)) cur.hasPhone = !!p.hasPhone;
-        if (cur.hasPhone == null) cur.hasPhone = cur.kind !== 'entity';
+        if (cur.hasPhone == null) cur.hasPhone = cur.kind !== 'entity' && cur.kind !== 'mystery';
         normalizeProfile(cur);
         this.mem.cast[id] = cur;
         return cur;
@@ -265,10 +514,19 @@ export class PhoneMemory {
         // never creates people as a side effect: both must already be in the cast
         const ia = this.resolveId(r.a), ib = this.resolveId(r.b); if (!ia || !ib || ia === ib) return;
         const a = this.mem.cast[ia], b = this.mem.cast[ib]; a.rel = a.rel || {}; b.rel = b.rel || {}; a.nick = a.nick || {}; b.nick = b.nick || {};
-        if (r.type) { if (!b.rel[a.id] || !b.locked) b.rel[a.id] = r.type; if (!a.rel[b.id] || !a.locked) a.rel[b.id] = r.typeBA || REL_REVERSE[r.type] || r.type; } // r.type = what A is to B, stored on B's side
-        if (r.nickAforB && (!a.nick[b.id] || !a.locked)) a.nick[b.id] = r.nickAforB;
-        if (r.nickBforA && (!b.nick[a.id] || !b.locked)) b.nick[a.id] = r.nickBforA;
-        if (r.number != null) { a.num = a.num || {}; b.num = b.num || {}; if (!a.locked || a.num[b.id] == null) a.num[b.id] = !!r.number; if (!b.locked || b.num[a.id] == null) b.num[a.id] = !!r.number; }
+        if (r.type) {
+            if (!b.rel[a.id] || !b.locked) b.rel[a.id] = r.type;
+            const back = r.typeBA || mirrorRel(r.type);
+            if (back && (!a.rel[b.id] || !a.locked)) a.rel[b.id] = back;
+        } // r.type = what A is to B, stored on B's side
+        if (r.nickAforB && !isSecretName(b, r.nickAforB) && (!a.nick[b.id] || !a.locked)) a.nick[b.id] = r.nickAforB;
+        if (r.nickBforA && !isSecretName(a, r.nickBforA) && (!b.nick[a.id] || !b.locked)) b.nick[a.id] = r.nickBforA;
+        if (r.number != null) {
+            const hasNum = typeof r.number === 'string' ? !/^(no|false|0|off|)$/i.test(r.number.trim()) : !!r.number;
+            a.num = a.num || {}; b.num = b.num || {};
+            if (!a.locked || a.num[b.id] == null) a.num[b.id] = hasNum;
+            if (!b.locked || b.num[a.id] == null) b.num[a.id] = hasNum;
+        }
     }
     /** From the AI: adds members and fills a blank description/vibe; never overrides what the user set. */
     addGroup(g) {
@@ -297,7 +555,7 @@ export class PhoneMemory {
     netsOfGroup(name) { const k = String(name || '').toLowerCase(); return (this.mem.networks || []).filter(n => this.netGroups(n).some(g => String(g).toLowerCase() === k)); }
     netMembers(netId) {
         const cast = Object.values(this.mem.cast).filter(c => c.networks && c.networks[netId]);
-        const ids = cast.filter(c => c.hasPhone !== false && kindOf(c) !== 'entity').map(c => c.id);
+        const ids = cast.filter(c => c.hasPhone !== false && !['entity', 'mystery'].includes(kindOf(c))).map(c => c.id);
         const admin = cast.find(c => kindOf(c) === 'entity'); if (admin) ids.unshift(admin.id);
         return ids;
     }
@@ -373,7 +631,7 @@ export class PhoneMemory {
             for (const [k, r] of Object.entries(this.mem.blocks)) {
                 const involved = r.pov === id || String(r.ckey || '').split(/[:+]/).includes(id);
                 if (!involved) continue;
-                if (r.kind === 'user' || r.kind === 'action') delete this.mem.blocks[k];
+                if (['user', 'action', 'event', 'rule'].includes(r.kind) || String(k).startsWith('u:')) delete this.mem.blocks[k];
                 else r.cleared = true; // narrator-made phone screens: hidden from the phones, the story message stays
             }
         }
@@ -381,11 +639,35 @@ export class PhoneMemory {
         if (mode === 'all') { delete this.mem.minds[id]; this.mem.queue = this.mem.queue.filter(q => !(q.status === 'new' && q.by === id)); }
     }
     deleteChar(id, block) {
-        if (!this.mem || !id) return;
-        delete this.mem.cast[id]; delete this.mem.phones[id]; delete this.mem.minds[id];
-        Object.values(this.mem.cast).forEach(c => { if (c.rel) delete c.rel[id]; if (c.nick) delete c.nick[id]; if (c.num) delete c.num[id]; });
-        this.mem.scene.pins = this.mem.scene.pins.filter(x => x !== id);
-        if (block && !this.mem.blocked.includes(id)) this.mem.blocked.push(id);
+        const m = this.mem; if (!m || !id) return;
+        delete m.cast[id]; delete m.phones[id]; delete m.minds[id];
+        if (m.hiddenChats) delete m.hiddenChats[id];
+        if (m.inventory) delete m.inventory[id];
+        if (m.backlog) {
+            if (id !== 'pairs' && id !== 'groups') delete m.backlog[id];
+            if (m.backlog.pairs && typeof m.backlog.pairs === 'object') for (const k of Object.keys(m.backlog.pairs)) if (k.split('+').includes(id)) delete m.backlog.pairs[k];
+            for (const k of Object.keys(m.backlog)) if (k.includes('+') && k.split('+').includes(id)) delete m.backlog[k];
+        }
+        for (const f of ['sceneSeen', 'npcSeen', 'npcUsed', 'npcPromoteNo']) if (m[f]) delete m[f][id];
+        if (m.currentPov === id) m.currentPov = '';
+        Object.values(m.cast).forEach(c => {
+            for (const f of ['rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory']) if (c[f]) delete c[f][id];
+            for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => { if (k && Array.isArray(k.with)) k.with = k.with.filter(x => x !== id); });
+            if (c.userSet) for (const k of Object.keys(c.userSet)) if (/^(rel|num|nick|feel|know):/.test(k) && k.split(':')[1] === id) delete c.userSet[k];
+            if (Array.isArray(c.beliefs)) c.beliefs.forEach(b => { if (b && b.about === id) b.about = ''; });
+            if (c.secret && Array.isArray(c.secret.knownBy)) c.secret.knownBy = c.secret.knownBy.filter(x => x !== id);
+            if (c.mystery && c.mystery.linkedTo === id) c.mystery.linkedTo = '';
+            if (c.outreach && Array.isArray(c.outreach.picked)) c.outreach.picked = c.outreach.picked.filter(x => x !== id);
+        });
+        if (Array.isArray(m.threads)) m.threads = m.threads.filter(t => t && t.a !== id && t.b !== id);
+        (m.groups || []).forEach(g => { if (g && Array.isArray(g.members)) g.members = g.members.filter(x => x !== id); });
+        (m.networks || []).forEach(n => { if (n && n.groupOut) for (const k of Object.keys(n.groupOut)) n.groupOut[k] = (n.groupOut[k] || []).filter(x => x !== id); });
+        for (const v of Object.values(m.loreMap || {})) if (v && Array.isArray(v.knowers) && v.knowers.length) { v.knowers = v.knowers.filter(x => x !== id); if (!v.knowers.length) v.knowers = ['__none__']; }
+        if (Array.isArray(m.loreInbox)) m.loreInbox = m.loreInbox.filter(x => x && x.charId !== id);
+        if (Array.isArray(m.memoryInbox)) m.memoryInbox = m.memoryInbox.filter(x => x && x.who !== id);
+        m.scene.pins = (m.scene.pins || []).filter(x => x !== id);
+        m.scene.excludes = (m.scene.excludes || []).filter(x => x !== id);
+        if (block && !m.blocked.includes(id)) m.blocked.push(id);
     }
     unblock(id) { if (this.mem) this.mem.blocked = this.mem.blocked.filter(x => x !== id); }
 
@@ -413,7 +695,7 @@ export class PhoneMemory {
         p.apps = p.apps || []; p.feeds = p.feeds || {}; p.appState = p.appState || {}; return p;
     }
     /** NPCs and people without a phone profile: no app content on their own phone (they can still text). */
-    noPhoneContent(id) { const c = this.mem && this.mem.cast && this.mem.cast[id]; return !!(c && (c.kind === 'npc' || c.kind === 'entity' || c.hasPhone === false)); }
+    noPhoneContent(id) { const c = this.mem && this.mem.cast && this.mem.cast[id]; return !!(c && (c.kind === 'npc' || c.kind === 'entity' || c.kind === 'mystery' || c.hasPhone === false)); }
     addFeed(owner, appId, items) {
         if (!owner || !appId || !items) return;
         let k = slug(appId) || 'notes'; if (k === 'guild') k = 'jobs';
@@ -461,18 +743,34 @@ export class PhoneMemory {
     pending() { return this.mem ? this.mem.queue.filter(q => q.status === 'new' || q.status === 'retract') : []; }
     markSent(ids, forKey) { const set = new Set(ids); (this.mem ? this.mem.queue : []).forEach(q => { if (set.has(q.id)) { q.status = q.status === 'retract' ? 'retracted' : 'sent'; q.sentAt = Date.now(); q.sentFor = forKey || null; } }); }
     resend(id) { const q = this.mem && this.mem.queue.find(x => x.id === id); if (q) { q.status = 'new'; q.checked = true; q.userSet = true; } return q; }
-    retract(id) { const q = this.mem && this.mem.queue.find(x => x.id === id); if (q) { q.status = q.status === 'sent' ? 'retract' : 'retracted'; } return q; }
-    removeQueued(id) { if (this.mem) this.mem.queue = this.mem.queue.filter(q => q.id !== id); }
+    retract(id) { const q = this.mem && this.mem.queue.find(x => x.id === id); if (q) { q.status = q.status === 'sent' ? 'retract' : 'retracted'; this.unlearnFrom(id); } return q; }
+    removeQueued(id) { if (this.mem) { this.mem.queue = this.mem.queue.filter(q => q.id !== id); this.unlearnFrom(id); } }
     /** legacy name used by older code paths */
     addPending(text) { return this.queue({ text, kind: 'legacy' }); }
 
     /* ---------- per-character knowledge ---------- */
-    learn(charId, text, from) {
+    learn(charId, text, from, mesId = null) {
         if (!this.mem || !charId || !text) return;
         const m = this.mem.minds[charId] || (this.mem.minds[charId] = { facts: [] });
-        if (m.facts.some(f => f.from && f.from === from)) return;
-        m.facts.push({ text: String(text).slice(0, 400), at: Date.now(), from: from || null });
+        if (from && m.facts.some(f => f.from && f.from === from)) return;
+        m.facts.push({ text: String(text).slice(0, 400), at: Date.now(), from: from || null, ...(mesId != null ? { mesId } : {}) });
         m.facts = m.facts.slice(-40);
+    }
+    unlearnFrom(from) {
+        if (!this.mem || !from) return 0; let n = 0;
+        for (const md of Object.values(this.mem.minds || {})) {
+            if (!md || !Array.isArray(md.facts)) continue;
+            const before = md.facts.length; md.facts = md.facts.filter(f => !f || f.from !== from); n += before - md.facts.length;
+        }
+        return n;
+    }
+    unlearnFromMes(mesId) {
+        if (!this.mem || mesId == null) return 0; let n = 0;
+        for (const md of Object.values(this.mem.minds || {})) {
+            if (!md || !Array.isArray(md.facts)) continue;
+            const before = md.facts.length; md.facts = md.facts.filter(f => !(f && f.mesId != null && f.mesId >= mesId)); n += before - md.facts.length;
+        }
+        return n;
     }
 }
 
