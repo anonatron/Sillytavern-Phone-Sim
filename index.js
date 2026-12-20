@@ -61,7 +61,7 @@ const DEFAULTS = {
     watcher: { mode: 'auto', every: 5 },
     narrator: { inject: true, depth: 1, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5 },
     // phone AI
-    ai: { enabled: true, auto: true, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
+    ai: { appTokens: 8000, enabled: true, auto: true, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
     imgBase: '',                  // blank = <ST>/user/images/
     paths: { ...DEFAULT_PATHS },
     actions: DEFAULT_ACTIONS,
@@ -1896,15 +1896,16 @@ function parseAppReply(text, { partial = false } = {}) {
     let meta = {}; if (parts.META) { try { meta = parseJsonLoose(parts.META); } catch (e) { /* keep going */ } }
     const out = Object.assign({}, meta, { complete: marks.some(x => x.k === 'END') });
     if (parts.HTML != null) out.html = parts.HTML; if (parts.CSS != null) out.css = parts.CSS; if (parts.JS != null) out.js = parts.JS;
-    if (!out.complete && !partial) throw new Error('The app reply was cut off before the end. Raise the phone AI max tokens, or ask for a smaller change.');
+    if (!out.complete && !partial) throw new Error('The app reply was cut off before the end. Raise “Max tokens for building apps” in the Phone Sim settings, or ask for a smaller change.');
     return out;
 }
-const APP_TOKENS = () => Math.max(8000, Number(S().ai.maxTokens) || 0);
+const APP_TOKENS = () => Math.max(1000, Number(S().ai.appTokens) || 8000);
+const appSys = sys => sys.split('{{appKB}}').join(String(Math.max(8, Math.round(APP_TOKENS() * 3 / 1000)))); // ~3 bytes of code per token
 export async function buildAppFor(id, request) {
     const s = S(); if (!mem() || !id) return;
     const t = toastr.info(`Building an app for ${E().charById(id).name}…`, 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseAppReply(await callPhoneAI({ system: P.APP_SYSTEM, user: P.fillTemplate(P.APP_USER, { character: charSheetFor(id), context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent the one app this character would obviously have that nobody else would, tied to their personality and the current plot.' }) }, s, { maxTokens: APP_TOKENS() }));
+        const j = parseAppReply(await callPhoneAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: charSheetFor(id), context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent the one app this character would obviously have that nobody else would, tied to their personality and the current plot.' }) }, s, { maxTokens: APP_TOKENS() }));
         if (!j.html) throw new Error('The AI did not return app HTML.');
         const app = { id: slug(j.id || j.label) || 'app' + Date.now(), label: String(j.label || 'App').slice(0, 18), icon: j.icon || '✨', color: j.color || '#8b5cf6', html: j.html, css: j.css || '', js: j.js || '', about: j.about || '', request: request || '', created: Date.now() };
         const ph = state.memory.phone(id); ph.apps = ph.apps.filter(a => a.id !== app.id); ph.apps.push(app);
@@ -2385,7 +2386,7 @@ export async function createApp({ request = '', kit = '', installOn = [], label 
             def = { id: slug(j.id || j.label || label || kit) || kit + Date.now().toString(36), label: String(label || j.label || kit).slice(0, 18), icon: j.icon || '📱', color: j.color || '#8b5cf6', about: j.about || '', kit, context: j.context || '', triggers: j.triggers || '', levers: Object.assign({}, KIT_LEVERS[kit], j.levers || {}) };
         } else {
             const owner = installOn[0]; const who = owner ? charSheetFor(owner) : '(an app for this story world; several characters may have it)';
-            const j = parseAppReply(await callPhoneAI({ system: P.APP_SYSTEM, user: P.fillTemplate(P.APP_USER, { character: who, context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent an app that fits this story world.' }) }, s, { maxTokens: APP_TOKENS(), label: 'new app' }));
+            const j = parseAppReply(await callPhoneAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: who, context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent an app that fits this story world.' }) }, s, { maxTokens: APP_TOKENS(), label: 'new app' }));
             if (!j.html) throw new Error('The AI did not return app HTML.');
             def = { id: slug(j.id || j.label) || 'app' + Date.now().toString(36), label: String(label || j.label || 'App').slice(0, 18), icon: j.icon || '✨', color: j.color || '#8b5cf6', html: j.html, css: j.css || '', js: j.js || '', about: j.about || '' };
         }
@@ -2414,7 +2415,7 @@ export async function editAppAI(id, change) {
         const owner = (p.installedOn || [])[0]; const saved = owner && m.phones && m.phones[owner] && m.phones[owner].appState ? m.phones[owner].appState[id] || m.phones[owner].appState[id.replace(/^x-/, '')] : null;
         const cur = `===META===\n${JSON.stringify({ label: p.label, icon: p.icon, color: p.color, about: p.about })}\n===HTML===\n${p.html || ''}\n===CSS===\n${p.css || ''}\n===JS===\n${p.js || ''}\n===END===`;
         const user = `CURRENT APP:\n${cur}\n\nSAVED DATA (PHX.state on ${owner ? nameOf(owner) : 'a'} phone; keep it compatible):\n${JSON.stringify(saved || {}).slice(0, 3000)}\n\nOWNER: ${owner ? charSheetFor(owner) : '(several characters)'}\n\nSTORY RIGHT NOW:\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nCHANGE: ${change}\n\nWrite the changed sections now.`;
-        const j = parseAppReply(await callPhoneAI({ system: P.APP_EDIT_SYSTEM, user }, s, { maxTokens: APP_TOKENS(), label: `edit ${p.label}` }));
+        const j = parseAppReply(await callPhoneAI({ system: appSys(P.APP_EDIT_SYSTEM), user }, s, { maxTokens: APP_TOKENS(), label: `edit ${p.label}` }));
         if (j.html == null && j.js == null && j.css == null && !j.label) throw new Error('The AI returned no changes.');
         saveAppProfile(id, { label: j.label || p.label, icon: j.icon || p.icon, color: j.color || p.color, about: j.about || p.about, html: j.html ?? p.html, css: j.css ?? p.css, js: j.js ?? p.js });
         const what = ['html', 'css', 'js'].filter(k => j[k] != null).map(k => k.toUpperCase()).join(', ');
@@ -2528,7 +2529,7 @@ export function contextDashboard() {
         row('groupbeat', 'inject', 'Group chat beat (recent lines of a group chat someone present is in)', 'every N story replies, when one fits', 'narrator.groupBeat', { path: 'narrator.groupBeatEvery', label: 'every N replies', min: 1, max: 50, step: 1 }),
         row('handoff', 'inject', 'Story Queue hand-off (what happened on phones)', 'when the queue has items', 'story.queue', { path: 'story.queueBudget', label: 'items', min: 0, max: 30, step: 1 }),
         row('quests', 'inject', 'Quest texture hints (reader-only)', 'when a quest stage allows it', null, null),
-        row('expand', 'call', 'Expand <phone> tags into screens', 'each narrator reply with a phone tag', 'ai.auto', { path: 'ai.maxTokens', label: 'max tokens', min: 300, max: 8000, step: 100 }),
+        row('expand', 'call', 'Expand <phone> tags into screens', 'each narrator reply with a phone tag', 'ai.auto', { path: 'ai.maxTokens', label: 'max tokens', min: 300, max: 200000, step: 100 }),
         row('replies', 'call', 'Replies when you text from the phone', 'when you text', 'ai.replies', null),
         row('calls', 'call', 'Phone calls', 'when you call', 'ai.calls', null),
         row('search', 'call', 'Web search', 'when you search', 'ai.search', null),

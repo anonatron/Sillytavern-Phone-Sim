@@ -147,7 +147,7 @@ Technical rules:
 - HTML body content, CSS and vanilla JS. No external resources, no fetch, no images from the internet (use emoji, CSS gradients, inline SVG).
 - It renders in a 327x560 px sandboxed frame. Dark, glassy, mobile UI. Root font 13px. Scroll inside your own containers.
 ${APP_API}
-- Keep it under ~24 KB total.
+- Keep it under ~{{appKB}} KB total.
 
 ${APP_FORMAT}`;
 
@@ -388,7 +388,7 @@ Reply with ONLY JSON for the app's kit:
 export const APP_EDIT_SYSTEM = `You extend or change an existing phone app for an interactive story. Apply the requested change fully (new screens, features and logic, not just labels) and keep every existing feature and the user's saved data working: read SAVED DATA to see the shape of PHX.state and stay compatible with it (add new fields, never rename old ones).
 Technical rules: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame.
 ${APP_API}
-- Keep it under ~24 KB total.
+- Keep it under ~{{appKB}} KB total.
 
 Return only the sections you change, each one complete (a returned section replaces the old one whole; a section you leave out stays as it is). Always end with ===END===.
 ${APP_FORMAT}`;

@@ -63,7 +63,8 @@ function settingsHtml(s) {
     <div class="phx-grid2">
       <label>Expansion <select class="text_pole" data-s="ai.expansion">${opt('faithful', s.ai.expansion, 'Faithful (only the narrator\'s texts)')}${opt('light', s.ai.expansion, 'Light (small realistic touches)')}${opt('rich', s.ai.expansion, 'Rich (extra texts, calls, app content)')}</select></label>
       <label>Story messages sent <input class="text_pole" type="number" min="2" max="40" data-s="ai.contextMessages" value="${s.ai.contextMessages}"></label>
-      <label>Max reply tokens <input class="text_pole" type="number" min="300" max="8000" step="100" data-s="ai.maxTokens" value="${s.ai.maxTokens}"></label>
+      <label>Max reply tokens <input class="text_pole" type="number" min="300" max="200000" step="100" data-s="ai.maxTokens" value="${s.ai.maxTokens}"></label>
+      <label title="Building or editing an app with AI. Bigger apps need more. Set it as high as your API allows.">Max tokens for building apps <input class="text_pole" type="number" min="1000" max="200000" step="1000" data-s="ai.appTokens" value="${s.ai.appTokens}"></label>
       <label>Temperature (custom) <input class="text_pole" type="number" min="0" max="2" step="0.05" data-s="ai.temperature" value="${s.ai.temperature}"></label>
     </div>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.replies" ${s.ai.replies ? 'checked' : ''}> Contacts answer when you text from the phone</label>
@@ -106,7 +107,7 @@ function settingsHtml(s) {
     <div class="phx-grid2">
       <label>Events per turn (max) ${rst('events.perTurn')}<input class="text_pole" type="number" min="1" max="5" data-s="events.perTurn" value="${s.events.perTurn}"></label>
       <label>Events per story day (max, 0 = no cap) ${rst('events.perDay')}<input class="text_pole" type="number" min="0" max="20" data-s="events.perDay" value="${s.events.perDay}"></label>
-      <label>New events: token limit ${rst('events.tokens')}<input class="text_pole" type="number" min="200" max="8000" step="100" data-s="events.tokens" value="${s.events.tokens}"></label>
+      <label>New events: token limit ${rst('events.tokens')}<input class="text_pole" type="number" min="200" max="200000" step="100" data-s="events.tokens" value="${s.events.tokens}"></label>
       <label>New events: mode ${rst('events.mode')}<select class="text_pole" data-s="events.mode">${opt('approve', s.events.mode, 'Activate with approval')}${opt('surprise', s.events.mode, 'Surprise me')}${opt('suggest', s.events.mode, 'Suggest only')}</select></label>
       <label>New events: chance % ${rst('events.chance')}<input class="text_pole" type="number" min="1" max="100" data-s="events.chance" value="${s.events.chance}"></label>
       <label>New events: +% per miss ${rst('events.chanceStep')}<input class="text_pole" type="number" min="0" max="100" data-s="events.chanceStep" value="${s.events.chanceStep}"></label>

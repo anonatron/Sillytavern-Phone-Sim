@@ -78,7 +78,7 @@ export function renderEventsTab(host, api, ui) {
         <label>Type <select class="text_pole" data-e="type">${EVENT_TYPES.map(([v, l]) => opt(v, ev.type, l)).join('')}</select></label>
         <label>Mode <select class="text_pole" data-e="mode">${EVENT_MODES.map(([v, l]) => opt(v, ev.mode, l)).join('')}</select></label>
         <label>Reach <select class="text_pole" data-e="reach">${[['public', 'Public: every phone'], ['private', 'Private: only the phones involved'], ['mixed', 'Mixed: public headline + private reactions']].map(([v, l]) => opt(v, ev.reach, l)).join('')}</select></label>
-        <label>Token limit for the event call <input class="text_pole" type="number" min="200" max="8000" step="100" data-e="tokens" value="${esc(ev.tokens)}"></label>
+        <label>Token limit for the event call <input class="text_pole" type="number" min="200" max="200000" step="100" data-e="tokens" value="${esc(ev.tokens)}"></label>
       </div>
       <label>What happens <small>({{target}} = the characters below, {{pov}} = the current phone)</small><textarea class="text_pole" rows="3" data-e="prompt">${esc(ev.prompt)}</textarea></label>
       <label>About / reaches <small>(leave empty: the AI picks from the event and the scene)</small></label>
