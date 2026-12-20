@@ -4,6 +4,7 @@
 //   custom  – any OpenAI-compatible URL + key + model (sent through ST's server, so no CORS problems)
 
 const ctx = () => SillyTavern.getContext();
+let warnedStoryApi = false;
 
 function toText(res) {
     if (res == null) return '';
@@ -46,7 +47,12 @@ export async function callPhoneAI(p, s, o = {}) {
         if (s.ai.customKey) payload.custom_include_headers = `Authorization: "Bearer ${String(s.ai.customKey).replace(/"/g, '')}"`;
         raw = await c.ChatCompletionService.processRequest(payload, {}, !o.rawFinish, o.signal || null);
     } else {
-        raw = await c.generateRaw({ prompt: p.user, systemPrompt: p.system, responseLength: maxTokens, trimNames: false });
+        const api = c.mainApi || '';
+        const storyApi = api === 'novel' || api === 'kobold' || api === 'koboldhorde';
+        const hint = 'Your main connection is a story-writing text model (NovelAI-style), which caps replies at a few hundred tokens and does not follow JSON or code instructions well. In Phone Sim settings, set “Phone AI source” to a Connection profile or custom endpoint that uses a chat/instruct model.';
+        if (storyApi && !warnedStoryApi) { warnedStoryApi = true; try { toastr.warning(hint, 'Phone Sim', { timeOut: 15000 }); } catch (e) { /* no toastr */ } }
+        try { raw = await c.generateRaw({ prompt: p.user, systemPrompt: p.system, responseLength: maxTokens, trimNames: false }); }
+        catch (err) { if (storyApi) throw new Error(`${err.message || err}. ${hint}`); throw err; }
     }
     lastFinish = finishOf(raw);
     if (o.rawFinish) console.log(`[Phone Sim] ${source} reply: finish_reason=${lastFinish || '?'}, max_tokens sent=${maxTokens}`);

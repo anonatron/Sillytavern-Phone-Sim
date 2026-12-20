@@ -214,5 +214,11 @@ const LOOK = `
 .qt-header-avatar-circle{width:30px;height:30px}
 .qt-header-participants{gap:6px;margin-top:5px}
 .qt-input-real{font-size:calc(.8rem * var(--phx-fs,1.15))}
+.qt-mini{font-size:calc(.8rem * var(--phx-fs,1.15));line-height:1.35;background:linear-gradient(180deg,rgba(255,255,255,.14),rgba(255,255,255,.05)),rgba(14,16,28,var(--phx-frost,.55));backdrop-filter:blur(var(--phx-blur,16px)) saturate(140%);-webkit-backdrop-filter:blur(var(--phx-blur,16px)) saturate(140%);text-shadow:0 1px 1px rgba(0,0,0,.55);color:#fff}
+.qt-mini--me{background:linear-gradient(180deg,rgba(255,255,255,.2),rgba(255,255,255,.08)),rgba(20,22,40,var(--phx-frost,.55))}
+.qt-mini small{font-size:calc(.6rem * var(--phx-fs,1.15))}
+.qt-mrow{display:flex;align-items:flex-end;gap:6px}.qt-mrow .qt-mini{margin:4px 0}.qt-mrow .qt-avatar-bubble{width:26px;height:26px;margin-bottom:4px}
+.qt-appbar{font-size:calc(.85rem * var(--phx-fs,1.15))}.qt-appbar .qt-header-avatar-main{width:30px;height:30px}.qt-appbar-avas{display:flex;gap:3px}.qt-appbar-avas .qt-header-avatar-circle{width:24px;height:24px}
+.qt-hint{font-size:calc(.62rem * var(--phx-fs,1.15))}
 `;
 export const PHONE_CSS_FN = () => CSS + LOOK;
