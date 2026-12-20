@@ -109,10 +109,12 @@ async function callPhoneAI(p, s, o = {}) {
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = photoSheet({ eventId: o.eventId, text: p.user }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
     let out = await callPhoneAIRaw(p, s, o);
     // JSON calls: a reply with no JSON at all (prose, or a reasoning model that spent the budget thinking) gets one stricter retry with more room
-    if (/JSON/.test(p.system || '') && !/[{[]/.test(String(out).replace(/<think>[\s\S]*?(<\/think>|$)/gi, ''))) {
-        console.warn('[Phone Sim] reply had no JSON, retrying once. It began:', String(out).slice(0, 300));
+    const wantsJson = /JSON/.test(p.system || '') && (o.kind || callKind(p.system)) !== 'apps' && !o.noJsonRetry;
+    let bad = ''; if (wantsJson) { const vis = String(out).replace(/<think>[\s\S]*?(<\/think>|$)/gi, ''); if (!/[{[]/.test(vis)) bad = 'had no JSON'; else { try { parseJsonLoose(out); } catch (e) { bad = 'was not valid JSON'; } } }
+    if (bad) {
+        console.warn(`[Phone Sim] reply ${bad}, retrying once. It began:`, String(out).slice(0, 600));
         const more = Math.min(200000, Math.max(2000, (o.maxTokens || Number(s.ai.maxTokens) || 1600) * 2));
-        out = await callPhoneAIRaw(Object.assign({}, p, { user: p.user + '\n\nIMPORTANT: Reply with ONLY the JSON object described above, starting with { and ending with }. No thinking out loud, no prose, no code fences.' }), s, Object.assign({}, o, { maxTokens: more }));
+        out = await callPhoneAIRaw(Object.assign({}, p, { user: p.user + '\n\nIMPORTANT: Reply with ONLY the JSON object described above, starting with { and ending with }. Valid JSON: double quotes around every key and string, \\" for quotes inside text, no line breaks inside strings. No thinking out loud, no prose, no code fences.' }), s, Object.assign({}, o, { maxTokens: more }));
     }
     const m = mem();
     if (m) {

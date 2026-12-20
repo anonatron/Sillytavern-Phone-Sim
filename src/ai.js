@@ -77,7 +77,19 @@ export function parseJsonLoose(text) {
             if (q) s2 += '"'; while (stack.length) s2 += stack.pop() === '{' ? '}' : ']'; return s2.replace(/,\s*([}\]])/g, '$1');
         },
     ];
+    // raw line breaks / tabs inside strings, unquoted or single-quoted keys, quotes inside strings
+    const fixStrings = b => { let out = '', q = false, e2 = false; for (let i = 0; i < b.length; i++) { const ch = b[i];
+        if (q) { if (e2) { e2 = false; out += ch; continue; } if (ch === '\\') { e2 = true; out += ch; continue; }
+            if (ch === '"') { const rest = b.slice(i + 1).match(/^\s*(.)/); if (rest && !/[,:}\]]/.test(rest[1])) { out += '\\"'; continue; } q = false; out += ch; continue; }
+            if (ch === '\n') { out += '\\n'; continue; } if (ch === '\r') continue; if (ch === '\t') { out += ' '; continue; } out += ch; continue; }
+        if (ch === '"') q = true; out += ch; } return out; };
+    const keys = b => b.replace(/([{,]\s*)'([^'\n]+?)'\s*:/g, '$1"$2":').replace(/([{,]\s*)([A-Za-z_][\w-]*)\s*:/g, '$1"$2":').replace(/:\s*'([^'\n]*)'(\s*[,}\]])/g, ': "$1"$2').replace(/([\[,]\s*)'([^'\n]*)'(?=\s*[,\]])/g, '$1"$2"');
+    attempts.push(b => fixStrings(b.replace(/[“”]/g, '"')).replace(/,\s*([}\]])/g, '$1'), b => attempts[3](fixStrings(keys(b.replace(/[“”]/g, '"')))));
     for (const f of attempts) { try { return JSON.parse(f(body)); } catch (e) { /* next */ } }
+    // last resort: flat "key": "value" / [..] pairs
+    const flat = {}; let mm; const re = /"([A-Za-z_][\w-]*)"\s*:\s*("((?:[^"\\]|\\.)*)"|\[[^\]]*\]|-?\d+(?:\.\d+)?|true|false|null)/g;
+    while ((mm = re.exec(body))) { try { flat[mm[1]] = JSON.parse(mm[2].replace(/\n/g, '\\n')); } catch (e) { flat[mm[1]] = mm[3] != null ? mm[3] : mm[2]; } }
+    if (Object.keys(flat).length >= 2) return flat;
     throw new Error('Could not read the phone AI reply as JSON');
 }
 
