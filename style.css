@@ -250,3 +250,12 @@
 .phx-cadrow{border:1px solid rgba(255,255,255,.12);border-radius:8px;padding:6px 8px;margin:6px 0}
 .phx-pickgroup{margin:2px 0 4px}
 .phx-evphoto select,.phx-evphoto input{min-width:0;flex:1}
+
+/* v4.33 budget */
+.phx-bud-sum{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:6px 0}
+.phx-bud-sum>div{border:1px solid rgba(255,255,255,.12);border-radius:8px;padding:6px;text-align:center}
+.phx-bud-sum b{display:block;font-size:1.25em}.phx-bud-sum small{opacity:.75;font-size:.8em}
+.phx-bud-sum.is-over>div:first-child{border-color:#ef4444}
+.phx-bud-chart{position:relative;display:flex;align-items:flex-end;gap:3px;height:66px;padding:2px 0;margin:6px 0;border-bottom:1px solid rgba(255,255,255,.15)}
+.phx-bud-bar{flex:1;background:#3b82f6;border-radius:3px 3px 0 0;min-width:6px}.phx-bud-bar.is-over{background:#ef4444}
+.phx-bud-line{position:absolute;left:0;right:0;border-top:2px dashed #f59e0b}

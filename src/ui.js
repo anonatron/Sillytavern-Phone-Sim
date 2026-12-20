@@ -18,6 +18,7 @@ import { canonPanel, canonClick, canonChange } from './ui-canon.js';
 import { npcPanel, npcClick, npcChange } from './ui-npcs.js';
 import { renderWebTab, psychSection, psychChange, psychClick } from './ui-web.js';
 import { pinDiff } from './watcher.js';
+import { mountBudget } from './ui-budget.js';
 
 const ctx = () => SillyTavern.getContext();
 let API = null;
@@ -46,6 +47,16 @@ function settingsHtml(s) {
       <button class="menu_button" data-ui="manage">⚙ Phones & cast</button>
       <button class="menu_button" data-ui="scan">🔍 Detect cast</button>
     </div>
+
+    <h4>💰 Budget &amp; calls</h4>
+    <small>The most the phone's own AI calls could use after each of your messages, and a ceiling for it. Background calls that would pass the ceiling wait for your next message.</small>
+    <div class="phx-grid2">
+      <label>Ceiling per message <small>(tokens; 0 = none)</small><input class="text_pole" type="number" min="0" max="2000000" step="500" data-s="budget.perMessage"></label>
+      <label>When a message would go over <select class="text_pole" data-s="budget.overflow"><option value="defer">Extra calls wait for the next message</option><option value="allow">Run anyway, just warn me</option></select></label>
+      <label>Project over <span class="phx-row"><input class="text_pole" type="number" min="2" max="60" data-s="budget.horizon" style="width:70px"> messages</span></label>
+      <label>A story day is about <span class="phx-row"><input class="text_pole" type="number" min="1" max="100" data-s="budget.dayTurns" style="width:70px"> messages</span></label>
+    </div>
+    <div id="phx-budget"></div>
 
     <h4>🎭 Narrative style</h4>
     <small>How your story is told. The narrator gets a short guide built from these, and the phone's defaults follow them. You can still change any setting by hand.</small>
@@ -270,6 +281,8 @@ export async function initSettingsUi(api) {
     const wrap = document.createElement('div'); wrap.id = 'phx-settings-root'; wrap.innerHTML = settingsHtml(s); host.appendChild(wrap);
     const showSrc = () => { wrap.querySelectorAll('.phx-src').forEach(el => { el.style.display = el.classList.contains('phx-src-' + s.ai.source) ? '' : 'none'; }); wrap.querySelectorAll('.phx-vsrc').forEach(el => { el.style.display = el.classList.contains('phx-vsrc-' + s.vision.source) ? '' : 'none'; }); const st = wrap.querySelector('.phx-vstat'); if (st) { const v = api.visionStatus(s); st.textContent = v.text; st.style.color = v.ok === true ? '#4ade80' : v.ok === false ? '#f87171' : ''; } };
     showSrc(); styleNote(wrap);
+    const budgetDraw = mountBudget(wrap.querySelector('#phx-budget'), api); API.redrawBudget = () => { try { budgetDraw && budgetDraw(); } catch (x) { /* */ } };
+    wrap.addEventListener('change', () => setTimeout(() => API.redrawBudget && API.redrawBudget(), 50));
     wrap.addEventListener('input', e => {
         const t = e.target;
         if (t.name === 'phx-scope') { api.state.settingsScope = t.value; markOverrides(wrap); return; }
