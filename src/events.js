@@ -126,7 +126,9 @@ export function isDue(ev, env) {
     if (c.weather) checks.push(matchKeywords(c.weather, env.text + '\n' + (env.weatherTags || []).join(' '), 'any'));
     if (c.requires) checks.push(String(c.requires).split(',').map(x => x.trim()).filter(Boolean).every(f => env.flags.has(f)));
     const ok = !checks.length || (c.match === 'any' ? checks.some(Boolean) : checks.every(Boolean));
-    return ok ? { due: true } : { due: false, why: 'conditions not met' };
+    if (!ok) return { due: false, why: 'conditions not met' };
+    if ((ev.triggers || []).length && !triggersHold(ev.triggers, ev.trigMatch, env, st)) return { due: false, why: 'triggers not met' };
+    return { due: true };
 }
 
 /** Chance roll; a miss raises the next chance by chanceStep. */
@@ -148,4 +150,121 @@ export function afterFire(ev, env) {
     if (ev.timing.kind === 'random') { ev.state.nextDue = null; }
     if (!ev.recurring || (ev.maxRuns && ev.runs >= ev.maxRuns)) ev.enabled = false;
     return ['fired:' + ev.id, ...String(ev.conditions.sets || '').split(',').map(x => x.trim()).filter(Boolean)];
+}
+
+/* ---------- v4.34 universal triggers: one catalog shared by automations (events, rules, app activity) and quests */
+export const TRIGGER_TYPES = [
+    ['every', '🔁 Every N messages'],
+    ['weekday', '📅 Day of the week'],
+    ['date', '📅 Date (MM-DD)'],
+    ['storyDay', '📅 Story day number'],
+    ['time', '🕰 Time of day'],
+    ['weather', '🌦 Weather is'],
+    ['weatherChange', '🌦 Weather changes'],
+    ['season', '🍂 Season is'],
+    ['temp', '🌡 Temperature'],
+    ['location', '📍 Location contains'],
+    ['present', '👥 Characters present'],
+    ['absent', '🚪 Characters absent'],
+    ['keywords', '🔤 Words in the story'],
+    ['rel', '🔗 Relationship between A and B'],
+    ['knows', '🧠 Someone learns something'],
+    ['network', '🕸 Network membership changes'],
+    ['fired', '⚡ Another automation fired'],
+    ['flag', '🚩 Flag is set / not set'],
+    ['quest', '🧩 Quest reaches a stage'],
+    ['phone', '📱 Something happens on a phone'],
+];
+export const SEASONS = [['spring', 'Spring'], ['summer', 'Summer'], ['autumn', 'Autumn'], ['winter', 'Winter']];
+export const newTrigger = type => Object.assign({ type, id: 't' + Math.random().toString(36).slice(2, 7) }, {
+    every: { n: 5 }, weekday: { days: [] }, date: { when: '' }, storyDay: { op: 'gte', n: 1 }, time: { from: '07:00', to: '09:00' },
+    weather: { conds: [] }, weatherChange: { from: '', to: '' }, season: { season: 'summer' }, temp: { op: 'above', f: 80 },
+    location: { words: '' }, present: { ids: [], mode: 'any' }, absent: { ids: [] }, keywords: { words: '', mode: 'any' },
+    rel: { a: '', b: '', field: 'trust', op: 'above', value: 50 }, knows: { a: '', b: '', words: '' }, network: { a: '', net: '', change: 'joins' },
+    fired: { id: '' }, flag: { flag: '', not: false }, quest: { quest: '', stage: 1 }, phone: { what: 'text', who: '', to: '', app: '' },
+}[type] || {});
+const seasonOf = (dateIso, lat = 1) => { const mo = Number(String(dateIso || '').slice(5, 7)); if (!mo) return ''; const s = mo <= 2 || mo === 12 ? 'winter' : mo <= 5 ? 'spring' : mo <= 8 ? 'summer' : 'autumn'; return lat < 0 ? { winter: 'summer', summer: 'winter', spring: 'autumn', autumn: 'spring' }[s] : s; };
+const DOW = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+/**
+ * Does one trigger hold now? env adds to the event env: weather { cond, prev, f }, cast, prev (last turn's snapshot:
+ * { feel, rel, nets, knows }), quests, acts (phone activity since the last message), fired:Set.
+ */
+export function triggerHolds(t, env, st = {}) {
+    const c = env.clock || {}; const low = x => String(x || '').toLowerCase();
+    switch (t.type) {
+        case 'every': return st.lastTurn == null || env.turn - st.lastTurn >= Math.max(1, Number(t.n) || 1);
+        case 'weekday': { const d = c.date ? DOW[new Date(c.date + 'T12:00:00Z').getUTCDay()] : ''; return !!d && (t.days || []).map(low).some(x => d.startsWith(x.slice(0, 3))); }
+        case 'date': return dateMatches(t.when, c, env.text);
+        case 'storyDay': { const n = Number(t.n) || 0; const d = Number(c.day) || 0; return t.op === 'eq' ? d === n : t.op === 'lte' ? d <= n : d >= n; }
+        case 'time': { const now = toMin(c.time), a = toMin(t.from), b = toMin(t.to); if (now == null || a == null || b == null) return false; return a <= b ? now >= a && now <= b : now >= a || now <= b; }
+        case 'weather': return !!(env.weather && (t.conds || []).includes(env.weather.cond));
+        case 'weatherChange': return !!(env.weather && env.weather.prev && env.weather.prev !== env.weather.cond && (!t.from || t.from === env.weather.prev) && (!t.to || t.to === env.weather.cond));
+        case 'season': return seasonOf(c.date) === t.season;
+        case 'temp': { const f = env.weather && env.weather.f; if (f == null) return false; return t.op === 'below' ? f < Number(t.f) : f > Number(t.f); }
+        case 'location': return matchKeywords(t.words, env.location || '', 'any') && !!String(t.words || '').trim();
+        case 'present': { const ids = t.ids || []; if (!ids.length) return false; return t.mode === 'all' ? ids.every(id => env.sceneAll.includes(id)) : ids.some(id => env.sceneAll.includes(id)); }
+        case 'absent': return (t.ids || []).length > 0 && !(t.ids || []).some(id => env.sceneAll.includes(id));
+        case 'keywords': return !!String(t.words || '').trim() && matchKeywords(t.words, env.text, t.mode || 'any');
+        case 'rel': {
+            const A = (env.cast || {})[t.a]; if (!A || !t.b) return false;
+            if (t.field === 'type') { const now = (A.rel || {})[t.b] || ''; const was = (((env.prev || {}).rel || {})[t.a] || {})[t.b] || ''; return t.op === 'changes' ? !!was && now !== was : low(now) === low(t.value); }
+            const f = ((A.feel || {})[t.b] || {})[t.field]; if (f == null) return false;
+            const was = ((((env.prev || {}).feel || {})[t.a] || {})[t.b] || {})[t.field];
+            if (t.op === 'changes') return was != null && was !== f;
+            if (t.op === 'crosses') return was != null && (was <= Number(t.value)) !== (f <= Number(t.value));
+            return t.op === 'below' ? f < Number(t.value) : f > Number(t.value);
+        }
+        case 'knows': { const A = (env.cast || {})[t.a]; if (!A) return false; const list = t.b ? ((A.knows || {})[t.b] || []) : Object.values(A.knows || {}).flat(); const pk = (((env.prev || {}).knows || {})[t.a]) || {}; if (!env.prev) return false; const was = Number(pk[t.b || '*']) || 0; return list.length > was && (!t.words || list.slice(was).some(k => matchKeywords(t.words, k.text || '', 'any'))); }
+        case 'network': { const A = (env.cast || {})[t.a]; if (!A || !t.net) return false; if (!env.prev && t.change !== 'member') return false; const now = !!(A.networks || {})[t.net]; const was = !!((((env.prev || {}).nets || {})[t.a] || {})[t.net]); return t.change === 'member' ? now : t.change === 'leaves' ? was && !now : !was && now; }
+        case 'fired': return !!t.id && env.flags.has('fired:' + t.id);
+        case 'flag': return !!t.flag && (t.not ? !env.flags.has(t.flag) : env.flags.has(t.flag));
+        case 'quest': { const q = (env.quests || []).find(x => x.id === t.quest); return !!q && (Number(q.stage) || 0) + 1 >= (Number(t.stage) || 1); }
+        case 'phone': return (env.acts || []).some(a => a.what === t.what && (!t.who || a.who === t.who) && (!t.to || (a.to || []).includes(t.to)) && (!t.app || String(a.app || '').toLowerCase() === String(t.app).toLowerCase()));
+    }
+    return false;
+}
+/** All / any of an automation's triggers. No triggers = true. */
+export function triggersHold(list, mode, env, st) {
+    const ts = (list || []).filter(t => t && t.type); if (!ts.length) return true;
+    return mode === 'any' ? ts.some(t => triggerHolds(t, env, st)) : ts.every(t => triggerHolds(t, env, st));
+}
+
+export const PHONE_ACTS = [['text', 'sends a text'], ['call', 'makes a call'], ['post', 'posts on social'], ['search', 'searches the web'], ['photo', 'takes a photo'], ['app', 'uses an app']];
+export const REL_FIELDS = [['trust', 'Trust'], ['warmth', 'Warmth'], ['tension', 'Tension'], ['type', 'Relationship type']];
+/** Snapshot of the things "change" triggers compare against (taken after each message's automations). */
+export function triggerSnapshot(cast, weatherCond) {
+    const feel = {}, rel = {}, nets = {}, knows = {};
+    for (const [id, c] of Object.entries(cast || {})) {
+        if (c.feel) feel[id] = JSON.parse(JSON.stringify(c.feel)); if (c.rel) rel[id] = Object.assign({}, c.rel);
+        if (c.networks) nets[id] = Object.fromEntries(Object.keys(c.networks).map(k => [k, true]));
+        if (c.knows) { const k = {}; let all = 0; for (const [b, l] of Object.entries(c.knows)) { k[b] = (l || []).length; all += k[b]; } k['*'] = all; knows[id] = k; }
+    }
+    return { feel, rel, nets, knows, weather: weatherCond || '', at: Date.now() };
+}
+/** Plain-words line for a trigger (lists and the AI prompt). n = id -> name. */
+export function triggerText(t, n = x => x) {
+    const L = Object.fromEntries(TRIGGER_TYPES);
+    switch (t.type) {
+        case 'every': return `every ${t.n} messages`;
+        case 'weekday': return `on ${(t.days || []).join('/') || '(pick days)'}`;
+        case 'date': return `on ${t.when || '(date)'}`;
+        case 'storyDay': return `story day ${{ eq: '=', lte: '≤', gte: '≥' }[t.op] || '≥'} ${t.n}`;
+        case 'time': return `between ${t.from} and ${t.to}`;
+        case 'weather': return `weather is ${(t.conds || []).join(' or ') || '(pick)'}`;
+        case 'weatherChange': return `weather turns ${t.from ? 'from ' + t.from + ' ' : ''}${t.to ? 'to ' + t.to : '(any change)'}`;
+        case 'season': return `in ${t.season}`;
+        case 'temp': return `temperature ${t.op} ${t.f}°F`;
+        case 'location': return `at ${t.words || '(place)'}`;
+        case 'present': return `${(t.ids || []).map(n).join(t.mode === 'all' ? ' and ' : ' or ') || '(pick)'} in the scene`;
+        case 'absent': return `${(t.ids || []).map(n).join(', ') || '(pick)'} not in the scene`;
+        case 'keywords': return `story mentions ${t.words || '(words)'}`;
+        case 'rel': return `${n(t.a) || 'A'} → ${n(t.b) || 'B'}: ${t.field} ${t.op}${['changes'].includes(t.op) ? '' : ' ' + t.value}`;
+        case 'knows': return `${n(t.a) || 'someone'} learns something${t.b ? ' about ' + n(t.b) : ''}${t.words ? ' (' + t.words + ')' : ''}`;
+        case 'network': return `${n(t.a) || 'someone'} ${t.change === 'member' ? 'is in' : t.change === 'leaves' ? 'leaves' : 'joins'} ${n(t.net) || 'a network'}`;
+        case 'fired': return `after “${n(t.id) || 'an automation'}” fires`;
+        case 'flag': return `flag ${t.not ? 'not ' : ''}set: ${t.flag || '?'}`;
+        case 'quest': return `quest ${n(t.quest) || '?'} reaches stage ${t.stage}`;
+        case 'phone': return `${n(t.who) || 'anyone'} ${(Object.fromEntries(PHONE_ACTS))[t.what] || t.what}${t.to ? ' to ' + n(t.to) : ''}${t.app ? ' in ' + t.app : ''}`;
+    }
+    return L[t.type] || t.type;
 }

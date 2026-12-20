@@ -1,6 +1,7 @@
 // Phones manager, v4.10: the ⚡ Rules tab (IF … THEN … HOW OFTEN).
 import { esc } from './engine.js';
 import { newRule, ruleSummary, RULE_ACTIONS, OFTEN_MODES, SCOPES, WEEKDAYS, PHOTO_WHERE } from './rules.js';
+import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 
 const ctx = () => SillyTavern.getContext();
 
@@ -17,7 +18,8 @@ export function renderRulesTab(host, api, ui) {
         return `<div class="phx-rule-ed" data-rid="${esc(r.id)}">
         <div class="phx-grid2"><label>Name <input class="text_pole" data-r="name" value="${esc(r.name)}"></label>
           <label>Belongs to <span class="phx-row">${sel('data-r="scope.kind"', SCOPES, r.scope.kind)}${scopeTargets.length ? sel('data-r="scope.id"', [['', '(pick)'], ...scopeTargets], r.scope.id) : ''}</span></label></div>
-        <h4>IF <small>(all filled conditions must hold; blank = ignored)</small></h4>
+        <h4>WHEN</h4>${triggersBlock('rule:' + r.id, r, Object.assign(triggerOptions(api), { hint: 'Shared triggers (weather, dates, relationships, phone activity…). The fields below still work too.' }))}
+        <details class="phx-sec" ${['keywords', 'present', 'network', 'kind', 'timeFrom', 'weekdays', 'date', 'location', 'weather', 'flag', 'notFlag', 'quest', 'event', 'app'].some(k => Array.isArray(w[k]) ? w[k].length : w[k]) ? 'open' : ''}><summary><small>More conditions (all filled ones must hold) and chance</small></summary>
         <div class="phx-grid2">
           <label>The scene mentions <small>(comma, /regex/)</small><span class="phx-row"><input class="text_pole" data-r="when.keywords" value="${esc(w.keywords)}">${sel('data-r="when.keywordMode"', [['any', 'any'], ['all', 'all']], w.keywordMode)}</span></label>
           <label>In the scene <span class="phx-row">${sel('data-r="when.presentMode"', [['any', 'any of'], ['all', 'all of']], w.presentMode)}</span><span class="phx-chips">${people().map(c => `<label><input type="checkbox" data-rpresent="${esc(c.id)}" ${(w.present || []).includes(c.id) ? 'checked' : ''}>${esc(c.name || c.id)}</label>`).join('')}</span></label>
@@ -34,7 +36,7 @@ export function renderRulesTab(host, api, ui) {
           <label>After event fired ${sel('data-r="when.event"', [['', '(any)'], ...(m.events || []).map(e => [e.id, e.name])], w.event)}</label>
           <label>App open on the phone ${sel('data-r="when.app"', [['', '(any)'], ...apps()], w.app)}</label>
           <label>Chance (%) <input class="text_pole" type="number" min="1" max="100" data-r="when.chance" value="${esc(w.chance)}"></label>
-        </div>
+        </div></details>
         <h4>THEN</h4>
         <div class="phx-grid2">
           <label>Do ${sel('data-r="then.action"', RULE_ACTIONS.map(a => [a[0], a[1]]), t.action)}</label>
@@ -67,6 +69,7 @@ export function renderRulesTab(host, api, ui) {
     };
     const draw = () => {
         const nm = names();
+        if (ui.onlyRule) { const r = m.rules.find(x => x.id === ui.onlyRule); host.innerHTML = r ? `<div data-rid="${esc(r.id)}"><div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-ron="${esc(r.id)}" ${r.enabled ? 'checked' : ''}> On</label><b>⚡ ${esc(r.name)}</b><small class="phx-dim">${esc(api.ruleStatus(r))}</small></div><small>${esc(ruleSummary(r, nm))}</small>${editor(r)}</div>` : '<small>Rule not found.</small>'; return; }
         host.innerHTML = `<small>Rules say <b>when</b>, <b>how</b> and <b>how often</b> people, entities, networks and apps show up in shared phone spaces, and when non-character content (ads, system alerts, app updates) appears. They run before your turns, after events and outreach.</small>
       <div class="phx-row"><button class="menu_button" data-ra="new">＋ New rule</button><input class="text_pole" data-rsp placeholder="Direction for ideas (optional)"><button class="menu_button" data-ra="suggest">✨ Suggest rules</button></div>
       ${(m.activityLog || []).length ? `<details class="phx-sec"><summary>📷 Recent photo shares (${m.activityLog.length})</summary>${m.activityLog.slice(-15).reverse().map(a => `<div class="phx-row"><small>${esc(a.text)}</small><button class="menu_button phx-mini" data-ra="undoac" data-ac="${esc(a.id)}">↶ Undo</button></div>`).join('')}</details>` : ''}
@@ -104,8 +107,9 @@ export function renderRulesTab(host, api, ui) {
         }
         if (!r) return;
         if (a === 'test') { await api.runRule(r, { force: true }); draw(); }
-        if (a === 'dup') { const x = newRule(Object.assign(JSON.parse(JSON.stringify(r)), { id: undefined, name: r.name + ' (copy)', state: {} })); x.id = 'ru' + Date.now().toString(36); m.rules.push(x); ui.openRule = x.id; M.save(); draw(); }
-        if (a === 'del' && await ctx().callGenericPopup(`Delete the rule “${r.name}”?`, ctx().POPUP_TYPE.CONFIRM)) { m.rules = m.rules.filter(x => x !== r); M.save(); draw(); }
+        if (a === 'dup') { const x = newRule(Object.assign(JSON.parse(JSON.stringify(r)), { id: undefined, name: r.name + ' (copy)', state: {} })); x.id = 'ru' + Date.now().toString(36); m.rules.push(x); ui.openRule = x.id; M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule('rule:' + x.id); return; } draw(); }
+        if (a === 'del' && await ctx().callGenericPopup(`Delete the rule “${r.name}”?`, ctx().POPUP_TYPE.CONFIRM)) { m.rules = m.rules.filter(x => x !== r); M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule(null); return; } draw(); }
     });
+    bindTriggers(host, key => ({ holder: key.startsWith('rule:') ? m.rules.find(x => x.id === key.slice(5)) : null, save: () => M.save(), redraw: draw }));
     draw();
 }

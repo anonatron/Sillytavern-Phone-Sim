@@ -26,7 +26,7 @@ import * as NPC from './src/npcs.js';
 import { initSettingsUi, openManager, syncSettingsUi } from './src/ui.js';
 import { rankScene, selectHandoff, compactHandoff, knowersText } from './src/story.js';
 import { normalizeSheet, worldBlock, mergePulled } from './src/world.js';
-import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeywords, dateMatches, EVENT_PLACES } from './src/events.js';
+import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeywords, dateMatches, EVENT_PLACES, triggersHold, triggerSnapshot, triggerText, TRIGGER_TYPES, newTrigger } from './src/events.js';
 import { newQuest, pickSeed, seedBlock, recordSeed, checkAdvance } from './src/quests.js';
 import { defaultImageSettings, findSlots, templatePrompt, underCaps, slashSafe, customEndpoint, fileSafe, idToWords } from './src/images.js';
 import { KINDS, FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf } from './src/profiles.js';
@@ -86,6 +86,7 @@ const DEFAULTS = {
     images: defaultImageSettings(), // picture generation, OFF by default
     usage: { inPrice: 0, outPrice: 0, imagePrice: 0 }, // $ per 1M tokens / per picture, for the usage meter (0 = don't show cost)
     npcs: { enabled: true, narrator: 'auto', narratorMax: 1, phoneMax: 3, privacy: 'auto', offscreen: 'auto', offscreenMax: 3, promoteAfter: 5 }, // v4.29 NPCs and scene privacy
+    automations: { combine: true, combinedMax: 2400 }, // v4.34 one call for everything due on the same message (0 = no cap)
     budget: { perMessage: 0, overflow: 'defer', horizon: 12, dayTurns: 10 }, // v4.33 Budget center: 0 = no ceiling
     weather: { enabled: true, every: 1, units: 'F', climate: 'auto', inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
     names: { tellReal: true }, // v4.30 secret names: tell the AIs which real name never to use
@@ -118,7 +119,7 @@ export function undoLast() {
 const tokGuess = t => Math.ceil(String(t || '').length / 4);
 const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules', 'actions', 'appfill', 'calls']);
 /* v4.33 Budget center: every call is logged; background calls wait for the next turn when a message's total would pass the ceiling. */
-export const BACKGROUND_KINDS = new Set(['events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'canon', 'weave', 'lore', 'other']);
+export const BACKGROUND_KINDS = new Set(['combined', 'events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'canon', 'weave', 'lore', 'other']);
 class BudgetWait extends Error { constructor(msg) { super(msg); this.budget = true; } }
 function turnSpend() { const m = mem(); const t = (m && m.turn) || 0; if (!state.spend || state.spend.turn !== t) state.spend = { turn: t, tokens: 0, calls: 0, waited: 0 }; return state.spend; }
 function budgetGate(kind, estimate, label) {
@@ -732,6 +733,12 @@ function weatherModel() {
     const w = m.weather || {};
     return { today, units: s.weather.units || 'F', climate: (WX.CLIMATES[w.climate] || {}).label || '', location: (state.des && state.des.location) || '', week: today ? WX.weekView(w, today) : [], next: today ? WX.weekView(w, today, 1) : [], time: (m.clock || {}).time || '' };
 }
+/** Today's weather for triggers: { cond, f } (temperature in °F) or null. */
+function todayWeather() {
+    const m = mem(); const today = storyDate(); const s = S(); if (!m || !today || !m.weather || (s.weather && s.weather.enabled === false)) return null;
+    const d = (m.weather.days || {})[today]; if (!d) return null;
+    return { cond: d.cond || '', f: d.hi != null ? Number(d.hi) : d.temp != null ? Number(d.temp) : null };
+}
 function weatherInjection() { const s = S(); const m = mem(); const today = storyDate(); if (!m || !s.weather || s.weather.enabled === false || s.weather.inject === false || !today || !m.weather) return ''; return WX.weatherNote(m.weather, today, s.weather.units || 'F', Number(s.weather.ahead) || 3); }
 /** Set the story's start date: mmdd 'MM-DD', time 'HH:MM', weekday, optional year. */
 export function setStoryStart({ mmdd, time, weekday, year } = {}) {
@@ -1005,7 +1012,7 @@ async function onBeforeGenerate(type, _opts, dryRun) {
     // a swipe/regenerate re-sends what the replaced reply was told, so continuity survives rerolls
     state.forceHandoff = (type === 'swipe' || type === 'regenerate') && mem().lastHandoff ? mem().lastHandoff.ids : null;
     scene({ adopt: true });
-    if (!type || type === 'normal') { mem().turn = (mem().turn || 0) + 1; syncDES(); try { runWeather(); } catch (e) { console.warn('[Phone Sim] weather', e); } if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {}); try { await runEvents(); } catch (e) { console.error('[Phone Sim] events', e); } try { await runOutreach(); } catch (e) { console.error('[Phone Sim] outreach', e); } try { await runRules(); } catch (e) { console.error('[Phone Sim] rules', e); } try { await runCadence(); } catch (e) { console.error('[Phone Sim] app activity', e); } try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ } try { await runCopilot(); } catch (e) { console.error('[Phone Sim] co-pilot', e); } }
+    if (!type || type === 'normal') { mem().turn = (mem().turn || 0) + 1; syncDES(); try { runWeather(); } catch (e) { console.warn('[Phone Sim] weather', e); } if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {}); await runAutomations(); try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ } try { await runCopilot(); } catch (e) { console.error('[Phone Sim] co-pilot', e); } }
     await weaveHandoff();
     updateInjection();
     state.inflight = state.handoff.ids.slice();
@@ -1277,7 +1284,10 @@ function eventEnv() {
     const recent = validRecords().slice(-3).map(rr => parseCached(rr.script)).filter(Boolean);
     const day = m.clock && m.clock.day;
     const firedToday = (m.eventLog || []).filter(l => l.day != null && l.day === day).length;
+    const wx = todayWeather();
     return {
+        cast: m.cast || {}, prev: m.trigPrev || null, weather: wx ? Object.assign({}, wx, { prev: (m.trigPrev || {}).weather || '' }) : null,
+        quests: (m.quests || []).filter(q => q.enabled), acts: (m.acts || []).filter(a => a.turn === (m.turn || 0) - 1 || a.turn === (m.turn || 0)),
         turn: m.turn || 0, clock: m.clock, now: Date.now(), text, sceneTop: r.top, sceneAll: r.ranked.map(x => x.id), flags: new Set(m.flags || []),
         firedToday, perDay: Number(s.events.perDay) || 0, location: [state.des && s.integrations.des.location ? state.des.location : '', (worldSheet().sections.current || {}).text || ''].filter(Boolean).join('\n'), weatherTags: [...recent.flatMap(t => t.moods || []), ...(state.des && s.integrations.des.weather && state.des.weather ? [state.des.weather] : [])],
     };
@@ -1304,11 +1314,47 @@ async function runCadence() {
         if (!c.enabled || !(Number(c.every) > 0)) continue;
         if (c.last != null && turn - c.last < Number(c.every)) continue;
         if (c.last == null) { c.last = turn; continue; } // start counting from now
+        if ((c.triggers || []).length && !triggersHold(c.triggers, c.trigMatch, eventEnv(), {})) continue;
         c.last = turn; state.memory.save();
         await fireEvent(cadenceEvent(c), { quiet: true });
     }
 }
 export async function runCadenceNow(id) { const c = cadenceList().find(x => x.id === id); if (!c) return false; c.last = (mem().turn || 0); state.memory.save(); return fireEvent(cadenceEvent(c), {}); }
+/** v4.34: one call for everything due on this message. A single item runs as it is. */
+async function flushBatch() {
+    const items = state.batch || []; state.batch = null; if (!items.length) return 0;
+    if (items.length === 1) { const it = items[0]; return (await fireEvent(it.ev, { prompt: it.prompt, env: it.env, quiet: it.quiet, noBatch: true })) ? 1 : 0; }
+    const s = S(); const uniq = a => [...new Set(a)];
+    const parts = items.map((it, i) => { const ev = it.ev; const tg = expandTargets(ev.targets || []).text;
+        return `${i + 1}. ${ev.name} [${(ev.reach || 'mixed').toUpperCase()}; outputs: ${(ev.outputs || []).join(', ') || 'any'}${tg ? '; about / reaching: ' + tg : ''}]: ${P.fillTemplate(it.prompt || ev.prompt || ev.name, { target: tg, pov: nameOf(defaultPov()), user: ctx().name1, char: ctx().name2 })}`; });
+    const cap = Number(s.automations.combinedMax) || 0; const sum = items.reduce((a, it) => a + (Number(it.ev.tokens) || Number(s.events.tokens) || 900), 0);
+    const merged = {
+        id: 'batch:' + items.map(it => it.ev.id).join('+'), batchOf: items.map(it => it.ev), name: items.map(it => it.ev.name).join(' + '), type: 'social', mode: 'surprise',
+        reach: uniq(items.map(it => it.ev.reach || 'mixed')).length === 1 ? items[0].ev.reach : 'mixed', targets: uniq(items.flatMap(it => it.ev.targets || [])), outputs: uniq(items.flatMap(it => it.ev.outputs || [])),
+        tokens: cap ? Math.min(cap, sum) : sum, state: {}, conditions: {}, timing: {}, contextMessages: Math.max(...items.map(it => it.ev.contextMessages != null && it.ev.contextMessages !== '' ? Number(it.ev.contextMessages) : Number(s.ai.contextMessages) || 8)),
+        prompt: `Several separate things happen on the phones this message. Write each one as its own small beat (they may touch each other only if it is natural):\n${parts.join('\n')}`,
+    };
+    return (await fireEvent(merged, { prompt: merged.prompt, env: items[0].env, quiet: items.every(it => it.quiet), noBatch: true })) ? items.length : 0;
+}
+/** v4.34 the one scheduler: events, outreach, rules and app activity, then one combined call, then the change snapshot. */
+async function runAutomations() {
+    state.batch = [];
+    try { await runEvents(); } catch (e) { console.error('[Phone Sim] events', e); }
+    try { await runOutreach(); } catch (e) { console.error('[Phone Sim] outreach', e); }
+    try { await runRules(); } catch (e) { console.error('[Phone Sim] rules', e); }
+    try { await runCadence(); } catch (e) { console.error('[Phone Sim] app activity', e); }
+    try { await flushBatch(); } catch (e) { console.error('[Phone Sim] combined call', e); } finally { state.batch = null; }
+    try { runQuestTriggers(); } catch (e) { console.warn('[Phone Sim] quest triggers', e); }
+    const m = mem(); if (m) { const wx = todayWeather(); m.trigPrev = triggerSnapshot(m.cast, wx && wx.cond); state.memory.save(); }
+}
+/** Quest stages can move on by shared triggers too (stage.triggers, all must hold). */
+function runQuestTriggers() {
+    const m = mem(); if (!m) return; const env = eventEnv();
+    for (const q of m.quests || []) {
+        const st = q.enabled && q.stages[q.stage]; if (!st || !(st.triggers || []).length || q.stage >= q.stages.length - 1) continue;
+        if (triggersHold(st.triggers, st.trigMatch, env, {})) { q.stage++; state.memory.save(); toastr.info(`Quest "${q.name}" moved to stage ${q.stage + 1}.`, 'Phone Sim', { timeOut: 2500 }); }
+    }
+}
 async function runEvents() {
     const s = S(); const m = mem(); if (!m || !s.events.enabled || !(m.events || []).length) return;
     const env = eventEnv(); let fired = 0;
@@ -1362,6 +1408,7 @@ function expandTargets(list) {
 }
 /** Extra instructions for an event: which apps to update, one generated picture, existing photos and where they go. */
 function eventExtras(ev) {
+    if (ev.batchOf) return ev.batchOf.map((x, i) => { const t = eventExtras(x); return t ? `\n\nFOR PART ${i + 1} (${x.name}):${t}` : ''; }).join('');
     const out = []; const PL = Object.fromEntries(EVENT_PLACES);
     if ((ev.outputs || []).includes('app') && (ev.apps || []).length) { const apps = withBuiltinApps(library().apps); out.push(`APP UPDATES: update ONLY these apps (an "apps" entry each, for the phones involved): ${ev.apps.map(id => { const a = apps.find(x => slug(x.id) === slug(id)) || {}; return `${a.label || id} (app id "${slug(id)}")`; }).join(', ')}.`); }
     if (ev.media && ev.media.generate) out.push(`NEW PICTURE: include exactly ONE new picture for this event${ev.media.where && ev.media.where !== 'ai' ? `, placed as: ${PL[ev.media.where]}` : ' where it fits best'}. Give it a new short descriptive id (as [SOCIAL:id] in a text, or "img":"id" on a post, forum post or news item)${ev.media.prompt ? `. It shows: ${ev.media.prompt}` : ''}. Only one.`);
@@ -1370,16 +1417,18 @@ function eventExtras(ev) {
     return out.length ? '\n\n' + out.join('\n\n') : '';
 }
 /** One event call. Saves phone screens, public feed items and a Story Queue item; logs everything so it can be undone. */
-export async function fireEvent(ev, { prompt, env, quiet = false, preview = false } = {}) {
+export async function fireEvent(ev, { prompt, env, quiet = false, preview = false, noBatch = false } = {}) {
     const s = S(); const m = mem(); if (!m) return false;
     env = env || eventEnv();
+    // v4.34: automations that come due on the same message share one call (see flushBatch)
+    if (state.batch && !noBatch && !preview && !ev.photoId && S().automations.combine !== false) { state.batch.push({ ev, prompt, env, quiet }); return true; }
     const e = E();
     const t = quiet ? null : toastr.info(`${ev.name}…`, '📣 Phone Sim event', { timeOut: 0 });
     try {
         const tg = expandTargets(ev.targets || []); const targets = tg.text;
         const sys = P.fillTemplate(P.EVENT_SYSTEM, { dsl: P.PHONE_DSL });
         const user = P.fillTemplate(P.EVENT_USER, {
-            context: storyContext(s.ai.contextMessages), clock: clockText(), world: worldFor('events'), scene: sceneSheet(), cast: relevantCastSheet(storyContext(4) + ' ' + targets, { ids: tg.ids }),
+            context: storyContext(ev.contextMessages != null && ev.contextMessages !== '' ? Number(ev.contextMessages) : s.ai.contextMessages), clock: clockText(), world: worldFor('events'), scene: sceneSheet(), cast: relevantCastSheet(storyContext(4) + ' ' + targets, { ids: tg.ids }),
             groups: groupsSheet(scene().top), notes: (m.notes || []).slice(-8).map(n => '- ' + n).join('\n') || '(none)',
             name: ev.name, type: ev.type, level: ev.escalate ? ` – escalation level ${(ev.state.level || 0) + 1} (make it bigger than last time)` : '',
             reach: (ev.reach || 'mixed').toUpperCase(), targets: targets ? ` – about / reaching: ${targets}` : '', outputs: (ev.outputs || []).join(', ') || 'any',
@@ -1387,7 +1436,7 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         });
         const seed = preview ? { text: '', done: () => {} } : questSeed('event');
         const extras = eventExtras(ev);
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + extras + seed.text }, s, { maxTokens: Number(ev.tokens) || s.events.tokens || 1200, kind: ev.outreachFrom ? 'outreach' : ev.cadence ? 'cadence' : ev.routine ? 'rules' : 'events', label: ev.name, eventId: ev.id }));
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + extras + seed.text }, s, { maxTokens: Number(ev.tokens) || s.events.tokens || 1200, kind: ev.batchOf ? 'combined' : ev.outreachFrom ? 'outreach' : ev.cadence ? 'cadence' : ev.routine ? 'rules' : 'events', label: ev.name, eventId: ev.id }));
         seed.done(j);
         const scripts = (j.phones || []).map(p => typeof p === 'string' ? p : p && p.script).filter(x => x && HEADER_RE.test(x));
         if (preview) return { scripts, j };
@@ -1406,11 +1455,14 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         const q = queueStory({ kind: 'event', text: `${ev.name}: ${j.summary || ev.prompt}`, chars: who.length ? who : tg.ids, knowers, by: who[0] || defaultPov() });
         log.queueId = q ? q.id : null; log.knowers = knowers;
         m.eventLog.push(log); m.eventLog = m.eventLog.slice(-80);
-        if (ev.outreachFrom) { m.outreachLog = [...(m.outreachLog || []), { at: Date.now(), turn: env.turn, from: ev.outreachFrom, to: ev.targets || [], channels: ev.channels || [], summary: j.summary || '', logId: log.id }].slice(-60); }
-        const flags = ev.outreachFrom || ev.routine ? [] : afterFire(ev, env); m.flags = [...new Set([...(m.flags || []), ...flags])];
-        if (!ev.outreachFrom && !ev.routine && ev.chain && ev.chain.eventId) { const nx = m.events.find(x => x.id === ev.chain.eventId); if (nx) { const a = Number(ev.chain.minTurns) || 1, b = Math.max(a, Number(ev.chain.maxTurns) || a); nx.enabled = true; nx.state.armedTurn = env.turn + a + Math.floor(Math.random() * (b - a + 1)); } }
+        if (ev.batchOf) log.eventIds = ev.batchOf.map(x => x.id);
+        for (const one of ev.batchOf || [ev]) {
+            if (one.outreachFrom) { m.outreachLog = [...(m.outreachLog || []), { at: Date.now(), turn: env.turn, from: one.outreachFrom, to: one.targets || [], channels: one.channels || [], summary: j.summary || '', logId: log.id }].slice(-60); }
+            const flags = one.outreachFrom || one.routine ? ['fired:' + one.id] : afterFire(one, env); m.flags = [...new Set([...(m.flags || []), ...flags])];
+            if (!one.outreachFrom && !one.routine && one.chain && one.chain.eventId) { const nx = m.events.find(x => x.id === one.chain.eventId); if (nx) { const a = Number(one.chain.minTurns) || 1, b = Math.max(a, Number(one.chain.maxTurns) || a); nx.enabled = true; nx.state.armedTurn = env.turn + a + Math.floor(Math.random() * (b - a + 1)); } }
+        }
         state.memory.save(); updateInjection();
-        if (ev.outreachFrom || ev.routine) { /* routine outreach / rules: no lorebook drafts */ } else if (knowers.includes('public')) draftLore('events', `${ev.name}: ${j.summary || ev.prompt}`, { knowers: ['public'], ref: log.id });
+        if (ev.outreachFrom || ev.routine || (ev.batchOf && ev.batchOf.every(x => x.outreachFrom || x.routine))) { /* routine outreach / rules: no lorebook drafts */ } else if (knowers.includes('public')) draftLore('events', `${ev.name}: ${j.summary || ev.prompt}`, { knowers: ['public'], ref: log.id });
         else { const lead = knowers[0]; if (lead) draftLore(loreOn('events') ? 'events' : 'characters', `${ev.name}: ${j.summary || ev.prompt}`, { charId: loreOn('events') ? null : lead, knowers, ref: log.id }); }
         imagesPass({ scripts, j, event: { event: ev.id, cond: ev.timing && ev.timing.kind !== 'none' ? ev.timing.kind + (ev.timing.when ? '-' + ev.timing.when : '') : (ev.conditions && ev.conditions.keywords ? 'keywords' : 'manual') } });
         if (scripts.length && S().autoPopout && !quiet) openPopout({ key: log.recordKeys[log.recordKeys.length - 1], lock: true }); else refreshPopout();
@@ -1440,6 +1492,67 @@ export async function suggestEvents() {
         toastr.success(`${out.length} event ideas added (switched off until you enable them).`, 'Phone Sim');
         return out;
     } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: suggest failed'); return []; } finally { toastr.clear(t); }
+}
+/* v4.34 AI help for automations: fill one from plain words, or offer ideas. */
+function automationLists() {
+    const m = mem(); const e = E();
+    const people = Object.values(m.cast).filter(c => !e.SYSTEM_IDS.has(c.id)).map(c => `${c.id} = ${c.name || c.id}${c.kind && c.kind !== 'character' ? ' (' + c.kind + ')' : ''}`).join('\n');
+    const nets = (m.networks || []).map(n => `net:${n.id} = ${n.name}`).join('\n'); const groups = (e.GROUPS || []).map(g => `grp:${g.name}`).join('\n');
+    const apps = withBuiltinApps(library().apps).map(a => `${slug(a.id)} = ${a.label}`).join(', ');
+    const autos = [...(m.events || []).map(x => `${x.id} = ${x.name}`), ...(m.rules || []).map(r => `rule:${r.id} = ${r.name}`)].join('\n');
+    const quests = (m.quests || []).map(q => `${q.id} = ${q.name} (${q.stages.length} stages)`).join('\n');
+    return `PEOPLE:\n${people || '(none)'}\nNETWORKS:\n${nets || '(none)'}\nGROUP CHATS:\n${groups || '(none)'}\nAPPS: ${apps}\nOTHER AUTOMATIONS:\n${autos || '(none)'}\nQUESTS:\n${quests || '(none)'}\nSTORY DATE: ${storyDate() || 'unknown'}${todayWeather() ? ', weather ' + todayWeather().cond : ''}`;
+}
+function cleanAutomation(x) {
+    const s = S(); const okT = new Set(TRIGGER_TYPES.map(t => t[0]));
+    const triggers = (Array.isArray(x.triggers) ? x.triggers : []).filter(t => t && okT.has(t.type)).map(t => Object.assign(newTriggerFor(t.type), t));
+    const out = { name: String(x.name || 'New automation').slice(0, 80), prompt: String(x.prompt || ''), type: x.type || 'world', reach: ['public', 'private', 'mixed'].includes(x.reach) ? x.reach : 'mixed',
+        outputs: Array.isArray(x.outputs) && x.outputs.length ? x.outputs : ['alert', 'news', 'group'], apps: Array.isArray(x.apps) ? x.apps.map(slug) : [], targets: Array.isArray(x.targets) ? x.targets.filter(t => /^(net:|grp:)/.test(t) || mem().cast[t]) : [],
+        triggers, trigMatch: x.trigMatch === 'any' ? 'any' : 'all', mode: ['approve', 'surprise', 'suggest'].includes(x.mode) ? x.mode : s.events.mode,
+        chance: Math.max(1, Math.min(100, Number(x.chance) || s.events.chance)), cooldownTurns: Math.max(0, Number(x.cooldownTurns) || 0), recurring: x.recurring !== false, maxRuns: Math.max(0, Number(x.maxRuns) || 0),
+        tokens: Math.max(300, Math.min(4000, Number(x.tokens) || s.events.tokens)) };
+    if (x.media && x.media.generate) out.media = { generate: true, where: x.media.where || 'ai', prompt: String(x.media.prompt || '') };
+    return out;
+}
+const newTriggerFor = type => newTrigger(type);
+/** Fill (or refill) one event from the user's words. Returns the changed event, or null. */
+export async function fillAutomation(ev, direction) {
+    const s = S(); if (!mem() || !String(direction || '').trim()) return null;
+    const t = toastr.info('Setting it up…', 'Phone Sim', { timeOut: 0 });
+    try {
+        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_FILL_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR (short):\n${storyContext(6)}\n\nCURRENT SETTINGS (keep what the direction does not change):\n${JSON.stringify({ name: ev.name, prompt: ev.prompt, triggers: ev.triggers || [], targets: ev.targets, outputs: ev.outputs })}\n\nTHE USER WANTS:\n${direction}\n\nWrite the JSON now.` }, s, { maxTokens: 900, kind: 'assist', label: 'Fill automation' }));
+        const c = cleanAutomation(j.automation || j); const why = j.why || '';
+        Object.assign(ev, c); ev.state = ev.state || {}; state.memory.save();
+        if (why) toastr.success(why, 'Phone Sim', { timeOut: 4000 });
+        return ev;
+    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: fill failed'); return null; } finally { toastr.clear(t); }
+}
+/** Ideas for new automations (added switched off). */
+export async function automationIdeas(direction = '') {
+    const s = S(); const m = mem(); if (!m) return [];
+    const t = toastr.info('Thinking up automations…', 'Phone Sim', { timeOut: 0 });
+    try {
+        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_IDEAS_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR:\n${storyContext(Math.max(10, s.ai.contextMessages))}\n\n${worldFor('events')}\n\n${direction ? 'THE USER WANTS IDEAS ABOUT: ' + direction + '\n\n' : ''}Write the JSON now.` }, s, { maxTokens: 1800, kind: 'assist', label: 'Automation ideas' }));
+        const out = (j.automations || j.events || []).map(x => newEvent(Object.assign(cleanAutomation(x), { enabled: false, why: x.why || '' })));
+        m.events.push(...out); state.memory.save();
+        toastr.success(`${out.length} ideas added, switched off until you turn them on.`, 'Phone Sim');
+        return out;
+    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: ideas failed'); return []; } finally { toastr.clear(t); }
+}
+/** v4.34 every automation in one list: events, rules, app activity, outreach. */
+export function automationRows() {
+    const m = mem(); if (!m) return []; const s = S(); const nm = id => nameOf(id);
+    const names = Object.assign({}, ...Object.values(m.cast).map(c => ({ [c.id]: c.name || c.id })), ...(m.networks || []).map(n => ({ [n.id]: n.name })), ...(m.events || []).map(x => ({ [x.id]: x.name })), ...(m.quests || []).map(q => ({ [q.id]: q.name })));
+    const tsum = o => (o.triggers || []).map(t => triggerText(t, id => names[id] || id)).join(o.trigMatch === 'any' ? ' or ' : ' and ');
+    const env = eventEnv(); const renv = rulesEnv(); const rows = [];
+    for (const ev of m.events || []) { let st = ''; try { const d = isDue(ev, env); st = !ev.enabled ? 'off' : d.due ? 'ready' : d.why; } catch (x) { /* */ }
+        const when = [tsum(ev), ev.timing && ev.timing.kind && ev.timing.kind !== 'none' ? ev.timing.kind : '', ev.conditions && ev.conditions.keywords ? 'story mentions ' + ev.conditions.keywords : ''].filter(Boolean).join(' · ');
+        rows.push({ kind: 'event', icon: '📣', id: ev.id, name: ev.name, on: !!ev.enabled, when: when || 'whenever it rolls', status: st, runs: ev.runs || 0, mode: ev.mode, tokens: Number(ev.tokens) || s.events.tokens }); }
+    for (const r of m.rules || []) { let st = ''; try { const h = ruleHolds(r, renv); st = !r.enabled ? 'off' : h.ok ? 'ready' : h.why; } catch (x) { /* */ }
+        rows.push({ kind: 'rule', icon: '⚡', id: r.id, name: r.name, on: !!r.enabled, when: [tsum(r), ruleSummary(r, names).replace(/^IF /, '').split(' THEN ')[0]].filter(x => x && x !== 'any turn').join(' · ') || 'any message', status: st, runs: (r.state || {}).runs || 0, mode: r.mode || s.rules.mode, tokens: Number(s.rules.tokens) || 900 }); }
+    for (const c of m.appCadence || []) rows.push({ kind: 'cadence', icon: '🔁', id: c.id, name: cadenceEvent(c).name, on: !!c.enabled, when: `every ${c.every} messages${(c.triggers || []).length ? ' · ' + tsum(c) : ''}`, status: !c.enabled ? 'off' : c.last == null ? 'starts counting at the next message' : `next in ${Math.max(0, Number(c.every) - ((m.turn || 0) - c.last))} messages`, runs: 0, mode: 'surprise', tokens: Number(c.tokens) || 900 });
+    for (const c of Object.values(m.cast)) if (c.outreach && c.outreach.enabled) rows.push({ kind: 'outreach', icon: '📤', id: c.id, name: `${c.name || c.id} reaches out`, on: true, when: `${(c.outreach.channels || []).join(', ')} · ${c.outreach.chance}% a message · cooldown ${c.outreach.cooldownTurns}`, status: outreachStatus(c.id), runs: 0, mode: s.outreach.mode, tokens: Number(s.outreach.tokens) || 900 });
+    return rows;
 }
 export function addEventFromTemplate(i) { const s = S(); const tpl = EVENT_TEMPLATES[i]; if (!tpl || !mem()) return null; const ev = newEvent(Object.assign({ mode: s.events.mode, tokens: s.events.tokens }, tpl)); mem().events.push(ev); state.memory.save(); return ev; }
 
@@ -2099,9 +2212,18 @@ async function phoneSettingAction(a) {
     }
 }
 
+/** v4.34 phone activity for "something happens on a phone" triggers. */
+function logAct(d) {
+    const m = mem(); const what = { send: 'text', call: 'call', post: 'post', search: 'search', snap: 'photo', app: 'app' }[d.phx]; if (!m || !what) return;
+    if (what === 'app' && d.kind === 'save') return;
+    let to = []; if (what === 'text') { try { const th = currentChatInfo().th; to = th ? th.chat.members.filter(x => x !== state.pop.pov) : []; } catch (e) { /* */ } }
+    if (what === 'call' && d.cid) to = [d.cid];
+    m.acts = [...(m.acts || []), { turn: m.turn || 0, at: Date.now(), what, who: state.pop.pov, to, app: d.app || d.appId || '' }].slice(-40);
+}
 async function onPhoneMessage(d) {
     if (!mem()) return;
     const s = S(); const e = E();
+    try { logAct(d); } catch (e2) { /* */ }
     try {
         if (d.phx === 'openchat') { state.pop.ckey = d.target; state.pop.key = null; state.pop.fresh = null; return renderPopout(); }
         if (d.phx === 'newchat') { const ck = ckeyFor(state.pop.pov, [d.cid]); state.pop.ckey = ck; state.pop.key = null; state.pop.fresh = 'WITH=' + d.cid; return renderPopout(); }
@@ -2770,7 +2892,7 @@ const CHANNEL_OUTPUTS = { text: 'dm', group: 'group', email: 'app', newsletter: 
 function outreachEnv() {
     const env = eventEnv(); const m = mem();
     env.activeQuests = new Set((m.quests || []).filter(q => q.enabled).map(q => q.id));
-    env.firedEvents = new Set((m.eventLog || []).map(l => l.eventId).filter(Boolean));
+    env.firedEvents = new Set((m.eventLog || []).flatMap(l => [l.eventId, ...(l.eventIds || [])]).filter(Boolean));
     return env;
 }
 /** Runs before each user turn, after events: profiles whose outreach rules are due send something. */
@@ -2977,7 +3099,7 @@ export function pictureGate(it, viewer = null, purpose = 'render', o = {}) {
     if (it.hidden && it.kind !== 'ignore') return no('hidden');
     const ev = String(it.eventId || '').toLowerCase(); const now = String(o.eventId || '').toLowerCase();
     if (ev && !(ev === now) && !it.released) {
-        const fired = (m.eventLog || []).some(l => String(l.eventId || '').toLowerCase() === ev);
+        const fired = (m.eventLog || []).some(l => String(l.eventId || '').toLowerCase() === ev || (l.eventIds || []).some(x => String(x).toLowerCase() === ev));
         if (!fired) { const e = (m.events || []).find(x => String(x.id).toLowerCase() === ev); return no(`held until “${e ? e.name : it.eventId}” happens`); }
     } else if (it.role === 'event' && !it.released && !(ev && ev === now)) return no('held for a photo rule');
     const viewers = (Array.isArray(viewer) ? viewer : viewer ? [viewer] : []).filter(Boolean);
@@ -3948,7 +4070,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

@@ -344,7 +344,7 @@ export async function openManager(focusId, opts = {}) {
     const api = API; const M = api.state.memory;
     if (!M.mem) { toastr.info('Open a chat first.', 'Phone Sim'); return; }
     const root = document.createElement('div'); root.className = 'phx-manager';
-    let tab = opts.tab || 'cast', sel = focusId || Object.keys(M.mem.cast)[0] || null;
+    let tab = opts.tab === 'rules' ? 'events' : opts.tab || 'cast', sel = focusId || Object.keys(M.mem.cast)[0] || null;
     let gsel = null, gdraft = null; let dragId = null; let kindFilter = '';
     const plotUi = { focusEvent: opts.event, openProfile: id => { tab = 'cast'; sel = id; draw(); } };
     const lib = () => api.library();
@@ -352,7 +352,7 @@ export async function openManager(focusId, opts = {}) {
         if (tab === 'groups' && gdraft && root.querySelector('[data-g]')) readDraft();
         const e = api.E(); const m = M.mem;
         const castIds = Object.keys(m.cast).sort((a, b) => (m.cast[a].name || a).localeCompare(m.cast[b].name || b));
-        const tabs = `<div class="phx-mtabs">${[['cast', '👤 Characters & phones'], ['web', '🔗 Web'], ['networks', '🕸 Networks'], ['groups', '👥 Group chats'], ['rules', '⚡ Rules'], ['apps', '📲 Apps'], ['copilot', '🧭 Co-pilot & context'], ['world', '🌍 World'], ['events', '📣 Events'], ['quests', '🧩 Quests'], ['lore', '🗂 Lorebooks'], ['images', '🎨 Pictures'], ['memory', '🧠 Memory'], ['library', '📚 Library']].map(([k, l]) => `<button class="menu_button ${tab === k ? 'is-on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>`;
+        const tabs = `<div class="phx-mtabs">${[['cast', '👤 Characters & phones'], ['web', '🔗 Web'], ['networks', '🕸 Networks'], ['groups', '👥 Group chats'], ['apps', '📲 Apps'], ['copilot', '🧭 Co-pilot & context'], ['world', '🌍 World'], ['events', '⚡ Automations'], ['quests', '🧩 Quests'], ['lore', '🗂 Lorebooks'], ['images', '🎨 Pictures'], ['memory', '🧠 Memory'], ['library', '📚 Library']].map(([k, l]) => `<button class="menu_button ${tab === k ? 'is-on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>`;
         let body = '';
         if (tab === 'cast') {
             const c = sel && m.cast[sel]; const full = sel ? e.charById(sel) : null; const ph = sel ? M.phone(sel) : null;
@@ -576,7 +576,7 @@ export async function openManager(focusId, opts = {}) {
         if (a === 'keepone' && sel) { api.acceptCast([sel]); draw(); return; }
         if (a === 'dismissone' && sel) { api.dismissCast([sel]); sel = null; draw(); return; }
         if (a === 'bunny') { const n = await api.attachBunnyTags(); toastr.info(n ? `Tags attached to ${n} profile${n > 1 ? 's' : ''}.` : 'No new BunnyMo tags found for these profiles.', 'Phone Sim'); draw(); return; }
-        if (a === 'profrules' && sel) { plotUi.ruleScope = { kind: 'profile', id: sel }; tab = 'rules'; draw(); return; }
+        if (a === 'profrules' && sel) { plotUi.ruleScope = { kind: 'profile', id: sel }; tab = 'events'; draw(); return; }
         if (a === 'charlore' && sel) { plotUi.loreSrc = 'char:' + sel; tab = 'lore'; draw(); return; }
         if (a === 'madd' && gdraft) { addMember(root.querySelector('[data-madd]').value); return; }
         if (a === 'gsave' && gdraft) {

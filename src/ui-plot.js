@@ -2,6 +2,9 @@
 import { esc } from './engine.js';
 import { WORLD_SECTIONS, WORLD_USES, mergePulled } from './world.js';
 import { EVENT_PLACES, EVENT_TYPES, EVENT_OUTPUTS, EVENT_MODES, TIMING_KINDS, EVERY_UNITS, EVENT_TEMPLATES, newEvent } from './events.js';
+import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
+import { renderRulesTab } from './ui-rules.js';
+import { newRule } from './rules.js';
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
@@ -68,114 +71,132 @@ export function renderEventsTab(host, api, ui) {
     const picker = (attr, chosen, withSets) => pickGroups(withSets).map(([title, list]) => `<div class="phx-pickgroup"><small class="phx-dim">${title}</small><div class="phx-chipsrow">${list.map(([id, name]) => `<label class="checkbox_label"><input type="checkbox" ${attr}="${esc(id)}" ${chosen.includes(id) ? 'checked' : ''}>${esc(name)}</label>`).join('')}</div></div>`).join('');
     const appList = () => { try { return (api.buildStory().apps || []).filter(a => !['chats', 'contacts', 'camera'].includes(a.type)); } catch (x) { return []; } };
     const photoList = () => { try { return [...api.state.media.byId.values()].filter(it => !it.hidden && it.kind !== 'profile' && it.kind !== 'wallpaper' && it.kind !== 'ignore').slice(0, 400); } catch (x) { return []; } };
+    const sec = (key, title, body, openDef = false) => { const o = ui.evOpen && key in ui.evOpen ? ui.evOpen[key] : openDef; return `<details class="phx-sec phx-autosec" data-sec="${key}" ${o ? 'open' : ''}><summary><b>${title}</b></summary>${body}</details>`; };
     const draw = () => {
         const ev = m.events.find(x => x.id === sel);
-        const env = api.eventEnv();
+        const env = api.eventEnv(); const rows = api.automationRows(); const A = s.automations || {};
+        const group = (kind, title, sub) => { const list = rows.filter(r => r.kind === kind); if (!list.length) return ''; return `<div class="phx-autogrp"><small class="phx-dim">${title}${sub ? ' · ' + sub : ''}</small>${list.map(r => { const key = kind === 'event' ? r.id : kind + ':' + r.id; return `<div class="phx-cast-item ${key === sel ? 'is-on' : ''} ${r.on ? '' : 'is-off'}" data-evsel="${esc(key)}"><span class="phx-gico">${r.icon}</span><span>${esc(r.name)}<small>${esc(r.when)}</small><small class="phx-dim">${esc(r.on ? r.status : 'off')}${r.runs ? ` · ran ${r.runs}×` : ''}</small></span></div>`; }).join('')}</div>`; };
         host.innerHTML = `<div class="phx-cast">
       <div class="phx-cast-list">
-        <button class="menu_button" data-ev="new">＋ New event</button>
-        <select class="text_pole" data-evtpl><option value="">＋ From a template…</option>${EVENT_TEMPLATES.map((t, i) => `<option value="${i}">${esc(t.name)}</option>`).join('')}</select>
-        <button class="menu_button" data-ev="suggest">✨ AI ideas from the story</button>
-        <div class="phx-cast-item ${sel === '__cadence' ? 'is-on' : ''}" data-evsel="__cadence"><span class="phx-gico">🔁</span><span>App activity<small>${api.cadenceList().filter(c => c.enabled).length} on · networks / groups every N turns</small></span></div>
-        ${m.events.map(x => { return `<div class="phx-cast-item ${x.id === sel ? 'is-on' : ''}" data-evsel="${esc(x.id)}"><span class="phx-gico">${esc((EVENT_TYPES.find(t => t[0] === x.type) || ['', '📣'])[1].split(' ')[0])}</span><span>${esc(x.name)}<small>${x.enabled ? (x.mode === 'surprise' ? 'surprise' : x.mode === 'suggest' ? 'suggest' : 'ask first') : 'off'}${x.recurring ? ' · recurring' : ''}${x.runs ? ' · ' + x.runs + '×' : ''}</small></span></div>`; }).join('') || '<small>No events yet.</small>'}
+        <div class="phx-row"><button class="menu_button" data-ev="new">＋ New</button><select class="text_pole" data-evtpl style="flex:1"><option value="">From a template…</option>${EVENT_TEMPLATES.map((t, i) => `<option value="${i}">${esc(t.name)}</option>`).join('')}</select></div>
+        <div class="phx-row"><input class="text_pole" data-ideadir placeholder="Ideas about… (optional)" style="flex:1"><button class="menu_button" data-ev="ideas">✨ Ideas</button></div>
+        <details class="phx-sec"><summary><small>⚙️ One call per message</small></summary>
+          <label class="checkbox_label"><input type="checkbox" data-auto="combine" ${A.combine !== false ? 'checked' : ''}> Automations due on the same message share one call</label>
+          <label>Max tokens for a shared call <small>(0 = their total)</small><input class="text_pole" type="number" min="0" step="100" data-auto="combinedMax" value="${esc(A.combinedMax ?? 2400)}"></label>
+          <small class="phx-dim">Picture-sharing rules always run on their own. The Budget center counts the shared call as "combined".</small></details>
+        ${group('event', '📣 Events', 'story moments with their own triggers')}
+        ${group('rule', '⚡ Rules', 'small routine beats, photo shares, flags')}
+        <div class="phx-autogrp"><small class="phx-dim">🔁 App activity · keeps apps and group chats alive</small><div class="phx-cast-item ${sel === '__cadence' ? 'is-on' : ''}" data-evsel="__cadence"><span class="phx-gico">🔁</span><span>App activity<small>${api.cadenceList().filter(c => c.enabled).length} on · networks / groups every N messages</small></span></div></div>
+        ${group('outreach', '📤 Outreach', 'set on each profile')}
+        <button class="menu_button phx-mini" data-ev="newrule">＋ New rule</button>
         ${(m.eventLog || []).length ? `<details><summary>Fired (${m.eventLog.length})</summary>${m.eventLog.slice(-15).reverse().map(l => `<div class="phx-evlog"><b>${esc(l.name)}</b> <small>turn ${l.turn}</small><br><small>${esc(l.summary)}</small> <button class="menu_button phx-mini" data-evundo="${esc(l.id)}">↶ Undo</button></div>`).join('')}</details>` : ''}
       </div>
-      <div class="phx-cast-edit">${sel === '__cadence' ? cadForm() : ev ? evForm(ev, env) : '<small>Pick an event, start from a template, or let the AI suggest some from your story.</small>'}</div></div>`;
+      <div class="phx-cast-edit">${sel === '__cadence' ? cadForm() : String(sel || '').startsWith('rule:') ? '<div data-rulehost></div>' : ev ? evForm(ev, env) : '<small>Pick an automation on the left, start from a template, or ask for ideas. Every automation has the same parts: <b>When</b> (triggers), <b>Who</b>, <b>Where</b>, <b>Pictures</b> and <b>How often</b>, with call settings tucked under Advanced.</small>'}</div></div>`;
+        const rh = host.querySelector('[data-rulehost]'); if (rh) { ui.onlyRule = sel.slice(5); ui.afterRule = k => { sel = ui.eventSel = k; draw(); }; renderRulesTab(rh, api, ui); } else ui.onlyRule = null;
     };
     const cadForm = () => {
         const L = api.cadenceList(); const apps = appList();
         const spaces = [...apps.map(a => [a.id, `${a.icon || ''} ${a.label}`]), ...(e.GROUPS || []).map(g => ['grp:' + g.name, '💬 ' + g.name])];
         const whos = [['ai', '✨ AI picks who (every N turns)'], ...(m.networks || []).map(n => ['net:' + n.id, '🕸 ' + n.name]), ...(e.GROUPS || []).map(g => ['grp:' + g.name, '💬 ' + g.name])];
-        return `<h4>🔁 App activity</h4><small>Keep apps and group chats alive without writing events: every N of your turns, one small phone AI call has a network, a group chat's members, or whoever the AI picks engage in one place (post, reply, react) about what is happening now. Each row has its own token limit. Counting starts from the turn you add it.</small>
+        return `<h4>🔁 App activity</h4><small>Keep apps and group chats alive without writing events: every N of your messages, a network, a group chat's members, or whoever the AI picks engage in one place (post, reply, react) about what is happening now. Each row has its own token limit. Counting starts at the next message after you add a row.</small>
         ${L.map(c => `<div class="phx-cadrow" data-cad="${esc(c.id)}">
           <div class="phx-grid2"><label>Where <select class="text_pole" data-cf="space">${spaces.map(([v, l]) => opt(v, c.space, l)).join('')}</select></label>
           <label>Who <select class="text_pole" data-cf="who">${whos.map(([v, l]) => opt(v, c.who, l)).join('')}</select></label>
-          <label>Every <span class="phx-row"><input class="text_pole" type="number" min="1" max="200" data-cf="every" value="${esc(c.every)}" style="width:70px"> turns</span></label>
+          <label>Every <span class="phx-row"><input class="text_pole" type="number" min="1" max="200" data-cf="every" value="${esc(c.every)}" style="width:70px"> messages</span></label>
           <label>Max tokens <input class="text_pole" type="number" min="100" max="200000" step="100" data-cf="tokens" value="${esc(c.tokens)}"></label>
           <label class="phx-span2">Focus <small>(optional)</small><input class="text_pole" data-cf="prompt" value="${esc(c.prompt || '')}" placeholder="e.g. hype for Saturday's match"></label></div>
+          <details class="phx-sec" ${(c.triggers || []).length ? 'open' : ''}><summary><small>⏰ Only when… (${(c.triggers || []).length} triggers)</small></summary>${triggersBlock('cad:' + c.id, c, Object.assign(triggerOptions(api), { hint: 'Optional. When set, the row only runs on its every-N message if these also hold.' }))}</details>
           <div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-cf="enabled" ${c.enabled ? 'checked' : ''}> On</label><button class="menu_button phx-mini" data-ev="cadrun" data-id="${esc(c.id)}">▶ Run now</button><button class="menu_button phx-mini phx-red" data-ev="caddel" data-id="${esc(c.id)}">✕ Remove</button></div></div>`).join('')}
         <button class="menu_button" data-ev="cadnew">＋ Add app activity</button>`;
     };
     const evForm = (ev, env) => {
         const c = ev.conditions, t = ev.timing;
         let due = ''; try { due = isDueText(ev, env); } catch (x) { /* ignore */ }
-        return `
-      <div class="phx-row"><label style="flex:1">Name <input class="text_pole" data-e="name" value="${esc(ev.name)}"></label><label class="checkbox_label"><input type="checkbox" data-e="enabled" ${ev.enabled ? 'checked' : ''}> On</label></div>
-      <small class="phx-evstat">${esc(due)}</small>
+        const legacy = !!(c.keywords || c.location || c.weather || c.requires || (c.chars || []).length);
+        const what = `<label>Tell the AI what you want <small>(plain words; it fills every section below, and you can edit anything after)</small><textarea class="text_pole" rows="2" data-evdir placeholder="e.g. when it storms and Alex isn't in the scene, the hero network's group chat gets nervous about the gate">${esc(ui.evDir || '')}</textarea></label>
+      <div class="phx-row"><button class="menu_button" data-ev="fill">✨ Fill from my direction</button></div>
+      <label>What happens <small>({{target}} = who it's about, {{pov}} = the current phone)</small><textarea class="text_pole" rows="3" data-e="prompt">${esc(ev.prompt)}</textarea></label>`;
+        const when = `${triggersBlock('ev:' + ev.id, ev, Object.assign(triggerOptions(api), { hint: 'Triggers are checked before each of your messages. With none, the timing below decides.' }))}
       <div class="phx-grid2">
-        <label>Type <select class="text_pole" data-e="type">${EVENT_TYPES.map(([v, l]) => opt(v, ev.type, l)).join('')}</select></label>
-        <label>Mode <select class="text_pole" data-e="mode">${EVENT_MODES.map(([v, l]) => opt(v, ev.mode, l)).join('')}</select></label>
-        <label>Reach <select class="text_pole" data-e="reach">${[['public', 'Public: every phone'], ['private', 'Private: only the phones involved'], ['mixed', 'Mixed: public headline + private reactions']].map(([v, l]) => opt(v, ev.reach, l)).join('')}</select></label>
-        <label>Token limit for the event call <input class="text_pole" type="number" min="200" max="200000" step="100" data-e="tokens" value="${esc(ev.tokens)}"></label>
+        <label>Timing <select class="text_pole" data-t="kind">${TIMING_KINDS.map(([v, l]) => opt(v, t.kind, l)).join('')}</select></label>
+        ${t.kind === 'timeOfDay' ? `<label>Between <span class="phx-row"><input class="text_pole" type="time" data-t="from" value="${esc(t.from)}"> and <input class="text_pole" type="time" data-t="to" value="${esc(t.to)}"></span></label>` : ''}
+        ${t.kind === 'date' ? `<label>Day or date <input class="text_pole" data-t="when" value="${esc(t.when)}" placeholder="Day 1 · 2026-11-22 · Feb 14 · 02-14"></label>` : ''}
+        ${t.kind === 'every' ? `<label>Every <span class="phx-row"><input class="text_pole" type="number" min="1" data-t="everyN" value="${esc(t.everyN)}" style="width:70px"><select class="text_pole" data-t="everyUnit">${EVERY_UNITS.map(([v, l]) => opt(v, t.everyUnit, l)).join('')}</select></span></label>` : ''}
+        ${t.kind === 'random' ? `<label>Sometime in the next <span class="phx-row"><input class="text_pole" type="number" min="1" data-t="randMin" value="${esc(t.randMin)}" style="width:60px"> to <input class="text_pole" type="number" min="1" data-t="randMax" value="${esc(t.randMax)}" style="width:60px"> messages</span></label>` : ''}
       </div>
-      <label>What happens <small>({{target}} = the characters below, {{pov}} = the current phone)</small><textarea class="text_pole" rows="3" data-e="prompt">${esc(ev.prompt)}</textarea></label>
-      <label>About / reaches <small>(leave empty: the AI picks from the event and the scene)</small></label>
-      ${picker('data-etarget', ev.targets, true)}
-      <label>Outputs</label><div class="phx-chipsrow">${EVENT_OUTPUTS.map(([v, l]) => `<label class="checkbox_label"><input type="checkbox" data-eout="${v}" ${ev.outputs.includes(v) ? 'checked' : ''}>${esc(l)}</label>`).join('')}</div>
-      ${ev.outputs.includes('app') ? `<label>Which apps to update <small>(none ticked = the AI picks)</small></label><div class="phx-chipsrow">${appList().map(a => `<label class="checkbox_label"><input type="checkbox" data-eapp="${esc(a.id)}" ${(ev.apps || []).includes(a.id) ? 'checked' : ''}>${esc(a.icon || '')} ${esc(a.label)}</label>`).join('')}</div>` : ''}
-      <h4>Pictures</h4>
+      <details class="phx-sec" ${legacy ? 'open' : ''}><summary><small>Older word-based conditions${legacy ? ' (in use)' : ''}</small></summary>
       <div class="phx-grid2">
+        <label>Keywords in the story <small>(comma; /regex/ ok)</small><input class="text_pole" data-c="keywords" value="${esc(c.keywords)}" placeholder="storm, blackout, /power ?cut/"></label>
+        <label>Keyword match <select class="text_pole" data-c="keywordMode">${opt('any', c.keywordMode, 'any of them')}${opt('all', c.keywordMode, 'all of them')}</select></label>
+        <label>Location words <input class="text_pole" data-c="location" value="${esc(c.location)}"></label>
+        <label>Weather words <input class="text_pole" data-c="weather" value="${esc(c.weather)}"></label>
+        <label>Characters <select class="text_pole" data-c="charMode">${opt('present', c.charMode, 'are in the scene')}${opt('top', c.charMode, 'are among the most prominent')}${opt('absent', c.charMode, 'are NOT in the scene')}</select></label>
+        <label>Match <select class="text_pole" data-c="match">${opt('all', c.match, 'all conditions')}${opt('any', c.match, 'any condition')}</select></label>
+        <label>Needs flags <small>(comma)</small><input class="text_pole" data-c="requires" value="${esc(c.requires)}"></label>
+      </div>${picker('data-cchar', c.chars, false)}</details>`;
+        const who = `<small>Leave empty and the AI picks from the event and the scene. Networks and group chats count all their members.</small>${picker('data-etarget', ev.targets, true)}`;
+        const where = `<label>Reach <select class="text_pole" data-e="reach">${[['public', 'Public: every phone'], ['private', 'Private: only the phones involved'], ['mixed', 'Mixed: public headline + private reactions']].map(([v, l]) => opt(v, ev.reach, l)).join('')}</select></label>
+      <label>Kinds of communication</label><div class="phx-chipsrow">${EVENT_OUTPUTS.map(([v, l]) => `<label class="checkbox_label"><input type="checkbox" data-eout="${v}" ${ev.outputs.includes(v) ? 'checked' : ''}>${esc(l)}</label>`).join('')}</div>
+      ${ev.outputs.includes('app') ? `<label>Which apps <small>(none ticked = the AI picks)</small></label><div class="phx-chipsrow">${appList().map(a => `<label class="checkbox_label"><input type="checkbox" data-eapp="${esc(a.id)}" ${(ev.apps || []).includes(a.id) ? 'checked' : ''}>${esc(a.icon || '')} ${esc(a.label)}</label>`).join('')}</div>` : ''}`;
+        const pics = `<div class="phx-grid2">
         <label class="checkbox_label"><input type="checkbox" data-emedia="generate" ${ev.media && ev.media.generate ? 'checked' : ''}> 🎨 Generate one new picture with this event</label>
         ${ev.media && ev.media.generate ? `<label>Where it goes <select class="text_pole" data-emedia="where">${EVENT_PLACES.map(([v, l]) => opt(v, ev.media.where, l)).join('')}</select></label>
-        <label class="phx-span2">What it shows <small>(blank = the AI decides)</small><input class="text_pole" data-emedia="prompt" value="${esc(ev.media.prompt || '')}" placeholder="a blurry phone photo of the crowd outside the station"></label>
+        <label class="phx-span2">What it shows <small>(blank = the AI decides)</small><input class="text_pole" data-emedia="prompt" value="${esc(ev.media.prompt || '')}"></label>
         ${api.S().images && api.S().images.enabled ? '' : '<small class="phx-warn phx-span2">Pictures are off (Pictures tab), so no image will be made until you turn them on.</small>'}` : ''}
       </div>
       <div class="phx-evphotos">${(ev.photos || []).map((p, i) => `<div class="phx-row phx-evphoto"><select class="text_pole" data-ephoto="${i}" data-k="id"><option value="">(pick a photo)</option>${photoList().map(it => opt(it.id, p.id, `${it.id} · ${(it.desc || '').slice(0, 50)}`)).join('')}</select>
         <input class="text_pole" data-ephoto="${i}" data-k="desc" value="${esc(p.desc || '')}" placeholder="what it shows, for the AI">
         <select class="text_pole" data-ephoto="${i}" data-k="where">${EVENT_PLACES.map(([v, l]) => opt(v, p.where || 'ai', l)).join('')}</select>
         <button class="menu_button phx-mini" data-ev="photodel" data-i="${i}">✕</button></div>`).join('')}
-      <button class="menu_button phx-mini" data-ev="photoadd">＋ Use an existing photo</button></div>
-      <h4>Timing</h4>
-      <div class="phx-grid2">
-        <label>When <select class="text_pole" data-t="kind">${TIMING_KINDS.map(([v, l]) => opt(v, t.kind, l)).join('')}</select></label>
-        ${t.kind === 'timeOfDay' ? `<label>Between <span class="phx-row"><input class="text_pole" type="time" data-t="from" value="${esc(t.from)}"> and <input class="text_pole" type="time" data-t="to" value="${esc(t.to)}"></span></label>` : ''}
-        ${t.kind === 'date' ? `<label>Day or date <input class="text_pole" data-t="when" value="${esc(t.when)}" placeholder="Day 1 · 2026-11-22 · Feb 14 · 02-14"><small>Matched against the story clock, dates written in the story, or the keywords below.</small></label>` : ''}
-        ${t.kind === 'every' ? `<label>Every <span class="phx-row"><input class="text_pole" type="number" min="1" data-t="everyN" value="${esc(t.everyN)}" style="width:70px"><select class="text_pole" data-t="everyUnit">${EVERY_UNITS.map(([v, l]) => opt(v, t.everyUnit, l)).join('')}</select></span></label>` : ''}
-        ${t.kind === 'random' ? `<label>Sometime in the next <span class="phx-row"><input class="text_pole" type="number" min="1" data-t="randMin" value="${esc(t.randMin)}" style="width:60px"> to <input class="text_pole" type="number" min="1" data-t="randMax" value="${esc(t.randMax)}" style="width:60px"> turns</span><small>No conditions, no chance roll.</small></label>` : ''}
-      </div>
-      ${t.kind !== 'random' ? `<h4>Conditions <small>(all must be met unless "any")</small></h4>
-      <div class="phx-grid2">
-        <label>Keywords in the story <small>(comma; /regex/ ok)</small><input class="text_pole" data-c="keywords" value="${esc(c.keywords)}" placeholder="storm, blackout, /power ?cut/"></label>
-        <label>Keyword match <select class="text_pole" data-c="keywordMode">${opt('any', c.keywordMode, 'any of them')}${opt('all', c.keywordMode, 'all of them')}</select></label>
-        <label>Location words <input class="text_pole" data-c="location" value="${esc(c.location)}" placeholder="the station, downtown"></label>
-        <label>Weather words <input class="text_pole" data-c="weather" value="${esc(c.weather)}" placeholder="rain, storm, RAIN"></label>
-        <label>Characters <select class="text_pole" data-c="charMode">${opt('present', c.charMode, 'are in the scene')}${opt('top', c.charMode, 'are among the most prominent')}${opt('absent', c.charMode, 'are NOT in the scene')}</select></label>
-        <label>Match <select class="text_pole" data-c="match">${opt('all', c.match, 'all conditions')}${opt('any', c.match, 'any condition')}</select></label>
-        <label>Needs flags <small>(comma; "fired:&lt;event id&gt;" works)</small><input class="text_pole" data-c="requires" value="${esc(c.requires)}"></label>
-        <label>Sets flags when it fires <input class="text_pole" data-c="sets" value="${esc(c.sets)}"></label>
-      </div>
-      ${picker('data-cchar', c.chars, false)}
-      <h4>Chance</h4>
-      <div class="phx-grid2">
-        <label>Chance per eligible turn (%) <input class="text_pole" type="number" min="1" max="100" data-e="chance" value="${esc(ev.chance)}"></label>
-        <label>+% each turn it misses <input class="text_pole" type="number" min="0" max="100" data-e="chanceStep" value="${esc(ev.chanceStep)}"></label>
-        <label>Cooldown (turns) <input class="text_pole" type="number" min="0" max="200" data-e="cooldownTurns" value="${esc(ev.cooldownTurns)}"></label>
-      </div>` : ''}
-      <h4>After it fires</h4>
-      <div class="phx-grid2">
+      <button class="menu_button phx-mini" data-ev="photoadd">＋ Use an existing photo</button></div>`;
+        const how = `<div class="phx-grid2">
+        <label>Mode <select class="text_pole" data-e="mode">${EVENT_MODES.map(([v, l]) => opt(v, ev.mode, l)).join('')}</select></label>
+        ${t.kind !== 'random' ? `<label>Chance when due (%) <input class="text_pole" type="number" min="1" max="100" data-e="chance" value="${esc(ev.chance)}"></label>
+        <label>+% each time it misses <input class="text_pole" type="number" min="0" max="100" data-e="chanceStep" value="${esc(ev.chanceStep)}"></label>` : ''}
+        <label>Cooldown (messages) <input class="text_pole" type="number" min="0" max="200" data-e="cooldownTurns" value="${esc(ev.cooldownTurns)}"></label>
         <label class="checkbox_label"><input type="checkbox" data-e="recurring" ${ev.recurring ? 'checked' : ''}> Recurring (otherwise it switches off)</label>
         <label>Stop after N runs <small>(0 = never)</small><input class="text_pole" type="number" min="0" data-e="maxRuns" value="${esc(ev.maxRuns)}"></label>
         <label class="checkbox_label"><input type="checkbox" data-e="escalate" ${ev.escalate ? 'checked' : ''}> Escalate each time</label>
+        <label>Sets flags when it fires <input class="text_pole" data-c="sets" value="${esc(c.sets)}"></label>
         <label>Then arm <select class="text_pole" data-ch="eventId"><option value="">(nothing)</option>${m.events.filter(x => x.id !== ev.id).map(x => opt(x.id, ev.chain.eventId, x.name)).join('')}</select></label>
-        ${ev.chain.eventId ? `<label>…in <span class="phx-row"><input class="text_pole" type="number" min="1" data-ch="minTurns" value="${esc(ev.chain.minTurns)}" style="width:60px"> to <input class="text_pole" type="number" min="1" data-ch="maxTurns" value="${esc(ev.chain.maxTurns)}" style="width:60px"> turns</span></label>` : ''}
-      </div>
+        ${ev.chain.eventId ? `<label>…in <span class="phx-row"><input class="text_pole" type="number" min="1" data-ch="minTurns" value="${esc(ev.chain.minTurns)}" style="width:60px"> to <input class="text_pole" type="number" min="1" data-ch="maxTurns" value="${esc(ev.chain.maxTurns)}" style="width:60px"> messages</span></label>` : ''}
+      </div>`;
+        const adv = `<div class="phx-grid2">
+        <label>Max tokens for this call <input class="text_pole" type="number" min="200" max="200000" step="100" data-e="tokens" value="${esc(ev.tokens)}"></label>
+        <label>Story messages it reads <small>(blank = the global setting, ${esc(s.ai.contextMessages)})</small><input class="text_pole" type="number" min="0" max="60" data-e="contextMessages" value="${esc(ev.contextMessages ?? '')}"></label>
+        <label>Type <select class="text_pole" data-e="type">${EVENT_TYPES.map(([v, l]) => opt(v, ev.type, l)).join('')}</select></label>
+      </div><small class="phx-dim">When this comes due on the same message as other automations, they share one call (see "One call per message" on the left).</small>`;
+        const summ = (ev.triggers || []).length ? (ev.triggers || []).length + ' triggers' : (TIMING_KINDS.find(x => x[0] === t.kind) || ['', ''])[1];
+        return `
+      <div class="phx-row"><label style="flex:1">Name <input class="text_pole" data-e="name" value="${esc(ev.name)}"></label><label class="checkbox_label"><input type="checkbox" data-e="enabled" ${ev.enabled ? 'checked' : ''}> On</label></div>
+      <small class="phx-evstat">${esc(due)}</small>${ev.why ? `<small class="phx-dim"> · idea: ${esc(ev.why)}</small>` : ''}
+      ${sec('what', '✏️ What happens', what, true)}
+      ${sec('when', `⏰ When <small>(${esc(summ)})</small>`, when, true)}
+      ${sec('who', `👥 Who <small>(${(ev.targets || []).length ? ev.targets.length + ' picked' : 'AI picks'})</small>`, who)}
+      ${sec('where', `📍 Where <small>(${esc(ev.reach)} · ${esc(ev.outputs.join(', '))})</small>`, where)}
+      ${sec('pics', `🖼 Pictures <small>(${ev.media && ev.media.generate ? 'generate one' : 'none new'}${(ev.photos || []).length ? ' · ' + ev.photos.length + ' pinned' : ''})</small>`, pics)}
+      ${sec('how', `🔁 How often <small>(${esc((EVENT_MODES.find(x => x[0] === ev.mode) || ['', ''])[1])})</small>`, how)}
+      ${sec('adv', `⚙️ Advanced call <small>(${esc(ev.tokens)} tokens)</small>`, adv)}
       <div class="phx-row"><button class="menu_button" data-ev="fire">⚡ Fire now</button><button class="menu_button" data-ev="test">🧪 Test (preview, nothing saved)</button><button class="menu_button" data-ev="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ev="del">Delete</button></div>
-      <small>Event id: <code>${esc(ev.id)}</code> · fired ${ev.runs || 0}×</small>`;
+      <small>Id: <code>${esc(ev.id)}</code> · fired ${ev.runs || 0}×</small>`;
     };
     const isDueText = (ev, env) => { const d = api.isDue(ev, env); if (!ev.enabled) return 'Off.'; if (d.due) return `Eligible now: ${ev.timing.kind === 'random' ? 'fires at the next turn' : 'rolls ' + Math.min(100, ev.chance + (ev.state.bonus || 0)) + '% at the next turn'}.`; return 'Waiting: ' + (d.why || ''); };
     const cur = () => m.events.find(x => x.id === sel);
     const save = () => { M.save(); };
     host.onclick = async ev0 => {
         const t = ev0.target;
-        const si = t.closest('[data-evsel]'); if (si) { sel = ui.eventSel = si.dataset.evsel; draw(); return; }
+        const si = t.closest('[data-evsel]'); if (si) { const k = si.dataset.evsel; if (k.startsWith('outreach:')) { ui.openProfile && ui.openProfile(k.slice(9)); return; } sel = ui.eventSel = k.startsWith('cadence:') ? '__cadence' : k; draw(); return; }
         const un = t.closest('[data-evundo]'); if (un) { if (await ctx().callGenericPopup('Undo this event? Its phone screens and public posts are removed.', ctx().POPUP_TYPE.CONFIRM)) { api.undoEvent(un.dataset.evundo); draw(); } return; }
         const b = t.closest('[data-ev]'); if (!b) return; const a = b.dataset.ev; const ev = cur();
         if (a === 'cadnew') { api.newCadence(); draw(); return; }
+        if (a === 'newrule') { const r = newRule(); m.rules = m.rules || []; m.rules.push(r); sel = ui.eventSel = 'rule:' + r.id; save(); draw(); return; }
+        if (a === 'ideas') { const out = await api.automationIdeas((host.querySelector('[data-ideadir]') || {}).value || ''); if (out.length) sel = ui.eventSel = out[0].id; draw(); return; }
         if (a === 'caddel') { const L = api.cadenceList(); const i = L.findIndex(x => x.id === b.dataset.id); if (i >= 0) L.splice(i, 1); save(); draw(); return; }
         if (a === 'cadrun') { await api.runCadenceNow(b.dataset.id); draw(); return; }
         if (a === 'new') { const n = newEvent({ mode: s.events.mode, tokens: s.events.tokens, chance: s.events.chance, chanceStep: s.events.chanceStep }); m.events.push(n); sel = ui.eventSel = n.id; save(); draw(); }
         if (a === 'suggest') { const out = await api.suggestEvents(); if (out.length) sel = ui.eventSel = out[0].id; draw(); }
         if (!ev) return;
+        if (a === 'fill') { const dir = (host.querySelector('[data-evdir]') || {}).value || ''; if (!dir.trim()) { toastr.info('Write what you want first.', 'Phone Sim'); return; } ui.evDir = dir; if (await api.fillAutomation(ev, dir)) { ui.evOpen = Object.assign({}, ui.evOpen, { when: true, who: true, where: true }); draw(); } return; }
         if (a === 'photoadd') { ev.photos = [...(ev.photos || []), { id: '', desc: '', where: 'ai' }]; save(); draw(); return; }
         if (a === 'photodel') { ev.photos = (ev.photos || []).filter((_, i) => i !== +b.dataset.i); save(); draw(); return; }
         if (a === 'fire') { await api.fireEvent(ev, { prompt: ev.prompt }); draw(); }
@@ -192,10 +213,13 @@ export function renderEventsTab(host, api, ui) {
     host.onchange = ev0 => {
         const t = ev0.target;
         if (t.dataset.evtpl !== undefined) { if (t.value !== '') { const n = api.addEventFromTemplate(+t.value); if (n) sel = ui.eventSel = n.id; draw(); } return; }
+        if (t.dataset.auto) { s.automations = s.automations || {}; s.automations[t.dataset.auto] = t.type === 'checkbox' ? t.checked : Number(t.value); api.saveSettings(); return; }
+        if (t.dataset.evdir !== undefined) { ui.evDir = t.value; return; }
         if (t.dataset.cf) { const row = t.closest('[data-cad]'); const c = api.cadenceList().find(x => x.id === row.dataset.cad); if (c) { c[t.dataset.cf] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; save(); } return; }
         const ev = cur(); if (!ev) return;
         const val = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;
         let redraw = false;
+        if (t.dataset.e === 'contextMessages' && t.value === '') { delete ev.contextMessages; save(); return; }
         if (t.dataset.e) { ev[t.dataset.e] = val; if (t.dataset.e === 'enabled' && val) ev.state.delayedUntil = null; redraw = ['name', 'enabled', 'mode', 'recurring', 'type'].includes(t.dataset.e); }
         if (t.dataset.t) { ev.timing[t.dataset.t] = val; if (t.dataset.t === 'kind') { ev.state.nextDue = null; redraw = true; } }
         if (t.dataset.c) ev.conditions[t.dataset.c] = val;
@@ -209,6 +233,13 @@ export function renderEventsTab(host, api, ui) {
         if (t.dataset.cchar) ev.conditions.chars = t.checked ? [...new Set([...ev.conditions.chars, t.dataset.cchar])] : ev.conditions.chars.filter(x => x !== t.dataset.cchar);
         save(); if (redraw) draw(); else { const st = host.querySelector('.phx-evstat'); if (st) st.textContent = isDueText(ev, api.eventEnv()); }
     };
+    host.addEventListener('toggle', e0 => { const d = e0.target; if (d.matches && d.matches('details[data-sec]')) ui.evOpen = Object.assign({}, ui.evOpen, { [d.dataset.sec]: d.open }); }, true);
+    bindTriggers(host, key => {
+        const [kind, id] = [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];
+        const holder = kind === 'ev' ? m.events.find(x => x.id === id) : kind === 'rule' ? (m.rules || []).find(x => x.id === id) : kind === 'cad' ? api.cadenceList().find(x => x.id === id) : null;
+        return { holder, save, redraw: () => { const y = host.scrollTop; draw(); host.scrollTop = y; } };
+    });
+    if (ui.ruleScope) { const r = newRule({ name: 'New rule', scope: ui.ruleScope }); m.rules = m.rules || []; m.rules.push(r); ui.ruleScope = null; sel = ui.eventSel = 'rule:' + r.id; save(); }
     if (ui.focusEvent !== undefined) { if (ui.focusEvent) sel = ui.eventSel = ui.focusEvent; ui.focusEvent = undefined; }
     draw();
 }

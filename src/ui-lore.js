@@ -1,6 +1,7 @@
 // Manager tabs for Quests and the Lorebook automation (settings per source/character + the Lore inbox).
 import { esc } from './engine.js';
 import { SEED_KINDS, OBVIOUSNESS } from './quests.js';
+import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { LORE_SOURCES, STRATEGIES, POSITIONS, LOGICS, RECURSION } from './lore.js';
 
 const ctx = () => SillyTavern.getContext();
@@ -27,7 +28,8 @@ export function renderQuestsTab(host, api, ui) {
           <label>Seed brief <small>(vague hint, never the answer)</small><textarea class="text_pole" rows="2" data-qs="${i}" data-k="brief">${esc(st.brief)}</textarea></label>
           <div class="phx-grid2"><label>How obvious <select class="text_pole" data-qs="${i}" data-k="obviousness">${OBVIOUSNESS.map(([v, l]) => opt(v, st.obviousness, l)).join('')}</select></label>
           <label>At most one clue every N turns <input class="text_pole" type="number" min="1" max="100" data-qs="${i}" data-k="every" value="${esc(st.every)}"></label>
-          <label>Advances when the story says <small>(comma; or move it yourself)</small><input class="text_pole" data-qs="${i}" data-k="advance" value="${esc(st.advance)}"></label></div></div>`).join('')}
+          <label>Advances when the story says <small>(comma; or move it yourself)</small><input class="text_pole" data-qs="${i}" data-k="advance" value="${esc(st.advance)}"></label></div>
+          ${i < q.stages.length - 1 ? `<details class="phx-sec" ${(st.triggers || []).length ? 'open' : ''}><summary><small>⏰ …or advances when these triggers hold (${(st.triggers || []).length})</small></summary>${triggersBlock('qs:' + q.id + ':' + i, st, triggerOptions(api))}</details>` : ''}</div>`).join('')}
         <div class="phx-row"><button class="menu_button" data-q="addstage">＋ Add stage</button><button class="menu_button" data-q="advance">⏭ Advance to the next stage</button></div>
         <h4>Where clues may appear</h4>
         <div class="phx-chipsrow">${SEED_KINDS.map(([v, l]) => `<label class="checkbox_label"><input type="checkbox" data-qseed="${v}" ${q.seeds.includes(v) ? 'checked' : ''}>${esc(l)}</label>`).join('')}</div>
@@ -60,6 +62,7 @@ export function renderQuestsTab(host, api, ui) {
         if (t.dataset.qseed) q.seeds = t.checked ? [...new Set([...q.seeds, t.dataset.qseed])] : q.seeds.filter(x => x !== t.dataset.qseed);
         M.save();
     };
+    bindTriggers(host, key => { const [, qid, i] = key.split(':'); const q = m.quests.find(x => x.id === qid); return { holder: q && q.stages[+i], save: () => M.save(), redraw: draw }; });
     draw();
 }
 

@@ -284,6 +284,28 @@ Write the JSON now.`;
 export const SUGGEST_EVENTS_SYSTEM = `You suggest story events for a phone simulation: things that would plausibly happen in this story world and show up on phones (news, alerts, group chat drama, viral posts, mysterious texts, holidays, rankings). They should open opportunities for the plot without forcing reveals.
 Reply with ONLY JSON: { "events": [ { "name": "", "type": "character|location|weather|time|world|social|random", "reach": "public|private|mixed", "outputs": ["alert","news","search","social","group","dm","call","app"], "prompt": "what happens, 1-2 sentences", "keywords": "comma-separated story words that should trigger it (optional)", "chance": 10-100 } ] } with 3-5 events.`;
 
+/* v4.34 automations: fill one from the user's direction, or offer ideas. Triggers use the shared catalog. */
+const AUTO_SHAPE = `{ "name": "", "prompt": "what happens on the phones, 1-3 sentences", "type": "character|location|weather|time|world|social|random", "reach": "public|private|mixed",
+  "outputs": ["alert","news","search","social","group","dm","call","app"], "apps": ["app ids, only when outputs has app"], "targets": ["character ids, net:<network id> or grp:<group chat name>; [] = AI picks"],
+  "triggers": [ { "type": "...", ...fields } ], "trigMatch": "all|any", "mode": "approve|surprise|suggest", "chance": 1-100, "cooldownTurns": 0-50, "recurring": true|false, "maxRuns": 0,
+  "media": { "generate": false, "where": "ai|news|social|dm|group|forum|mail", "prompt": "" }, "tokens": 600-2000, "why": "one short line" }`;
+export const TRIGGER_CATALOG = `TRIGGER TYPES (use only these, with exactly these fields):
+- every {n}: every n user messages
+- weekday {days:["mon","sat",...]}; date {when:"MM-DD" or "Day 3"}; storyDay {op:"gte|eq|lte", n}; time {from:"HH:MM", to:"HH:MM"}
+- weather {conds:[sunny|partly|cloudy|fog|windy|drizzle|rain|storm|snow|sleet|hail|heat|cold]}; weatherChange {from:"", to:"rain"}; season {season:"spring|summer|autumn|winter"}; temp {op:"above|below", f}
+- location {words}; present {ids:[...], mode:"any|all"}; absent {ids:[...]}; keywords {words:"comma list", mode:"any|all"}
+- rel {a, b, field:"trust|warmth|tension|type", op:"above|below|crosses|changes|is", value}: how A feels about B
+- knows {a, b, words}: A learns something (about B); network {a, net, change:"joins|leaves|member"}
+- fired {id}: after another automation fired; flag {flag, not:false}; quest {quest, stage}
+- phone {what:"text|call|post|search|photo|app", who, to, app}: something the user does on a phone`;
+export const AUTOMATION_FILL_SYSTEM = `You set up one automation for a phone simulation that runs alongside a roleplay story. The user tells you what they want in plain words; you turn it into settings.
+Keep it immersive and world-building: never force reveals or big plot moves unless the user's direction asks for it. Use only ids from the lists you are given.
+${TRIGGER_CATALOG}
+Reply with ONLY JSON of this shape: ${AUTO_SHAPE}`;
+export const AUTOMATION_IDEAS_SYSTEM = `You suggest automations for a phone simulation that runs alongside a roleplay story: things that would plausibly happen in this world and show up on phones (news, alerts, group chat drama, posts, mysterious texts, holidays, weather reactions, relationship ripples). They should open opportunities for the plot without forcing reveals.
+${TRIGGER_CATALOG}
+Reply with ONLY JSON: { "automations": [ ${AUTO_SHAPE} ] } with 3-5 automations, each with fitting triggers.`;
+
 export const LORE_SYSTEM = `You write SillyTavern lorebook (World Info) entries from confirmed story facts, for the story's narrator.
 Write one entry per distinct subject (merge facts about the same subject). Content: concise, factual, third person, at most ~80 words, and say plainly who knows it if it is not public ("Only Sam and Alex know…").
 

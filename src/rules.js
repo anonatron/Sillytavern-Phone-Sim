@@ -1,7 +1,7 @@
 // Rules (v4.10): IF … THEN … HOW OFTEN. A general way to say when, how and how often profiles, networks and apps
 // show up in shared spaces, plus content that belongs to no character (ads, system alerts, app updates).
 // Pure logic here; the actions run in index.js.
-import { matchKeywords, dateMatches, storyMinutes } from './events.js';
+import { matchKeywords, dateMatches, storyMinutes, triggersHold } from './events.js';
 
 export const RULE_ACTIONS = [
     ['group', '👥 Join or start a group chat message', true],
@@ -91,6 +91,7 @@ export function ruleHolds(r, env) {
     if (w.event && !env.firedEvents.has(w.event)) return { ok: false, why: 'event has not fired' };
     if (w.app && env.app && w.app !== env.app) return { ok: false, why: 'different app open' };
     if (r.scope && r.scope.kind === 'app' && r.scope.id && env.disabledApps && env.disabledApps.has(r.scope.id)) return { ok: false, why: 'app is disabled' };
+    if ((r.triggers || []).length && !triggersHold(r.triggers, r.trigMatch, env, st)) return { ok: false, why: 'triggers not met' };
     return { ok: true, why: '' };
 }
 export function markRule(r, env) { const st = r.state; st.runs = (st.runs || 0) + 1; st.lastTurn = env.turn; st.today = (st.today || 0) + 1; st.lastAt = Date.now(); }
