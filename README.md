@@ -70,7 +70,7 @@
 | **Outreach** | Businesses, guilds, bots and NPCs text, email and post on their own, with daily limits and quiet hours. |
 | **World, quests and lorebooks** | A world sheet pulled from your card and lorebooks. Optional quest clues hidden in spam, ads and trending tags, just for you as the reader. Confirmed facts can become lorebook entries. |
 | **Co-pilot** | Suggests small phone moments that fit the scene, with ✨ Suggest and ⚡ Generate on every text field. |
-| **Date stamps** | Day and date dividers come from the story clock, or from the Doom's Enhancement Suite tracker. |
+| **Date stamps** | Day and date dividers come from the story clock, or from the Doom's Enhancement Suite tracker. Older background chats are dated before the story starts and are the same on both people's phones. |
 | **Integrations** | Optional: BunnyMo tags on profiles, TunnelVision-friendly lorebook entries, and the Doom's Enhancement Suite tracker for clock, weather and location. |
 
 ## Install

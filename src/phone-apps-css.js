@@ -157,7 +157,16 @@ export const APPS_CSS = `
 .qc-thumb{cursor:pointer;display:grid;place-items:center;font-size:1.1rem}
 .qc-photos{justify-self:end;display:flex;flex-direction:column;align-items:center;gap:1px;cursor:pointer;font-size:1.15rem;padding:4px 8px;border-radius:12px;background:rgba(255,255,255,.08)}.qc-photos small{font-size:${fs(.52)};color:rgba(255,255,255,.8)}
 
-/* Home screen folders + drag */
+/* Older chats: a small clock time in each bubble */
+.qt-mini-time{display:block;margin-top:2px;font-style:normal;font-size:${fs(.5)};opacity:.6;text-align:right}
+
+/* Home screen folders + drag (v4.27.1: folders are big, two per row) */
+.qt-grid[data-home]{grid-template-columns:repeat(4,1fr);gap:16px 4px}
+.qt-grid[data-home] .qt-folder{grid-column:span 2}
+.qt-grid[data-home] .qt-folder .qt-folder-ic{width:118px;height:118px;border-radius:26px;padding:9px;gap:6px}
+.qt-grid[data-home] .qt-folder .qt-folder-ic i{border-radius:9px;font-size:1.05rem;box-shadow:0 2px 5px rgba(0,0,0,.25)}
+.qt-grid[data-home] .qt-folder .qt-app-lb{font-size:${fs(.72)};font-weight:600;margin-top:2px}
+.qt-grid[data-home] .qt-folder .qt-badge{right:calc(50% - 66px)}
 .qt-folder-ic{background:rgba(255,255,255,.22)!important;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);display:grid!important;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,1fr);gap:2px;padding:5px;place-items:stretch!important;overflow:hidden}
 .qt-folder-ic i{display:grid;place-items:center;border-radius:3px;font-size:.42rem;font-style:normal;min-width:0;min-height:0;overflow:hidden;line-height:1}
 .qt-folder-pop{position:absolute;inset:0;z-index:6;display:grid;place-items:center;background:rgba(0,0,0,.28);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);animation:qt-in .16s ease-out}

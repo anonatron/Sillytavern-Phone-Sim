@@ -645,7 +645,7 @@ export function decorateMessage(mesId) {
             const live = isNewestAssistant(mesId) && !state.attempted.has('live' + key) && (Date.now() - ((r && r.at) || 0) < 60000);
             if (live) state.attempted.add('live' + key);
             const ph = phoneOf(th.owner.id);
-            renderInlineFrame(slot, 'PHONE', E().renderPhone(th, { prior, history, live, extraFeeds: ph.feeds, ...appsFor(th.owner.id), appState: ph.appState, noFx: !effFx(th.owner.id), stamp, backlog: ph.backlog, photoRoll: photoRoll(th.owner.id), hiddenChats: Object.keys(hiddenFor(th.owner.id)) }), key, true);
+            renderInlineFrame(slot, 'PHONE', E().renderPhone(th, { prior, history, live, extraFeeds: ph.feeds, ...appsFor(th.owner.id), appState: ph.appState, noFx: !effFx(th.owner.id), stamp, backlog: backlogView(th.owner.id), photoRoll: photoRoll(th.owner.id), hiddenChats: Object.keys(hiddenFor(th.owner.id)) }), key, true);
         }
     });
 }
@@ -946,8 +946,8 @@ export function renderPopout() {
     state.pop.ckey = th.ckey;
     const history = sums.filter(su => su.ckey !== th.ckey).reverse();
     const ph = phoneOf(pov);
-    if (s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !ph.backlog && !(state.backlogBusy || {})[pov] && s.ai && s.ai.enabled) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
-    const html = e.renderPhone(th, { plotModel: plotModel(pov), settingsModel: settingsModel(pov), noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, extraFeeds: ph.feeds, photoRoll: photoRoll(pov), backlog: ph.backlog, hiddenChats: Object.keys(hiddenFor(pov)), ...appsFor(pov), appState: ph.appState, openPhoto: state.pop.openPhoto || '', picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: state.pop.screen || (sums.length || state.pop.fresh ? 'chat' : 'chats') });
+    if (s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !ph.backlogAt && !(state.backlogBusy || {})[pov] && s.ai && s.ai.enabled) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
+    const html = e.renderPhone(th, { plotModel: plotModel(pov), settingsModel: settingsModel(pov), noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, extraFeeds: ph.feeds, photoRoll: photoRoll(pov), backlog: backlogView(pov), hiddenChats: Object.keys(hiddenFor(pov)), ...appsFor(pov), appState: ph.appState, openPhoto: state.pop.openPhoto || '', picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: state.pop.screen || (sums.length || state.pop.fresh ? 'chat' : 'chats') });
     state.pop.screen = null; state.pop.openPhoto = null; state.pop.lockOnce = false; state.pop.event = false; state.pop.key = null;
     const f = host.querySelector('iframe.phx-pop-frame');
     f.srcdoc = e.buildSrcdoc('PHONE', html, 'popout');
@@ -1680,22 +1680,52 @@ export async function mergeCharacters(keep, drop) {
     return true;
 }
 /** Older, everyday text history for one phone: one phone AI call writes a short thread per contact (and one group), in their voices, from what the owner knows. Cached per chat on the phone. */
+/* v4.27.1: older chats are ONE shared copy per pair (and per group), so both phones show the same thread. Each thread is dated before the story starts. */
+const pairKey = (a, b) => [a, b].sort().join('+');
+function backlogStore() {
+    const m = mem(); if (!m) return { pairs: {}, groups: {} }; const b = m.backlog || (m.backlog = { pairs: {}, groups: {} }); b.pairs = b.pairs || {}; b.groups = b.groups || {};
+    // older versions kept a private copy on each phone: the first copy of each pair/group becomes the shared one
+    for (const [pov, ph] of Object.entries(m.phones || {})) {
+        const old = ph && ph.backlog; if (!old || old.shared) continue;
+        for (const [other, lines] of Object.entries(old.dms || {})) { const k = pairKey(pov, other); if (!b.pairs[k] && Array.isArray(lines) && lines.length) b.pairs[k] = datedThread(k, lines.map(x => ({ by: x.from === 'me' ? pov : other, text: x.text }))); }
+        for (const [g, lines] of Object.entries(old.groups || {})) if (!b.groups[g] && Array.isArray(lines) && lines.length) b.groups[g] = datedThread('G:' + g, lines.map(x => ({ by: x.by || '', text: x.text })));
+        ph.backlogAt = old.at || Date.now(); delete ph.backlog;
+    }
+    return b;
+}
+/** Give a thread a day before the story (1-6 days earlier) and a clock time per line. */
+function datedThread(key, lines) {
+    const h = parseInt(hash32(key).slice(0, 6), 16); const daysAgo = 1 + (h % 6); let min = 8 * 60 + (h >> 4) % (13 * 60);
+    return { daysAgo, at: Date.now(), lines: lines.map((x, i) => { if (i) min += 1 + ((h >> (i % 8)) % 9); const t = `${String(Math.floor(min / 60) % 24).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`; return { by: x.by, text: String(x.text || '').slice(0, 300), t }; }) };
+}
+/** What one phone sees of the shared older chats: { dms: { otherId: [...] }, groups: { KEY: [...] } }, or null if none yet. */
+function backlogView(pov) {
+    const m = mem(); if (!m || !pov) return null; const b = backlogStore(); const ph = (m.phones || {})[pov] || {};
+    const dms = {}, groups = {};
+    for (const [k, th] of Object.entries(b.pairs)) { const [a, c] = k.split('+'); if (a !== pov && c !== pov) continue; const other = a === pov ? c : a; dms[other] = th.lines.map(x => ({ from: x.by === pov ? 'me' : 'them', text: x.text, time: x.t, daysAgo: th.daysAgo })); }
+    for (const [g, th] of Object.entries(b.groups)) groups[g] = th.lines.map(x => ({ by: x.by, text: x.text, time: x.t, daysAgo: th.daysAgo }));
+    if (!ph.backlogAt && !Object.keys(dms).length) return null;
+    return { dms, groups, at: ph.backlogAt || 0 };
+}
+/** Older, everyday text history: one phone AI call writes a short thread for each contact that has no shared history yet (and one group), in their voices. */
 export async function generateBacklog(pov, { force = false } = {}) {
     const m = mem(); const s = S(); if (!m || !pov || !m.cast[pov]) return null;
-    const ph = state.memory.phone(pov); if (ph.backlog && !force) return ph.backlog;
+    const ph = state.memory.phone(pov); const store = backlogStore(); if (ph.backlogAt && !force) return backlogView(pov);
     state.backlogBusy = state.backlogBusy || {}; if (state.backlogBusy[pov]) return null; state.backlogBusy[pov] = true;
     try {
         const e = E(); const me = e.charById(pov); const c = Object.assign({}, m.cast[pov], effectiveLinks(m.cast[pov], m.cast));
-        const contacts = Object.keys(Object.assign({}, c.rel || {}, c.nick || {}, c.num || {})).filter(id => id !== pov && m.cast[id] && hasNumber(c, id)).slice(0, Math.max(1, Number(s.flavorChats) || 4) + 2);
-        if (!contacts.length) { ph.backlog = { dms: {}, groups: {}, at: Date.now() }; state.memory.save(); return ph.backlog; }
+        const all = Object.keys(Object.assign({}, c.rel || {}, c.nick || {}, c.num || {})).filter(id => id !== pov && m.cast[id] && hasNumber(c, id)).slice(0, Math.max(1, Number(s.flavorChats) || 4) + 2);
+        const contacts = all.filter(id => force || !store.pairs[pairKey(pov, id)]);
+        const groupList = (buildStory().groups || []).filter(g => (g.members || []).map(slug).includes(pov)).slice(0, 1).map(g => ({ key: String(g.name).toUpperCase().replace(/[^A-Z0-9]+/g, ''), g })).filter(x => force || !store.groups[x.key]);
+        if (!contacts.length && !groupList.length) { ph.backlogAt = Date.now(); state.memory.save(); return backlogView(pov); }
         const who = id => { const x = e.charById(id); const cc = m.cast[id] || {}; return `${id} | ${x.name} | saved as "${(c.nick || {})[id] || x.name}" | owner is their ${(c.rel || {})[id] || 'contact'}${cc.bio ? ' | ' + cc.bio : ''}${cc.texting ? ' | texts: ' + cc.texting : ''}`; };
-        const groups = (buildStory().groups || []).filter(g => (g.members || []).map(slug).includes(pov)).slice(0, 1).map(g => `${String(g.name).toUpperCase().replace(/[^A-Z0-9]+/g, '')} | ${g.name} | members: ${(g.members || []).map(slug).filter(x => x !== pov).join(', ')}`);
-        const user = `OWNER: ${pov} | ${me.name}${c.bio ? ' | ' + c.bio : ''}${c.texting ? ' | texts: ' + c.texting : ''}${c.tags ? ' | traits: ' + String(c.tags).slice(0, 200) : ''}\n\nWHAT THE OWNER KNOWS:\n${mindSheet(pov)}\n\nCONTACTS (id | name | saved as | what the owner is to them | about | texting):\n${contacts.map(who).join('\n')}\n\nGROUPS (key | name | members):\n${groups.join('\n') || '(none)'}\n\nWORLD:\n${worldFor('phone')}\n\nWrite the JSON now.`;
+        const groups = groupList.map(({ key, g }) => `${key} | ${g.name} | members: ${(g.members || []).map(slug).filter(x => x !== pov).join(', ')}`);
+        const user = `OWNER: ${pov} | ${me.name}${c.bio ? ' | ' + c.bio : ''}${c.texting ? ' | texts: ' + c.texting : ''}${c.tags ? ' | traits: ' + String(c.tags).slice(0, 200) : ''}\n\nWHAT THE OWNER KNOWS:\n${mindSheet(pov)}\n\nCONTACTS (id | name | saved as | what the owner is to them | about | texting):\n${contacts.map(who).join('\n') || '(none)'}\n\nGROUPS (key | name | members):\n${groups.join('\n') || '(none)'}\n\nWORLD:\n${worldFor('phone')}\n\nThese threads are shared: the same chat also appears on the other person's phone, so write them as a real two-sided conversation.\n\nWrite the JSON now.`;
         const j = parseJsonLoose(await callPhoneAI({ system: P.BACKLOG_SYSTEM, user }, s, { maxTokens: 1600, label: `older chats for ${me.name}`, noUndo: true, kind: 'expand', noPhotos: true }));
-        const dms = {}; for (const [k, v] of Object.entries((j && j.dms) || {})) { const id = state.memory.resolveId(k); if (id && contacts.includes(id) && Array.isArray(v)) dms[id] = v.filter(x => x && x.text).slice(0, 8).map(x => ({ from: x.from === 'me' ? 'me' : 'them', text: String(x.text).slice(0, 300) })); }
-        const gr = {}; for (const [k, v] of Object.entries((j && j.groups) || {})) if (Array.isArray(v)) gr[String(k).toUpperCase().replace(/[^A-Z0-9]+/g, '')] = v.filter(x => x && x.text).slice(0, 10).map(x => ({ by: state.memory.resolveId(x.by) || '', text: String(x.text).slice(0, 300) }));
-        ph.backlog = { dms, groups: gr, at: Date.now() }; state.memory.save();
-        return ph.backlog;
+        for (const [k, v] of Object.entries((j && j.dms) || {})) { const id = state.memory.resolveId(k); if (id && contacts.includes(id) && Array.isArray(v)) { const lines = v.filter(x => x && x.text).slice(0, 8).map(x => ({ by: x.from === 'me' ? pov : id, text: x.text })); if (lines.length) store.pairs[pairKey(pov, id)] = datedThread(pairKey(pov, id), lines); } }
+        for (const [k, v] of Object.entries((j && j.groups) || {})) { const key = String(k).toUpperCase().replace(/[^A-Z0-9]+/g, ''); if (!Array.isArray(v) || !groupList.some(x => x.key === key)) continue; const lines = v.filter(x => x && x.text).slice(0, 10).map(x => ({ by: state.memory.resolveId(x.by) || '', text: x.text })); if (lines.length) store.groups[key] = datedThread('G:' + key, lines); }
+        ph.backlogAt = Date.now(); state.memory.save();
+        return backlogView(pov);
     } catch (err) { console.warn('[Phone Sim] older chats', err); return null; } finally { state.backlogBusy[pov] = false; }
 }
 /** Camera app: the phone's owner takes a photo of the moment. One phone AI call decides what they would shoot and writes the prompt, one image call makes it; it lands in their Camera and Photos apps. */

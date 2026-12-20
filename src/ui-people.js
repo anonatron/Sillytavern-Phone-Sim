@@ -59,7 +59,7 @@ function readRows(box) {
     return [...box.querySelectorAll('[data-prow]')].map(r => ({ id: r.querySelector('[data-pp="id"]').value, type: r.querySelector('[data-pp="type"]').value, number: r.querySelector('[data-pp="number"]').checked, savedAs: r.querySelector('[data-pp="savedAs"]').value.trim() }))
         .filter(r => r.id && r.id !== '__new');
 }
-function dropBacklog(M, id) { const p = M.mem.phones && M.mem.phones[id]; if (p && p.backlog) delete p.backlog; }
+function dropBacklog(M, id) { const p = M.mem.phones && M.mem.phones[id]; if (p) { delete p.backlog; delete p.backlogAt; } } // new contacts get older chats next time; shared threads stay
 
 /** change events inside the editor. Returns 'redraw', true (saved) or false (not ours). */
 export async function peopleChange(t, c, M, api) {

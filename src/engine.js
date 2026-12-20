@@ -465,34 +465,39 @@ export function createEngine(story, opts = {}) {
             if (used.has(s.ckey) || list.length >= maxStory || !s.lines || !s.lines.length) continue; used.add(s.ckey);
             list.push({ ckey: s.ckey, name: titleFor(s), cid: dmOf(s), lines: s.lines.slice(-30), time: s.time, tag: 'earlier in story', preview: s.lines[s.lines.length - 1].text, story: true });
         }
-        const stamps = ['Yesterday', 'Mon', 'Sun', 'Fri', '2d', 'Last week'];
-        let n = 0; const usedSnips = new Set();
+        let n = 0;
+        // v4.27.1: older chats are the same on both phones: AI history comes from the shared store, canned filler is picked per pair (not per phone), and every thread is dated before the story starts
+        const pairRnd = k => seeded('pair:' + k);
+        const dated = (k, lines, daysAgo) => { const r = pairRnd(k + 't'); const d = daysAgo || 1 + Math.floor(r() * 6); let min = 8 * 60 + Math.floor(r() * 13 * 60); const st = preStamp(d);
+            return lines.map((l, i) => { if (l.time) return Object.assign({ stamp: preStamp(l.daysAgo || d) }, l); if (i) min += 1 + Math.floor(r() * 9); return Object.assign({ stamp: st, time: `${String(Math.floor(min / 60) % 24).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}` }, l); }); };
+        const whenOf = lines => { const l = lines[lines.length - 1] || {}; return l.stamp || l.time || ''; };
         const relIds = shuffled(uniq([...Object.keys(owner.rel || {}), ...Object.keys(owner.num || {})]), rnd); const blIds = Object.keys((ctx.backlog && ctx.backlog.dms) || {});
         for (const id of uniq([...blIds, ...relIds])) {
             if (n >= S.flavorChats || list.length >= maxStory + 1) break;
-            const key = 'D:' + [owner.id, id].sort().join('+'); if (used.has(key) || hiddenKeys.has(key) || th.chat.members.includes(id) || !hasNum(owner, id)) continue;
+            const pk = [owner.id, id].sort().join('+'); const key = 'D:' + pk; if (used.has(key) || hiddenKeys.has(key) || th.chat.members.includes(id) || !hasNum(owner, id)) continue;
             const other = CHAR_BY_KEY[id.toUpperCase()]; if (!other) continue;
-            const pairPool = FLAVOR_PAIRS[[owner.id, id].sort().join('+')];
+            const pairPool = FLAVOR_PAIRS[pk];
             const own = ctx.backlog && ctx.backlog.dms && ctx.backlog.dms[id];
             let lines;
-            if (own && own.length) lines = own.map(x => ({ sid: x.from === 'me' ? owner.id : id, text: x.text }));
+            if (own && own.length) lines = own.map(x => ({ sid: x.from === 'me' ? owner.id : id, text: x.text, time: x.time, daysAgo: x.daysAgo }));
             else if (ctx.backlog && S.fillerMode !== 'canned') continue; // this phone has its own history: no canned stand-ins
-            else if (pairPool) lines = pick(pairPool, rnd).map(([who, t]) => ({ sid: who, text: t }));
-            else { const pool = FLAVOR[owner.rel[id]] || FLAVOR.friend; if (!pool || !pool.length) continue; const fresh = pool.filter(x => !usedSnips.has(x)); const snip = pick(fresh.length ? fresh : pool, rnd); usedSnips.add(snip);
-                lines = snip.map(([s, t]) => ({ sid: s === 'm' ? owner.id : id, text: t })); }
+            else if (pairPool) lines = pick(pairPool, pairRnd(pk)).map(([who, t]) => ({ sid: who, text: t }));
+            else { const first = pk.split('+')[0]; const second = first === owner.id ? id : owner.id; const pool = FLAVOR[(charById(first).rel || {})[second]] || FLAVOR.friend; if (!pool || !pool.length) continue; const snip = pick(pool, pairRnd(pk));
+                lines = snip.map(([s0, t]) => ({ sid: s0 === 'm' ? first : second, text: t })); }
+            lines = dated(pk, lines);
             used.add(key); n++;
-            list.push({ ckey: key, name: dmTitle(owner, other), cid: id, lines, preview: lines[lines.length - 1].text, time: pick(stamps, rnd), unread: rnd() < .3 ? 1 + Math.floor(rnd() * 3) : 0, flavor: true });
+            list.push({ ckey: key, name: dmTitle(owner, other), cid: id, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: rnd() < .3 ? 1 + Math.floor(rnd() * 3) : 0, flavor: true });
         }
         const mine = GROUPS.filter(g => g.set.has(owner.id) && g.real.length >= 3 && !used.has('G:' + g.key) && !hiddenKeys.has('G:' + g.key));
         const ownG = mine.find(g => ctx.backlog && ctx.backlog.groups && (ctx.backlog.groups[g.key] || []).length);
         if (ownG) {
-            const others = ownG.real.filter(x => x !== owner.id);
-            const lines = ctx.backlog.groups[ownG.key].map(x => ({ sid: x.by && ownG.real.includes(x.by) ? x.by : pick(others, rnd), text: x.text }));
-            list.push({ ckey: 'G:' + ownG.key, name: ownG.name, lines, preview: lines[lines.length - 1].text, time: pick(stamps, rnd), unread: 2 + Math.floor(rnd() * 20), flavor: true });
+            const gr = pairRnd('G:' + ownG.key);
+            const lines = dated('G:' + ownG.key, ctx.backlog.groups[ownG.key].map(x => ({ sid: x.by && ownG.real.includes(x.by) ? x.by : pick(ownG.real, gr), text: x.text, time: x.time, daysAgo: x.daysAgo })));
+            list.push({ ckey: 'G:' + ownG.key, name: ownG.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 2 + Math.floor(rnd() * 20), flavor: true });
         } else if (mine.length && FLAVOR.group && FLAVOR.group.length && !(ctx.backlog && S.fillerMode !== 'canned')) {
-            const g = pick(mine, rnd), others = g.real.filter(x => x !== owner.id);
-            const lines = pick(FLAVOR.group, rnd).map(([, t]) => ({ sid: pick(others, rnd), text: t }));
-            list.push({ ckey: 'G:' + g.key, name: g.name, lines, preview: lines[lines.length - 1].text, time: pick(stamps, rnd), unread: 2 + Math.floor(rnd() * 20), flavor: true });
+            const g = mine.slice().sort((a, b) => a.key.localeCompare(b.key))[0], gr = pairRnd('G:' + g.key);
+            const lines = dated('G:' + g.key, pick(FLAVOR.group, gr).map(([, t]) => ({ sid: pick(g.real, gr), text: t })));
+            list.push({ ckey: 'G:' + g.key, name: g.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 2 + Math.floor(rnd() * 20), flavor: true });
         }
         return list;
     }
@@ -533,6 +538,12 @@ export function createEngine(story, opts = {}) {
         if (ck.dateText) return String(ck.dateText);
         if (ck.date && /^\d{4}-\d{2}-\d{2}$/.test(ck.date)) { const d = new Date(ck.date + 'T12:00:00'); if (!isNaN(d)) return d.toLocaleDateString(undefined, short ? { weekday: 'short', month: 'short', day: 'numeric' } : { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }); }
         const dd = day || ck.day || 1; return `${WEEKDAYS[((dd - 1) + W.startWeekday) % 7]} · Day ${dd}`;
+    }
+    /** A day before the story starts: the real date when the story has a calendar date, else "Day 0", "Day -1"… */
+    function preStamp(daysAgo) {
+        const ck = story.clock || {}; daysAgo = Math.max(1, Number(daysAgo) || 1);
+        if (ck.date && /^\d{4}-\d{2}-\d{2}$/.test(ck.date)) { const d = new Date(ck.date + 'T12:00:00'); if (!isNaN(d)) { d.setDate(d.getDate() - ((Number(ck.day) || 1) - 1) - daysAgo); return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }); } }
+        return `Day ${String(1 - daysAgo).replace("-", "−")}`;
     }
     const STOPW = new Set(['with', 'from', 'that', 'this', 'they', 'their', 'about', 'group', 'chat', 'team', 'club', 'network', 'people', 'friends', 'official', 'public', 'general', 'board', 'forum', 'community']);
     const WORDS = t => String(t || '').toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 4 && !STOPW.has(w));
@@ -837,7 +848,7 @@ export function createEngine(story, opts = {}) {
             return `<div class="qt-li glass" data-fitem ${go ? `data-go="${go}" data-ckey="${esc(c.ckey || '')}"` : `data-act="openchat" data-ckey="${esc(c.ckey)}"`} data-chatname="${esc(c.name)}" ${c.cid ? `data-cid="${esc(c.cid)}"` : ''}>${ch ? ava(ch, 'qt-li-ava') : '<div class="qt-li-ava">👥</div>'}
     <div class="qt-li-main"><div class="qt-li-name">${esc(c.name)}</div><div class="qt-li-prev">${esc(c.preview)}</div></div><div class="qt-li-time">${esc(c.time || '')}${c.cur ? '<span class="qt-dot"></span>' : c.unread ? `<span class="qt-unread">${c.unread}</span>` : ''}</div></div>`; }).join('');
         const convoHtml = chats.map((c, i) => c.cur ? '' : `<div class="qt-screen" data-screen="convo-${i}"><div class="qt-appbar glass"><span data-go="back">‹</span>${(() => { if (c.cid) return ava(charById(c.cid), 'qt-header-avatar-main'); const ids = [...new Set(c.lines.map(l => l.sid).filter(x => x && x !== owner.id))].slice(0, 5); return ids.length ? `<span class="qt-appbar-avas">${ids.map(x => ava(charById(x), 'qt-header-avatar-circle')).join('')}</span>` : ''; })()}<b>${esc(c.name)}</b><small>${esc(c.tag || '')}</small></div>
-    <div class="qt-pane qt-pane--chat">${(() => { let ls = null; return c.lines.map(l => { const me = l.sid === owner.id, who = charById(l.sid); const sep = l.stamp && l.stamp !== ls ? (ls = l.stamp, `<div class="qt-divider qt-daystamp">${esc(l.stamp)}</div>`) : ''; return sep + (me ? `<div class="qt-mini qt-mini--me">${esc(l.text)}</div>` : `<div class="qt-mrow">${ava(who, 'qt-avatar-bubble')}<div class="qt-mini qt-mini--them">${c.cid ? '' : `<small>${esc(who.handle)}</small>`}${esc(l.text)}</div></div>`); }).join(''); })()}<div class="qt-hint">— older messages archived —</div></div></div>`).join('');
+    <div class="qt-pane qt-pane--chat">${(() => { let ls = null; return c.lines.map(l => { const me = l.sid === owner.id, who = charById(l.sid); const sep = l.stamp && l.stamp !== ls ? (ls = l.stamp, `<div class="qt-divider qt-daystamp">${esc(l.stamp)}</div>`) : ''; const tm = l.time ? `<i class="qt-mini-time">${esc(l.time)}</i>` : ''; return sep + (me ? `<div class="qt-mini qt-mini--me">${esc(l.text)}${tm}</div>` : `<div class="qt-mrow">${ava(who, 'qt-avatar-bubble')}<div class="qt-mini qt-mini--them">${c.cid ? '' : `<small>${esc(who.handle)}</small>`}${esc(l.text)}${tm}</div></div>`); }).join(''); })()}<div class="qt-hint">— older messages archived —</div></div></div>`).join('');
         const contacts = buildContacts(th, chats);
         let lastL = ''; const contactList = contacts.map((x, i) => { const L = String(x.name || '#').trim().charAt(0).toUpperCase(); const h = L !== lastL ? `<div class="qco-letter">${esc(lastL = L)}</div>` : ''; return h + `<div class="qt-li glass" data-fitem data-go="contact-${i}">${ava(x.c, 'qt-li-ava')}<div class="qt-li-main"><div class="qt-li-name">${esc(x.name)}</div><div class="qt-li-prev">${esc(x.rel || x.c.name)}</div></div></div>`; }).join('');
         const contactScreens = contacts.map((x, i) => `<div class="qt-screen qx qx-contacts" data-screen="contact-${i}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>Contact</b></div><div class="qt-pane qt-ccard">
