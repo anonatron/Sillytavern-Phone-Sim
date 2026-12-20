@@ -2,6 +2,7 @@
 // It keeps every phone screen ever generated, each detected character's phone (profile, apps, app content, app state),
 // group chats, continuity notes and the phone actions the narrator has not heard about yet.
 import { hash32, slug, liftPhoto } from './engine.js';
+const feedKey = it => { const o = it && typeof it === 'object' ? it : { title: it }; const t = String(o.title || o.text || o.q || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); return t ? (o.community ? slug(o.community) + '|' : '') + t.slice(0, 80) : ''; };
 import { normalizeProfile, REL_REVERSE, kindOf } from './profiles.js';
 import { newRule } from './rules.js';
 
@@ -75,7 +76,7 @@ export async function saveMemoryFile(name, mem) {
 
 /** Memory for the active chat. Handles renamed/branched chats by forking the file the metadata points to. */
 export class PhoneMemory {
-    constructor() { this.mem = null; this.chatId = null; this.file = null; this._t = null; this._saving = null; this.listeners = new Set(); }
+    constructor() { this.mem = null; this.chatId = null; this.file = null; this._t = null; this._saving = null; this.listeners = new Set(); this.sharedFeeds = new Set(['news', 'forum']); }
 
     async open() {
         const c = ctx();
@@ -343,10 +344,11 @@ export class PhoneMemory {
 
     /* ---------- story clock ---------- */
     /** Move the clock forward only (a smaller time on the same day means the next day). */
-    tick({ day, time, date } = {}) {
+    tick({ day, time, date, dateText } = {}) {
         if (!this.mem) return;
         const c = this.mem.clock; const toMin = t => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ''); return m ? +m[1] * 60 + +m[2] : null; };
         if (date) c.date = date;
+        if (dateText !== undefined) c.dateText = dateText ? String(dateText).slice(0, 60) : null;
         if (Number.isFinite(day) && day > 0 && (c.day == null || day >= c.day)) { if (day > (c.day || 0)) c.time = null; c.day = day; }
         if (time && toMin(time) != null) {
             const dayGiven = Number.isFinite(day) && day > 0;
@@ -362,8 +364,30 @@ export class PhoneMemory {
     }
     addFeed(owner, appId, items) {
         if (!owner || !appId || !items) return;
-        const f = this.phone(owner).feeds; let k = slug(appId) || 'notes'; if (k === 'guild') k = 'jobs';
+        let k = slug(appId) || 'notes'; if (k === 'guild') k = 'jobs';
+        if (this.sharedFeeds.has(k)) return this.addPublic(k, items);
+        const f = this.phone(owner).feeds;
         f[k] = [...(f[k] || []), ...(Array.isArray(items) ? items : [items]).map(liftPhoto)].slice(-40);
+    }
+    /** v4.27: News and the forum are one shared feed for everyone (same world, same headlines). Dedupes by title. */
+    addPublic(appId, items, extra) {
+        if (!this.mem) return []; const k = slug(appId); const pf = this.mem.publicFeeds || (this.mem.publicFeeds = {});
+        const list = pf[k] || (pf[k] = []); const seen = new Set(list.map(feedKey).filter(Boolean)); const added = [];
+        (Array.isArray(items) ? items : [items]).filter(Boolean).map(liftPhoto).forEach(it => {
+            const key = feedKey(it); if (key && seen.has(key)) return; if (key) seen.add(key);
+            const o = typeof it === 'object' && !Array.isArray(it) ? Object.assign({}, it, extra || {}) : it; list.push(o); added.push(o);
+        });
+        pf[k] = list.slice(-(k === 'forum' ? 120 : 60)); return added;
+    }
+    /** Move items that older versions kept on each phone into the shared feed (once per app). */
+    shareFeeds(ids) {
+        if (!this.mem) return false; let moved = false; ids = [...new Set((ids || []).map(slug).filter(Boolean))];
+        this.sharedFeeds = new Set(ids); const done = this.mem.sharedFeedsDone || (this.mem.sharedFeedsDone = []);
+        for (const k of ids) {
+            if (done.includes(k)) continue; done.push(k); moved = true;
+            for (const ph of Object.values(this.mem.phones || {})) { const f = ph && ph.feeds; if (f && Array.isArray(f[k]) && f[k].length) { this.addPublic(k, f[k]); delete f[k]; } }
+        }
+        return moved;
     }
     addNotes(notes) { (notes || []).map(String).filter(Boolean).forEach(n => { if (!this.mem.notes.includes(n)) this.mem.notes.push(n); }); this.mem.notes = this.mem.notes.slice(-40); }
 

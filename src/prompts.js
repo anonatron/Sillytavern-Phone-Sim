@@ -43,7 +43,7 @@ Reply with ONLY one JSON object, no prose, no code fence:
  "cast": [ { "id": "lowercase id", "name": "Full Name", "handle": "their username", "aliases": ["other names"], "hasPhone": true, "texting": "how they text: caps, punctuation, emoji/kaomoji habits", "bio": "one line: who they are to the story", "emoji": "one emoji that represents them", "kind": "character (main/recurring person) | npc (minor person) | entity (business, guild, agency, brand, bot or group account)" } ],
  "relationships": [ { "a": "id", "b": "id", "type": "what A is TO B: close|friend|family|parent|child|partner|crush|ex|work|rival|teacher|student|boss|employee|enemy", "nickAforB": "how A saved B in A's phone (optional)", "nickBforA": "optional", "number": "true if they have each other's phone numbers, false if they know each other but do not text (optional)" } ],
  "groups": [ { "name": "Group chat name", "members": ["id", "id"], "vibe": "friends|work|family|team|open|interest|fandom|secret", "desc": "one line: purpose, tone, in-jokes (only for NEW groups or groups marked NEEDS DESCRIPTION)" } ],
- "apps": [ { "owner": "id", "app": "news|jobs|social|browser|notes|work|gallery|<custom app id>", "items": [ { "title": "...", "body": "...", "by": "id (social only)", "text": "(social only)" } ] } ],
+ "apps": [ { "owner": "id", "app": "news|jobs|social|browser|notes|work|gallery|forum|<custom app id>", "items": [ { "title": "...", "body": "...", "by": "id (social only)", "text": "(social only)" } ] } ],
  "notes": [ "hidden continuity facts, e.g. who 'unknown' really is" ],
  "clock": { "day": "story day number if the story says it, else null", "time": "HH:MM of the newest phone line", "date": "YYYY-MM-DD only if the story states a calendar date, else null" }
 }
@@ -165,7 +165,8 @@ Write the JSON now.`;
 
 export const APP_CONTENT_SYSTEM = `You fill a story character's phone apps with fresh, story-relevant content (as of right now in the story). Each built-in app gets 2-5 items. Content must fit the setting, the character's job/interests and current plot threads; mix big plot hints with mundane everyday items.
 Apps and item shapes:
-- news: { "title", "body", "source", "tag" }
+- news: { "title", "body", "source", "tag", "area": "optional: city or region for local stories" } (news is ONE shared feed on every phone: public world events and everyday world flavor, never private things only this character knows)
+- forum (shared discussion boards): { "community": "board name", "title", "body", "by": "username or character id", "votes", "comments": [ { "by", "text" } ] }
 - jobs (job board / postings): { "title", "rank": "S|A|B|C|D|E", "where", "reward", "body" }
 - social: { "by": "character id", "text", "comments": [ { "by", "text" } ] }
 - browser (their search history): { "q", "answer" }
@@ -474,3 +475,11 @@ NEW STORY MESSAGES:
 /* ---------- home screen theming (v4.24) ---------- */
 export const APP_THEME_SYSTEM = `You rename the built-in apps on story characters' phones so the home screen fits the story's world, era and tone, like the real apps people in that world would use (brand-like names, 1-2 words, max 14 characters). For each app keep its purpose; pick one emoji icon and a hex colour that suits the brand. Keep everyday names when the world is the real present day, but still make them feel specific (a local news brand, the social network people there use). The "plot" app is the author's out-of-world tool: keep its purpose obvious. Never use real trademarks.
 Reply with ONLY JSON: { "apps": [ { "id": "app id from the list", "label": "", "icon": "one emoji", "color": "#hex" } ] }`;
+
+/* v4.27: shared News, the Forum and Social posts with pictures */
+export const NEWS_SYSTEM = `You are the newsroom of an interactive story's world. Everyone in the world reads the SAME news, so write public stories only: big events that already happened or are known publicly, plus everyday world flavor (local politics, weather, culture, sport, business, odd human-interest pieces, ads disguised as news). Never reveal private secrets, hidden plot or anything only a few characters know. Match the setting, era and tone; keep continuity with earlier headlines (follow-ups, corrections, op-eds). Mix one or two plot-adjacent public stories with mostly mundane ones.
+Reply with ONLY JSON: { "items": [ { "title": "", "body": "2-5 sentences", "source": "outlet name", "tag": "one word section", "area": "optional: city or region if the story is local, else empty" } ] }`;
+export const FORUM_SYSTEM = `You write the discussion boards (a Reddit-like forum) of an interactive story's world. Everyone sees the same boards. Communities are interest groups that fit the world: hobbies, places, professions, fandoms, rumours, help desks. Posts are by believable strangers with usernames (and sometimes by story characters, using their id as "by", only about things they would say in public). Never reveal private secrets or hidden plot; people may speculate. Keep continuity with earlier threads. Comments argue, joke, correct each other and stay in voice.
+Reply with ONLY JSON: { "communities": [ { "name": "short board name, no prefix", "about": "one line", "icon": "one emoji" } ], "items": [ { "community": "board name", "title": "", "body": "1-4 sentences", "by": "username or character id", "votes": 0, "flair": "optional", "comments": [ { "by": "username or id", "text": "", "votes": 0 } ] } ] }`;
+export const SOCIAL_POST_SYSTEM = `A story character is posting on social media from their phone. The user typed what the post is about. Write the post the way THIS character would: their voice, emoji habits and what they would choose to show in public (never secrets they would hide). If PICTURES are on, also describe the photo they attach, as a social-media style picture (framing, filter, setting, who is in it).
+Reply with ONLY JSON: { "text": "the caption", "image": "picture description for the image generator, or empty when PICTURES are off or the post is text only", "type": "post|selfie|scene", "comments": [ { "by": "character id or username", "text": "" } ] }`;

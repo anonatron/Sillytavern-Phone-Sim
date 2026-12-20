@@ -59,6 +59,10 @@
 | **Story-driven phones** | The narrator writes `<phone>` moments and the phone AI renders them. History, contacts and app content are kept per chat in `user/files/`. |
 | **Pop-out phone** | Draggable and resizable. Text, call, post and browse yourself. Long-press a message to edit, delete or regenerate it. |
 | **Group chat beats** | Every few replies (default 10) the narrator sees the latest lines of a group chat that someone in the scene belongs to, so a character can check it, reply or react on screen. |
+| **Shared world feeds** | News and the Forum are the same on every phone, built from public events and everyday world flavor. Local stories can be tagged with an area. A new edition can arrive each story day. |
+| **Forum** | A Reddit-style app with boards and threads. Each character follows boards that match their networks and group chats, and you can star or unstar any board. |
+| **Social** | Profiles for everyone in a character's networks and everyone whose number they have. Type what a post is about and the phone AI writes the caption in their voice, with a generated photo when pictures are on. |
+| **Home screen** | Apps start in Inbox, World, Utilities and Media folders. Drag to rearrange, hold one app over another for 5 seconds to make a folder, tap a folder's name to rename it. Messages, Contacts, Phone, Photos and Social sit on a frosted copy of the wallpaper. |
 | **Story Queue** | What you do on the phone is handed to the narrator on your next turn. You choose what counts and can retract it. |
 | **Knowledge boundaries** | Each character only knows their own chats. Hidden notes stay hidden. A lorebook gate keeps character secrets out of scenes they're not in. |
 | **Events & rules** | Breaking news, storms, birthdays and leaks, triggered by time, place, keywords or chance. IF/THEN rules make networks and apps feel alive. |

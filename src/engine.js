@@ -527,6 +527,31 @@ export function createEngine(story, opts = {}) {
     const AGO = ['just now', '12m', '1h', '3h', 'Today', 'Yesterday', '2d', 'Last week'];
     const detailScreen = (id, title, body) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(id)}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(title)}</b></div><div class="qt-pane">${body}</div></div>`;
 
+    /* v4.27: story date in the tracker's own words (DES), else the calendar date, else weekday + story day */
+    function dateLabel(day, short) {
+        const ck = story.clock || {};
+        if (ck.dateText) return String(ck.dateText);
+        if (ck.date && /^\d{4}-\d{2}-\d{2}$/.test(ck.date)) { const d = new Date(ck.date + 'T12:00:00'); if (!isNaN(d)) return d.toLocaleDateString(undefined, short ? { weekday: 'short', month: 'short', day: 'numeric' } : { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }); }
+        const dd = day || ck.day || 1; return `${WEEKDAYS[((dd - 1) + W.startWeekday) % 7]} · Day ${dd}`;
+    }
+    const STOPW = new Set(['with', 'from', 'that', 'this', 'they', 'their', 'about', 'group', 'chat', 'team', 'club', 'network', 'people', 'friends', 'official', 'public', 'general', 'board', 'forum', 'community']);
+    const WORDS = t => String(t || '').toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 4 && !STOPW.has(w));
+    /** Forum boards a character follows: their stars, plus boards matching their networks, group chats, job or traits, minus boards they un-starred. */
+    function forumFavsFor(owner, boards, st) {
+        st = st || {}; const un = new Set(st.unfavs || []), mine = new Set(st.favs || []);
+        const nets = (story.networks || []).filter(n => owner.networks && owner.networks[n.id]);
+        const words = new Set([...nets.map(n => `${n.name} ${n.type || ''}`), ...GROUPS.filter(g => g.set.has(owner.id)).map(g => g.name), owner.job || '', owner.tags ? String(owner.tags).slice(0, 300) : '', owner.interests || ''].flatMap(WORDS));
+        const out = new Set(mine);
+        (boards || []).forEach(b => { if (!un.has(b.name) && WORDS(`${b.name} ${b.about || ''}`).some(w => words.has(w))) out.add(b.name); });
+        return [...out];
+    }
+    /** Social: everyone in the owner's networks, plus everyone whose number they have. */
+    function socialPeople(owner) {
+        const netIds = Object.keys(owner.networks || {});
+        const nets = CHARACTERS.filter(c => c.id !== owner.id && !SYSTEM_IDS.has(c.id) && !INTRUDER_IDS.has(c.id) && c.networks && netIds.some(n => c.networks[n]));
+        const nums = uniq([...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})]).filter(id => id !== owner.id && hasNum(owner, id) && !SYSTEM_IDS.has(id)).map(id => CHAR_BY_KEY[String(id).toUpperCase()]).filter(Boolean);
+        const seen = new Set(); return [...nums, ...nets].filter(c => !seen.has(c.id) && seen.add(c.id));
+    }
     function renderApp(app, th, rnd, socials, extraFeeds, ctx) {
         const owner = th.owner, A = app.id, accent = `--qa-accent:${app.color || '#4aa3ff'}`;
         CUR_SKIN = app.custom ? '' : `qx qx-${esc(app.type || 'feed')}`;
@@ -543,7 +568,7 @@ export function createEngine(story, opts = {}) {
                 const arts = items.map(it => asObj(it, ['title', 'body']));
                 const tags = uniq(arts.map(a => a.tag).filter(Boolean)).slice(0, 5);
                 const top = arts[0];
-                const body = `<div class="qa"><div class="qn-mast"><div class="qn-name">${esc(app.label)}</div><div class="qn-date">${esc(WEEKDAYS[(((th.day || 1) - 1) + W.startWeekday) % 7])} · ${esc(locationForDay(th.day) || 'Top stories')}${th.day ? ' · Day ' + esc(th.day) : ''}</div></div>
+                const body = `<div class="qa"><div class="qn-mast">${ctx.interactive ? `<button class="qn-refresh" data-act="refreshfeed" data-app="${esc(A)}" data-kind="news" title="Get the latest edition">↻</button>` : ''}<div class="qn-name">${esc(app.label)}</div><div class="qn-date">${esc(dateLabel(th.day))}</div></div>
           ${top && fresh ? `<div class="qn-ticker"><b>BREAKING</b><span>${esc(top.title || top.text || '')}</span></div>` : ''}
           ${tags.length ? `<div class="qa-tabs qx-tags"><span class="qa-tab is-on" data-ftag="">Top</span>${tags.map(t => `<span class="qa-tab" data-ftag="${esc(t)}">${esc(t)}</span>`).join('')}</div>` : ''}
           ${top ? `<div class="qn-hero" style="${imgStyle(top.img, top.title)}" data-go="${esc(A)}-0">${top.img ? '' : `<span class="qn-hero-ic">${esc(app.icon || '📰')}</span>`}<div class="qn-hero-txt">${top.tag ? `<span class="qa-chip">${esc(top.tag)}</span>` : ''}<b>${esc(top.title || top.text || '')}</b><small>${esc(top.source || app.label)} · ${esc(top.time || AGO[1])}</small></div></div>` : ''}
@@ -560,18 +585,57 @@ export function createEngine(story, opts = {}) {
                 return wrap(body, extra);
             }
             case 'social': {
-                const posts = items.map(it => { const o = asObj(it, ['by', 'text']); o.by = o.by || o.who || owner.id; return o; });
-                const people = uniq(posts.map(p => p.by)).slice(0, 8).map(getChar);
-                const body = `<div class="qa"><div class="qa-hero" style="display:flex;align-items:center"><h2 style="font-family:Georgia,serif;font-style:italic">${esc(app.label)}</h2><small style="margin-left:auto">♡ ✉</small></div>
-          <div class="qs-stories"><div class="qs-story">${ava(owner, 'qt-li-ava')}Your story</div>${people.filter(c => c.id !== owner.id).map(c => `<div class="qs-story">${ava(c, 'qt-li-ava')}${esc(String(c.handle).slice(0, 9))}</div>`).join('')}</div>
-          ${ctx.interactive ? `<div class="qs-compose">${ava(owner, 'qt-li-ava').replace('qt-li-ava', 'qt-li-ava" style="width:24px;height:24px')}<input data-compose="${esc(A)}" placeholder="Post something as ${esc(owner.handle)}…"><button class="qt-send" data-act="post" data-app="${esc(A)}">➤</button></div>` : ''}
-          ${posts.length ? posts.map((p, i) => { const c = getChar(p.by); const likes = p.likes != null ? p.likes : 12 + Math.floor(rnd() * 4000); const coms = (p.comments || []).map(x => asObj(x, ['by', 'text']));
-            return `<div class="qs-post"><div class="qs-head">${ava(c, 'qt-li-ava')}<b>${esc(c.handle)}</b><small>${esc(p.time || AGO[(i + 1) % AGO.length])}</small></div>
-            <div class="qs-media${p.img ? '' : ' is-text'}" style="position:relative;${imgStyle(p.img, (p.text || '') + i, p.by)}" data-act="dbl">${p.img ? '' : esc(applyEmoji(p.text || '', rnd))}<div class="qs-heart">❤️</div></div>
-            <div class="qs-acts"><span data-act="like" data-n="${likes}">♡</span><span data-act="comments">💬</span><span data-act="share" data-text="${esc(p.text || '')}">↗</span></div>
-            <div class="qs-likes" data-likes>${likes.toLocaleString()} likes</div>${p.img ? `<div class="qs-cap"><b>${esc(c.handle)}</b>${esc(applyEmoji(p.text || '', rnd))}</div>` : ''}
-            ${coms.length ? `<div class="qs-more" data-act="comments">View all ${coms.length} comments</div><div class="qs-comments">${coms.map(x => `<div><b>${esc(getChar(x.by).handle)}</b> ${esc(applyEmoji(x.text || '', rnd))}</div>`).join('')}</div>` : ''}</div>`; }).join('') : hint('Your feed is quiet.')}</div>`;
-                return wrap(body);
+                const all = [...((extraFeeds && extraFeeds[A]) || []), ...(th.feeds[A] || [])].map(it => { const o = asObj(it, ['by', 'text']); o.by = slug(o.by || o.who || owner.id) || owner.id; return o; });
+                const posts = items.map(it => { const o = asObj(it, ['by', 'text']); o.by = slug(o.by || o.who || owner.id) || owner.id; return o; });
+                const people = socialPeople(owner); const pIdx = new Map(people.map((c, i) => [c.id, i]));
+                const profGo = id => id === owner.id ? `${A}-me` : pIdx.has(id) ? `${A}-u-${pIdx.get(id)}` : '';
+                const likesOf = (p, i) => p.likes != null ? Number(p.likes) || 0 : 12 + Math.floor(seeded((p.text || '') + i)() * 4000);
+                const postHtml = (p, i) => { const c = getChar(p.by); const likes = likesOf(p, i); const coms = (p.comments || []).map(x => asObj(x, ['by', 'text'])); const go = profGo(c.id);
+                    return `<div class="qs-post"><div class="qs-head"${go ? ` data-go="${go}"` : ''}>${ava(c, 'qt-li-ava')}<div class="qs-who"><b>${esc(c.handle)}</b><small>${esc(p.time || (p.day ? 'Day ' + p.day : AGO[(i + 1) % AGO.length]))}</small></div><span class="qs-dots">···</span></div>
+            <div class="qs-media${p.img ? '' : ' is-text'}" style="position:relative;${imgStyle(p.img, (p.text || '') + i, p.by)}" data-act="dbl">${p.img ? '' : `<span>${esc(applyEmoji(p.text || '', rnd))}</span>`}<div class="qs-heart">❤️</div></div>
+            <div class="qs-acts"><span data-act="like" data-n="${likes}">♡</span><span data-act="comments">💬</span><span data-act="share" data-text="${esc(p.text || '')}">↗</span><span class="qs-save">🔖</span></div>
+            <div class="qs-likes" data-likes>${likes.toLocaleString()} likes</div>${p.img ? `<div class="qs-cap"><b>${esc(c.handle)}</b> ${esc(applyEmoji(p.text || '', rnd))}</div>` : ''}
+            ${coms.length ? `<div class="qs-more" data-act="comments">View all ${coms.length} comments</div><div class="qs-comments">${coms.map(x => `<div><b>${esc(getChar(x.by).handle)}</b> ${esc(applyEmoji(x.text || '', rnd))}</div>`).join('')}</div>` : ''}</div>`; };
+                const tile = (p, i) => `<div class="qs-tile${p.img ? '' : ' is-text'}" style="${imgStyle(p.img, (p.text || '') + i, p.by)}" ${p.img ? `data-act="view" data-src="${esc(photoUrl(p.img, p.by))}" data-cap="${esc(p.text || '')}"` : ''}>${p.img ? '' : `<span>${esc(String(p.text || '').slice(0, 60))}</span>`}</div>`;
+                const profile = (c, id) => { const mine = all.filter(p => p.by === c.id).reverse(); const r = seeded(c.id + 'fol'); const fol = c.id === owner.id ? 80 + Math.floor(r() * 900) : 40 + Math.floor(r() * 20000);
+                    const rel = c.id === owner.id ? '' : (REL_LABEL[(owner.rel || {})[c.id]] || (owner.rel || {})[c.id] || (c.networks ? Object.keys(c.networks).filter(n => (owner.networks || {})[n]).map(n => ((story.networks || []).find(x => x.id === n) || {}).name || n).join(', ') : ''));
+                    return `<div class="qt-screen qx qx-social" data-screen="${esc(id)}" style="${accent}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(c.handle)}</b></div><div class="qt-pane" style="padding:0"><div class="qa">
+              <div class="qs-prof"><div class="qs-prof-top">${ava(c, 'qs-prof-ava')}<div class="qs-stats"><div><b>${mine.length}</b><small>posts</small></div><div><b>${fol.toLocaleString()}</b><small>followers</small></div><div><b>${(20 + Math.floor(r() * 700)).toLocaleString()}</b><small>following</small></div></div></div>
+              <div class="qs-prof-name">${esc(c.name)}</div>${rel ? `<div class="qs-prof-rel">${esc(rel)}</div>` : ''}${c.bio ? `<div class="qs-prof-bio">${esc(c.bio)}</div>` : ''}
+              ${c.id !== owner.id && ctx.interactive ? `<div class="qs-prof-btns"><button class="qs-btn is-on" data-act="like" data-n="0">Follow</button><button class="qs-btn" data-act="newchat" data-cid="${esc(c.id)}">Message</button></div>` : ''}</div>
+              <div class="qs-grid">${mine.map(tile).join('') || '<div class="qt-hint" style="grid-column:1/-1">No posts yet.</div>'}</div></div></div></div>`; };
+                const body = `<div class="qa"><div class="qs-top"><span class="qs-brand">${esc(app.label)}</span><span class="qs-top-ic">♡ ✉</span></div>
+          <div class="qa-tabs qs-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-feed">Feed</span><span class="qa-tab" data-tab="${esc(A)}-ppl">People · ${people.length}</span><span class="qa-tab" data-go="${A}-me">Me</span></div>
+          <div class="qa-tabpane is-on" data-pane="${esc(A)}-feed">
+          <div class="qs-stories"><div class="qs-story" data-go="${A}-me">${ava(owner, 'qt-li-ava')}Your story</div>${people.slice(0, 12).map(c => `<div class="qs-story" data-go="${profGo(c.id)}">${ava(c, 'qt-li-ava')}${esc(String(c.handle).slice(0, 9))}</div>`).join('')}</div>
+          ${ctx.interactive ? `<div class="qs-compose">${ava(owner, 'qt-li-ava')}<input data-compose="${esc(A)}" placeholder="What's this post about? ${ctx.picturesOn ? '(a photo is made for it)' : ''}"><button class="qt-send" data-act="post" data-app="${esc(A)}">➤</button></div>` : ''}
+          ${posts.length ? posts.map(postHtml).join('') : hint('Your feed is quiet.')}</div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-ppl">${people.length > 6 ? search('Search people') : ''}${people.map(c => `<div class="qs-person" data-fitem data-go="${profGo(c.id)}">${ava(c, 'qt-li-ava')}<div><b>${esc(c.handle)}</b><small>${esc(c.name)}${(owner.rel || {})[c.id] ? ' · ' + esc(REL_LABEL[owner.rel[c.id]] || owner.rel[c.id]) : ''}</small></div><span class="qs-btn">View</span></div>`).join('') || hint('No one yet. People in their networks, and anyone whose number they have, show up here.')}</div></div>`;
+                extra = profile(owner, `${A}-me`) + people.map((c, i) => profile(c, `${A}-u-${i}`)).join('');
+                return wrap(body, extra);
+            }
+            case 'forum': {
+                const raw = [...((extraFeeds && extraFeeds[A]) || []), ...(th.feeds[A] || [])].map(it => asObj(it, ['title', 'body'])).filter(p => p.title);
+                const posts = raw.slice().reverse();
+                const boards = [...(story.forumBoards || [])]; posts.forEach(p => { if (p.community && !boards.some(b => b.name.toLowerCase() === String(p.community).toLowerCase())) boards.push({ name: String(p.community) }); });
+                const st = (ctx.appState || {})[A] || {}; const favs = new Set(forumFavsFor(owner, boards, st));
+                const who = x => { const c = x && getCharKnown(x); return c ? c.handle : (x || 'anon'); };
+                const votes = (p, i) => p.votes != null ? Number(p.votes) || 0 : 1 + Math.floor(seeded((p.title || '') + i)() * 400);
+                const bIcon = b => (boards.find(x => x.name === b) || {}).icon || '◉';
+                const row = (p, i) => `<div class="qf-post" data-fitem data-tag="${esc(p.community || '')}" data-go="${esc(A)}-t-${i}"><div class="qf-vote"><span data-act="vote" data-n="${votes(p, i)}">▲</span><b>${votes(p, i).toLocaleString()}</b><span class="qf-down">▼</span></div><div class="qf-main"><div class="qf-meta"><span class="qf-board">${esc(bIcon(p.community))} ${esc(p.community || 'general')}</span> · ${esc(who(p.by))} · ${esc(p.time || (p.day ? 'Day ' + p.day : AGO[(i + 2) % AGO.length]))}</div><div class="qf-title">${p.flair ? `<span class="qf-flair">${esc(p.flair)}</span>` : ''}${esc(p.title)}</div>${p.body ? `<div class="qf-snip">${esc(String(p.body).slice(0, 140))}</div>` : ''}<div class="qf-foot">💬 ${(p.comments || []).length} · ↗ Share</div></div></div>`;
+                const idx = new Map(posts.map((p, i) => [p, i]));
+                const home = posts.filter(p => favs.has(p.community));
+                const pop = posts.slice().sort((a, b) => votes(b, idx.get(b)) - votes(a, idx.get(a)));
+                const refresh = ctx.interactive ? `<button class="qf-new" data-act="refreshfeed" data-app="${esc(A)}" data-kind="forum">↻ New threads</button>` : '';
+                const body = `<div class="qa"><div class="qf-top"><small>${favs.size ? `Following ${favs.size} board${favs.size === 1 ? '' : 's'}` : `${boards.length} boards`}</small>${refresh}</div>
+          <div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-home">Home</span><span class="qa-tab" data-tab="${esc(A)}-pop">Popular</span><span class="qa-tab" data-tab="${esc(A)}-boards">Boards · ${boards.length}</span></div>
+          <div class="qa-tabpane is-on" data-pane="${esc(A)}-home">${favs.size ? `<div class="qf-favs">${[...favs].map(b => `<span data-go="${esc(A)}-b-${boards.findIndex(x => x.name === b)}">${esc(bIcon(b))} ${esc(b)}</span>`).join('')}</div>` : ''}${(home.length ? home : posts).map(p => row(p, idx.get(p))).join('') || hint('No threads yet.' + (ctx.interactive ? ' Tap ↻ New threads.' : ''))}</div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-pop">${pop.length > 4 ? search('Search threads') : ''}${pop.map(p => row(p, idx.get(p))).join('') || hint('Nothing popular yet.')}</div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-boards">${boards.map((b, i) => `<div class="qf-boardrow" data-go="${esc(A)}-b-${i}"><span class="qf-bic">${esc(b.icon || '◉')}</span><div><b>${esc(b.name)}</b><small>${esc(b.about || '')} · ${posts.filter(p => p.community === b.name).length} threads</small></div><span class="qf-star${favs.has(b.name) ? ' is-on' : ''}" data-act="favboard" data-board="${esc(b.name)}" title="Follow">${favs.has(b.name) ? '★' : '☆'}</span></div>`).join('') || hint('No boards yet.')}</div></div>`;
+                extra = posts.map((p, i) => detailScreen(`${A}-t-${i}`, p.community || app.label, `<div class="qf-thread"><div class="qf-meta"><span class="qf-board">${esc(bIcon(p.community))} ${esc(p.community || 'general')}</span> · ${esc(who(p.by))}</div><h3>${esc(p.title)}</h3><div class="qa-body">${esc(p.body || '')}</div><div class="qf-acts"><span data-act="vote" data-n="${votes(p, i)}">▲ ${votes(p, i).toLocaleString()}</span><span>💬 ${(p.comments || []).length}</span><span data-act="share" data-text="${esc(p.title)}">↗ Share</span></div>
+              <div class="qf-comments">${(p.comments || []).map((c0, k) => { const c = asObj(c0, ['by', 'text']); return `<div class="qf-com"><div class="qf-meta"><b>${esc(who(c.by))}</b> · ${esc(c.votes != null ? c.votes + ' pts' : (3 + ((k * 7) % 40)) + ' pts')}</div><div>${esc(c.text || '')}</div></div>`; }).join('') || hint('No comments yet.')}</div></div>`)).join('')
+                    + boards.map((b, bi) => detailScreen(`${A}-b-${bi}`, b.name, `<div class="qf-bhead"><span class="qf-bic">${esc(b.icon || '◉')}</span><div><b>${esc(b.name)}</b><small>${esc(b.about || '')}</small></div><span class="qf-star${favs.has(b.name) ? ' is-on' : ''}" data-act="favboard" data-board="${esc(b.name)}">${favs.has(b.name) ? '★' : '☆'}</span></div>${posts.map((p, i) => p.community === b.name ? row(p, i) : '').join('') || hint('No threads here yet.')}`)).join('');
+                return wrap(body, extra);
             }
             case 'mail': {
                 const ms = items.map(it => { const o = asObj(it, ['subject', 'body']); o.from = o.from || o.by || 'notification'; o.subject = o.subject || o.title || '(no subject)'; return o; });
@@ -601,13 +665,14 @@ export function createEngine(story, opts = {}) {
                 return wrap(body, extra);
             }
             case 'camera': { // the owner's own camera: the shutter asks the phone AI what they would photograph right now
+                const galleryId = (APPS.find(a => a.type === 'gallery') || { id: 'gallery' }).id;
                 const shots = ((extraFeeds && extraFeeds[A]) || []).filter(x => x && typeof x === 'object' && x.img).slice().reverse();
                 const last = shots[0];
                 const view = last ? `<div class="qc-view" style="${imgStyle(last.img, last.caption || 'shot', owner.id)}" data-act="view" data-src="${esc(photoUrl(last.img, owner.id))}" data-cap="${esc([last.caption, last.stamp].filter(Boolean).join(' · '))}"></div>` : `<div class="qc-view qc-empty"><span>${ctx.interactive ? 'Point and shoot.<br><small>' + esc(owner.name) + ' decides what to photograph.</small>' : 'Open the pop-out phone to take photos.'}</span></div>`;
                 const body = `<div class="qc"><div class="qc-top"><span>⚡ Auto</span><span>HDR</span><span>◔ 3s</span></div>${view.replace('class="qc-view', 'class="qc-grid-on qc-view')}
           <div class="qc-modes"><span>TIME-LAPSE</span><span>VIDEO</span><span class="is-on">PHOTO</span><span>PORTRAIT</span><span>PANO</span></div>
           ${ctx.interactive ? `<input class="qc-hint" data-camhint placeholder="Optional: what to shoot (or let ${esc(owner.name)} decide)">` : ''}
-          <div class="qc-bar"><div class="qc-thumb" ${last ? `style="${imgStyle(last.img, 'thumb', owner.id)}" data-go="gallery"` : ''}></div>${ctx.interactive ? '<button class="qc-shutter" data-act="snap" title="Take a photo"></button>' : '<div class="qc-shutter is-off"></div>'}<div class="qc-count">${shots.length ? shots.length + ' 📷' : ''}</div></div></div>`;
+          <div class="qc-bar"><div class="qc-thumb" data-go="${esc(galleryId)}" title="Photos" ${last ? `style="${imgStyle(last.img, 'thumb', owner.id)}"` : ''}>${last ? '' : '🖼️'}</div>${ctx.interactive ? '<button class="qc-shutter" data-act="snap" title="Take a photo"></button>' : '<div class="qc-shutter is-off"></div>'}<div class="qc-photos" data-go="${esc(galleryId)}" title="Open Photos">🖼️<small>Photos${shots.length ? ' · ' + shots.length : ''}</small></div></div></div>`;
                 return wrap(body);
             }
             case 'gallery': {
@@ -615,7 +680,8 @@ export function createEngine(story, opts = {}) {
                     const roll = [...ctx.photoRoll, ...items.map(it => Object.assign({ tag: 'Saved', where: [] }, asObj(it, ['img', 'caption'])))];
                     const groups = []; roll.forEach(p => { const k = p.stamp || (p.tag === 'Saved' ? 'Saved' : 'Earlier'); let g = groups.find(x => x.k === k); if (!g) groups.push(g = { k, list: [] }); g.list.push(p); });
                     const TAGI = { Taken: '📷', Received: '📥', Posted: '🌐', Saved: '🗂' };
-                    const cell = (p, i) => `<div class="qg-cell" style="${imgStyle(p.img, (p.caption || '') + i, p.by || (th.owner && th.owner.id))}" data-act="view" data-src="${esc(p.img ? photoUrl(p.img, p.by || (th.owner && th.owner.id)) : '')}" data-cap="${esc([p.caption, p.tag, (p.where || []).length ? 'in ' + p.where.join(', ') : '', p.stamp].filter(Boolean).join(' · '))}">${p.img ? '' : esc(p.caption || '')}<span class="qg-tag" title="${esc(p.tag || '')}">${TAGI[p.tag] || ''}</span></div>`;
+                    let auto = !!ctx.openPhoto;
+                    const cell = (p, i) => `<div class="qg-cell" ${auto && p.img === ctx.openPhoto ? (auto = false, 'data-autoview="1" ') : ''}style="${imgStyle(p.img, (p.caption || '') + i, p.by || (th.owner && th.owner.id))}" data-act="view" data-src="${esc(p.img ? photoUrl(p.img, p.by || (th.owner && th.owner.id)) : '')}" data-cap="${esc([p.caption, p.tag, (p.where || []).length ? 'in ' + p.where.join(', ') : '', p.stamp].filter(Boolean).join(' · '))}">${p.img ? '' : esc(p.caption || '')}<span class="qg-tag" title="${esc(p.tag || '')}">${TAGI[p.tag] || ''}</span></div>`;
                     let n = 0;
                     const albums = ['Taken', 'Received', 'Posted', 'Saved'].map(t => ({ t, list: roll.filter(p => p.tag === t) })).filter(a => a.list.length);
                     let m2 = 0;
@@ -695,6 +761,19 @@ export function createEngine(story, opts = {}) {
     }
 
     // ctx = { seed, prior:[lines], history:[chat summaries], live, interactive, extraFeeds:{appId:[items]}, customApps:[...] }
+    /* v4.27 home screen: folders (Inbox, World, Utilities, Media) until the user arranges their own (story.homeLayout) */
+    const HOME_FOLDERS = [['Inbox', ['chats', 'contacts', 'phone', 'mail']], ['World', ['news', 'board', 'login', 'browser', 'forum']], ['Utilities', ['settings', 'plot', 'notes']], ['Media', ['social', 'gallery', 'camera']]];
+    function homeModel(allApps) {
+        const ids = new Set(allApps.map(a => a.id)), used = new Set(), out = [];
+        const L = Array.isArray(story.homeLayout) && story.homeLayout.length ? story.homeLayout : null;
+        if (L) L.forEach(x => {
+            if (typeof x === 'string') { if (ids.has(x) && !used.has(x)) { used.add(x); out.push(x); } }
+            else if (x && Array.isArray(x.apps)) { const apps = x.apps.filter(id => ids.has(id) && !used.has(id)); apps.forEach(id => used.add(id)); if (apps.length) out.push({ name: String(x.name || 'Folder').slice(0, 24), apps }); }
+        });
+        else HOME_FOLDERS.forEach(([name, types]) => { const apps = allApps.filter(a => !used.has(a.id) && types.includes(a.type)).map(a => a.id); apps.forEach(id => used.add(id)); if (apps.length) out.push({ name, apps }); });
+        allApps.forEach(a => { if (!used.has(a.id)) out.push(a.id); });
+        return out;
+    }
     function renderPhone(th, ctx) {
         ctx = Object.assign({ seed: th.seed, prior: [], history: [], live: false, interactive: false, extraFeeds: {}, customApps: [], appState: {} }, ctx || {});
         const owner = th.owner, ownerKey = owner.key, isNight = th.mode === 'NIGHT', rnd = seeded(ctx.seed + 'feeds');
@@ -770,8 +849,10 @@ export function createEngine(story, opts = {}) {
         const SK = story.appSkins || {}; const allApps = allApps0.map(a => SK[a.id] ? Object.assign({}, a, Object.fromEntries(Object.entries(SK[a.id]).filter(([, v]) => v))) : a);
         const appLabel = (id, d) => { const a = allApps.find(x => x.id === id || x.type === id); return (a && a.label) || (SK[id] && SK[id].label) || d; };
         const badge = id => id === 'chats' ? chats.reduce((s, c) => s + (c.unread || 0), 0) : id === 'gallery' ? (Array.isArray(ctx.photoRoll) ? ctx.photoRoll.filter(p => p.tag !== 'Saved').length : socials.length) : id === 'phone' ? th.messages.filter(m => m.kind === 'event' && m.ev === 'CALL' && /missed|voicemail/.test(m.state)).length : (th.feeds[id] || []).length;
-        const appsHtml = `<div class="qt-home-time">${esc(headerTime)}</div><div class="qt-home-date">${esc(dotw)} · ${esc(loc)}</div><div class="qt-grid">${allApps.map(a => { const b = badge(a.id);
-            return `<div class="qt-app" data-go="${esc(a.id)}"><div class="qt-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge">${b}</span>` : ''}</div>`; }).join('')}</div>`;
+        const tileHtml = a => { const b = badge(a.id); return `<div class="qt-app" data-go="${esc(a.id)}" data-hid="a:${esc(a.id)}" data-badge="${b || 0}"><div class="qt-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge">${b}</span>` : ''}</div>`; };
+        const home = homeModel(allApps); const byId = new Map(allApps.map(a => [a.id, a]));
+        const folderHtml = (f, i) => { const n = f.apps.reduce((s0, id) => s0 + (badge(id) || 0), 0); return `<div class="qt-app qt-folder" data-folder="${i}" data-hid="f:${i}"><div class="qt-app-ic qt-folder-ic">${f.apps.slice(0, 9).map(id => byId.get(id)).map(a => `<i style="background:${esc(a.color)}">${esc(a.icon)}</i>`).join('')}</div><div class="qt-app-lb">${esc(f.name)}</div>${n ? `<span class="qt-badge">${n}</span>` : ''}</div>`; };
+        const appsHtml = `<div class="qt-home-time">${esc(headerTime)}</div><div class="qt-home-date">${esc(dateLabel(day))}${loc ? ' · ' + esc(loc) : ''}</div><div class="qt-grid" data-home="${esc(JSON.stringify(home))}">${home.map((x, i) => typeof x === 'string' ? tileHtml(byId.get(x)) : folderHtml(x, i)).join('')}</div><div class="qt-tiles" hidden>${allApps.map(tileHtml).join('')}</div>`;
         const appScreens = allApps.filter(a => !['chats', 'contacts'].includes(a.type)).map(a => { CUR_APP = [a.id, a.type].filter(Boolean).join(' ').toLowerCase(); try { return renderApp(a, th, rnd, socials, ctx.extraFeeds, ctx); } finally { CUR_APP = ''; } }).join('');
 
         let lockHtml = '';
@@ -786,7 +867,7 @@ export function createEngine(story, opts = {}) {
         if (active.has('LOCK')) {
             const shown = notes.slice(-4), more = notes.length - shown.length;
             const d = day || 1;
-            lockHtml = `<div class="qt-screen qt-lock-screen is-active" data-screen="lock"><div class="qt-lock-ic">🔒</div><div class="qt-lock-date">${esc(WEEKDAYS[(d - 1 + W.startWeekday) % 7])}, ${esc(MONTHS[(3 + Math.floor((d - 1) / 30)) % 12])} ${((d - 1) % 30) + 1}</div><div class="qt-lock-time">${esc(headerTime)}</div>
+            lockHtml = `<div class="qt-screen qt-lock-screen is-active" data-screen="lock"><div class="qt-lock-ic">🔒</div><div class="qt-lock-date">${esc((story.clock || {}).dateText || (story.clock || {}).date ? dateLabel(d) : `${WEEKDAYS[(d - 1 + W.startWeekday) % 7]}, ${MONTHS[(3 + Math.floor((d - 1) / 30)) % 12]} ${((d - 1) % 30) + 1}`)}</div><div class="qt-lock-time">${esc(headerTime)}</div>
       <div class="qt-lock-notes">${shown.map(n => `<div class="qt-lock-note glass"><small>${n.icon} ${esc(n.app)}${n.time ? ' · ' + esc(n.time) : ''}</small><b>${esc(n.title)}</b><div>${esc(n.text)}</div></div>`).join('')}${more > 0 ? `<div class="qt-hint">+${more} more notification${more > 1 ? 's' : ''}</div>` : ''}</div>
       <div class="qt-lock-hint" data-act="unlock">Tap to unlock</div></div>`;
         }
@@ -813,7 +894,7 @@ export function createEngine(story, opts = {}) {
         <div class="qt-header glass"><div class="qt-header-mainbar"><div class="qt-header-left"><div class="qt-header-back" data-go="chats">‹</div><div class="qt-header-left-body">${leftAva}<div class="qt-header-text"><div class="qt-header-main">${esc(chat.title)}</div><div class="qt-header-sub">${esc(hSub)}</div></div></div></div>
           <div class="qt-header-right">${chat.kind === 'group' && ctx.interactive ? `<span class="qt-hbtn" data-act="editgroup" data-title="${esc(chat.title)}" title="Group info">ⓘ</span>` : ''}${chat.kind === 'dm' ? `<span class="qt-hbtn" data-act="dial" data-cid="${esc(chat.contact.id)}" data-name="${esc(chat.title)}" data-ava="${esc(avatarUrl(chat.contact))}">📞</span>` : ''}<div class="qt-header-owner glass">${ava(owner, 'qt-header-owner-avatar')}<div class="qt-header-owner-name">${esc(owner.name)}</div></div></div></div>
           ${strip ? `<div class="qt-header-participants">${strip}</div>` : ''}</div>
-        <div class="qt-timestamp glass">${esc([dotw, headerTime, loc].filter(Boolean).join(' · '))}</div>
+        <div class="qt-timestamp glass">${esc([(story.clock || {}).dateText || (story.clock || {}).date ? dateLabel(day, true) : dotw, headerTime, loc].filter(Boolean).join(' · '))}</div>
         <div class="qt-thread-scroll">${threadHtml}</div>
         <div class="qt-input-bar"><div class="qt-input-plus">+</div><div class="qt-input-field"${th.draft ? ` data-draft="${esc(th.draft)}"` : ''}>${inputHtml}</div>${ava(owner, 'qt-input-avatar')}</div>
       </div>
@@ -895,7 +976,7 @@ export function createEngine(story, opts = {}) {
     }
 
     return {
-        story, settings: S, parseThread, renderPhone, buildSrcdoc, expandInternal, summarize, resolveChat, getChar, getCharKnown, charById,
+        story, settings: S, parseThread, renderPhone, forumFavsFor, homeModel, dateLabel, buildSrcdoc, expandInternal, summarize, resolveChat, getChar, getCharKnown, charById,
         avatarUrl, bgUrls, dmTitle, castSheet, applyEmoji, CHARACTERS, GROUPS, CHAR_BY_KEY, IFRAME_READY_EVENT, SYSTEM_IDS, INTRUDER_IDS,
         emojiKeys: () => Object.keys(EMOJI_TRIGGERS), reactionKeys: () => Object.keys(REACTIONS), imgUrl,
     };

@@ -22,13 +22,15 @@ export function iframeMain() {
   // ---- navigation
   function show(name, push) {
     if (!$('.qt-screen[data-screen="' + name + '"]')) return;
+    $$('.qt-folder-pop').forEach(p => p.remove());
     $$('.qt-screen').forEach(s => s.classList.toggle('is-active', s.dataset.screen === name));
     if (push !== false && stack[stack.length - 1] !== name) stack.push(name);
     if (name === 'chat') { toBottom(); if (scroller) scroller.dispatchEvent(new Event('scroll')); startReveal(); }
   }
   document.addEventListener('click', e => {
     const t = e.target.closest('[data-go]'); if (!t || t.disabled) return;
-    const g = t.dataset.go;
+    const inner = e.target.closest('[data-act]'); if (inner && inner !== t && t.contains(inner)) return; // a button inside a tappable row
+    const g = t.dataset.go; if (!g) return;
     if (g === 'back') { if (stack.length > 1) stack.pop(); show(stack[stack.length - 1] === 'lock' ? 'chat' : stack[stack.length - 1], false); return; }
     show(g);
   });
@@ -101,6 +103,9 @@ export function iframeMain() {
     if (act === 'key') { const n = $('[data-num]'); if (n) n.textContent = (n.textContent + a.dataset.k).slice(-14); }
     if (act === 'post') { const inp = $('[data-compose="' + a.dataset.app + '"]'); const t = inp && inp.value.trim(); if (!t) return; inp.value = ''; toast('Posted'); post('post', { app: a.dataset.app, text: t }); }
     if (act === 'snap') { if (a.classList.contains('is-busy')) return; a.classList.add('is-busy'); const f = document.createElement('div'); f.className = 'qc-flash'; ($('.qt-phone-shell') || document.body).appendChild(f); setTimeout(() => f.remove(), 600); const h = $('[data-camhint]'); toast('📷 Developing…'); post('snap', { hint: h ? h.value.trim() : '' }); }
+    if (act === 'refreshfeed') { if (a.classList.contains('is-busy')) return; a.classList.add('is-busy'); toast(a.dataset.kind === 'forum' ? 'Loading new threads…' : 'Getting the latest edition…'); post('refreshfeed', { app: a.dataset.app, kind: a.dataset.kind }); return; }
+    if (act === 'favboard') { const on = !a.classList.contains('is-on'); $$('[data-act="favboard"]').forEach(x => { if (x.dataset.board === a.dataset.board) { x.classList.toggle('is-on', on); x.textContent = on ? '★' : '☆'; } }); toast(on ? 'Following ' + a.dataset.board : 'Unfollowed ' + a.dataset.board); if (interactive) post('forumfav', { board: a.dataset.board, on }); return; }
+    if (act === 'vote') { const on = a.classList.toggle('is-on'); const n = +a.dataset.n + (on ? 1 : 0); const b = a.parentNode.querySelector('b'); if (b && a.closest('.qf-vote')) b.textContent = n.toLocaleString(); else a.textContent = '▲ ' + n.toLocaleString(); return; }
     if (act === 'newnote') post('note', { app: a.dataset.app, idx: -1, body: 'New note' });
     if (act === 'openchat') post('openchat', { target: a.dataset.ckey });
     if (act === 'newchat') post('newchat', { cid: a.dataset.cid });
@@ -111,6 +116,91 @@ export function iframeMain() {
     if (act === 'answer') call.answer(); if (act === 'decline') call.end('Call declined'); if (act === 'hangup') call.end();
   });
   $$('.qt-unsent').forEach(u => u.addEventListener('click', () => { if (!u.dataset.ghost || $('.qt-ghost', u)) return; const g = document.createElement('span'); g.className = 'qt-ghost'; g.textContent = u.dataset.ghost; u.appendChild(g); }));
+
+  // ---- home screen folders (v4.27): tap a folder to open it; drag apps to reorder, hold one over another for 5 s to make a folder
+  const grid = $('.qt-grid[data-home]');
+  if (grid) {
+    const homeScr = grid.closest('.qt-screen');
+    const tiles = {}; $$('.qt-tiles .qt-app[data-hid]').forEach(t => { tiles[t.dataset.hid.slice(2)] = t; });
+    let model = []; try { model = JSON.parse(grid.dataset.home || '[]'); } catch (e) { model = []; }
+    const HOLD = 5000;
+    const save = () => { if (interactive) post('homelayout', { layout: model }); };
+    const folderTile = (f, i) => {
+      const d = document.createElement('div'); d.className = 'qt-app qt-folder'; d.dataset.folder = i; d.dataset.hid = 'f:' + i;
+      const ic = document.createElement('div'); ic.className = 'qt-app-ic qt-folder-ic';
+      f.apps.slice(0, 9).forEach(id => { const t = tiles[id]; if (!t) return; const src = $('.qt-app-ic', t); const m = document.createElement('i'); m.style.background = src.style.background; m.textContent = src.textContent; ic.appendChild(m); });
+      const lb = document.createElement('div'); lb.className = 'qt-app-lb'; lb.textContent = f.name; d.append(ic, lb);
+      const n = f.apps.reduce((s, id) => s + (+((tiles[id] || {}).dataset || {}).badge || 0), 0); if (n) { const b = document.createElement('span'); b.className = 'qt-badge'; b.textContent = n; d.appendChild(b); }
+      return d;
+    };
+    const render = () => { grid.innerHTML = ''; model.forEach((x, i) => { if (typeof x === 'string') { if (tiles[x]) grid.appendChild(tiles[x].cloneNode(true)); } else grid.appendChild(folderTile(x, i)); }); };
+    const closeFolder = () => $$('.qt-folder-pop').forEach(p => p.remove());
+    const openFolder = (i, rename) => {
+      closeFolder(); const f = model[i]; if (!f || typeof f === 'string') return;
+      const p = document.createElement('div'); p.className = 'qt-folder-pop'; p.dataset.fpop = i;
+      p.innerHTML = '<div class="qt-folder-box"><input class="qt-folder-name" maxlength="24" aria-label="Folder name"><div class="qt-grid qt-folder-grid"></div>' + (interactive ? '<small class="qt-folder-tip">Drag an app out to remove it</small>' : '') + '</div>';
+      const inp = $('input', p); inp.value = f.name; inp.readOnly = !interactive;
+      f.apps.forEach(id => { if (tiles[id]) $('.qt-folder-grid', p).appendChild(tiles[id].cloneNode(true)); });
+      p.addEventListener('click', e => { if (e.target === p) closeFolder(); });
+      inp.addEventListener('change', () => { f.name = inp.value.trim().slice(0, 24) || 'Folder'; render(); save(); });
+      inp.addEventListener('keydown', e => { if (e.key === 'Enter') inp.blur(); });
+      homeScr.appendChild(p); if (rename && interactive) setTimeout(() => { inp.focus(); inp.select(); }, 30);
+    };
+    let justDragged = false;
+    document.addEventListener('click', e => { if (justDragged) { e.stopPropagation(); e.preventDefault(); justDragged = false; return; } const f = e.target.closest('[data-folder]'); if (f && grid.contains(f)) openFolder(+f.dataset.folder); }, true);
+    if (interactive) {
+      homeScr.classList.add('is-editable');
+      let pend = null, drag = null, pressT = null;
+      const entryOf = hid => hid.startsWith('f:') ? model[+hid.slice(2)] : hid.slice(2);
+      const take = id => { const i = model.indexOf(id); if (i >= 0) { model.splice(i, 1); return; } model.forEach(f => { if (typeof f !== 'string') { const k = f.apps.indexOf(id); if (k >= 0) f.apps.splice(k, 1); } }); };
+      const clearHover = () => { clearTimeout(drag.holdT); if (drag.target) drag.target.classList.remove('is-hover', 'is-merge'); drag.target = null; drag.merge = false; };
+      const begin = (p, e) => {
+        clearTimeout(pressT); pend = null;
+        const g = p.t.cloneNode(true); g.className += ' qt-drag-ghost'; const r = p.t.getBoundingClientRect(); g.style.width = r.width + 'px';
+        document.body.appendChild(g); p.t.classList.add('is-dragging');
+        drag = { hid: p.t.dataset.hid, el: p.t, ghost: g, dx: r.width / 2, dy: r.height / 2, inFolder: !!p.t.closest('.qt-folder-pop'), target: null, merge: false };
+        move(e);
+      };
+      const move = e => {
+        drag.ghost.style.left = (e.clientX - drag.dx) + 'px'; drag.ghost.style.top = (e.clientY - drag.dy) + 'px';
+        const under = document.elementFromPoint(e.clientX, e.clientY);
+        if (drag.inFolder) { const box = $('.qt-folder-box'); if (box && under && !box.contains(under)) { // dragged out of the folder: it becomes a loose app on the home screen
+          const id = drag.hid.slice(2); take(id); model.push(id); model = model.filter(x => typeof x === 'string' || x.apps.length); closeFolder(); render(); save();
+          drag.inFolder = false; drag.el = $('[data-hid="a:' + id + '"]', grid); if (drag.el) drag.el.classList.add('is-dragging'); } }
+        let t = under && under.closest('.qt-app[data-hid]'); if (t && (t === drag.el || t.classList.contains('qt-drag-ghost') || !homeScr.contains(t))) t = null;
+        if (t !== drag.target) {
+          clearHover(); drag.target = t;
+          if (t && !drag.hid.startsWith('f:') && !(drag.inFolder && t.closest('.qt-folder-pop'))) { t.classList.add('is-hover'); drag.holdT = setTimeout(() => { if (drag && drag.target === t) { drag.merge = true; t.classList.add('is-merge'); buzz(); } }, HOLD); }
+        }
+        drag.over = !!(under && (grid.contains(under) || under === grid));
+      };
+      const finish = ok => {
+        const d = drag; drag = null; if (!d) return; clearTimeout(d.holdT); d.ghost.remove(); if (d.el) d.el.classList.remove('is-dragging'); if (d.target) d.target.classList.remove('is-hover', 'is-merge'); justDragged = true; setTimeout(() => { justDragged = false; }, 60);
+        if (!ok) return;
+        const src = entryOf(d.hid), tgt = d.target ? entryOf(d.target.dataset.hid) : null; const pop = d.target && d.target.closest('.qt-folder-pop'); const folder = pop ? model[+pop.dataset.fpop] : null;
+        let reopen = null, rename = false;
+        if (tgt == null) { if (!d.over || d.inFolder) return; if (typeof src === 'string') take(src); else model.splice(model.indexOf(src), 1); model.push(src); }
+        else if (tgt === src) return;
+        else if (folder) { if (typeof src !== 'string' || typeof tgt !== 'string') return; take(src); folder.apps.splice(Math.max(0, folder.apps.indexOf(tgt)), 0, src); reopen = folder; }
+        else if (d.merge && typeof src === 'string') { take(src); if (typeof tgt === 'string') { const f = { name: 'Folder', apps: [tgt, src] }; model.splice(model.indexOf(tgt), 1, f); reopen = f; rename = true; } else { tgt.apps.push(src); reopen = tgt; } }
+        else { if (typeof src === 'string') take(src); else model.splice(model.indexOf(src), 1); const i = model.indexOf(tgt); model.splice(i < 0 ? model.length : i, 0, src); }
+        model = model.filter(x => typeof x === 'string' || x.apps.length);
+        render(); save(); if (reopen && model.includes(reopen)) openFolder(model.indexOf(reopen), rename);
+      };
+      document.addEventListener('pointerdown', e => {
+        const t = e.target.closest('.qt-app[data-hid]'); if (!t || !homeScr.contains(t) || e.button > 0) return;
+        pend = { x: e.clientX, y: e.clientY, t, type: e.pointerType };
+        if (e.pointerType !== 'mouse') { clearTimeout(pressT); pressT = setTimeout(() => { if (pend) begin(pend, e); }, 380); }
+      });
+      document.addEventListener('pointermove', e => {
+        if (drag) { e.preventDefault(); move(e); return; }
+        if (!pend) return; const dist = Math.hypot(e.clientX - pend.x, e.clientY - pend.y);
+        if (pend.type === 'mouse' ? dist > 6 : dist > 12 && !drag) { if (pend.type === 'mouse') begin(pend, e); else { clearTimeout(pressT); pend = null; } }
+      }, { passive: false });
+      document.addEventListener('pointerup', () => { clearTimeout(pressT); pend = null; if (drag) finish(true); });
+      document.addEventListener('pointercancel', () => { clearTimeout(pressT); pend = null; if (drag) finish(false); });
+    }
+  }
 
   // ---- app tabs
   document.addEventListener('click', e => { const t = e.target.closest('[data-tab]'); if (!t) return; const bar = t.parentNode; $$('[data-tab]', bar).forEach(x => x.classList.toggle('is-on', x === t));
@@ -292,6 +382,7 @@ export function iframeMain() {
 
   toBottom(); setTimeout(toBottom, 250);
   if (frame.dataset.start && !$('.qt-screen.is-active[data-screen="lock"]') && $('.qt-screen[data-screen="' + frame.dataset.start + '"]')) { stack.length = 0; stack.push('apps'); show(frame.dataset.start); }
+  { const av = $('.qt-screen.is-active [data-autoview]'); if (av) setTimeout(() => av.click(), 300); }
   if ($('.qt-screen.is-active[data-screen="chat"]')) startReveal();
   else if ($('.qt-screen.is-active[data-screen="lock"]')) { [400, 1500].forEach(t => setTimeout(buzz, t)); }
   try { parent.postMessage({ type: PHX.ready, id: PHX.id }, '*'); } catch (e) {}
