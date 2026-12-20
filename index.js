@@ -107,7 +107,13 @@ async function callPhoneAI(p, s, o = {}) {
     { const kind = o.kind || callKind(p.system); const cap = Number(((s && s.ai && s.ai.tokensByKind) || {})[kind]); if (cap > 0) o = Object.assign({}, o, { maxTokens: cap }); }
     if (!o.noUndo) snapshot(o.label || 'phone AI result');
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = photoSheet({ eventId: o.eventId, text: p.user }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
-    const out = await callPhoneAIRaw(p, s, o);
+    let out = await callPhoneAIRaw(p, s, o);
+    // JSON calls: a reply with no JSON at all (prose, or a reasoning model that spent the budget thinking) gets one stricter retry with more room
+    if (/JSON/.test(p.system || '') && !/[{[]/.test(String(out).replace(/<think>[\s\S]*?(<\/think>|$)/gi, ''))) {
+        console.warn('[Phone Sim] reply had no JSON, retrying once. It began:', String(out).slice(0, 300));
+        const more = Math.min(200000, Math.max(2000, (o.maxTokens || Number(s.ai.maxTokens) || 1600) * 2));
+        out = await callPhoneAIRaw(Object.assign({}, p, { user: p.user + '\n\nIMPORTANT: Reply with ONLY the JSON object described above, starting with { and ending with }. No thinking out loud, no prose, no code fences.' }), s, Object.assign({}, o, { maxTokens: more }));
+    }
     const m = mem();
     if (m) {
         const u = m.usage || (m.usage = { calls: 0, inTok: 0, outTok: 0, images: 0, since: Date.now() });
@@ -1541,7 +1547,7 @@ export async function createMedia({ request = '', owner = '', kind = '', eventId
     const s = S(); const im = s.images; const m = mem(); if (!m) return null;
     const ids = [...new Set([owner, ...scene().top].filter(x => x && x !== 'shared'))];
     const user = `STYLE: ${im.style || '(none)'}\n\n${worldFor('images')}\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nCHARACTER LOOKS:\n${looksSheet(ids)}\n\nEVENTS (id | name):\n${(m.events || []).map(e => `${e.id} | ${e.name}`).join('\n') || '(none)'}\n\nREQUEST: ${request || 'a picture that fits this moment'}${owner ? `\nWHOSE: ${owner === 'shared' ? 'anyone (shared)' : nameOf(owner) + ' (' + owner + ')'}` : ''}${kind ? `\nTYPE: ${kind}` : ''}${eventId ? `\nEVENT: ${eventId}` : ''}\n\nWrite the JSON now.`;
-    const j = parseJsonLoose(await callPhoneAI({ system: P.MEDIA_CREATE_SYSTEM, user }, s, { maxTokens: 700, label: 'create picture', noUndo: true, kind: 'pictures', noPhotos: true }));
+    const j = parseJsonLoose(await callPhoneAI({ system: P.MEDIA_CREATE_SYSTEM, user }, s, { maxTokens: 1500, label: 'create picture', noUndo: true, kind: 'pictures', noPhotos: true }));
     if (!j.prompt) throw new Error('The phone AI returned no picture prompt.');
     const who = owner || (j.owner === 'shared' ? 'shared' : m.cast[slug(j.owner || '')] ? slug(j.owner) : 'shared');
     const k = kind || SCHEMA_TYPES[String(j.type || '').toLowerCase()] || 'photo';
