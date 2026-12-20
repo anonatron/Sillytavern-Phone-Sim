@@ -2364,7 +2364,7 @@ function appsFor(ownerId) {
     const customApps = (ph.apps || []).map(a => {
         const key = (a.html || a.js || a.kit) ? 'x-' + slug(a.id) : slug(a.id); const p = ap[key] || {};
         if (p.disabled) return null;
-        if (a.kit || p.kit) { const kit = a.kit || p.kit; const code = kitCode(kit, p.levers); return Object.assign({}, a, code, { data: p.data || kitDefaults(kit), levers: Object.assign({}, KIT_LEVERS[kit] || {}, p.levers || {}) }); }
+        if (a.kit || p.kit) { const kit = a.kit || p.kit; const code = (p.html || p.js) ? { html: p.html || '', css: p.css || '', js: p.js || '' } : kitCode(kit, p.levers); return Object.assign({}, a, code, { data: p.data || kitDefaults(kit), levers: Object.assign({}, KIT_LEVERS[kit] || {}, p.levers || {}) }); }
         return a;
     }).filter(Boolean);
     const hiddenApps = Object.entries(ap).filter(([k, p]) => !k.startsWith('x-') && p && (p.disabled || (Array.isArray(p.installedOn) && !p.installedOn.includes(ownerId)))).map(([k]) => k);
@@ -2406,19 +2406,17 @@ export async function editAppAI(id, change) {
     const s = S(); const m = mem(); const p = appProfiles().find(x => x.id === id); if (!p) return false;
     const t = toastr.info(`Editing ${p.label}…`, 'Phone Sim', { timeOut: 0 });
     try {
-        if (p.kit && !p.html) {
-            const lv = Object.assign({}, KIT_LEVERS[p.kit] || {}, p.levers || {});
-            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_EDIT_SYSTEM, user: `APP: ${JSON.stringify({ kit: p.kit, label: p.label, icon: p.icon, about: p.about, context: p.context || '', levers: lv })}\n\nCHANGE: ${change}\n\nWrite the JSON now.` }, s, { maxTokens: 1500, label: `edit ${p.label}` }));
-            saveAppProfile(id, { label: j.label || p.label, icon: j.icon || p.icon, about: j.about || p.about, context: j.context ?? p.context, levers: Object.assign({}, lv, j.levers || {}) });
-            toastr.success(`${p.label} updated.${j.note ? ' ' + j.note : ''}`, 'Phone Sim'); return true;
-        }
-        if (!p.html && !p.js) { toastr.info('This app has no code to edit. Built-in apps change through their content and settings.', 'Phone Sim'); return false; }
-        const owner = (p.installedOn || [])[0]; const saved = owner && m.phones && m.phones[owner] && m.phones[owner].appState ? m.phones[owner].appState[id] || m.phones[owner].appState[id.replace(/^x-/, '')] : null;
-        const cur = `===META===\n${JSON.stringify({ label: p.label, icon: p.icon, color: p.color, about: p.about })}\n===HTML===\n${p.html || ''}\n===CSS===\n${p.css || ''}\n===JS===\n${p.js || ''}\n===END===`;
+        // kit apps (forum / game / shop) are edited as code too: the kit's code is the starting point, its shared data stays
+        const base = (p.html || p.js) ? { html: p.html || '', css: p.css || '', js: p.js || '' } : (p.kit ? kitCode(p.kit, p.levers) : null);
+        if (!base) { toastr.info('This app has no code to edit. Built-in apps change through their content and settings.', 'Phone Sim'); return false; }
+        const owner = (p.installedOn || [])[0]; const saved = p.kit ? { 'PHX.data (shared by every phone)': p.data || kitDefaults(p.kit), 'PHX.levers': Object.assign({}, KIT_LEVERS[p.kit] || {}, p.levers || {}) } : owner && m.phones && m.phones[owner] && m.phones[owner].appState ? m.phones[owner].appState[id] || m.phones[owner].appState[id.replace(/^x-/, '')] : null;
+        const cur = `===META===\n${JSON.stringify({ label: p.label, icon: p.icon, color: p.color, about: p.about })}\n===HTML===\n${base.html || ''}\n===CSS===\n${base.css || ''}\n===JS===\n${base.js || ''}\n===END===`;
         const user = `CURRENT APP:\n${cur}\n\nSAVED DATA (PHX.state on ${owner ? nameOf(owner) : 'a'} phone; keep it compatible):\n${JSON.stringify(saved || {}).slice(0, 3000)}\n\nOWNER: ${owner ? charSheetFor(owner) : '(several characters)'}\n\nSTORY RIGHT NOW:\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nCHANGE: ${change}\n\nWrite the changed sections now.`;
         const j = parseAppReply(await callPhoneAI({ system: appSys(P.APP_EDIT_SYSTEM), user }, s, { maxTokens: APP_TOKENS(), label: `edit ${p.label}` }));
         if (j.html == null && j.js == null && j.css == null && !j.label) throw new Error('The AI returned no changes.');
-        saveAppProfile(id, { label: j.label || p.label, icon: j.icon || p.icon, color: j.color || p.color, about: j.about || p.about, html: j.html ?? p.html, css: j.css ?? p.css, js: j.js ?? p.js });
+        const next = { html: j.html ?? base.html, css: j.css ?? base.css, js: j.js ?? base.js };
+        if (next.html === base.html && next.css === base.css && next.js === base.js && (p.html || p.js)) throw new Error('The AI sent back the same code, so nothing changed. Try describing the change in more detail.');
+        saveAppProfile(id, Object.assign({ label: j.label || p.label, icon: j.icon || p.icon, color: j.color || p.color, about: j.about || p.about }, next, { edited: Date.now() }));
         const what = ['html', 'css', 'js'].filter(k => j[k] != null).map(k => k.toUpperCase()).join(', ');
         toastr.success(`${p.label} updated on every phone that has it (${what || 'details'} changed).`, 'Phone Sim'); return true;
     } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: app edit failed'); return false; } finally { toastr.clear(t); }

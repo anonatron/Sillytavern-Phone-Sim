@@ -130,7 +130,8 @@ const APP_API = `- window.PHX gives { owner:{id,name,handle}, app:{id,label}, st
 - PHX.act("short description") reports a story-relevant action to the narrator, e.g. PHX.act("transferred $500 to Alex").
 - PHX.schedule({ id, title, day | date | inDays, time, with:[cast ids], where:"phone"|"story", details }) books something for a future story day (an appointment, a session, a meeting, a reminder). When that day comes it plays out as a phone event (reminders, confirmations, last-minute messages). day = story day number; date = "YYYY-MM-DD"; inDays = days from today (PHX.clock.day). Use the same id again to move it.
 - PHX.unschedule(id) cancels it. PHX.schedule returns the id. Keep your own copy in PHX.save too, so the app can show it right away.
-- Use PHX.clock for "today" in calendars and planners, and PHX.cast for pickers of people.`;
+- Use PHX.clock for "today" in calendars and planners, and PHX.cast for pickers of people.
+- Apps made from a kit (forum, game, shop) also read PHX.data (shared data), PHX.levers and PHX.names, and report with PHX.send("post"|"score"|"order", data). Keep those calls working.`;
 const APP_FORMAT = `Reply in this exact format (sections in this order, nothing before or after):
 ===META===
 { "id": "short-id", "label": "App Name", "icon": "one emoji", "color": "#hex", "about": "one line" }
