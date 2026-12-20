@@ -1912,13 +1912,26 @@ function parseAppReply(text, { partial = false } = {}) {
     if (!out.complete && !partial) throw new Error(`The app reply stopped in the middle of its ${(marks.filter(x => x.k !== 'END').pop() || {}).k || 'code'} section after about ${tokGuess(raw)} tokens. If SillyTavern's console shows finish_reason "length", your API or model capped the reply below your limit (${APP_TOKENS()}); if it shows "stop", the model ended early, so ask for a smaller change or try again.`);
     return out;
 }
+/** App build/edit call: if the reply stops before the end, ask the model to continue from where it stopped (up to 3 times). */
+async function callAppAI(p, s, o = {}) {
+    let out = await callPhoneAI(p, s, o);
+    for (let i = 0; i < 3; i++) {
+        let j; try { j = parseAppReply(out, { partial: true }); } catch (e) { return parseAppReply(out); }
+        if (j.complete) return j;
+        console.log(`[Phone Sim] app reply stopped after ~${tokGuess(out)} tokens; asking the model to continue (${i + 1}/3)`);
+        const more = await callPhoneAI({ system: p.system, user: `${p.user}\n\nYOUR REPLY SO FAR (it stopped before the end):\n${out}\n\nContinue exactly from the last character above. Do not repeat anything already written and do not add commentary. Finish the current section, add any remaining sections, and end with ===END===.` }, s, Object.assign({}, o, { noUndo: true }));
+        const seam = String(more || '').replace(/^\s*```[a-z]*\n?/i, '');
+        out = out + (/^\s*===/.test(seam) ? '\n' : '') + seam;
+    }
+    return parseAppReply(out);
+}
 const APP_TOKENS = () => Math.max(1000, Number((S().ai.tokensByKind || {}).apps) || Number(S().ai.appTokens) || 8000);
 const appSys = sys => sys.split('{{appKB}}').join(String(Math.max(8, Math.round(APP_TOKENS() * 3 / 1000)))); // ~3 bytes of code per token
 export async function buildAppFor(id, request) {
     const s = S(); if (!mem() || !id) return;
     const t = toastr.info(`Building an app for ${E().charById(id).name}…`, 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseAppReply(await callPhoneAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: charSheetFor(id), context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent the one app this character would obviously have that nobody else would, tied to their personality and the current plot.' }) }, s, { maxTokens: APP_TOKENS() }));
+        const j = (await callAppAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: charSheetFor(id), context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent the one app this character would obviously have that nobody else would, tied to their personality and the current plot.' }) }, s, { maxTokens: APP_TOKENS() }));
         if (!j.html) throw new Error('The AI did not return app HTML.');
         const app = { id: slug(j.id || j.label) || 'app' + Date.now(), label: String(j.label || 'App').slice(0, 18), icon: j.icon || '✨', color: j.color || '#8b5cf6', html: j.html, css: j.css || '', js: j.js || '', about: j.about || '', request: request || '', created: Date.now() };
         const ph = state.memory.phone(id); ph.apps = ph.apps.filter(a => a.id !== app.id); ph.apps.push(app);
@@ -2454,7 +2467,7 @@ export async function createApp({ request = '', kit = '', installOn = [], label 
             def = { id: slug(j.id || j.label || label || kit) || kit + Date.now().toString(36), label: String(label || j.label || kit).slice(0, 18), icon: j.icon || '📱', color: j.color || '#8b5cf6', about: j.about || '', kit, context: j.context || '', triggers: j.triggers || '', levers: Object.assign({}, KIT_LEVERS[kit], j.levers || {}) };
         } else {
             const owner = installOn[0]; const who = owner ? charSheetFor(owner) : '(an app for this story world; several characters may have it)';
-            const j = parseAppReply(await callPhoneAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: who, context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent an app that fits this story world.' }) }, s, { maxTokens: APP_TOKENS(), label: 'new app' }));
+            const j = (await callAppAI({ system: appSys(P.APP_SYSTEM), user: P.fillTemplate(P.APP_USER, { character: who, context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent an app that fits this story world.' }) }, s, { maxTokens: APP_TOKENS(), label: 'new app' }));
             if (!j.html) throw new Error('The AI did not return app HTML.');
             def = { id: slug(j.id || j.label) || 'app' + Date.now().toString(36), label: String(label || j.label || 'App').slice(0, 18), icon: j.icon || '✨', color: j.color || '#8b5cf6', html: j.html, css: j.css || '', js: j.js || '', about: j.about || '' };
         }
@@ -2479,7 +2492,7 @@ export async function editAppAI(id, change) {
         const owner = (p.installedOn || [])[0]; const saved = p.kit ? { 'PHX.data (shared by every phone)': p.data || kitDefaults(p.kit), 'PHX.levers': Object.assign({}, KIT_LEVERS[p.kit] || {}, p.levers || {}) } : owner && m.phones && m.phones[owner] && m.phones[owner].appState ? m.phones[owner].appState[id] || m.phones[owner].appState[id.replace(/^x-/, '')] : null;
         const cur = `===META===\n${JSON.stringify({ label: p.label, icon: p.icon, color: p.color, about: p.about })}\n===HTML===\n${base.html || ''}\n===CSS===\n${base.css || ''}\n===JS===\n${base.js || ''}\n===END===`;
         const user = `CURRENT APP:\n${cur}\n\nSAVED DATA (PHX.state on ${owner ? nameOf(owner) : 'a'} phone; keep it compatible):\n${JSON.stringify(saved || {}).slice(0, 3000)}\n\nOWNER: ${owner ? charSheetFor(owner) : '(several characters)'}\n\nSTORY RIGHT NOW:\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nCHANGE: ${change}\n\nWrite the changed sections now.`;
-        const j = parseAppReply(await callPhoneAI({ system: appSys(P.APP_EDIT_SYSTEM), user }, s, { maxTokens: APP_TOKENS(), label: `edit ${p.label}` }));
+        const j = (await callAppAI({ system: appSys(P.APP_EDIT_SYSTEM), user }, s, { maxTokens: APP_TOKENS(), label: `edit ${p.label}` }));
         if (j.html == null && j.js == null && j.css == null && !j.label) throw new Error('The AI returned no changes.');
         const next = { html: j.html ?? base.html, css: j.css ?? base.css, js: j.js ?? base.js };
         if (next.html === base.html && next.css === base.css && next.js === base.js && (p.html || p.js)) throw new Error('The AI sent back the same code, so nothing changed. Try describing the change in more detail.');
