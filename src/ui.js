@@ -20,7 +20,7 @@ import { npcPanel, npcClick, npcChange } from './ui-npcs.js';
 import { renderWebTab, psychSection, psychChange, psychClick } from './ui-web.js';
 import { pinDiff } from './watcher.js';
 import { scrubAliases } from './names.js';
-import { mountBudget } from './ui-budget.js';
+import { mountBudgetStrip, renderCostCenterTab, estBadge, estTitle } from './ui-budget.js';
 
 const ctx = () => SillyTavern.getContext();
 let API = null;
@@ -47,17 +47,10 @@ function settingsHtml(s) {
     <div class="phx-row">
       <button class="menu_button" data-ui="open">📱 Open phone</button>
       <button class="menu_button" data-ui="manage">⚙ Phones & cast</button>
-      <button class="menu_button" data-ui="scan">🔍 Detect cast</button>
+      <button class="menu_button" data-ui="scan" data-est-title="scan" title="${esc(estTitle(API, 'scan'))}">🔍 Detect cast</button>
     </div>
 
-    <h4>💰 Budget &amp; calls</h4>
-    <small>The most the phone's own AI calls could use after each of your messages, and a ceiling for it. Background calls that would pass the ceiling wait for your next message.</small>
-    <div class="phx-grid2">
-      <label>Ceiling per message <small>(tokens; 0 = none)</small><input class="text_pole" type="number" min="0" max="2000000" step="500" data-s="budget.perMessage"></label>
-      <label>When a message would go over <select class="text_pole" data-s="budget.overflow"><option value="defer">Extra calls wait for the next message</option><option value="allow">Run anyway, just warn me</option></select></label>
-      <label>Project over <span class="phx-row"><input class="text_pole" type="number" min="2" max="60" data-s="budget.horizon" style="width:70px"> messages</span></label>
-      <label>A story day is about <span class="phx-row"><input class="text_pole" type="number" min="1" max="100" data-s="budget.dayTurns" style="width:70px"> messages</span></label>
-    </div>
+    <h4>💰 Cost Center</h4>
     <div id="phx-budget"></div>
 
     <h4>🎭 Narrative style</h4>
@@ -78,6 +71,7 @@ function settingsHtml(s) {
     <h4>Phone AI (separate call)</h4>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.enabled" ${s.ai.enabled ? 'checked' : ''}> Use the phone AI</label>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.auto" ${s.ai.auto ? 'checked' : ''}> Run it automatically on new &lt;phone&gt; tags</label>
+    <label class="checkbox_label" title="Pauses background automations, watcher, feeds, memories, outreach, and off-screen AI calls. Automatic &lt;phone&gt; tag expansion stays controlled by the toggle above, and manual clicks still run."><input type="checkbox" data-s="ai.pauseBackground" ${s.ai.pauseBackground ? 'checked' : ''}> Pause all background AI</label>
     <label>API for phone calls
       <select class="text_pole" data-s="ai.source">${opt('main', s.ai.source, 'Same as chat (current API)')}${opt('profile', s.ai.source, 'Connection profile')}${opt('custom', s.ai.source, 'Custom OpenAI-compatible endpoint')}</select></label>
     <div class="phx-src phx-src-profile"><label>Connection profile <select class="text_pole" id="phx_profile"></select></label>
@@ -89,9 +83,9 @@ function settingsHtml(s) {
       <small>The key is stored in your SillyTavern settings file (plain text). Requests go through your ST server, so any OpenAI-compatible service works.</small></div>
     <div class="phx-grid2">
       <label>Expansion <select class="text_pole" data-s="ai.expansion">${opt('faithful', s.ai.expansion, 'Faithful (only the narrator\'s texts)')}${opt('light', s.ai.expansion, 'Light (small realistic touches)')}${opt('rich', s.ai.expansion, 'Rich (extra texts, calls, app content)')}</select></label>
-      <label>Story messages sent <input class="text_pole" type="number" min="2" max="40" data-s="ai.contextMessages" value="${s.ai.contextMessages}"></label>
+      <label>Story messages sent <input class="text_pole" type="number" min="0" max="40" data-s="ai.contextMessages" value="${s.ai.contextMessages}"></label>
       <label>Max reply tokens <input class="text_pole" type="number" min="300" max="200000" step="100" data-s="ai.maxTokens" value="${s.ai.maxTokens}"></label>
-      <label title="Building or editing an app with AI. Bigger apps need more. Set it as high as your API allows. Every other kind of call has its own limit in Phones & cast → 🧭 Co-pilot & context.">Max tokens for building apps <input class="text_pole" type="number" min="1000" max="200000" step="1000" data-s="ai.appTokens" value="${s.ai.appTokens}"></label>
+      <label title="Building or editing an app with AI. Bigger apps need more. Set it as high as your API allows. Every other kind of call has its own limit in Phones & cast → 💰 Cost Center.">Max tokens for building apps <input class="text_pole" type="number" min="1000" max="200000" step="1000" data-s="ai.appTokens" value="${s.ai.appTokens}"></label>
       <label>Temperature (custom) <input class="text_pole" type="number" min="0" max="2" step="0.05" data-s="ai.temperature" value="${s.ai.temperature}"></label>
     </div>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.replies" ${s.ai.replies ? 'checked' : ''}> Contacts answer when you text from the phone</label>
@@ -141,6 +135,7 @@ function settingsHtml(s) {
       <label>Days ahead in the narrator note <input class="text_pole" type="number" min="0" max="6" data-s="weather.ahead"></label>
       <label>Units <select class="text_pole" data-s="weather.units"><option value="C">°C</option><option value="F">°F</option></select></label>
       <label>Climate <select class="text_pole" data-s="weather.climate"><option value="auto">Guess from the location</option><option value="temperate">Temperate</option><option value="coastal">Coastal / mild</option><option value="continental">Continental (cold winters)</option><option value="desert">Desert</option><option value="tropical">Tropical</option><option value="subarctic">Subarctic</option></select></label>
+      <label>Hemisphere <small>(for season triggers)</small><select class="text_pole" data-s="weather.hemisphere"><option value="north">Northern</option><option value="south">Southern</option></select></label>
       <label class="checkbox_label phx-span2"><input type="checkbox" data-s="weather.askStart"> Ask for the story's start date (MM-DD, 24 h time, weekday) when a chat has none</label>
     </div>
     <small>No AI call: today follows the DES tracker when it has weather, and the forecast shifts gradually with the season. Rain, storms, snow, sleet and hail never last two days in a row. Set the start date from the phone's Settings app (📅 Story start date).</small>
@@ -149,6 +144,7 @@ function settingsHtml(s) {
     <div id="phx-autos"></div>
     <div class="phx-row"><button class="menu_button" data-ui="autoedit">⚡ Open the Automations editor</button></div>
     <label class="checkbox_label"><input type="checkbox" data-s="automations.combine"> Automations due on the same message share one call</label>
+    <label class="checkbox_label" title="Runs off-screen life, character memories, and shared feeds after the narrator reply arrives instead of blocking before send."><input type="checkbox" data-s="automations.afterReply"> Run heavy background jobs after the reply</label>
     <label>Max tokens for a shared call <small>(0 = their total)</small><input class="text_pole" type="number" min="0" max="200000" step="100" data-s="automations.combinedMax"></label>
     <details class="phx-adv"><summary>Advanced: limits and defaults</summary>
     <b>Events</b>
@@ -185,11 +181,11 @@ function settingsHtml(s) {
 
     <h4>📰 Shared feeds</h4>
     <small>Apps every phone shares. Each runs on its own schedule with its own token limit, writes everyday world-building, and never reveals plot unless an event made it public. Social and Jobs keep each phone's own items too.</small>
-    ${[['news', '📰 News'], ['forum', '🗨️ Forum'], ['social', '📸 Social'], ['calendar', '🗓️ Calendar'], ['jobs', '💼 Jobs']].map(([k, l]) => `<div class="phx-cadrow phx-feedrow"><div class="phx-row"><b style="flex:1">${l}</b><button class="menu_button phx-mini" data-feedrun="${k}" title="Run now">▶ Run now</button></div>
+    ${[['news', '📰 News'], ['forum', '🗨️ Forum'], ['social', '📸 Social'], ['calendar', '🗓️ Calendar'], ['jobs', '💼 Jobs']].map(([k, l]) => { const ek = k === 'news' || k === 'forum' ? k : 'feed:' + k; return `<div class="phx-cadrow phx-feedrow"><div class="phx-row"><b style="flex:1">${l}</b>${estBadge(API, ek, { liveKey: ek })}<button class="menu_button phx-mini" data-feedrun="${k}" data-est-title="${ek}" title="${esc(estTitle(API, ek) || 'Run now')}">▶ Run now</button></div>
       <div class="phx-grid2"><label>When <select class="text_pole" data-s="feeds.schedule.${k}.mode"><option value="off">Off</option><option value="day">Once per story day</option><option value="every">Every N messages</option></select></label>
       <label>Every N messages <input class="text_pole" type="number" min="1" max="200" data-s="feeds.schedule.${k}.every"></label>
       <label>Max tokens <input class="text_pole" type="number" min="200" max="200000" step="100" data-s="feeds.schedule.${k}.tokens"></label>
-      <label>Focus <small>(optional)</small><input class="text_pole" data-s="feeds.schedule.${k}.focus" placeholder="e.g. the upcoming festival"></label></div></div>`).join('')}
+      <label>Focus <small>(optional)</small><input class="text_pole" data-s="feeds.schedule.${k}.focus" placeholder="e.g. the upcoming festival"></label></div></div>`; }).join('')}
 
     <h4>🧠 Character memories</h4>
     <small>Every N messages, characters with Memories switched on (on their profile, with their own token limit) get lorebook entries for what they remember of the scenes they were in: one per detail, in their own biased view, only what they perceived. Everyone in the scene is done in one call. Entries go into this chat's lorebook (the one Memory Books uses); titles look like "2026-04-12 21:30: Sam remembers the rooftop argument".</small>
@@ -200,7 +196,7 @@ function settingsHtml(s) {
       <label class="checkbox_label"><input type="checkbox" data-s="memories.approve"> Ask me first (they wait in Phones & cast → 🧠 Memory)</label>
       <label class="checkbox_label" title="Runs one separate call per character so each gets their own inner world and phone view without cross-leaking (uses more tokens)."><input type="checkbox" data-s="memories.perChar" ${s.memories.perChar ? 'checked' : ''}> One isolated call per character (prevents cross-leak)</label>
     </div>
-    <div class="phx-row"><button class="menu_button phx-mini" data-ui="memrun">▶ Write memories now</button><small data-memwho class="phx-dim"></small></div>
+    <div class="phx-row"><button class="menu_button phx-mini" data-ui="memrun" data-est-title="memories" title="${esc(estTitle(API, 'memories'))}">▶ Write memories now</button>${estBadge(API, 'memories', { liveKey: 'memories' })}<small data-memwho class="phx-dim"></small></div>
 
     <h4>🌒 Off-screen life</h4>
     <small>Every N messages, characters who have been away from the scene for a while (and the networks they belong to) get on with their own lives: they text each other, post, reply in their group chats. They act from their own motivations and know only what they saw, were told, or read in public news, so nothing from the scene leaks to them. Untick someone on their profile to leave them out.</small>
@@ -213,10 +209,10 @@ function settingsHtml(s) {
       <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.networks"> Their networks join in (NPCs and entities around them)</label>
       <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.images"> Allow a picture</label>
     </div>
-    <div class="phx-row"><button class="menu_button phx-mini" data-ui="offrun">▶ Run off-screen life now</button><small data-offwho class="phx-dim"></small></div>
+    <div class="phx-row"><button class="menu_button phx-mini" data-ui="offrun" data-est-title="offscreen-life" title="${esc(estTitle(API, 'offscreen-life'))}">▶ Run off-screen life now</button>${estBadge(API, 'offscreen-life', { liveKey: 'offscreen-life' })}<small data-offwho class="phx-dim"></small></div>
 
     <h4>🔌 Integrations</h4>
-    <small>Status for this chat is in <b>Phones & cast → 🧭 Co-pilot & context</b>.</small>
+    <small>Status for this chat is in <b>Phones & cast → 🧭 Co-pilot</b>.</small>
     <label class="checkbox_label"><input type="checkbox" data-s="integrations.bunnymo.enabled" ${s.integrations.bunnymo.enabled ? 'checked' : ''}> 🐰 BunnyMo / CarrotKernel: read &lt;BunnymoTags&gt; from the chat and active lorebooks ${rst('integrations.bunnymo.enabled')}</label>
     <div class="phx-grid2">
       <label class="checkbox_label"><input type="checkbox" data-s="integrations.bunnymo.autoAttach" ${s.integrations.bunnymo.autoAttach ? 'checked' : ''}> Attach tags to matching profiles automatically</label>
@@ -263,14 +259,6 @@ function settingsHtml(s) {
       <label class="phx-vsrc phx-vsrc-custom">API key <input class="text_pole" type="password" data-s="vision.customKey" value="${esc(s.vision.customKey)}"></label>
     </div>
     <div class="phx-row"><span class="phx-vstat"></span><button class="menu_button" data-ui="vtest">Test</button></div>
-
-    <h4>📊 Usage meter</h4>
-    <small>Rough token counts (characters ÷ 4) for this chat's phone AI calls, plus pictures. Add prices to see an estimated cost; 0 hides it. Shown in the Plot app's Calendar tab and in Phones & cast → Memory.</small>
-    <div class="phx-grid2">
-      <label>$ per 1M input tokens <input class="text_pole" type="number" min="0" step="0.01" data-s="usage.inPrice" value="${s.usage.inPrice}"></label>
-      <label>$ per 1M output tokens <input class="text_pole" type="number" min="0" step="0.01" data-s="usage.outPrice" value="${s.usage.outPrice}"></label>
-      <label>$ per picture <input class="text_pole" type="number" min="0" step="0.001" data-s="usage.imagePrice" value="${s.usage.imagePrice}"></label>
-    </div>
 
     <h4>Display</h4>
     <label>Date stamps between messages ${rst('dateStamps')}<select class="text_pole" data-s="dateStamps">${opt('both', s.dateStamps, 'Story day and date (Day 3 · Fri, Mar 6)')}${opt('day', s.dateStamps, 'Story day only (Day 3)')}${opt('date', s.dateStamps, 'Date only (when the story gives one)')}${opt('off', s.dateStamps, 'Off')}</select></label>
@@ -332,7 +320,7 @@ function collapseSections(root) {
     for (const el of [...box.children]) {
         if (el.tagName === 'H4') {
             const d = document.createElement('details'); d.className = 'phx-dsec'; const key = el.textContent.trim().replace(/\s+/g, ' ').slice(0, 40); d.dataset.key = key;
-            d.open = key in saved ? !!saved[key] : /Budget|Automations/.test(key);
+            d.open = key in saved ? !!saved[key] : /Budget|Cost Center|Automations/.test(key);
             const sm = document.createElement('summary'); sm.innerHTML = el.innerHTML; d.appendChild(sm); el.replaceWith(d); cur = d; continue;
         }
         if (cur) cur.appendChild(el);
@@ -352,6 +340,8 @@ function autosHtml(api) {
 export function syncSettingsUi() {
     const wrap = document.getElementById('phx-settings-root'); if (!wrap || !API) return; const s = API.S();
     wrap.querySelectorAll('[data-s]').forEach(el => { const v = getPath(s, el.dataset.s); if (el.type === 'checkbox') el.checked = !!v; else if (document.activeElement !== el) el.value = v ?? ''; });
+    wrap.querySelectorAll('[data-est]').forEach(el => { try { const e = API.estimateCall(el.dataset.est); if (e) { el.textContent = e.badge; el.title = estTitle(API, el.dataset.est); } } catch (x) { /* */ } });
+    wrap.querySelectorAll('[data-est-title]').forEach(el => { const tip = estTitle(API, el.dataset.estTitle); if (tip) el.title = tip; });
     markOverrides(wrap); styleNote(wrap);
 }
 export async function initSettingsUi(api) {
@@ -368,16 +358,16 @@ export async function initSettingsUi(api) {
         if (/^feeds\.schedule\./.test(t.dataset.s || '')) setTimeout(() => { const sc = s.feeds.schedule; s.feeds.newsDaily = sc.news.mode === 'day'; s.feeds.forumDaily = sc.forum.mode === 'day'; api.saveSettings(); api.rebuildEngine(); api.refreshPopout(); }, 0);
     });
     wrap.addEventListener('click', e => {
-        const f = e.target.closest('[data-feedrun]'); if (f) { e.preventDefault(); api.runSharedFeed(f.dataset.feedrun, {}).then(() => API.redrawBudget && API.redrawBudget()); return; }
+        const f = e.target.closest('[data-feedrun]'); if (f) { e.preventDefault(); api.runSharedFeed(f.dataset.feedrun, { manual: true }).then(() => API.redrawBudget && API.redrawBudget()); return; }
         const ae = e.target.closest('[data-autoopen]'); if (ae) { e.preventDefault(); const [k, id] = ae.dataset.autoopen.split('|'); if (k === 'offlife') { const h = [...wrap.querySelectorAll('summary, h4')].find(x => /Off-screen life/.test(x.textContent)); if (h) { const d = h.closest('details'); if (d) d.open = true; h.scrollIntoView({ behavior: 'smooth' }); } return; } if (k === 'outreach') openManager(id); else openManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' }); return; }
         if (e.target.closest('[data-ui="autoedit"]')) { openManager(null, { tab: 'events' }); }
         if (e.target.closest('#phx-autos [data-ui="autorefresh"]')) autosDraw();
-        if (e.target.closest('[data-ui="memrun"]')) { e.preventDefault(); api.runMemories({ force: true }).then(n => { const w = wrap.querySelector('[data-memwho]'); if (w) w.textContent = n ? `${n} memor${n === 1 ? 'y' : 'ies'} ${api.S().memories.approve ? 'waiting for approval' : 'written'}.` : 'Nothing new to remember (switch Memories on for someone in the scene first).'; }); }
-        if (e.target.closest('[data-ui="offrun"]')) { e.preventDefault(); api.runOffscreenLife({ force: true }).then(n => { const w = wrap.querySelector('[data-offwho]'); if (w) w.textContent = n ? `Ran for ${n}.` : 'Nobody is off-screen long enough yet.'; API.redrawBudget && API.redrawBudget(); }); }
+        if (e.target.closest('[data-ui="memrun"]')) { e.preventDefault(); api.runMemories({ force: true, manual: true }).then(n => { const w = wrap.querySelector('[data-memwho]'); if (w) w.textContent = n ? `${n} memor${n === 1 ? 'y' : 'ies'} ${api.S().memories.approve ? 'waiting for approval' : 'written'}.` : 'Nothing new to remember (switch Memories on for someone in the scene first).'; API.redrawBudget && API.redrawBudget(); }); }
+        if (e.target.closest('[data-ui="offrun"]')) { e.preventDefault(); api.runOffscreenLife({ force: true, manual: true }).then(n => { const w = wrap.querySelector('[data-offwho]'); if (w) w.textContent = n ? `Ran for ${n}.` : 'Nobody is off-screen long enough yet.'; API.redrawBudget && API.redrawBudget(); }); }
     });
     const showSrc = () => { wrap.querySelectorAll('.phx-src').forEach(el => { el.style.display = el.classList.contains('phx-src-' + s.ai.source) ? '' : 'none'; }); wrap.querySelectorAll('.phx-vsrc').forEach(el => { el.style.display = el.classList.contains('phx-vsrc-' + s.vision.source) ? '' : 'none'; }); const st = wrap.querySelector('.phx-vstat'); if (st) { const v = api.visionStatus(s); st.textContent = v.text; st.style.color = v.ok === true ? '#4ade80' : v.ok === false ? '#f87171' : ''; } };
     showSrc(); styleNote(wrap);
-    const budgetDraw = mountBudget(wrap.querySelector('#phx-budget'), api); API.redrawBudget = () => { try { budgetDraw && budgetDraw(); autosDraw(); } catch (x) { /* */ } };
+    const budgetDraw = mountBudgetStrip(wrap.querySelector('#phx-budget'), api, { onOpen: sub => openManager(null, { tab: 'costs', costSub: sub }) }); API.redrawBudget = () => { try { budgetDraw && budgetDraw(); autosDraw(); } catch (x) { /* */ } };
     wrap.addEventListener('change', () => setTimeout(() => API.redrawBudget && API.redrawBudget(), 50));
     wrap.addEventListener('input', e => {
         const t = e.target;
@@ -466,13 +456,13 @@ export async function openManager(focusId, opts = {}) {
     const root = document.createElement('div'); root.className = 'phx-manager';
     let tab = opts.tab === 'rules' ? 'events' : opts.tab || 'cast', sel = focusId || Object.keys(M.mem.cast)[0] || null;
     let gsel = null, gdraft = null; let dragId = null; let kindFilter = '';
-    const plotUi = { focusEvent: opts.event, openProfile: id => { tab = 'cast'; sel = id; draw(); } };
+    const plotUi = { focusEvent: opts.event, costSub: opts.costSub, openProfile: id => { tab = 'cast'; sel = id; draw(); }, openTab: (t, sub) => { tab = t; if (sub) plotUi.costSub = sub; draw(); } };
     const lib = () => api.library();
     const draw = () => {
         if (tab === 'groups' && gdraft && root.querySelector('[data-g]')) readDraft();
         const e = api.E(); const m = M.mem;
         const castIds = Object.keys(m.cast).sort((a, b) => (m.cast[a].name || a).localeCompare(m.cast[b].name || b));
-        const tabs = `<div class="phx-mtabs">${[['cast', '👤 Characters & phones'], ['web', '🔗 Web'], ['networks', '🕸 Networks'], ['groups', '👥 Group chats'], ['apps', '📲 Apps'], ['copilot', '🧭 Co-pilot & context'], ['world', '🌍 World'], ['events', '⚡ Automations'], ['quests', '🧩 Quests'], ['lore', '🗂 Lorebooks'], ['images', '🎨 Pictures'], ['memory', '🧠 Memory'], ['library', '📚 Library']].map(([k, l]) => `<button class="menu_button ${tab === k ? 'is-on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>`;
+        const tabs = `<div class="phx-mtabs">${[['cast', '👤 Characters & phones'], ['web', '🔗 Web'], ['networks', '🕸 Networks'], ['groups', '👥 Group chats'], ['apps', '📲 Apps'], ['copilot', '🧭 Co-pilot'], ['costs', '💰 Cost Center'], ['world', '🌍 World'], ['events', '⚡ Automations'], ['quests', '🧩 Quests'], ['lore', '🗂 Lorebooks'], ['images', '🎨 Pictures'], ['memory', '🧠 Memory'], ['library', '📚 Library']].map(([k, l]) => `<button class="menu_button ${tab === k ? 'is-on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>`;
         let body = '';
         if (tab === 'cast') {
             const c = sel && m.cast[sel]; const full = sel ? e.charById(sel) : null; const ph = sel ? M.phone(sel) : null;
@@ -484,8 +474,8 @@ export async function openManager(focusId, opts = {}) {
           ${castIds.filter(id => !kindFilter || kindOf(m.cast[id]) === kindFilter).map(id => { const x = e.charById(id); return `<div class="phx-cast-item ${id === sel ? 'is-on' : ''}" data-sel="${esc(id)}"><img src="${esc(e.avatarUrl(x))}" onerror="this.style.visibility='hidden'"><span>${esc(x.name)}${m.cast[id].pending ? '<span class="phx-pendbadge" title="Found by the story; waiting for your OK">new</span>' : ''}<small>${kindIcon(m.cast[id])} ${m.cast[id].hasPhone === false ? 'no phone' : esc(x.handle)}${m.cast[id].outreach && m.cast[id].outreach.enabled ? ' · 📤' : ''}</small></span></div>`; }).join('') || '<small>No characters yet. They appear here as the story introduces them, or use Detect.</small>'}
           <div class="phx-row"><input class="text_pole" data-new placeholder="Add character (name)"><button class="menu_button" data-act="add">＋</button></div>
           ${libOnly.length ? `<select class="text_pole" data-addlib><option value="">＋ from library…</option>${libOnly.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select>` : ''}
-          <button class="menu_button" data-act="scan">🔍 Detect from story</button>
-          <button class="menu_button" data-act="gencontacts">🎲 Generate contacts</button>
+          <button class="menu_button" data-act="scan" title="${esc(estTitle(api, 'scan'))}">🔍 Detect from story</button>${estBadge(api, 'scan')}
+          <button class="menu_button" data-act="gencontacts" title="${esc(estTitle(api, 'profiles'))}">🎲 Generate contacts</button>
           ${api.S().integrations.bunnymo.enabled ? '<button class="menu_button" data-act="bunny">🐰 Find BunnyMo tags</button>' : ''}
         </div>
         <div class="phx-cast-edit">${c ? `
@@ -534,8 +524,9 @@ export async function openManager(focusId, opts = {}) {
           ${c.hasPhone !== false && kindOf(c) !== 'entity' ? installedChips(api, sel) : '<small>Entities have no phone, so no apps.</small>'}
           <div class="phx-apps">${(ph.apps || []).map((a, i) => `<div class="phx-app-row"><span class="phx-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</span><b>${esc(a.label)}</b><small>${esc(a.about || (a.html ? 'AI app' : a.type || ''))}</small>
               <button class="menu_button" data-app-edit="${i}">Edit</button><button class="menu_button" data-app-del="${i}">🗑</button></div>`).join('') || '<small>Only the standard apps so far.</small>'}</div>
-          <div class="phx-row"><input class="text_pole" data-appreq placeholder="Describe an app (blank = AI picks one from their personality)"><button class="menu_button" data-act="buildapp">✨ Build app</button></div>
-          <div class="phx-row"><button class="menu_button" data-act="refreshapps">🔄 Refresh app content</button><button class="menu_button" data-act="openphone">📱 Open this phone</button></div>
+          <div class="phx-row"><input class="text_pole" data-appreq placeholder="Describe an app (blank = AI picks one from their personality)"><button class="menu_button" data-act="buildapp" title="${esc(estTitle(api, 'apps', { multiCallNote: 'up to 4 calls (1 + up to 3 continuations)' }))}">✨ Build app</button></div>
+          <div>${estBadge(api, 'apps', { showMulti: true, multiCallNote: 'up to 4 calls' })}</div>
+          <div class="phx-row"><button class="menu_button" data-act="refreshapps" title="${esc(estTitle(api, 'appfill'))}">🔄 Refresh app content</button>${estBadge(api, 'appfill')}<button class="menu_button" data-act="openphone">📱 Open this phone</button></div>
           <div class="phx-row"><button class="menu_button" data-act="profrules">⚡ New rule for ${esc(full.name)} <small>(${(m.rules || []).filter(r => r.scope && r.scope.kind === 'profile' && r.scope.id === sel).length} so far)</small></button></div>
           <div class="phx-row"><button class="menu_button" data-act="charlore">🗂 Lorebook settings for ${esc(full.name)}</button></div>
           ${c.hasPhone !== false && kindOf(c) !== 'entity' ? (() => { const chats = api.phoneChats(sel); return `<details class="phx-sec"><summary><b>💬 Chats on ${esc(full.name)}'s phone</b> <small>${chats.length}</small></summary>
@@ -586,12 +577,12 @@ export async function openManager(focusId, opts = {}) {
           <div class="phx-row"><button class="menu_button" data-act="gsave">💾 Save group</button>${own.has(String(d._old || '').toLowerCase()) ? '<button class="menu_button phx-red" data-act="gdel">Delete group</button>' : ''}</div>
           <small>${d._old && !own.has(String(d._old).toLowerCase()) ? 'This group comes from the library. Saving makes a copy for this chat.' : 'Saved to this chat\'s phone memory.'}</small>
         ` : '<small>Pick a group or make a new one.</small>'}</div></div>`;
-        } else if (['web', 'networks', 'rules', 'apps', 'copilot', 'world', 'events', 'quests', 'lore', 'images'].includes(tab)) {
+        } else if (['web', 'networks', 'rules', 'apps', 'copilot', 'costs', 'world', 'events', 'quests', 'lore', 'images'].includes(tab)) {
             body = '<div data-plot-host></div>';
         } else if (tab === 'memory') {
             const recs = api.validRecords(); const sums = api.threadSummaries();
             body = `<div class="phx-grid2"><div><b>${recs.length}</b> phone screens · <b>${sums.length}</b> chats · <b>${sums.reduce((a, x) => a + x.lines.length, 0)}</b> texts · <b>${Object.keys(m.cast).length}</b> characters</div><div><small>File: user/files/${esc(M.file)}</small></div></div>
-        <div class="phx-row"><span>📊 ${esc(api.usageText().text)}</span><button class="menu_button phx-mini" data-act="usagereset">Reset meter</button></div>
+        <div class="phx-row"><span>📊 ${esc(api.usageText().text)}</span><button class="menu_button phx-mini" data-tab="costs">💰 Open Cost Center</button></div>
         <label>Continuity notes (the phone AI and narrator see these) <textarea class="text_pole" rows="6" data-notes>${esc(m.notes.join('\n'))}</textarea></label>
         <label>Story Queue (waiting for the narrator) <small>Check/uncheck these in the tray under the pop-out phone.</small></label>
         <pre class="phx-pre">${esc((m.queue || []).filter(q => q.status === 'new').map(q => (q.checked ? '☑ ' : '☐ ') + q.text).join('\n') || '(empty)')}</pre>
@@ -608,7 +599,7 @@ export async function openManager(focusId, opts = {}) {
         }
         root.innerHTML = tabs + `<div class="phx-mbody">${body}</div>`;
         const ph = root.querySelector('[data-plot-host]');
-        if (ph) ({ web: renderWebTab, networks: renderNetworksTab, rules: renderRulesTab, apps: renderAppsTab, copilot: renderCopilotTab, world: renderWorldTab, events: renderEventsTab, quests: renderQuestsTab, lore: renderLoreTab, images: renderImagesTab })[tab](ph, api, plotUi);
+        if (ph) ({ web: renderWebTab, networks: renderNetworksTab, rules: renderRulesTab, apps: renderAppsTab, copilot: renderCopilotTab, costs: renderCostCenterTab, world: renderWorldTab, events: renderEventsTab, quests: renderQuestsTab, lore: renderLoreTab, images: renderImagesTab })[tab](ph, api, plotUi);
     };
     const save = () => { M.save(); api.rebuildEngine(); api.refreshPopout(); api.decorateAll(); };
     const readDraft = () => { if (!gdraft) return; root.querySelectorAll('[data-g]').forEach(x => { gdraft[x.dataset.g] = x.type === 'checkbox' ? x.checked : x.value.trim(); }); };
@@ -686,7 +677,7 @@ export async function openManager(focusId, opts = {}) {
             return;
         }
         if ((a === 'genportrait' || a === 'genwall') && sel) { api.generateCharImage(sel, a === 'genportrait' ? 'portraits' : 'wallpapers').then(() => draw()); return; }
-        if (a === 'usagereset') { M.mem.usage = { calls: 0, inTok: 0, outTok: 0, images: 0, since: Date.now() }; M.save(); draw(); return; }
+        if (a === 'usagereset') { api.resetUsage(); draw(); return; }
         if (a === 'restorechats' && sel) { api.restoreChats(sel); draw(); return; }
         if (a === 'keepnew') { api.acceptCast(api.pendingCast().map(c => c.id)); draw(); return; }
         if (a === 'rekey' && sel) {

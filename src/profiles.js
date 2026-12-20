@@ -106,6 +106,7 @@ export function inQuiet(o, clock) {
 export function outreachDue(c, env, matchKeywords) {
     const o = c && c.outreach; if (!o || !o.enabled) return { due: false, why: 'off' };
     const st = o.state || defaultOutreach().state;
+    if (st.delayedUntil != null && env.turn < st.delayedUntil) return { due: false, why: 'delayed' };
     const day = env.clock && env.clock.day != null ? env.clock.day : 'real-' + new Date().toDateString();
     const today = st.day === day ? (st.today || 0) : 0;
     if (Number(o.perDay) > 0 && today >= Number(o.perDay)) return { due: false, why: 'daily limit reached' };
@@ -122,7 +123,7 @@ export function markOutreach(c, env) {
     const st = c.outreach.state || (c.outreach.state = defaultOutreach().state);
     const day = env.clock && env.clock.day != null ? env.clock.day : 'real-' + new Date().toDateString();
     if (st.day !== day) { st.day = day; st.today = 0; }
-    st.lastTurn = env.turn; st.today = (st.today || 0) + 1; st.runs = (st.runs || 0) + 1; st.lastAt = Date.now();
+    st.lastTurn = env.turn; st.today = (st.today || 0) + 1; st.runs = (st.runs || 0) + 1; st.lastAt = Date.now(); st.delayedUntil = null;
 }
 
 /** Who an outreach goes to. */

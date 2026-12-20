@@ -6,7 +6,7 @@ export const EVENT_OUTPUTS = [['alert', 'Alerts / push'], ['news', 'News article
 /** Where an event's picture goes (v4.31). */
 export const EVENT_PLACES = [['ai', 'Wherever fits (AI picks)'], ['news', 'News article image'], ['social', 'Social post'], ['dm', 'Chat image (private text)'], ['group', 'Group chat image'], ['forum', 'Forum post media'], ['mail', 'Email attachment']];
 export const EVENT_MODES = [['approve', 'Activate with approval'], ['surprise', 'Surprise me (silent)'], ['suggest', 'Suggest only (Plot app)']];
-export const TIMING_KINDS = [['none', 'Whenever conditions are met'], ['timeOfDay', 'Time of day (any day)'], ['date', 'Specific day or date'], ['every', 'Every N…'], ['random', 'Random (no conditions)']];
+export const TIMING_KINDS = [['none', 'Whenever conditions are met'], ['timeOfDay', 'Time of day (any day)'], ['date', 'Specific day or date'], ['every', 'Every N…'], ['random', 'Random interval']];
 export const EVERY_UNITS = [['turns', 'chat turns'], ['storyHours', 'story hours'], ['storyDays', 'story days'], ['realHours', 'real hours'], ['realDays', 'real days']];
 
 export function newEvent(p = {}) {
@@ -45,15 +45,54 @@ export const storyMinutes = clock => (clock && clock.day ? (clock.day - 1) * 144
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const MONTHS_FULL = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
 
+function splitKeywords(list) {
+    const s = String(list || ''); const out = []; let cur = '';
+    let inRe = false, inClass = false, escNext = false;
+    for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (inRe) {
+            cur += ch;
+            if (escNext) { escNext = false; continue; }
+            if (ch === '\\') { escNext = true; continue; }
+            if (ch === '[') { inClass = true; continue; }
+            if (ch === ']' && inClass) { inClass = false; continue; }
+            if (ch === '/' && !inClass) inRe = false;
+            continue;
+        }
+        if (ch === '/' && !cur.trim()) {
+            let hasClose = false, ec = false, ic = false;
+            for (let j = i + 1; j < s.length; j++) {
+                const cj = s[j];
+                if (ec) { ec = false; continue; }
+                if (cj === '\\') { ec = true; continue; }
+                if (cj === '[') { ic = true; continue; }
+                if (cj === ']' && ic) { ic = false; continue; }
+                if (cj === '/' && !ic) { hasClose = true; break; }
+            }
+            if (hasClose) inRe = true;
+            cur += ch;
+            continue;
+        }
+        if (ch === ',') { if (cur.trim()) out.push(cur.trim()); cur = ''; continue; }
+        cur += ch;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+}
+
 /** "a, b, /re+gex/i" -> matcher; mode any|all */
 export function matchKeywords(list, text, mode = 'any') {
-    const items = String(list || '').split(/,(?![^/]*\/[a-z]*$)/).map(x => x.trim()).filter(Boolean);
+    const items = splitKeywords(list);
     if (!items.length) return true;
     const hay = String(text || '');
     const test = k => {
         const re = /^\/(.+)\/([a-z]*)$/.exec(k);
-        if (re) { try { return new RegExp(re[1], re[2].includes('i') ? re[2] : re[2] + 'i').test(hay); } catch (e) { return false; } }
-        return new RegExp('(?<![\\w])' + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+') + '(?![\\w])', 'i').test(hay);
+        if (re) {
+            const rawFlags = re[2].replace(/[gy]/g, '');
+            const flags = [...new Set((rawFlags.includes('i') ? rawFlags : rawFlags + 'i').split(''))].join('');
+            try { return new RegExp(re[1], flags).test(hay); } catch (e) { return false; }
+        }
+        return new RegExp('(?<![\\p{L}\\p{N}_])' + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+') + '(?![\\p{L}\\p{N}_])', 'iu').test(hay);
     };
     return mode === 'all' ? items.every(test) : items.some(test);
 }
@@ -61,16 +100,23 @@ export function matchKeywords(list, text, mode = 'any') {
 /** Does a date spec ("Day 3", "2026-11-22", "11-22", "Nov 22", "Feb 14") match the clock or the story text? */
 export function dateMatches(when, clock, text) {
     const w = String(when || '').trim(); if (!w) return false;
-    const dm = /^day\s*(\d+)$/i.exec(w); if (dm) return clock && clock.day === +dm[1];
+    const dm = /^day\s*(\d+)$/i.exec(w); if (dm) return !!(clock && clock.day === +dm[1]);
     let mo = null, d = null, y = null;
     let m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(w); if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
     if (!m && (m = /^(\d{1,2})-(\d{1,2})$/.exec(w))) { mo = +m[1]; d = +m[2]; }
-    if (!mo && (m = /^([a-z]+)\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?$/i.exec(w))) { const i = MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()); if (i >= 0) { mo = i + 1; d = +m[2]; y = m[3] ? +m[3] : null; } }
-    if (!mo) return false;
+    if (!m && (m = /^([a-z]+)\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?$/i.exec(w))) {
+        const nm = m[1].toLowerCase();
+        const i = nm === 'sept' ? 8 : MONTHS.findIndex((ab, idx) => nm === ab || nm === MONTHS_FULL[idx]);
+        if (i >= 0) { mo = i + 1; d = +m[2]; y = m[3] ? +m[3] : null; }
+    }
+    if (!mo || mo < 1 || mo > 12 || !d || d < 1 || d > 31) return false;
+    const checkYear = y || 2024;
+    const dt = new Date(Date.UTC(checkYear, mo - 1, d));
+    if (dt.getUTCFullYear() !== checkYear || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return false;
     if (clock && clock.date) { const c = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clock.date); if (c) return +c[2] === mo && +c[3] === d && (!y || +c[1] === y); }
-    // no calendar date known: look for the date in the story text ("February 14", "Feb 14th", "14th of February", "2/14")
-    const mn = `(?:${MONTHS_FULL[mo - 1]}|${MONTHS[mo - 1]}\\.?)`;
-    const re = new RegExp(`\\b(?:${mn}\\s+${d}(?:st|nd|rd|th)?\\b|${d}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${mn}\\b|\\b${mo}/${d}\\b)`, 'i');
+    // no calendar date known: look for the date in the story text ("February 14", "Feb. 14th", "14th of Feb.", "2/14")
+    const mn = `(?:${MONTHS_FULL[mo - 1]}|${MONTHS[mo - 1]}\\b\\.?)`;
+    const re = new RegExp(`(?:\\b${mn}\\s+${d}(?:st|nd|rd|th)?\\b|\\b${d}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${mn}(?!\\w)|\\b${mo}/${d}\\b)`, 'i');
     return re.test(String(text || ''));
 }
 
@@ -86,9 +132,11 @@ export function isDue(ev, env) {
     if (st.lastTurn != null && env.turn - st.lastTurn < (Number(ev.cooldownTurns) || 0)) return { due: false, why: 'cooldown' };
     if (st.armedTurn != null && env.turn < st.armedTurn) return { due: false, why: 'chained, not yet' };
     const t = ev.timing || {};
+    let sure = false;
     if (t.kind === 'random') {
         if (st.nextDue == null) return { due: false, why: 'arming', arm: true };
-        return env.turn >= st.nextDue ? { due: true, sure: true } : { due: false, why: `due in ${st.nextDue - env.turn} turns` };
+        if (env.turn < st.nextDue) return { due: false, why: `due in ${st.nextDue - env.turn} turns` };
+        sure = true;
     }
     if (t.kind === 'timeOfDay') {
         const now = toMin(env.clock && env.clock.time), a = toMin(t.from), b = toMin(t.to);
@@ -106,14 +154,17 @@ export function isDue(ev, env) {
     if (t.kind === 'every') {
         const n = Math.max(1, Number(t.everyN) || 1);
         const u = t.everyUnit;
-        if (u === 'turns' && st.lastTurn != null && env.turn - st.lastTurn < n) return { due: false, why: 'interval' };
+        if (u === 'turns') {
+            const base = st.lastTurn != null ? st.lastTurn : (st.armedTurn != null ? st.armedTurn : 0);
+            if (!(env.turn > 0 && env.turn - base >= n)) return { due: false, why: 'interval' };
+        }
         if ((u === 'storyDays' || u === 'storyHours') && st.lastStoryMin != null) {
             const nowMin = storyMinutes(env.clock); if (nowMin == null) return { due: false, why: 'story time unknown' };
             if (nowMin - st.lastStoryMin < n * (u === 'storyDays' ? 1440 : 60)) return { due: false, why: 'interval' };
         }
         if ((u === 'realDays' || u === 'realHours') && st.lastAt != null && env.now - st.lastAt < n * (u === 'realDays' ? 864e5 : 36e5)) return { due: false, why: 'interval' };
     }
-    if (env.perDay && env.firedToday >= env.perDay && t.kind !== 'random') return { due: false, why: 'daily cap' };
+    if (env.perDay && env.firedToday >= env.perDay) return { due: false, why: 'daily cap' };
     // conditions
     const c = ev.conditions || {}; const checks = [];
     if (c.keywords && t.kind !== 'date') checks.push(matchKeywords(c.keywords, env.text, c.keywordMode));
@@ -128,28 +179,33 @@ export function isDue(ev, env) {
     const ok = !checks.length || (c.match === 'any' ? checks.some(Boolean) : checks.every(Boolean));
     if (!ok) return { due: false, why: 'conditions not met' };
     if ((ev.triggers || []).length && !triggersHold(ev.triggers, ev.trigMatch, env, st)) return { due: false, why: 'triggers not met' };
-    return { due: true };
+    return sure ? { due: true, sure: true } : { due: true };
 }
 
-/** Chance roll; a miss raises the next chance by chanceStep. */
+/** Chance roll; a miss raises the next chance by chanceStep. Bonus resets only in afterFire on success. */
 export function roll(ev, rnd = Math.random) {
+    ev.state = ev.state || {};
     const p = Math.min(100, (Number(ev.chance) || 0) + (ev.state.bonus || 0));
     const hit = rnd() * 100 < p;
-    ev.state.bonus = hit ? 0 : (ev.state.bonus || 0) + (Number(ev.chanceStep) || 0);
+    if (!hit) ev.state.bonus = (ev.state.bonus || 0) + (Number(ev.chanceStep) || 0);
     return hit;
 }
 export function armRandom(ev, turn, rnd = Math.random) {
+    ev.state = ev.state || {};
     const a = Math.max(1, Number(ev.timing.randMin) || 1), b = Math.max(a, Number(ev.timing.randMax) || a);
     ev.state.nextDue = turn + a + Math.floor(rnd() * (b - a + 1));
 }
 /** Bookkeeping after an event fires. Returns the flags it sets. */
 export function afterFire(ev, env) {
+    ev.state = ev.state || {};
+    const timing = ev.timing || {};
+    const cond = ev.conditions || {};
     ev.runs = (ev.runs || 0) + 1;
     Object.assign(ev.state, { lastTurn: env.turn, lastAt: env.now, lastStoryMin: storyMinutes(env.clock), lastStoryDay: env.clock ? env.clock.day : null, bonus: 0, delayedUntil: null, armedTurn: null });
     if (ev.escalate) ev.state.level = (ev.state.level || 0) + 1;
-    if (ev.timing.kind === 'random') { ev.state.nextDue = null; }
+    if (timing.kind === 'random') { ev.state.nextDue = null; }
     if (!ev.recurring || (ev.maxRuns && ev.runs >= ev.maxRuns)) ev.enabled = false;
-    return ['fired:' + ev.id, ...String(ev.conditions.sets || '').split(',').map(x => x.trim()).filter(Boolean)];
+    return ['fired:' + ev.id, ...String(cond.sets || '').split(',').map(x => x.trim()).filter(Boolean)];
 }
 
 /* ---------- v4.34 universal triggers: one catalog shared by automations (events, rules, app activity) and quests */
@@ -189,32 +245,74 @@ const DOW = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', '
  * Does one trigger hold now? env adds to the event env: weather { cond, prev, f }, cast, prev (last turn's snapshot:
  * { feel, rel, nets, knows }), quests, acts (phone activity since the last message), fired:Set.
  */
+const FEEL_DEFAULT = { trust: 50, warmth: 50, tension: 0 };
+const knowKey = k => String((k && typeof k === 'object' ? k.text : k) || '').trim().toLowerCase();
 export function triggerHolds(t, env, st = {}) {
     const c = env.clock || {}; const low = x => String(x || '').toLowerCase();
     switch (t.type) {
-        case 'every': return st.lastTurn == null || env.turn - st.lastTurn >= Math.max(1, Number(t.n) || 1);
+        case 'every': {
+            const n = Math.max(1, Number(t.n) || 1);
+            const base = st && st.lastTurn != null ? Number(st.lastTurn) : (st && st.armedTurn != null ? Number(st.armedTurn) : 0);
+            const turn = Number(env.turn) || 0;
+            return turn > 0 && turn - base >= n;
+        }
         case 'weekday': { const d = c.date ? DOW[new Date(c.date + 'T12:00:00Z').getUTCDay()] : ''; return !!d && (t.days || []).map(low).some(x => d.startsWith(x.slice(0, 3))); }
         case 'date': return dateMatches(t.when, c, env.text);
         case 'storyDay': { const n = Number(t.n) || 0; const d = Number(c.day) || 0; return t.op === 'eq' ? d === n : t.op === 'lte' ? d <= n : d >= n; }
         case 'time': { const now = toMin(c.time), a = toMin(t.from), b = toMin(t.to); if (now == null || a == null || b == null) return false; return a <= b ? now >= a && now <= b : now >= a || now <= b; }
         case 'weather': return !!(env.weather && (t.conds || []).includes(env.weather.cond));
         case 'weatherChange': return !!(env.weather && env.weather.prev && env.weather.prev !== env.weather.cond && (!t.from || t.from === env.weather.prev) && (!t.to || t.to === env.weather.cond));
-        case 'season': return seasonOf(c.date) === t.season;
-        case 'temp': { const f = env.weather && env.weather.f; if (f == null) return false; const lim = t.deg != null ? (t.unit === 'F' ? Number(t.deg) : Number(t.deg) * 9 / 5 + 32) : Number(t.f); return t.op === 'below' ? f < lim : f > lim; }
-        case 'location': return matchKeywords(t.words, env.location || '', 'any') && !!String(t.words || '').trim();
+        case 'season': {
+            const lat = env.hemisphere === 'south' || (env.weather && (env.weather.hemisphere === 'south' || Number(env.weather.lat) < 0)) ? -1 : 1;
+            return seasonOf(c.date, lat) === t.season;
+        }
+        case 'temp': {
+            const rawF = env.weather && (env.weather.now != null ? env.weather.now : env.weather.f);
+            const f = rawF == null || rawF === '' ? NaN : Number(rawF);
+            if (!Number.isFinite(f)) return false;
+            const hasDeg = t.deg != null && t.deg !== '';
+            const lim = hasDeg ? (t.unit === 'F' ? Number(t.deg) : Number(t.deg) * 9 / 5 + 32) : (t.f != null && t.f !== '' ? Number(t.f) : NaN);
+            if (!Number.isFinite(lim)) return false;
+            return t.op === 'below' ? f < lim : f > lim;
+        }
+        case 'location': {
+            const words = String(t.words || '').trim(); if (!words) return false;
+            const loc = String(env.location || '').trim();
+            return matchKeywords(words, loc || (env.text || ''), 'any');
+        }
         case 'present': { const ids = t.ids || []; if (!ids.length) return false; return t.mode === 'all' ? ids.every(id => env.sceneAll.includes(id)) : ids.some(id => env.sceneAll.includes(id)); }
         case 'absent': return (t.ids || []).length > 0 && !(t.ids || []).some(id => env.sceneAll.includes(id));
         case 'keywords': return !!String(t.words || '').trim() && matchKeywords(t.words, env.text, t.mode || 'any');
         case 'rel': {
             const A = (env.cast || {})[t.a]; if (!A || !t.b) return false;
-            if (t.field === 'type') { const now = (A.rel || {})[t.b] || ''; const was = (((env.prev || {}).rel || {})[t.a] || {})[t.b] || ''; return t.op === 'changes' ? !!was && now !== was : low(now) === low(t.value); }
+            if (t.field === 'type') { const now = (A.rel || {})[t.b] || ''; const was = (((env.prev || {}).rel || {})[t.a] || {})[t.b] || ''; return t.op === 'changes' ? !!env.prev && now !== was : low(now) === low(t.value); }
             const f = ((A.feel || {})[t.b] || {})[t.field]; if (f == null) return false;
             const was = ((((env.prev || {}).feel || {})[t.a] || {})[t.b] || {})[t.field];
-            if (t.op === 'changes') return was != null && was !== f;
-            if (t.op === 'crosses') return was != null && (was <= Number(t.value)) !== (f <= Number(t.value));
-            return t.op === 'below' ? f < Number(t.value) : f > Number(t.value);
+            const baseVal = Object.prototype.hasOwnProperty.call(FEEL_DEFAULT, t.field) ? FEEL_DEFAULT[t.field] : 50;
+            if (t.op === 'changes') return !!env.prev && (was == null ? f !== baseVal : was !== f);
+            const lim = t.value === '' || t.value == null ? NaN : Number(t.value);
+            if (!Number.isFinite(lim)) return false;
+            if (t.op === 'crosses') { if (!env.prev) return false; const prevVal = was != null ? was : baseVal; return (prevVal <= lim) !== (f <= lim); }
+            return t.op === 'below' ? f < lim : f > lim;
         }
-        case 'knows': { const A = (env.cast || {})[t.a]; if (!A) return false; const list = t.b ? ((A.knows || {})[t.b] || []) : Object.values(A.knows || {}).flat(); const pk = (((env.prev || {}).knows || {})[t.a]) || {}; if (!env.prev) return false; const was = Number(pk[t.b || '*']) || 0; return list.length > was && (!t.words || list.slice(was).some(k => matchKeywords(t.words, k.text || '', 'any'))); }
+        case 'knows': {
+            const A = (env.cast || {})[t.a]; if (!A || !env.prev) return false;
+            const keys = t.b ? [t.b] : Object.keys(A.knows || {});
+            const prevSeenA = env.prev.knowsSeen && typeof env.prev.knowsSeen === 'object' ? (env.prev.knowsSeen[t.a] || {}) : null;
+            const pk = (env.prev.knows || {})[t.a] || {};
+            const added = [];
+            for (const b of keys) {
+                const l = (A.knows || {})[b] || [];
+                if (prevSeenA) {
+                    const seen = new Set(prevSeenA[b] || []);
+                    for (const k of l) { const kk = knowKey(k); if (kk && !seen.has(kk)) added.push(k); }
+                } else {
+                    const wasB = Number(pk[b]) || 0;
+                    if (l.length > wasB) added.push(...l.slice(wasB));
+                }
+            }
+            return added.length > 0 && (!t.words || added.some(k => matchKeywords(t.words, (k && typeof k === 'object' ? k.text : k) || '', 'any')));
+        }
         case 'network': { const A = (env.cast || {})[t.a]; if (!A || !t.net) return false; if (!env.prev && t.change !== 'member') return false; const now = !!(A.networks || {})[t.net]; const was = !!((((env.prev || {}).nets || {})[t.a] || {})[t.net]); return t.change === 'member' ? now : t.change === 'leaves' ? was && !now : !was && now; }
         case 'fired': return !!t.id && env.flags.has('fired:' + t.id);
         case 'flag': return !!t.flag && (t.not ? !env.flags.has(t.flag) : env.flags.has(t.flag));
@@ -228,18 +326,35 @@ export function triggersHold(list, mode, env, st) {
     const ts = (list || []).filter(t => t && t.type); if (!ts.length) return true;
     return mode === 'any' ? ts.some(t => triggerHolds(t, env, st)) : ts.every(t => triggerHolds(t, env, st));
 }
+/** Zero-cost per-trigger breakdown for dry-run inspection. */
+export function explainTriggers(list, mode, env, st = {}, nameFn = x => x) {
+    const ts = (list || []).filter(t => t && t.type);
+    const items = ts.map(t => ({ id: t.id || '', type: t.type, text: triggerText(t, nameFn), ok: !!triggerHolds(t, env, st) }));
+    const m = mode === 'any' ? 'any' : 'all';
+    const ok = !items.length || (m === 'any' ? items.some(x => x.ok) : items.every(x => x.ok));
+    return { ok, mode: m, items };
+}
 
 export const PHONE_ACTS = [['text', 'sends a text'], ['call', 'makes a call'], ['post', 'posts on social'], ['search', 'searches the web'], ['photo', 'takes a photo'], ['app', 'uses an app']];
 export const REL_FIELDS = [['trust', 'Trust'], ['warmth', 'Warmth'], ['tension', 'Tension'], ['type', 'Relationship type']];
 /** Snapshot of the things "change" triggers compare against (taken after each message's automations). */
 export function triggerSnapshot(cast, weatherCond) {
-    const feel = {}, rel = {}, nets = {}, knows = {};
+    const feel = {}, rel = {}, nets = {}, knows = {}, knowsSeen = {};
     for (const [id, c] of Object.entries(cast || {})) {
+        if (!c) continue;
         if (c.feel) feel[id] = JSON.parse(JSON.stringify(c.feel)); if (c.rel) rel[id] = Object.assign({}, c.rel);
-        if (c.networks) nets[id] = Object.fromEntries(Object.keys(c.networks).map(k => [k, true]));
-        if (c.knows) { const k = {}; let all = 0; for (const [b, l] of Object.entries(c.knows)) { k[b] = (l || []).length; all += k[b]; } k['*'] = all; knows[id] = k; }
+        if (c.networks) nets[id] = Object.fromEntries(Object.entries(c.networks).filter(([, v]) => !!v).map(([k]) => [k, true]));
+        if (c.knows) {
+            const k = {}; const ks = {}; let all = 0;
+            for (const [b, l] of Object.entries(c.knows)) {
+                const arr = Array.isArray(l) ? l : [];
+                k[b] = arr.length; all += arr.length;
+                ks[b] = arr.map(knowKey).filter(Boolean);
+            }
+            k['*'] = all; knows[id] = k; knowsSeen[id] = ks;
+        }
     }
-    return { feel, rel, nets, knows, weather: weatherCond || '', at: Date.now() };
+    return { feel, rel, nets, knows, knowsSeen, weather: weatherCond || '', at: Date.now() };
 }
 /** Plain-words line for a trigger (lists and the AI prompt). n = id -> name. */
 export function triggerText(t, n = x => x) {

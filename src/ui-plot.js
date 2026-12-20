@@ -5,6 +5,7 @@ import { EVENT_PLACES, EVENT_TYPES, EVENT_OUTPUTS, EVENT_MODES, TIMING_KINDS, EV
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { renderRulesTab } from './ui-rules.js';
 import { newRule } from './rules.js';
+import { estBadge, estTitle } from './ui-budget.js';
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
@@ -24,7 +25,7 @@ export function renderWorldTab(host, api, ui) {
         <label>Story messages to read <input class="text_pole" type="number" min="0" max="200" data-wsrc="messages" value="${esc(src.messages)}" style="width:80px"></label>
         <div><small>Lorebooks:</small><div class="phx-chipsrow">${books.map(b => `<label class="checkbox_label"><input type="checkbox" data-wlore="${esc(b)}" ${src.lore.includes(b) ? 'checked' : ''}>${esc(b)}${active.has(b) ? ' <small>(active)</small>' : ''}</label>`).join('') || '<small>none</small>'}</div></div>
       </details>
-      <div class="phx-row"><button class="menu_button" data-w="pull">🌍 Pull world details</button><button class="menu_button" data-w="refresh">➕ Refresh (only add new facts)</button></div>
+      <div class="phx-row"><button class="menu_button" data-w="pull" title="${esc(estTitle(api, 'world'))}">🌍 Pull world details</button><button class="menu_button" data-w="refresh" title="${esc(estTitle(api, 'world'))}">➕ Refresh (only add new facts)</button>${estBadge(api, 'world')}</div>
       ${preview ? `<div class="phx-wprev"><b>Preview</b> <small>tick what to keep</small>${WORLD_SECTIONS.filter(([k]) => preview[k]).map(([k, l]) => `<label class="checkbox_label"><input type="checkbox" data-wkeep="${k}" ${sheet.sections[k].locked ? 'disabled' : 'checked'}><span><b>${esc(l)}</b>${sheet.sections[k].locked ? ' <small>(locked)</small>' : ''}<br><small>${esc(Array.isArray(preview[k]) ? preview[k].join('; ') : preview[k])}</small></span></label>`).join('')}
         <div class="phx-row"><button class="menu_button" data-w="accept">✔ Accept ticked</button><button class="menu_button" data-w="discard">✕ Discard</button></div></div>` : ''}
       ${WORLD_SECTIONS.map(([k, l]) => { const sec = sheet.sections[k]; const isOff = k === 'offlimits'; const isHid = isOff || !!sec.hidden; return `<div class="phx-wsec ${isHid ? 'is-hidden' : ''}">
@@ -84,7 +85,7 @@ export function renderEventsTab(host, api, ui) {
         host.innerHTML = `<div class="phx-cast">
       <div class="phx-cast-list">
         <div class="phx-row"><button class="menu_button" data-ev="new">＋ New</button><select class="text_pole" data-evtpl style="flex:1"><option value="">From a template…</option>${EVENT_TEMPLATES.map((t, i) => `<option value="${i}">${esc(t.name)}</option>`).join('')}</select></div>
-        <div class="phx-row"><input class="text_pole" data-ideadir placeholder="Ideas about… (optional)" style="flex:1"><button class="menu_button" data-ev="ideas">✨ Ideas</button></div>
+        <div class="phx-row"><input class="text_pole" data-ideadir placeholder="Ideas about… (optional)" style="flex:1"><button class="menu_button" data-ev="ideas" title="${esc(estTitle(api, 'suggest'))}">✨ Ideas</button></div>
         <details class="phx-sec"><summary><small>⚙️ One call per message</small></summary>
           <label class="checkbox_label"><input type="checkbox" data-auto="combine" ${A.combine !== false ? 'checked' : ''}> Automations due on the same message share one call</label>
           <label>Max tokens for a shared call <small>(0 = their total)</small><input class="text_pole" type="number" min="0" step="100" data-auto="combinedMax" value="${esc(A.combinedMax ?? 2400)}"></label>
@@ -182,7 +183,7 @@ export function renderEventsTab(host, api, ui) {
       ${sec('pics', `🖼 Pictures <small>(${ev.media && ev.media.generate ? 'generate one' : 'none new'}${(ev.photos || []).length ? ' · ' + ev.photos.length + ' pinned' : ''})</small>`, pics)}
       ${sec('how', `🔁 How often <small>(${esc((EVENT_MODES.find(x => x[0] === ev.mode) || ['', ''])[1])})</small>`, how)}
       ${sec('adv', `⚙️ Advanced call <small>(${esc(ev.tokens)} tokens)</small>`, adv)}
-      <div class="phx-row"><button class="menu_button" data-ev="fire">⚡ Fire now</button><button class="menu_button" data-ev="test">🧪 Test (preview, nothing saved)</button><button class="menu_button" data-ev="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ev="del">Delete</button></div>
+      <div class="phx-row"><button class="menu_button" data-ev="fire">⚡ Fire now</button>${estBadge(api, 'events', { fallbackCap: ev.tokens, preferFallback: true })}<button class="menu_button" data-ev="dryrun" title="Inspect the exact prompt and token estimate without calling the AI">🔍 Dry-run prompt</button><button class="menu_button" data-ev="test">🧪 Test (preview, nothing saved)</button><button class="menu_button" data-ev="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ev="del">Delete</button></div>
       <small>Id: <code>${esc(ev.id)}</code> · fired ${ev.runs || 0}×</small>`;
     };
     const isDueText = (ev, env) => { const d = api.isDue(ev, env); if (!ev.enabled) return 'Off.'; if (d.due) return `Eligible now: ${ev.timing.kind === 'random' ? 'fires at the next turn' : 'rolls ' + Math.min(100, ev.chance + (ev.state.bonus || 0)) + '% at the next turn'}.`; return 'Waiting: ' + (d.why || ''); };
@@ -204,9 +205,17 @@ export function renderEventsTab(host, api, ui) {
         if (a === 'fill') { const dir = (host.querySelector('[data-evdir]') || {}).value || ''; if (!dir.trim()) { toastr.info('Write what you want first.', 'Phone Sim'); return; } ui.evDir = dir; if (await api.fillAutomation(ev, dir)) { ui.evOpen = Object.assign({}, ui.evOpen, { when: true, who: true, where: true }); draw(); } return; }
         if (a === 'photoadd') { ev.photos = [...(ev.photos || []), { id: '', desc: '', where: 'ai' }]; save(); draw(); return; }
         if (a === 'photodel') { ev.photos = (ev.photos || []).filter((_, i) => i !== +b.dataset.i); save(); draw(); return; }
-        if (a === 'fire') { await api.fireEvent(ev, { prompt: ev.prompt }); draw(); }
+        if (a === 'fire') { await api.fireEvent(ev, { prompt: ev.prompt, manual: true }); draw(); }
+        if (a === 'dryrun') {
+            const r = await api.dryRunEvent(ev.id);
+            if (r) {
+                const box = document.createElement('div');
+                box.innerHTML = `<h3>Dry-run prompt: ${esc(ev.name)}</h3><div class="phx-row"><span class="phx-est">~${esc(r.estIn)} in / ≤${esc(r.outCap)} out tok</span><small>tier: ${esc(r.tier || '')} · ${esc(r.model || r.source || '')} · 0 tokens spent</small></div><h4>System</h4><pre class="phx-inspect-pre">${esc(r.system || '')}</pre><h4>User</h4><pre class="phx-inspect-pre">${esc(r.user || '')}</pre>`;
+                await ctx().callGenericPopup(box, ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true });
+            }
+        }
         if (a === 'test') {
-            const r = await api.fireEvent(ev, { prompt: ev.prompt, preview: true });
+            const r = await api.fireEvent(ev, { prompt: ev.prompt, preview: true, manual: true });
             if (r && r.scripts) {
                 const box = document.createElement('div'); box.innerHTML = `<h3>Preview: ${esc(ev.name)}</h3><small>${esc((r.j && r.j.summary) || '')}</small>${r.scripts.map(sc => `<pre class="phx-pre">${esc(sc)}</pre>`).join('')}${((r.j && r.j.public) || []).map(p => `<pre class="phx-pre">[public ${esc(p.app)}] ${esc(JSON.stringify(p.items, null, 1))}</pre>`).join('')}`;
                 await ctx().callGenericPopup(box, ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true });

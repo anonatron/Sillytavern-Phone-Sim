@@ -164,7 +164,7 @@ export async function peopleClick(t, c, M, api) {
     }
     if (a === 'backlog') {
         api.state.memory.save();
-        const r = await api.generateBacklog(c.id, { force: true });
+        const r = await api.generateBacklog(c.id, { force: true, manual: true });
         if (r) toastr.success(`Older chats rewritten for ${c.name || c.id}.`, 'Phone Sim'); api.refreshPopout(); return true;
     }
     return false;

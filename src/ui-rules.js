@@ -1,7 +1,8 @@
 // Phones manager, v4.10: the ⚡ Rules tab (IF … THEN … HOW OFTEN).
 import { esc } from './engine.js';
-import { newRule, ruleSummary, RULE_ACTIONS, OFTEN_MODES, SCOPES, WEEKDAYS, PHOTO_WHERE } from './rules.js';
+import { newRule, ruleSummary, ruleUsesAi, RULE_ACTIONS, OFTEN_MODES, SCOPES, WEEKDAYS, PHOTO_WHERE } from './rules.js';
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
+import { estBadge, estTitle } from './ui-budget.js';
 
 const ctx = () => SillyTavern.getContext();
 
@@ -64,14 +65,14 @@ export function renderRulesTab(host, api, ui) {
         <h4>HOW OFTEN</h4>
         <div class="phx-grid2"><label>${sel('data-r="often.mode"', OFTEN_MODES, o.mode)}</label>${['everyN', 'perDay'].includes(o.mode) ? `<label>N <input class="text_pole" type="number" min="1" max="100" data-r="often.n" value="${esc(o.n)}"></label>` : ''}
           <label>Ask first? ${sel('data-r="mode"', [['', 'Use the global setting'], ['surprise', 'No'], ['approve', 'Yes']], r.mode)}</label></div>
-        <div class="phx-row"><button class="menu_button" data-ra="test">▶ Run now</button><button class="menu_button" data-ra="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ra="del">Delete</button><small>Ran ${r.state.runs || 0}× · ${esc(api.ruleStatus(r))}</small></div>
+        <div class="phx-row"><button class="menu_button" data-ra="test">▶ Run now</button>${ruleUsesAi(r) ? estBadge(api, t.action === 'event' ? 'events' : t.action === 'outreach' ? 'outreach' : 'rules') : '<span class="phx-est">no AI call</span>'}<button class="menu_button" data-ra="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ra="del">Delete</button><small>Ran ${r.state.runs || 0}× · ${esc(api.ruleStatus(r))}</small></div>
       </div>`;
     };
     const draw = () => {
         const nm = names();
         if (ui.onlyRule) { const r = m.rules.find(x => x.id === ui.onlyRule); host.innerHTML = r ? `<div data-rid="${esc(r.id)}"><div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-ron="${esc(r.id)}" ${r.enabled ? 'checked' : ''}> On</label><b>⚡ ${esc(r.name)}</b><small class="phx-dim">${esc(api.ruleStatus(r))}</small></div><small>${esc(ruleSummary(r, nm))}</small>${editor(r)}</div>` : '<small>Rule not found.</small>'; return; }
         host.innerHTML = `<small>Rules say <b>when</b>, <b>how</b> and <b>how often</b> people, entities, networks and apps show up in shared phone spaces, and when non-character content (ads, system alerts, app updates) appears. They run before your turns, after events and outreach.</small>
-      <div class="phx-row"><button class="menu_button" data-ra="new">＋ New rule</button><input class="text_pole" data-rsp placeholder="Direction for ideas (optional)"><button class="menu_button" data-ra="suggest">✨ Suggest rules</button></div>
+      <div class="phx-row"><button class="menu_button" data-ra="new">＋ New rule</button><input class="text_pole" data-rsp placeholder="Direction for ideas (optional)"><button class="menu_button" data-ra="suggest" title="${esc(estTitle(api, 'suggest'))}">✨ Suggest rules</button></div>
       ${(m.activityLog || []).length ? `<details class="phx-sec"><summary>📷 Recent photo shares (${m.activityLog.length})</summary>${m.activityLog.slice(-15).reverse().map(a => `<div class="phx-row"><small>${esc(a.text)}</small><button class="menu_button phx-mini" data-ra="undoac" data-ac="${esc(a.id)}">↶ Undo</button></div>`).join('')}</details>` : ''}
       ${m.rules.map(r => `<details class="phx-sec" data-rid="${esc(r.id)}" ${ui.openRule === r.id ? 'open' : ''}><summary><label class="checkbox_label" style="display:inline-flex"><input type="checkbox" data-ron="${esc(r.id)}" ${r.enabled ? 'checked' : ''}></label> <b>${esc(r.name)}</b> <small>${esc(ruleSummary(r, nm))}${r.scope.kind !== 'chat' ? ` · on ${esc(r.scope.kind)} ${esc(nm[r.scope.id] || r.scope.id || '?')}` : ''}</small></summary>${ui.openRule === r.id ? editor(r) : ''}</details>`).join('') || '<small>No rules yet. Add one, or let the AI suggest some from the story.</small>'}`;
     };
@@ -106,7 +107,7 @@ export function renderRulesTab(host, api, ui) {
             return;
         }
         if (!r) return;
-        if (a === 'test') { await api.runRule(r, { force: true }); draw(); }
+        if (a === 'test') { await api.runRule(r, { force: true, manual: true }); draw(); }
         if (a === 'dup') { const x = newRule(Object.assign(JSON.parse(JSON.stringify(r)), { id: undefined, name: r.name + ' (copy)', state: {} })); x.id = 'ru' + Date.now().toString(36); m.rules.push(x); ui.openRule = x.id; M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule('rule:' + x.id); return; } draw(); }
         if (a === 'del' && await ctx().callGenericPopup(`Delete the rule “${esc(r.name)}”?`, ctx().POPUP_TYPE.CONFIRM)) { m.rules = m.rules.filter(x => x !== r); M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule(null); return; } draw(); }
     });

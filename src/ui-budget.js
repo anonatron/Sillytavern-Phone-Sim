@@ -1,45 +1,567 @@
-// 💰 Budget & calls (v4.33): every call Phone Sim can make after one of your messages, how often, what it costs at most,
-// a ceiling per message, projections over several messages, Adjust proportionally, and a log of recent calls.
+// Unified Cost Center, compact drawer strip, live prompt inspector, dry-run queue,
+// per-tier model routing, and pre-flight token/cost estimate badges.
 import { esc } from './engine.js';
+import { AI_TIERS, TIER_META, defaultTierConfig, formatTokens, formatCost } from './budget.js';
 
-const k = n => n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n || 0);
-const every = p => p === 1 ? 'every message' : `every ${p} messages`;
+const fmtT = n => formatTokens(n);
+const fmtC = c => { const s = formatCost(c); return s ? `≈${s}` : ''; };
+const every = p => Number(p) === 1 ? 'every msg' : `every ${Number(p) || 1} msgs`;
+const fmtTime = at => {
+    const d = new Date(Number(at) || 0);
+    return Number.isFinite(d.getTime()) && at ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+};
 
-export function budgetHtml(api) {
-    let b; try { b = api.budgetModel(); } catch (e) { return `<small>Open a chat to see the budget. (${esc(e.message || e)})</small>`; }
-    const L = b.limit; const max = Math.max(L || 0, ...b.perTurn.map(t => t.total), 1);
-    const over = L && b.worst.total > L;
-    const bars = b.perTurn.map(t => `<div class="phx-bud-bar${L && t.total > L ? ' is-over' : ''}" title="Message ${t.t}: ~${t.total} tokens (${t.inT} prompt + up to ${t.outT} reply)" style="height:${Math.max(3, Math.round(t.total / max * 60))}px"></div>`).join('');
-    return `<div class="phx-bud">
-      <div class="phx-bud-sum${over ? ' is-over' : ''}">
-        <div><b>~${k(b.after1)}</b><small>after 1 message (worst case)</small></div>
-        <div><b>~${k(b.after2)}</b><small>over 2 messages</small></div>
-        <div><b>~${k(b.total)}</b><small>over ${b.horizon} messages (avg ${k(b.avg)} each)</small></div>
-        <div><b>${L ? k(L) : 'none'}</b><small>your ceiling per message</small></div>
+const SUB_TABS = [
+    ['overview', '📊 Overview & Budget'],
+    ['caps', '🎚 Calls & Caps'],
+    ['inject', '💉 Narrator Injections'],
+    ['inspect', '🔍 Prompt Inspector'],
+    ['queue', '⏳ Dry-Run & Queue'],
+    ['routing', '🔀 Routing & Pricing'],
+];
+
+function srcBadge(src) {
+    const s = String(src || 'est');
+    if (s === 'actual') return '<span class="phx-badge phx-badge-act" title="Reported by the API">actual</span>';
+    if (s === 'tokenizer') return '<span class="phx-badge phx-badge-act" title="Counted by SillyTavern tokenizer">tokenizer</span>';
+    if (s === 'avg') return '<span class="phx-badge phx-badge-act" title="Average of API-reported calls in this chat">avg</span>';
+    if (s === 'image') return '<span class="phx-badge phx-badge-est">image</span>';
+    return '<span class="phx-badge phx-badge-est" title="Estimated (~chars / 4)">est</span>';
+}
+
+function connectionProfiles() {
+    try {
+        const c = typeof SillyTavern !== 'undefined' && SillyTavern.getContext ? SillyTavern.getContext() : null;
+        const list = c && c.extensionSettings && c.extensionSettings.connectionManager && c.extensionSettings.connectionManager.profiles;
+        return Array.isArray(list) ? list : [];
+    } catch (e) { return []; }
+}
+
+/** Pre-flight tooltip text for an AI-triggering button. */
+export function estTitle(api, kind, opts = {}) {
+    if (!api || typeof api.estimateCall !== 'function') return '';
+    try {
+        const e = api.estimateCall(kind, opts);
+        if (!e || !e.badge) return '';
+        return [e.badge, `tier: ${e.tier}`, e.source === 'avg' ? 'prompt from chat avg' : 'estimated prompt', e.multiCallNote || ''].filter(Boolean).join(' · ');
+    } catch (err) { return ''; }
+}
+
+/** Pre-flight estimate chip HTML (all values escaped). */
+export function estBadge(api, kind, opts = {}) {
+    if (!api || typeof api.estimateCall !== 'function') return '';
+    try {
+        const e = api.estimateCall(kind, opts);
+        if (!e || !e.badge) return '';
+        const tip = [e.label, `tier: ${e.tier}`, e.source === 'avg' ? 'prompt from chat avg' : 'estimated prompt', e.multiCallNote || ''].filter(Boolean).join(' · ');
+        const extra = opts.showMulti && e.multiCallNote ? ` · ${e.multiCallNote}` : '';
+        const dataAttr = opts.liveKey ? ` data-est="${esc(opts.liveKey)}"` : '';
+        return `<span class="phx-est"${dataAttr} title="${esc(tip)}">${esc(e.badge + extra)}</span>`;
+    } catch (err) { return ''; }
+}
+
+/** Compact live strip rendered inside the Extensions drawer. */
+export function budgetStripHtml(api) {
+    let b;
+    try { b = api.budgetModel(); } catch (e) {
+        return `<div class="phx-strip"><small>Open a chat to see the Cost Center. (${esc((e && e.message) || e)})</small></div>`;
+    }
+    const sp = b.spend || {};
+    const u = b.usage || {};
+    const L = b.limit || 0;
+    const over = !!(L && b.worst && b.worst.total > L);
+    const bgUsed = (Number(sp.bgTokens) || 0) + (Number(sp.bgReserved) || 0);
+    const userUsed = Number(sp.userTokens) || 0;
+    const uCost = fmtC(u.cost);
+    const uTotal = (Number(u.inTok) || 0) + (Number(u.outTok) || 0);
+    const ceilBits = [L ? `${fmtT(L)} tok` : 'no tok cap', b.maxCallsPerTurn ? `${b.maxCallsPerTurn} bg calls` : ''].filter(Boolean).join(' · ');
+    return `<div class="phx-strip${b.paused ? ' is-paused' : ''}${over ? ' is-over' : ''}">
+      <label class="checkbox_label" title="Pauses background automations, watcher, feeds, memories, outreach, and off-screen AI calls. Automatic &lt;phone&gt; tag expansion stays controlled by its own toggle under Phone AI, and manual clicks still run.">
+        <input type="checkbox" data-budpause="1" ${b.paused ? 'checked' : ''}>
+        <span>Pause all background AI</span>
+      </label>
+      <small class="phx-dim">&lt;phone&gt; tag expansion stays controlled by <i>Run it automatically on new &lt;phone&gt; tags</i>.</small>
+      <div class="phx-strip-stats">
+        <span title="Background spend this turn (plus in-flight reservations)">bg <b>${esc(fmtT(bgUsed))}</b> (${esc(sp.bgCalls || 0)})</span>
+        <span title="Your manual/on-request spend this turn (never blocks background ceiling)">user <b>${esc(fmtT(userUsed))}</b> (${esc(sp.userCalls || 0)})</span>
+        <span title="Per-message background ceiling">cap <b>${esc(ceilBits)}</b></span>
+        <span title="Narrator prompt tokens injected each turn">narrator <b>~${esc(fmtT(b.injected))}</b></span>
+        ${b.deferredCount ? `<button class="phx-badge phx-badge-warn" type="button" data-bud="open" data-sub="queue" title="Open deferred queue">${esc(b.deferredCount)} deferred</button>` : ''}
+        ${over ? `<span class="phx-badge phx-badge-warn" title="Busiest projected message exceeds your ceiling">worst ~${esc(fmtT(b.worst.total))}</span>` : ''}
       </div>
-      <div class="phx-bud-chart" title="Each bar is one of your next messages: the most the phone's own calls could use after it.">${bars}${L ? `<div class="phx-bud-line" style="bottom:${Math.round(L / max * 60)}px" title="ceiling"></div>` : ''}</div>
-      <small>${over ? `⚠ The busiest message (#${b.worst.t}) could use ~${b.worst.total} tokens, over your ceiling. With “wait”, the extra background calls simply run after your next message.` : L ? '✓ Every message fits your ceiling at worst case.' : 'No ceiling set: every due call runs.'} The narrator prompt also carries ~${k(b.injected)} tokens of phone context each turn (counted by your main model, not here). Spent after this message so far: ${k(b.spend.tokens)} in ${b.spend.calls} call${b.spend.calls === 1 ? '' : 's'}${b.spend.waited ? `, ${b.spend.waited} waiting` : ''}.</small>
-      <div class="phx-row"><button class="menu_button" data-bud="adjust" ${L ? '' : 'disabled title="Set a ceiling first"'}>⚖ Adjust levels proportionally</button><button class="menu_button" data-bud="refresh">↻</button></div>
-      <details><summary>Calls that can run after a message (${b.rows.length})</summary>
-        <table class="phx-dash"><tr><th>Call</th><th>How often</th><th>Prompt</th><th>Max reply</th><th>Worst</th></tr>
-        ${b.rows.map(r => `<tr><td>${esc(r.label)}${r.count > 1 ? ` <small>×${r.count}</small>` : ''}${r.note ? `<br><small class="phx-dim">${esc(r.note)}</small>` : ''}</td><td>${every(r.period)}</td><td>~${k(r.inTok)}</td><td>${r.cadence ? `${k(r.outCap)}` : `<input class="text_pole" type="number" min="100" max="200000" step="50" data-budcap="${esc(r.key)}" value="${esc(r.outCap)}" style="width:80px">`}</td><td>~${k(r.worst)}</td></tr>`).join('') || '<tr><td colspan="5"><small>No background calls are on.</small></td></tr>'}
-        </table><small>Prompt sizes are averages measured in this chat (estimates until a call has run). On-request calls (texting, calls, search, app building) aren't counted here and never wait. Change how often things run in their own sections; App activity rows are edited in ⚡ Automations → 🔁 App activity. Automations due on the same message share one "combined" call.</small></details>
-      <details><summary>Recent calls (${b.log.length})</summary><table class="phx-dash"><tr><th>When</th><th>Call</th><th>Prompt</th><th>Reply</th></tr>
-        ${b.log.map(l => `<tr><td><small>msg ${l.turn} · ${new Date(l.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small></td><td>${esc(l.kind)}${l.label ? ` <small>${esc(String(l.label).slice(0, 40))}</small>` : ''}</td><td>${l.waited ? '<i>waited</i>' : '~' + k(l.in)}</td><td>${l.waited ? `~${k(l.est)} est.` : '~' + k(l.out) + (l.cap ? ` / ${k(l.cap)}` : '')}</td></tr>`).join('') || '<tr><td colspan="4"><small>None yet.</small></td></tr>'}</table></details>
+      <div class="phx-strip-stats">
+        <small>Chat total: <b>${esc(u.calls || 0)}</b> calls · ${u.calls && u.actualCalls === u.calls ? '' : '~'}${esc(fmtT(uTotal))} tok${u.images ? ` · ${esc(u.images)} img` : ''}${uCost ? ` · <b>${esc(uCost)}</b>` : ''}</small>
+      </div>
+      <div class="phx-row">
+        <button class="menu_button" type="button" data-bud="open" data-sub="overview">💰 Open Cost Center</button>
+        <button class="menu_button phx-mini" type="button" data-bud="refresh" title="Refresh">↻</button>
+      </div>
     </div>`;
 }
-export function mountBudget(host, api) {
-    if (!host) return;
-    const draw = () => { host.innerHTML = budgetHtml(api); };
+
+export function mountBudgetStrip(host, api, { onOpen } = {}) {
+    if (!host) return null;
+    const draw = () => { host.innerHTML = budgetStripHtml(api); };
     host.onclick = e => {
-        const b = e.target.closest('[data-bud]'); if (!b) return;
-        if (b.dataset.bud === 'adjust') { try { const f = api.adjustBudget(); toastr.success(f >= 1 ? 'Already under the ceiling: nothing changed.' : `Every reply cap scaled to ${Math.round(f * 100)}%.`, 'Phone Sim budget'); } catch (x) { toastr.warning(String(x.message || x), 'Phone Sim budget'); } }
-        draw();
+        const btn = e.target.closest('[data-bud]'); if (!btn) return;
+        e.preventDefault();
+        const act = btn.dataset.bud;
+        if (act === 'open') {
+            const sub = btn.dataset.sub || 'overview';
+            if (typeof onOpen === 'function') onOpen(sub);
+            else if (api && typeof api.openManager === 'function') api.openManager(null, { tab: 'costs', costSub: sub });
+            return;
+        }
+        if (act === 'refresh') draw();
     };
     host.onchange = e => {
-        const t = e.target; if (!t.dataset.budcap) return; const s = api.S(); s.ai.tokensByKind = s.ai.tokensByKind || {};
-        const v = Number(t.value); if (v > 0) s.ai.tokensByKind[t.dataset.budcap] = v; else delete s.ai.tokensByKind[t.dataset.budcap]; api.saveSettings(); draw();
+        const t = e.target;
+        if (!t || !t.dataset.budpause) return;
+        e.stopPropagation();
+        if (api.state && api.state.settingsScope === 'chat' && typeof api.ovSet === 'function') {
+            api.ovSet('ai.pauseBackground', !!t.checked);
+            api.saveSettings();
+        } else if (typeof api.setDashboard === 'function') {
+            api.setDashboard('ai.pauseBackground', !!t.checked);
+        } else {
+            api.S().ai.pauseBackground = !!t.checked;
+            api.saveSettings();
+        }
+        draw();
     };
     draw();
     return draw;
+}
+export const mountBudget = mountBudgetStrip;
+
+function renderOverview(api, b, view) {
+    const s = api.S();
+    const bCfg = s.budget || {};
+    const ai = s.ai || {};
+    const auto = s.automations || {};
+    const L = b.limit || 0;
+    const max = Math.max(L || 0, ...(b.perTurn || []).map(t => t.total), 1);
+    const over = !!(L && b.worst && b.worst.total > L);
+    const nextOver = !!(L && b.after1 > L);
+    const bars = (b.perTurn || []).map(t => {
+        const tc = fmtC(t.cost);
+        const tip = `Message +${t.t}: ~${t.total} tok (${t.inT} in + ≤${t.outT} out, ${t.calls} call${t.calls === 1 ? '' : 's'}${t.combined ? `, combined saved ~${t.combinedSaved}` : ''}${tc ? `, ${tc}` : ''})`;
+        return `<div class="phx-bud-bar${L && t.total > L ? ' is-over' : ''}" title="${esc(tip)}" style="height:${Math.max(3, Math.round((t.total / max) * 60))}px"></div>`;
+    }).join('');
+    const sp = b.spend || {};
+    const u = b.usage || {};
+    const plan = view.plan || null;
+    const planHtml = plan ? `<div class="phx-note phx-adj-preview">
+      <div class="phx-row">
+        <b>Adjust preview:</b>
+        <span class="phx-badge ${plan.fits ? 'phx-badge-act' : 'phx-badge-warn'}">${plan.fits ? '✓ Fits ceiling' : plan.ok ? '⚠ Partial fit' : '✕ Cannot fit'}</span>
+        <span>~${esc(fmtT(plan.beforeWorst))} → <b>~${esc(fmtT(plan.afterWorst))}</b> tok (worst msg)</span>
+      </div>
+      <small>${esc(plan.reason || '')}</small>
+      ${(plan.spacingChanges || []).length ? `<table class="phx-dash"><tr><th>Cadence</th><th>From</th><th>To</th></tr>${plan.spacingChanges.map(sc => `<tr><td>${esc(sc.label)}</td><td>every ${esc(sc.from)} turn${sc.from === 1 ? '' : 's'}</td><td>every <b>${esc(sc.to)}</b> turn${sc.to === 1 ? '' : 's'}${sc.scale > 1 ? ` <small>(${esc(sc.toValue)} chat msgs)</small>` : ''}</td></tr>`).join('')}</table>` : ''}
+      ${(plan.changes || []).length ? `<table class="phx-dash"><tr><th>Call cap</th><th>From</th><th>To</th></tr>${plan.changes.map(ch => `<tr><td>${esc(ch.label)}</td><td>${esc(ch.from)}</td><td><b>${esc(ch.to)}</b></td></tr>`).join('')}</table>` : ''}
+      <div class="phx-row">
+        <button class="menu_button" type="button" data-cc="apply-adj" ${plan.ok && ((plan.changes || []).length || (plan.spacingChanges || []).length) ? '' : 'disabled'}>✓ Apply changes</button>
+        <button class="menu_button phx-mini" type="button" data-cc="clear-adj">Dismiss</button>
+      </div>
+    </div>` : '';
+    const logRows = (b.log || []).map(l => {
+        const flags = [
+            l.waited ? `<span class="phx-badge phx-badge-warn">waited${l.reason ? ': ' + esc(l.reason) : ''}</span>` : '',
+            l.failed ? `<span class="phx-badge phx-badge-warn" title="${esc(l.error || '')}">failed</span>` : '',
+            l.retry ? '<span class="phx-badge phx-badge-warn">retry</span>' : '',
+            l.oversize ? '<span class="phx-badge phx-badge-warn">oversize</span>' : '',
+            l.image ? '<span class="phx-badge phx-badge-est">image</span>' : '',
+            l.manual ? '<span class="phx-badge phx-badge-est">manual</span>' : '',
+        ].filter(Boolean).join(' ');
+        const extraTok = [
+            l.cached ? `${fmtT(l.cached)} cached` : '',
+            l.reasoning ? `${fmtT(l.reasoning)} reasoning` : '',
+        ].filter(Boolean).join(' · ');
+        const pre = l.src === 'actual' || l.src === 'tokenizer' ? '' : '~';
+        const promptCell = l.waited ? '<i>waited</i>' : l.image && !l.in ? '—' : `${pre}${esc(fmtT(l.in))}`;
+        const replyCell = l.waited ? `~${esc(fmtT(l.est))} est.` : l.image && !l.out ? `${esc(l.images || 1)} img` : `${pre}${esc(fmtT(l.out))}${l.cap ? ` / ${esc(fmtT(l.cap))}` : ''}`;
+        return `<tr>
+          <td><small>msg ${esc(l.turn)} · ${esc(fmtTime(l.at))}</small></td>
+          <td><b>${esc(l.kind)}</b>${l.label ? ` <small>${esc(String(l.label).slice(0, 48))}</small>` : ''}${l.tier ? ` <small class="phx-dim">[${esc(l.tier)}]</small>` : ''}${flags ? ` ${flags}` : ''}${l.error ? `<br><small class="phx-warn">${esc(String(l.error).slice(0, 120))}</small>` : ''}</td>
+          <td>${promptCell}</td>
+          <td>${replyCell}</td>
+          <td>${l.waited ? '—' : srcBadge(l.image && !l.src ? 'image' : l.src)}${extraTok ? `<br><small class="phx-dim">${esc(extraTok)}</small>` : ''}</td>
+        </tr>`;
+    }).join('');
+    return `
+      ${b.paused ? `<div class="phx-note">⏸ <b>Background AI is paused</b> (${esc(b.pausedCount)} scheduled background row${b.pausedCount === 1 ? '' : 's'} held). No-AI rules and manual clicks still run; &lt;phone&gt; tag expansion follows its own toggle.</div>` : ''}
+      <div class="phx-bud-sum${over ? ' is-over' : ''}">
+        <div class="${nextOver ? 'is-over' : ''}"><b>~${esc(fmtT(b.after1))}</b><small>Next message${fmtC(b.after1Cost) ? ' · ' + esc(fmtC(b.after1Cost)) : ''}</small></div>
+        <div class="${over ? 'is-over' : ''}"><b>~${esc(fmtT(b.worst.total))}</b><small>Busiest (worst${b.worst.t ? ' #' + esc(b.worst.t) : ''})${fmtC(b.worstCost) ? ' · ' + esc(fmtC(b.worstCost)) : ''}</small></div>
+        <div><b>~${esc(fmtT(b.total))}</b><small>Over ${esc(b.horizon)} msgs (avg ${esc(fmtT(b.avg))})${fmtC(b.totalCost) ? ' · ' + esc(fmtC(b.totalCost)) : ''}</small></div>
+        <div><b>${L ? esc(fmtT(L)) : 'none'}</b><small>Ceiling${b.maxCallsPerTurn ? ` · max ${esc(b.maxCallsPerTurn)} bg calls` : ' · no call cap'}</small></div>
+      </div>
+      <div class="phx-bud-chart" title="Projected worst-case phone AI tokens for each upcoming message (phase-aware).">${bars}${L ? `<div class="phx-bud-line" style="bottom:${Math.round((L / max) * 60)}px" title="ceiling: ${esc(L)} tok"></div>` : ''}</div>
+      <small>${over ? `⚠ Busiest message (#${esc(b.worst.t)}) could use ~${esc(b.worst.total)} tokens, above your ${esc(L)}-token ceiling.` : L ? '✓ Every projected message fits your ceiling at worst case.' : 'No token ceiling set: every due background call runs.'}
+        Narrator prompt carries ~${esc(fmtT(b.injected))} tok/turn${fmtC(b.injectedCost) ? ` (${esc(fmtC(b.injectedCost))})` : ''} (billed to your main model).
+        This turn: bg <b>${esc(fmtT(sp.bgTokens || 0))}</b> tok (${esc(sp.bgCalls || 0)} call${sp.bgCalls === 1 ? '' : 's'}${sp.bgReserved ? `, +${esc(fmtT(sp.bgReserved))} reserved` : ''}) · user <b>${esc(fmtT(sp.userTokens || 0))}</b> tok (${esc(sp.userCalls || 0)} call${sp.userCalls === 1 ? '' : 's'})${b.deferredCount ? ` · <b>${esc(b.deferredCount)}</b> deferred` : ''}.</small>
+      ${b.combine ? `<small class="phx-dim" style="display:block">Batching on: compatible automations due together share one combined call (cap ${b.combinedMax ? esc(fmtT(b.combinedMax)) : 'sum of parts'}).</small>` : ''}
+      ${(b.beyondHorizon || []).length ? `<small class="phx-dim" style="display:block">Beyond the ${esc(b.horizon)}-message window: ${b.beyondHorizon.map(r => `${esc(r.label)} (every ${esc(r.period)}, next in ${esc(r.nextDueIn)})`).join(' · ')}.</small>` : ''}
+      <h4>Budget &amp; scheduler levers</h4>
+      <div class="phx-grid2">
+        <label>Ceiling per message <small>(tokens; 0 = none)</small><input class="text_pole" type="number" min="0" max="2000000" step="500" data-cc-set="budget.perMessage" value="${esc(bCfg.perMessage ?? 0)}"></label>
+        <label>Max background calls per turn <small>(0 = none)</small><input class="text_pole" type="number" min="0" max="50" step="1" data-cc-set="budget.maxCallsPerTurn" value="${esc(bCfg.maxCallsPerTurn ?? 0)}"></label>
+        <label>When a message would go over <select class="text_pole" data-cc-set="budget.overflow">
+          <option value="defer" ${(bCfg.overflow || 'defer') === 'defer' ? 'selected' : ''}>Extra calls wait for the next message</option>
+          <option value="allow" ${bCfg.overflow === 'allow' ? 'selected' : ''}>Run anyway, just warn me</option>
+        </select></label>
+        <label>Project over (messages, 1–60) <input class="text_pole" type="number" min="1" max="60" step="1" data-cc-set="budget.horizon" value="${esc(bCfg.horizon ?? 12)}"></label>
+        <label>A story day is about (messages) <input class="text_pole" type="number" min="1" max="100" step="1" data-cc-set="budget.dayTurns" value="${esc(bCfg.dayTurns ?? 10)}"></label>
+        <label>Max story context chars <small>(0 = unlimited)</small><input class="text_pole" type="number" min="0" max="500000" step="1000" data-cc-set="ai.maxContextChars" value="${esc(ai.maxContextChars ?? 24000)}"></label>
+        <label>Max total prompt chars <small>(0 = unlimited)</small><input class="text_pole" type="number" min="0" max="500000" step="1000" data-cc-set="ai.maxPromptChars" value="${esc(ai.maxPromptChars ?? 0)}"></label>
+      </div>
+      <div class="phx-grid2">
+        <label class="checkbox_label"><input type="checkbox" data-cc-set="ai.pauseBackground" ${ai.pauseBackground ? 'checked' : ''}> Pause all background AI</label>
+        <label class="checkbox_label" title="Moves off-screen life, character memories, and shared feeds until after the narrator reply arrives, cutting send-time wait."><input type="checkbox" data-cc-set="automations.afterReply" ${auto.afterReply ? 'checked' : ''}> Run heavy background jobs after the reply</label>
+        <label class="checkbox_label"><input type="checkbox" data-cc-set="budget.retryInBudget" ${bCfg.retryInBudget !== false ? 'checked' : ''}> Count JSON retries against the turn ceiling</label>
+      </div>
+      <div class="phx-row">
+        <button class="menu_button" type="button" data-cc="preview-adj" ${L ? '' : 'disabled title="Set a ceiling per message first"'}>⚖ Preview proportional adjust</button>
+        <label class="checkbox_label"><input type="checkbox" data-cc-space="1" ${view.allowSpacing ? 'checked' : ''}> Also space out cadences</label>
+        <button class="menu_button phx-mini" type="button" data-cc="refresh">↻ Refresh</button>
+      </div>
+      ${planHtml}
+      <h4>Chat usage meter</h4>
+      <div class="phx-note">
+        <div class="phx-row" style="flex-wrap:wrap;gap:10px">
+          <span><b>${esc(u.calls || 0)}</b> calls (${esc(u.actualCalls || 0)} actual / ${esc(u.estCalls || 0)} est)</span>
+          <span>In: <b>${esc(fmtT(u.inTok || 0))}</b> · Out: <b>${esc(fmtT(u.outTok || 0))}</b></span>
+          <span>Cached: <b>${esc(fmtT(u.cachedTok || 0))}</b> · Reasoning: <b>${esc(fmtT(u.reasoningTok || 0))}</b></span>
+          <span>Retries: <b>${esc(u.retries || 0)}</b> · Failed: <b>${esc(u.failedCalls || 0)}</b></span>
+          <span>Bg: <b>${esc(u.bgCalls || 0)}</b> (${esc(fmtT((u.bgInTok || 0) + (u.bgOutTok || 0)))}) · User: <b>${esc(u.userCalls || 0)}</b> (${esc(fmtT((u.userInTok || 0) + (u.userOutTok || 0)))})</span>
+          <span>Vision: <b>${esc(u.visionCalls || 0)}</b> · Images: <b>${esc(u.images || 0)}</b></span>
+          ${fmtC(u.cost) ? `<span>Total: <b>${esc(fmtC(u.cost))}</b></span>` : '<small class="phx-dim">Set prices in Routing &amp; Pricing to see $.</small>'}
+          <button class="menu_button phx-mini" type="button" data-cc="reset-usage">Reset meter</button>
+        </div>
+      </div>
+      <h4>Recent calls (${esc((b.log || []).length)})</h4>
+      <table class="phx-dash">
+        <tr><th>When</th><th>Call</th><th>Prompt</th><th>Reply</th><th>Source</th></tr>
+        ${logRows || '<tr><td colspan="5"><small>No calls logged in this chat yet.</small></td></tr>'}
+      </table>`;
+}
+
+function renderCaps(api, b) {
+    const tierSel = (key, cur) => `<select class="text_pole" data-cc-tier="${esc(key)}" style="width:auto">${AI_TIERS.map(t => `<option value="${esc(t)}" ${cur === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
+    const schedRows = (b.rows || []).map(r => `<tr class="${r.paused ? 'is-off' : ''}">
+      <td><b>${esc(r.label)}</b>${r.count > 1 ? ` <small>×${esc(r.count)}</small>` : ''}${r.paused ? ' <span class="phx-badge phx-badge-warn">paused</span>' : ''}${r.note ? `<br><small class="phx-dim">${esc(r.note)}</small>` : ''}</td>
+      <td>in ${esc(r.nextDueIn)}<br><small class="phx-dim">${esc(every(r.period))}</small></td>
+      <td><small>${esc(r.tier)}</small></td>
+      <td>~${esc(fmtT(r.inTok))} ${srcBadge(r.inSource)}</td>
+      <td><input class="text_pole" type="number" min="50" max="200000" step="50" data-cc-cap="${esc(r.key)}" value="${esc(r.outCap)}" style="width:84px" ${r.key === 'copilot:auto' ? 'title="Shares the actions reply cap"' : ''}></td>
+      <td>~${esc(fmtT(r.worst))}</td>
+      <td>${esc(fmtC(r.cost) || '—')}</td>
+    </tr>`).join('');
+    const allRows = (b.allKindRows || []).map(r => `<tr>
+      <td><b>${esc(r.label)}</b> <small class="phx-dim">(${esc(r.key)})</small> <span class="phx-badge phx-badge-est">${r.isBackground ? 'bg' : 'user'}</span>
+        ${r.desc ? `<br><small class="phx-dim">${esc(r.desc)}</small>` : ''}
+        ${r.multiCallNote ? `<br><small class="phx-warn">⚠ ${esc(r.multiCallNote)}</small>` : ''}</td>
+      <td>${tierSel(r.key, r.tier)}</td>
+      <td><span class="phx-row" style="gap:4px;flex-wrap:nowrap"><input class="text_pole" type="number" min="50" max="200000" step="50" data-cc-cap="${esc(r.key)}" value="${esc(r.cap)}" placeholder="${esc(r.defaultCap)}" style="width:84px">${r.hasOverride ? `<button class="menu_button phx-mini" type="button" data-cc-resetcap="${esc(r.key)}" title="Reset to default (${esc(r.defaultCap)})">↺</button>` : ''}</span></td>
+      <td><small>${esc(r.defaultCap)}</small></td>
+      <td>${esc(r.runs)}${r.runs ? `<br><small class="phx-dim">${esc(r.actualCalls)} act / ${esc(r.estCalls)} est${r.failedCalls ? ` · ${esc(r.failedCalls)} fail` : ''}${r.retries ? ` · ${esc(r.retries)} retry` : ''}</small>` : ''}</td>
+      <td>~${esc(fmtT(r.avgIn))} / ${r.runs ? esc(fmtT(r.avgOut)) : '—'}</td>
+      <td>${esc(fmtC(r.cost) || '—')}</td>
+    </tr>`).join('');
+    return `
+      <h4>Scheduled &amp; active turn calls (${esc((b.rows || []).length)})</h4>
+      <small>Each reply cap writes straight to its single canonical setting (including feeds, app activity, and character memories). On-request calls never wait for the background ceiling.</small>
+      <table class="phx-dash">
+        <tr><th>Call</th><th>Next / Period</th><th>Tier</th><th>Prompt</th><th>Max reply</th><th>Worst</th><th>≈$</th></tr>
+        ${schedRows || '<tr><td colspan="7"><small>No scheduled calls are active.</small></td></tr>'}
+      </table>
+      <h4>All call kinds, caps &amp; tiers (${esc((b.allKindRows || []).length)})</h4>
+      <small>Assign each call kind to a model tier (configured under Routing &amp; Pricing) and tune its max reply tokens. Blank resets to the default.</small>
+      <table class="phx-dash">
+        <tr><th>Kind</th><th>Tier</th><th>Max reply</th><th>Default</th><th>Runs</th><th>Avg in / out</th><th>≈$</th></tr>
+        ${allRows}
+      </table>`;
+}
+
+function renderInject(api, b) {
+    const s = api.S();
+    const rows = (api.contextDashboard ? api.contextDashboard() : []).filter(r => r.kind === 'inject');
+    const presets = api.CONTEXT_PRESETS || {};
+    const scope = (s.context && s.context.castScope) || 'scene';
+    return `
+      <div class="phx-dash-top">
+        <div><b>≈ ${esc(fmtT(b.injected))} tokens</b> injected into the narrator prompt each turn${fmtC(b.injectedCost) ? ` (${esc(fmtC(b.injectedCost))})` : ''}.</div>
+        <div class="phx-row">${Object.entries(presets).map(([key, p]) => `<button class="menu_button" type="button" data-cc-preset="${esc(key)}" title="${esc(p.about || '')}">${esc(p.label)}</button>`).join('')}</div>
+      </div>
+      <div class="phx-grid2">
+        <label>People in each phone AI call <select class="text_pole" data-cc-set="context.castScope">
+          <option value="scene" ${scope === 'scene' ? 'selected' : ''}>Only who the call needs (scene, POV, named lately, event people)</option>
+          <option value="all" ${scope === 'all' ? 'selected' : ''}>Everyone in the cast, with all their links</option>
+        </select></label>
+        <label class="checkbox_label"><input type="checkbox" data-cc-set="narrator.tiered" ${(s.narrator || {}).tiered !== false ? 'checked' : ''}> Tiered injection depths (static / world / now)</label>
+      </div>
+      <table class="phx-dash">
+        <tr><th></th><th>Block</th><th>Budget</th><th>Tier</th><th>Depth</th><th>≈ tok</th></tr>
+        ${rows.map(r => `<tr class="${r.on ? '' : 'is-off'}">
+          <td>${r.toggle ? `<input type="checkbox" data-cc-set="${esc(r.toggle)}" ${r.on ? 'checked' : ''}>` : '<span title="Controlled elsewhere or always active">•</span>'}</td>
+          <td><b>${esc(r.label)}</b><br><small class="phx-dim">${esc(r.when || '')}${r.note ? ' · ' + esc(r.note) : ''}</small></td>
+          <td>${r.budget ? `<input class="text_pole" type="number" min="${esc(r.budget.min)}" max="${esc(r.budget.max)}" step="${esc(r.budget.step)}" data-cc-set="${esc(r.budget.path)}" value="${esc(r.budget.value ?? '')}" style="width:76px"> <small>${esc(r.budget.label)}</small>` : '—'}</td>
+          <td><small>${esc(r.tier || 'now')}</small></td>
+          <td><small>@${esc(r.depth ?? 1)}</small></td>
+          <td>≈ ${esc(fmtT(r.tokens || 0))}</td>
+        </tr>`).join('')}
+      </table>`;
+}
+
+function renderInspect(api, view) {
+    const rawBlocks = (api.state && Array.isArray(api.state.injectionBlocks)) ? api.state.injectionBlocks : [];
+    const inj = view.inj || {
+        blocks: rawBlocks,
+        totalTokens: rawBlocks.reduce((a, x) => a + (Number(x.tokens) || 0), 0),
+        source: rawBlocks.length && rawBlocks.every(x => x.source === 'tokenizer') ? 'tokenizer' : 'est',
+        tiered: (api.S().narrator || {}).tiered !== false,
+    };
+    const logs = typeof api.promptLog === 'function' ? api.promptLog() : [];
+    return `
+      <div class="phx-row">
+        <h4 style="margin:0;flex:1">Injected narrator blocks (${esc((inj.blocks || []).length)}) · ${esc(fmtT(inj.totalTokens || 0))} tok ${srcBadge(inj.source)}</h4>
+        <button class="menu_button" type="button" data-cc="inspect-inj">🔢 Count exact tokens</button>
+      </div>
+      <small class="phx-dim">Dry-run refresh: does not advance NPC cooldowns or save memory. Prompt logs stay in memory only and clear on chat switch.</small>
+      ${(inj.blocks || []).map(bl => `<details class="phx-autosec">
+        <summary><b>${esc(bl.key)}</b> <small>${esc(bl.tier || 'now')} @ depth ${esc(bl.depth ?? 1)} · ${esc(bl.tokens || 0)} tok</small> ${srcBadge(bl.source)}</summary>
+        <pre class="phx-inspect-pre">${esc(bl.text || '')}</pre>
+      </details>`).join('') || '<p><small>No narrator blocks currently injected. Click “Count exact tokens” to refresh.</small></p>'}
+      <h4>Recent phone AI calls (last ${esc(logs.length)} of 15, in memory)</h4>
+      ${logs.map(l => {
+        const badges = [
+            srcBadge(l.tokSource),
+            l.cachedTok ? `<span class="phx-badge phx-badge-est">${esc(fmtT(l.cachedTok))} cached</span>` : '',
+            l.reasoningTok ? `<span class="phx-badge phx-badge-est">${esc(fmtT(l.reasoningTok))} reasoning</span>` : '',
+            l.finishReason ? `<span class="phx-badge phx-badge-est">finish: ${esc(l.finishReason)}</span>` : '',
+            l.retry ? '<span class="phx-badge phx-badge-warn">retry</span>' : '',
+            l.failed ? '<span class="phx-badge phx-badge-warn">failed</span>' : '',
+            l.oversize ? '<span class="phx-badge phx-badge-warn">oversize</span>' : '',
+            l.redacted ? '<span class="phx-badge phx-badge-warn">redacted</span>' : '',
+        ].filter(Boolean).join(' ');
+        return `<details class="phx-autosec">
+          <summary><b>${esc(l.kind)}</b>${l.label ? ` ${esc(l.label)}` : ''} <small>msg ${esc(l.turn)} · ${esc(l.tier || '')}${l.model ? ' · ' + esc(l.model) : ''} · ${esc(fmtT(l.inTok))} in / ${esc(fmtT(l.outTok))} out${l.cap ? ' (cap ' + esc(fmtT(l.cap)) + ')' : ''}</small> ${badges}</summary>
+          ${l.error ? `<div class="phx-warn"><small>Error: ${esc(l.error)}</small></div>` : ''}
+          <small><b>System</b></small><pre class="phx-inspect-pre">${esc(l.system || '')}</pre>
+          <small><b>User</b></small><pre class="phx-inspect-pre">${esc(l.user || '')}</pre>
+          <small><b>Response</b></small><pre class="phx-inspect-pre">${esc(l.out || '')}</pre>
+        </details>`;
+      }).join('') || '<p><small>No phone AI calls made in this session yet.</small></p>'}`;
+}
+
+function trigListHtml(tr) {
+    if (!tr || !Array.isArray(tr.items) || !tr.items.length) return '';
+    return `<div class="phx-dim"><small>match ${esc(tr.mode || 'all')}: ${tr.items.map(it => `<span class="${it.ok ? 'phx-ok' : 'phx-warn'}">${it.ok ? '✓' : '✕'} ${esc(it.text || it.type)}</span>`).join(' · ')}</small></div>`;
+}
+
+function renderQueue(api, b, view) {
+    const q = typeof api.deferredQueue === 'function' ? api.deferredQueue() : [];
+    const m = api.state && api.state.memory ? api.state.memory.mem : null;
+    const events = (m && Array.isArray(m.events)) ? m.events : [];
+    const selEv = view.evId || (events[0] && events[0].id) || '';
+    const dry = view.dry || null;
+    const evPrev = view.evPreview || null;
+    const qRows = q.map(it => {
+        const oversize = !!(b.limit && Number(it.est) > b.limit);
+        return `<tr>
+          <td><b>${esc(it.label || it.kind)}</b> <small class="phx-dim">(${esc(it.kind)})</small>
+            ${it.approvedPrompt != null ? ' <span class="phx-badge phx-badge-act">approved</span>' : ''}
+            ${oversize ? ' <span class="phx-badge phx-badge-warn" title="Exceeds ceiling; runs once on an empty background turn so it does not stall">oversize</span>' : ''}</td>
+          <td><small>p${esc(it.priority ?? 50)}</small></td>
+          <td><small>${esc(it.attempts || 1)}×</small></td>
+          <td><small>~${esc(fmtT(it.est || 0))}</small></td>
+          <td><div class="phx-row" style="gap:4px"><button class="menu_button phx-mini" type="button" data-cc-run="${esc(it.id)}">▶ Run now</button><button class="menu_button phx-mini" type="button" data-cc-drop="${esc(it.id)}">✕ Drop</button></div></td>
+        </tr>`;
+    }).join('');
+    const drySec = (title, items, okKey, extraFn) => items.length ? `<details class="phx-autosec" open><summary><b>${esc(title)}</b> <small>(${items.length})</small></summary>
+      <table class="phx-dash">${items.map(x => `<tr>
+        <td>${x[okKey] ? '✓' : '✕'} <b>${esc(x.name)}</b>${x.deferred ? ' <span class="phx-badge phx-badge-warn">deferred</span>' : ''}${extraFn ? extraFn(x) : ''}${trigListHtml(x.triggers)}</td>
+        <td><small>${esc(x.why || '')}</small></td>
+      </tr>`).join('')}</table></details>` : '';
+    return `
+      <div class="phx-row">
+        <h4 style="margin:0;flex:1">Deferred background queue (${esc(q.length)})</h4>
+        ${q.length ? '<button class="menu_button phx-mini" type="button" data-cc="clear-q">🗑 Clear all</button>' : ''}
+      </div>
+      <small class="phx-dim">Jobs held by the per-message ceiling replay automatically in priority order on later turns. Approved prompts are kept without asking again.</small>
+      <table class="phx-dash">
+        <tr><th>Job</th><th>Priority</th><th>Waited</th><th>Est.</th><th>Actions</th></tr>
+        ${qRows || '<tr><td colspan="5"><small>Nothing waiting in the queue.</small></td></tr>'}
+      </table>
+      <h4>Zero-cost trigger test</h4>
+      <div class="phx-row"><button class="menu_button" type="button" data-cc="dry-auto">🧪 Test triggers now (0 tokens)</button></div>
+      ${dry ? `<div class="phx-note"><small>Turn <b>${esc(dry.turn)}</b> · story events fired today: <b>${esc(dry.firedToday)}</b>${dry.perDay ? ` / ${esc(dry.perDay)}` : ''} · background AI: <b>${dry.paused ? 'paused' : 'active'}</b></small></div>
+        ${drySec('Events', dry.events || [], 'due', x => ` <small class="phx-dim">[${esc(x.mode || '')}]</small>`)}
+        ${drySec('Rules', dry.rules || [], 'ok', x => x.usesAi ? '' : ' <span class="phx-badge phx-badge-est">no AI</span>')}
+        ${drySec('Outreach', dry.outreach || [], 'due')}
+        ${drySec('App activity', dry.cadences || [], 'due')}
+        ${drySec('Quest stages', dry.quests || [], 'ready', x => ` <small class="phx-dim">stage ${esc(x.stage)}/${esc(x.totalStages)}</small>`)}
+        ${!(dry.events.length || dry.rules.length || dry.outreach.length || dry.cadences.length || dry.quests.length) ? '<small>No automations configured in this chat.</small>' : ''}` : ''}
+      <h4>Preview an event prompt (0 tokens)</h4>
+      <div class="phx-row">
+        <select class="text_pole" data-cc-evsel style="flex:1">${events.map(ev => `<option value="${esc(ev.id)}" ${ev.id === selEv ? 'selected' : ''}>${esc(ev.name || ev.id)}</option>`).join('') || '<option value="">(no events)</option>'}</select>
+        <button class="menu_button" type="button" data-cc="dry-ev" ${events.length ? '' : 'disabled'}>🔍 Preview event prompt</button>
+      </div>
+      ${evPrev ? `<div class="phx-autosec">
+        <div class="phx-row"><span class="phx-est">~${esc(fmtT(evPrev.estIn))} in / ≤${esc(fmtT(evPrev.outCap))} out tok${fmtC(evPrev.cost) ? ` (${esc(fmtC(evPrev.cost))})` : ''}</span>
+          <small>tier: <b>${esc(evPrev.tier || '')}</b> · ${esc(evPrev.model || evPrev.source || '')}</small>
+          ${evPrev.redacted ? '<span class="phx-badge phx-badge-warn">redacted</span>' : ''}</div>
+        <small><b>System</b></small><pre class="phx-inspect-pre">${esc(evPrev.system || '')}</pre>
+        <small><b>User</b></small><pre class="phx-inspect-pre">${esc(evPrev.user || '')}</pre>
+      </div>` : ''}`;
+}
+
+function renderRouting(api) {
+    const s = api.S();
+    const tiers = (s.ai && s.ai.tiers) || {};
+    const u = s.usage || {};
+    const profiles = connectionProfiles();
+    const cards = AI_TIERS.map(t => {
+        const meta = TIER_META[t] || { label: t, desc: '' };
+        const cfg = Object.assign(defaultTierConfig(), tiers[t] || {});
+        const hasSaved = !cfg.profileId || profiles.some(p => p && p.id === cfg.profileId);
+        const pOpts = ['<option value="">(pick a profile)</option>',
+            ...(!hasSaved ? [`<option value="${esc(cfg.profileId)}" selected>${esc(cfg.profileId)}</option>`] : []),
+            ...profiles.map(p => `<option value="${esc(p.id)}" ${p.id === cfg.profileId ? 'selected' : ''}>${esc(p.name || p.id)}</option>`),
+        ].join('');
+        return `<div class="phx-autosec">
+          <b>${esc(meta.label)}</b> <small class="phx-dim">(${esc(t)}) — ${esc(meta.desc)}</small>
+          <div class="phx-grid2" style="margin-top:6px">
+            <label>Source <select class="text_pole" data-cc-set="ai.tiers.${esc(t)}.source">
+              ${[['inherit', 'Inherit default Phone AI'], ['main', 'Same as chat (current API)'], ['profile', 'Connection profile'], ['custom', 'Custom OpenAI-compatible endpoint']].map(([v, l]) => `<option value="${v}" ${cfg.source === v ? 'selected' : ''}>${l}</option>`).join('')}
+            </select></label>
+            <label>Temperature <small>(blank = inherit)</small><input class="text_pole" type="number" min="0" max="2" step="0.05" data-cc-temp="ai.tiers.${esc(t)}.temperature" value="${esc(cfg.temperature === '' || cfg.temperature == null ? '' : cfg.temperature)}" placeholder="inherit"></label>
+            ${cfg.source === 'profile' ? `<label>Connection profile <select class="text_pole" data-cc-set="ai.tiers.${esc(t)}.profileId">${pOpts}</select></label>
+              <label class="checkbox_label"><input type="checkbox" data-cc-set="ai.tiers.${esc(t)}.usePreset" ${cfg.usePreset ? 'checked' : ''}> Use profile's sampler preset</label>` : ''}
+            ${cfg.source === 'custom' ? `<label>Endpoint URL <input class="text_pole" data-cc-set="ai.tiers.${esc(t)}.customUrl" value="${esc(cfg.customUrl || '')}" placeholder="https://openrouter.ai/api/v1"></label>
+              <label>Model <input class="text_pole" data-cc-set="ai.tiers.${esc(t)}.customModel" value="${esc(cfg.customModel || '')}" placeholder="e.g. openai/gpt-4o-mini"></label>
+              <label class="phx-span2">API key <input class="text_pole" type="password" data-cc-set="ai.tiers.${esc(t)}.customKey" value="${esc(cfg.customKey || '')}" autocomplete="off"></label>` : ''}
+          </div>
+        </div>`;
+    }).join('');
+    return `
+      <h4>Per-tier model routing</h4>
+      <small>Send cheap background checks to a fast model and keep app builds or mystery planning on a stronger one. Custom URLs and API keys stay in global settings and are stripped from chat overrides and memory exports. Assign individual call kinds to tiers in <b>Calls &amp; Caps</b>.</small>
+      ${cards}
+      <h4>Pricing (optional, for ≈$ estimates)</h4>
+      <small>Set to 0 to hide. When cached-input price is above 0, cached prompt tokens are billed at the discounted rate.</small>
+      <div class="phx-grid2">
+        <label>$ per 1M input tokens <input class="text_pole" type="number" min="0" step="0.01" data-cc-set="usage.inPrice" value="${esc(u.inPrice ?? 0)}"></label>
+        <label>$ per 1M output tokens <input class="text_pole" type="number" min="0" step="0.01" data-cc-set="usage.outPrice" value="${esc(u.outPrice ?? 0)}"></label>
+        <label>$ per 1M cached input tokens <input class="text_pole" type="number" min="0" step="0.01" data-cc-set="usage.cachedPrice" value="${esc(u.cachedPrice ?? 0)}"></label>
+        <label>$ per picture <input class="text_pole" type="number" min="0" step="0.001" data-cc-set="usage.imagePrice" value="${esc(u.imagePrice ?? 0)}"></label>
+      </div>`;
+}
+
+/** Pure HTML renderer for the 6-tab Cost Center (exported for tests). */
+export function costCenterHtml(api, view = {}) {
+    let b;
+    try { b = api.budgetModel(); } catch (e) {
+        return `<small>Open a chat to see the Cost Center. (${esc((e && e.message) || e)})</small>`;
+    }
+    const sub = SUB_TABS.some(([k]) => k === view.sub) ? view.sub : 'overview';
+    const nav = `<div class="phx-cost-tabs">${SUB_TABS.map(([k, l]) => `<button class="menu_button ${sub === k ? 'is-on' : ''}" type="button" data-cc-sub="${k}">${l}${k === 'queue' && b.deferredCount ? ` <span class="phx-badge phx-badge-warn">${esc(b.deferredCount)}</span>` : ''}</button>`).join('')}</div>`;
+    const body = sub === 'caps' ? renderCaps(api, b)
+        : sub === 'inject' ? renderInject(api, b)
+        : sub === 'inspect' ? renderInspect(api, view)
+        : sub === 'queue' ? renderQueue(api, b, view)
+        : sub === 'routing' ? renderRouting(api)
+        : renderOverview(api, b, view);
+    return `<div class="phx-bud phx-cost">${nav}<div class="phx-cost-body">${body}</div></div>`;
+}
+
+export function budgetHtml(api) {
+    return costCenterHtml(api, { sub: 'overview' });
+}
+
+export function renderCostCenterTab(host, api, ui = {}) {
+    const view = {
+        sub: ui.costSub || 'overview',
+        allowSpacing: false,
+        plan: null,
+        inj: null,
+        dry: null,
+        evId: '',
+        evPreview: null,
+    };
+    const draw = () => {
+        host.innerHTML = costCenterHtml(api, view);
+        try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
+    };
+    host.onchange = e => {
+        e.stopPropagation();
+        const t = e.target; if (!t) return;
+        if (t.dataset.ccSpace) { view.allowSpacing = !!t.checked; view.plan = null; draw(); return; }
+        if (t.dataset.ccEvsel !== undefined) { view.evId = t.value; return; }
+        if (t.dataset.ccCap) { api.setKindCap(t.dataset.ccCap, t.value); view.plan = null; draw(); return; }
+        if (t.dataset.ccTier) { api.setDashboard(`ai.tierByKind.${t.dataset.ccTier}`, t.value); draw(); return; }
+        if (t.dataset.ccTemp) {
+            const raw = String(t.value || '').trim();
+            api.setDashboard(t.dataset.ccTemp, raw === '' ? '' : Number(raw));
+            return;
+        }
+        if (t.dataset.ccSet) {
+            const path = t.dataset.ccSet;
+            const val = t.type === 'checkbox' ? !!t.checked : t.type === 'number' ? Number(t.value) : t.value;
+            api.setDashboard(path, val);
+            view.plan = null;
+            if (/^ai\.tiers\.[^.]+\.(customUrl|customModel|customKey|profileId)$/.test(path)) return;
+            draw();
+        }
+    };
+    host.onclick = async e => {
+        const subBtn = e.target.closest('[data-cc-sub]');
+        if (subBtn) { e.stopPropagation(); view.sub = ui.costSub = subBtn.dataset.ccSub; draw(); return; }
+        const pr = e.target.closest('[data-cc-preset]');
+        if (pr) {
+            e.stopPropagation();
+            const k = pr.dataset.ccPreset;
+            api.applyContextPreset(k);
+            if (api.CONTEXT_PRESETS && api.CONTEXT_PRESETS[k]) toastr.success(`${api.CONTEXT_PRESETS[k].label} preset applied.`, 'Phone Sim');
+            draw(); return;
+        }
+        const rc = e.target.closest('[data-cc-resetcap]');
+        if (rc) { e.stopPropagation(); api.setKindCap(rc.dataset.ccResetcap, ''); view.plan = null; draw(); return; }
+        const rn = e.target.closest('[data-cc-run]');
+        if (rn) { e.stopPropagation(); rn.disabled = true; await api.runDeferredNow(rn.dataset.ccRun); draw(); return; }
+        const dr = e.target.closest('[data-cc-drop]');
+        if (dr) { e.stopPropagation(); api.dropDeferred(dr.dataset.ccDrop); draw(); return; }
+        const btn = e.target.closest('[data-cc]');
+        if (!btn) return;
+        e.stopPropagation();
+        const act = btn.dataset.cc;
+        if (act === 'refresh') { draw(); return; }
+        if (act === 'preview-adj') { view.plan = api.adjustBudget({ preview: true, allowSpacing: view.allowSpacing }); draw(); return; }
+        if (act === 'clear-adj') { view.plan = null; draw(); return; }
+        if (act === 'apply-adj') {
+            try {
+                const res = api.adjustBudget({ preview: false, allowSpacing: view.allowSpacing });
+                view.plan = null;
+                toastr.success(res.reason || 'Budget updated.', 'Phone Sim budget');
+            } catch (err) {
+                toastr.warning(String((err && err.message) || err), 'Phone Sim budget');
+            }
+            draw(); return;
+        }
+        if (act === 'reset-usage') { api.resetUsage(); toastr.info('Usage meter reset for this chat.', 'Phone Sim'); draw(); return; }
+        if (act === 'inspect-inj') { btn.disabled = true; view.inj = await api.inspectInjection({ refresh: true }); draw(); return; }
+        if (act === 'clear-q') { api.clearDeferred(); draw(); return; }
+        if (act === 'dry-auto') { view.dry = api.dryRunAutomations(); draw(); return; }
+        if (act === 'dry-ev') {
+            const sel = host.querySelector('[data-cc-evsel]');
+            const id = (sel && sel.value) || view.evId;
+            if (!id) return;
+            view.evId = id;
+            btn.disabled = true;
+            view.evPreview = await api.dryRunEvent(id);
+            draw();
+        }
+    };
+    draw();
 }

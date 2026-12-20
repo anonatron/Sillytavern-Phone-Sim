@@ -56,6 +56,7 @@ export function emptyMemory(chatId) {
         appProfiles: {},    // appId (library id, or 'x-<id>' for custom/kit apps) -> { label, icon, about, context, triggers, conditions, feedsStory, disabled, installedOn, levers, data, kit, html, css, js }
         inventory: {},      // charId -> [{ name, n, emoji, from, at, day }] (shop orders)
         ruleLog: [],    // [{ at, turn, from, to:[ids], channels, summary, recordKeys }]
+        deferred: [],   // persistent budget-deferred background AI jobs (see budget.js)
     };
 }
 
@@ -306,11 +307,32 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
     for (const f of ['sceneSeen', 'npcSeen', 'npcUsed']) swMap(m[f]);
     if (Array.isArray(m.npcPromoteNo)) m.npcPromoteNo = swArr(m.npcPromoteNo);
     if (m.trigPrev && typeof m.trigPrev === 'object') {
-        for (const f of ['rel', 'feel', 'knows', 'nets']) {
+        for (const f of ['rel', 'feel', 'knows', 'knowsSeen', 'nets']) {
             if (!m.trigPrev[f]) continue;
             swMap(m.trigPrev[f]);
             if (f !== 'nets') for (const sub of Object.values(m.trigPrev[f])) swMap(sub);
         }
+    }
+    if (Array.isArray(m.deferred)) {
+        m.deferred.forEach(d => {
+            if (!d) return;
+            if (d.charId) d.charId = sw(d.charId);
+            if (d.dedupeKey && /^(outreach|mystery|offscreen|backlog):/.test(d.dedupeKey)) {
+                const parts = d.dedupeKey.split(':');
+                parts[1] = sw(parts[1]);
+                d.dedupeKey = parts.join(':');
+            } else if (d.dedupeKey && d.dedupeKey.startsWith('event:')) {
+                d.dedupeKey = 'event:' + swEventId(d.dedupeKey.slice(6));
+            }
+            const p = d.payload;
+            if (p && typeof p === 'object') {
+                if (p.charId) p.charId = sw(p.charId);
+                if (p.id && ['outreach', 'mystery', 'backlog', 'offscreen'].includes(d.type)) p.id = sw(p.id);
+                if (p.evId) p.evId = swEventId(p.evId);
+                if (Array.isArray(p.ids)) p.ids = swArr(p.ids);
+                if (Array.isArray(p.knowers)) p.knowers = swArr(p.knowers);
+            }
+        });
     }
     (m.acts || []).forEach(a => { if (!a) return; if (a.who) a.who = sw(a.who); if (Array.isArray(a.to)) a.to = swArr(a.to); else if (a.to) a.to = sw(a.to); if (a.pov) a.pov = sw(a.pov); });
     (m.activityLog || []).forEach(x => { if (!x) return; if (x.holder) x.holder = sw(x.holder); if (x.roll && x.roll.owner) x.roll.owner = sw(x.roll.owner); });
@@ -695,6 +717,20 @@ export class PhoneMemory {
         for (const v of Object.values(m.loreMap || {})) if (v && Array.isArray(v.knowers) && v.knowers.length) { v.knowers = v.knowers.filter(x => x !== id); if (!v.knowers.length) v.knowers = ['__none__']; }
         if (Array.isArray(m.loreInbox)) m.loreInbox = m.loreInbox.filter(x => x && x.charId !== id);
         if (Array.isArray(m.memoryInbox)) m.memoryInbox = m.memoryInbox.filter(x => x && x.who !== id);
+        if (Array.isArray(m.deferred)) {
+            m.deferred = m.deferred.filter(x => {
+                if (!x) return false;
+                if (x.charId === id) return false;
+                const p = x.payload;
+                if (p && typeof p === 'object') {
+                    if (p.charId === id) return false;
+                    if (p.id === id && ['outreach', 'mystery', 'backlog', 'offscreen'].includes(x.type)) return false;
+                    if (Array.isArray(p.ids) && p.ids.length) { p.ids = p.ids.filter(v => v !== id); if (!p.ids.length) return false; }
+                    if (Array.isArray(p.knowers)) p.knowers = p.knowers.filter(v => v !== id);
+                }
+                return true;
+            });
+        }
         m.scene.pins = (m.scene.pins || []).filter(x => x !== id);
         m.scene.excludes = (m.scene.excludes || []).filter(x => x !== id);
         if (block && !m.blocked.includes(id)) m.blocked.push(id);

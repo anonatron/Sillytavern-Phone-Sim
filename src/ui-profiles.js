@@ -1,5 +1,6 @@
 // Phones manager, v4.9: profile kind, networks, activity, outreach, AI fill, the contact generator and the Networks tab.
 import { esc } from './engine.js';
+import { estBadge } from './ui-budget.js';
 import { HINT_LEVELS, defaultMystery, ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks, hexColor, bubblesOf } from './profiles.js';
 
 const ctx = () => SillyTavern.getContext();
@@ -65,7 +66,7 @@ export function profileSection(c, m, api) {
           ${y.hideFromMe ? '' : revChk}
         </div>
         ${y.hideFromMe ? `<details class="phx-spoiler"><summary>Show spoilers</summary>${secret}</details>` : secret}
-        <div class="phx-row"><button class="menu_button" data-act="mydevelop">✨ Develop now</button><button class="menu_button" data-act="mybrief">✨ Compile safe brief</button><small>${y.sent || 0} sent${y.log && y.log.length && !y.hideFromMe ? ' · last: ' + esc(y.log[y.log.length - 1].note || '') : ''}</small></div>
+        <div class="phx-row"><button class="menu_button" data-act="mydevelop">✨ Develop now</button>${estBadge(api, 'mystery')}<button class="menu_button" data-act="mybrief">✨ Compile safe brief</button><small>${y.sent || 0} sent${y.log && y.log.length && !y.hideFromMe ? ' · last: ' + esc(y.log[y.log.length - 1].note || '') : ''}</small></div>
       </details>`; })() : ''}
       ${(() => { const alt = Object.values(m.cast).filter(x => kindOf(x) === 'mystery' && x.mystery && x.mystery.linkedTo === id && !x.mystery.hideFromMe); return alt.length ? `<small>🎭 Secretly also: ${alt.map(x => esc(x.name || x.id) + (x.mystery.revealed ? ' (revealed)' : ' (hidden from the story)')).join(', ')}</small>` : ''; })()}
       ${['character', 'npc'].includes(kind) ? (() => { const mm = Object.assign({ on: false, tokens: 400 }, c.memories || {}); return `<details class="phx-sec" ${mm.on ? 'open' : ''}><summary><b>🧠 Memories</b> <small>${mm.on ? 'on · up to ' + esc(mm.tokens) + ' tokens a run' : 'off'}</small></summary>
@@ -101,7 +102,7 @@ export function profileSection(c, m, api) {
             <label>Ask first? <select class="text_pole" data-o="mode">${[['', 'Use the global setting'], ['surprise', 'No, send silently'], ['approve', 'Yes, ask before sending']].map(([k, l]) => `<option value="${k}" ${o.mode === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
           </div>
         </details>
-        <div class="phx-row"><button class="menu_button" data-act="outnow">📤 Send one now</button><small>Sent ${o.state && o.state.runs ? o.state.runs : 0} so far in this chat.</small></div>
+        <div class="phx-row"><button class="menu_button" data-act="outnow">📤 Send one now</button>${estBadge(api, 'outreach', { fallbackCap: o.tokens || 0, preferFallback: Number(o.tokens) > 0 })}<small>Sent ${o.state && o.state.runs ? o.state.runs : 0} so far in this chat.</small></div>
       </details>
     </div>`;
 }
@@ -128,7 +129,7 @@ export function profileChange(t, c, M, api) {
 /** click actions for the blocks above. Returns true when handled. */
 export async function profileClick(a, root, sel, M, api, redraw) {
     if (a === 'enttype') { const c = M.mem.cast[sel]; const et = c && ENTITY_TYPES.find(t => t[0] === (c.entity || {}).type); if (!et) return true; c.outreach = Object.assign(defaultOutreach(), c.outreach || {}, { channels: [...et[2]] }); M.save(); redraw(); return true; }
-    if (a === 'mydevelop' && sel) { await api.developMystery(sel); redraw(); return true; }
+    if (a === 'mydevelop' && sel) { await api.developMystery(sel, { manual: true }); redraw(); return true; }
     if (a === 'mybrief' && sel) {
         try { const b = await api.compileSecretBrief(sel, { target: 'mystery' }); if (b) { toastr.success('Safe surface brief compiled.', '🎭 Phone Sim'); redraw(); } }
         catch (err) { toastr.error(String(err.message || err), 'Phone Sim'); }
@@ -139,7 +140,7 @@ export async function profileClick(a, root, sel, M, api, redraw) {
         const n = M.setNetwork({ name, type: root.querySelector('[data-newnettype]').value }); if (n && sel) M.join(sel, n.id, '');
         M.save(); api.rebuildEngine(); redraw(); return true;
     }
-    if (a === 'outnow' && sel) { await api.sendOutreach(sel); redraw(); return true; }
+    if (a === 'outnow' && sel) { await api.sendOutreach(sel, { manual: true }); redraw(); return true; }
     if (a === 'aifill' && sel) { await openFillPopup(sel, api); redraw(); return true; }
     if (a === 'gencontacts') { await openContactsPopup(api); redraw(); return true; }
     return false;
@@ -151,7 +152,7 @@ export async function openFillPopup(id, api, opt = {}) {
     const M = api.state.memory; const c = M.mem.cast[id]; if (!c) return;
     const box = document.createElement('div'); box.className = 'phx-fill';
     const kind = kindOf(c);
-    box.innerHTML = `<h3>✨ AI fill / update: ${esc(c.name || id)}</h3>
+    box.innerHTML = `<h3>✨ AI fill / update: ${esc(c.name || id)}</h3>${estBadge(api, 'profiles')}
       <b>Read from</b><div class="phx-chips">${FILL_SOURCES.map(([k, l]) => chip('data-src', k, ['card', 'lore', 'world', 'tags'].includes(k), l)).join('')}</div><small class="phx-dim">By default the AI reads who they are in the world (card, their lorebook entries, world sheet), not this chat. Tick the story or phone history to include this chat.</small>
       <b>Fields</b> <small>(only these are proposed; you choose what to keep next)</small><div class="phx-chips">${FILL_FIELDS.map(([k, l]) => chip('data-fld', k, opt.fields ? opt.fields.includes(k) : !(k === 'outreach' && kind === 'character') && !['name'].includes(k), l)).join('')}</div>
       <label>Your direction (optional) <textarea class="text_pole" rows="2" data-fp placeholder="e.g. She's the café's cheerful manager; make her texts formal."></textarea></label>`;
@@ -192,7 +193,7 @@ async function reviewFill(id, res, api) {
 export async function openContactsPopup(api) {
     const M = api.state.memory; const s = api.S();
     const box = document.createElement('div'); box.className = 'phx-fill';
-    box.innerHTML = `<h3>🎲 Generate contacts</h3><small>Businesses, organisations, admin accounts and minor NPCs that text, email, post and send newsletters. Each becomes a profile you can edit.</small>
+    box.innerHTML = `<h3>🎲 Generate contacts</h3>${estBadge(api, 'profiles')}<small>Businesses, organisations, admin accounts and minor NPCs that text, email, post and send newsletters. Each becomes a profile you can edit.</small>
       <div class="phx-grid2">
         <label>Kind <select class="text_pole" data-gc="kind"><option value="mix">Mix</option><option value="entity">Entities (businesses, groups)</option><option value="npc">Minor NPCs</option></select></label>
         <label>How many <input class="text_pole" type="number" min="1" max="15" data-gc="count" value="${esc(s.outreach.contactsCount || 5)}"></label>

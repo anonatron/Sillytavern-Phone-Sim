@@ -60,7 +60,7 @@ test('ai.js: strips unclosed <think>, filters Gemini thoughts, sanitizes header 
         return { candidates: [{ content: { parts: [{ text: 'secret thought', thought: true }, { text: 'hello' }] } }] };
     };
     const out = await AI.callPhoneAI({ system: 's', user: 'u' }, { ai: { source: 'main' } }, { signal: ctrl.signal });
-    assert.equal(out, 'hello');
+    assert.equal(out.text, 'hello');
     assert.equal(seenSignal, ctrl.signal);
 
     // Unrecognized object returns empty text -> throws instead of "[object Object]"
@@ -76,7 +76,7 @@ test('ai.js: strips unclosed <think>, filters Gemini thoughts, sanitizes header 
         ai: { source: 'custom' },
         vision: { source: 'custom', customUrl: 'https://example.com/v1/', customModel: 'm', customKey: 'sk-1\r\nX-Evil: 1"' },
     });
-    assert.equal(vis, 'a cat');
+    assert.equal(vis.text, 'a cat');
     assert.ok(!/[\r\n]/.test(seenPayload.custom_include_headers));
     assert.equal(seenPayload.custom_include_headers, 'Authorization: "Bearer sk-1X-Evil: 1"');
 });

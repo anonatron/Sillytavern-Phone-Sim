@@ -3,6 +3,7 @@ import { esc } from './engine.js';
 import { SEED_KINDS, OBVIOUSNESS } from './quests.js';
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { LORE_SOURCES, STRATEGIES, POSITIONS, LOGICS, RECURSION } from './lore.js';
+import { estBadge } from './ui-budget.js';
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
@@ -21,7 +22,7 @@ export function renderQuestsTab(host, api, ui) {
       </div><div class="phx-cast-edit">${q ? `
         <div class="phx-row"><label style="flex:1">Name <input class="text_pole" data-qf="name" value="${esc(q.name)}"></label><label class="checkbox_label"><input type="checkbox" data-qf="enabled" ${q.enabled ? 'checked' : ''}> On</label></div>
         <label>Hidden premise <small>(what is really going on. Never sent with phone content and never to the narrator; only used if you ask the AI to draft stage briefs.)</small><textarea class="text_pole" rows="3" data-qf="premise">${esc(q.premise)}</textarea></label>
-        <div class="phx-row"><button class="menu_button" data-q="draft">✨ Draft stages from the premise</button></div>
+        <div class="phx-row"><button class="menu_button" data-q="draft">✨ Draft stages from the premise</button>${estBadge(api, 'quests')}</div>
         <h4>Stages <small>(the current one is highlighted; only its brief is ever sent)</small></h4>
         ${q.stages.map((st, i) => `<div class="phx-wsec ${i === q.stage ? 'is-cur' : ''}">
           <div class="phx-row"><b>${i + 1}.</b><input class="text_pole" data-qs="${i}" data-k="name" value="${esc(st.name)}" placeholder="Stage name" style="flex:1">${i === q.stage ? '<small>current</small>' : `<button class="menu_button phx-mini" data-q="goto" data-i="${i}">Make current</button>`}<button class="menu_button phx-mini" data-q="delstage" data-i="${i}">✕</button></div>
@@ -38,7 +39,7 @@ export function renderQuestsTab(host, api, ui) {
         <label class="checkbox_label"><input type="checkbox" data-qf="narratorHint" ${q.narratorHint ? 'checked' : ''}> Also let the narrator slip in one faint background detail per stage</label>
         <h4>Clue journal <label class="checkbox_label" style="display:inline-flex"><input type="checkbox" data-qf="journalHidden" ${q.journalHidden ? 'checked' : ''}> hide (no spoilers)</label></h4>
         ${q.journalHidden ? '<small>Hidden.</small>' : (q.journal.slice().reverse().map(j => `<div class="phx-evlog"><small>turn ${j.turn} · stage ${j.stage + 1} · ${esc(j.where)}</small><br>${esc(j.text)}</div>`).join('') || '<small>No clues planted yet.</small>')}
-        <div class="phx-row"><button class="menu_button" data-q="lore">📚 Send stage briefs to the Quests lorebook</button><button class="menu_button phx-red" data-q="del">Delete quest</button></div>
+        <div class="phx-row"><button class="menu_button" data-q="lore">📚 Send stage briefs to the Quests lorebook</button>${estBadge(api, 'lore')}<button class="menu_button phx-red" data-q="del">Delete quest</button></div>
       ` : '<small>Make a quest: a long-term plot hook the phones will hint at.</small>'}</div></div>`;
     };
     host.onclick = async e => {
@@ -51,7 +52,7 @@ export function renderQuestsTab(host, api, ui) {
         if (a === 'delstage' && q.stages.length > 1) { q.stages.splice(+b.dataset.i, 1); q.stage = Math.min(q.stage, q.stages.length - 1); M.save(); draw(); }
         if (a === 'goto') { q.stage = +b.dataset.i; M.save(); draw(); }
         if (a === 'advance') { if (q.stage < q.stages.length - 1) { q.stage++; M.save(); draw(); } else toastr.info('Already at the last stage.', 'Phone Sim'); }
-        if (a === 'lore') { const facts = q.stages.slice(0, (Number(q.stage) || 0) + 1).map((st, i) => `Stage ${i + 1}${i === q.stage ? ' (current)' : ''}: background texture — ${st.brief}`).join('\n'); await api.draftLore('quests', facts, { knowers: ['narrator'], ref: q.id, force: true }); }
+        if (a === 'lore') { const facts = q.stages.slice(0, (Number(q.stage) || 0) + 1).map((st, i) => `Stage ${i + 1}${i === q.stage ? ' (current)' : ''}: background texture — ${st.brief}`).join('\n'); await api.draftLore('quests', facts, { knowers: ['narrator'], ref: q.id, force: true, manual: true }); }
         if (a === 'del') { if (await ctx().callGenericPopup(`Delete the quest "${esc(q.name)}"?`, ctx().POPUP_TYPE.CONFIRM)) { m.quests = m.quests.filter(x => x.id !== q.id); sel = ui.questSel = m.quests[0] ? m.quests[0].id : null; M.save(); draw(); } }
     };
     host.onchange = e => {
@@ -127,8 +128,8 @@ export function renderLoreTab(host, api, ui) {
     };
     host.onclick = async e2 => {
         const b = e2.target.closest('[data-lo]'); if (!b) return; const a = b.dataset.lo;
-        if (a === 'world') { await api.draftLore('world', api.worldLoreFacts(), { knowers: ['public'], ref: 'world', force: true }); draw(); }
-        if (a === 'char') { const id = src.slice(5); await api.draftLore('characters', api.charLoreFacts(id), { charId: id, knowers: [id], ref: 'char:' + id, force: true }); draw(); }
+        if (a === 'world') { await api.draftLore('world', api.worldLoreFacts(), { knowers: ['public'], ref: 'world', force: true, manual: true }); draw(); }
+        if (a === 'char') { const id = src.slice(5); await api.draftLore('characters', api.charLoreFacts(id), { charId: id, knowers: [id], ref: 'char:' + id, force: true, manual: true }); draw(); }
         const li = b.closest('[data-li]'); const it = li && m.loreInbox.find(x => x.id === li.dataset.li);
         if (a === 'approve' && it) { try { await api.writeLore(it); toastr.success(`Written to ${it.book}.`, 'Phone Sim'); } catch (err) { toastr.error(String(err.message || err), 'Phone Sim'); } draw(); }
         if (a === 'reject' && it) { m.loreInbox = m.loreInbox.filter(x => x.id !== it.id); M.save(); draw(); }

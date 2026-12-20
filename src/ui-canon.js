@@ -1,5 +1,6 @@
 /** ⚖ Canon & conflicts (v4.28): source ranking, the optional Canon block, and conflict cards with fixes. */
 import { esc } from './engine.js';
+import { estBadge, estTitle } from './ui-budget.js';
 
 export function canonPanel(M, api) {
     const cs = api.canonSettings(); const m = M.mem; const list = (m.conflicts || []).filter(x => x.status === 'open');
@@ -12,7 +13,7 @@ export function canonPanel(M, api) {
         <label><input type="checkbox" data-cset="block" ${cs.block ? 'checked' : ''}> Canon block for the narrator</label>
         <label>max <input class="text_pole" type="number" min="50" max="1000" step="10" data-cset="tokens" value="${esc(cs.tokens)}" style="width:5em"> tokens</label>
         <label><input type="checkbox" data-cset="check" ${cs.check ? 'checked' : ''}> Look for disagreements after story updates</label>
-        <button class="menu_button" data-cact="scan">🔍 Check this scene</button>
+        <button class="menu_button" data-cact="scan" title="${esc(estTitle(api, 'canon'))}">🔍 Check this scene</button>${estBadge(api, 'canon')}
       </div>
       <small>The Canon block gives the narrator a short list of current facts about the people in the scene (only what they know) and says these win over older notes. After the watcher changes a fact, Phone Sim checks only the lorebook entries, card and tracker that name the same people and topic. History (Memory Books, “what happened”) is never treated as wrong.</small>
       <h4>Which source wins</h4><ol class="phx-canon-rank">${cs.ranking.map((k, i) => `<li data-ck="${esc(k)}">${esc(label[k] || k)} <span class="phx-mini-btns"><button class="menu_button phx-mini" data-cact="up" ${i ? '' : 'disabled'}>↑</button><button class="menu_button phx-mini" data-cact="down" ${i < cs.ranking.length - 1 ? '' : 'disabled'}>↓</button></span></li>`).join('')}</ol>
@@ -31,7 +32,7 @@ export function canonPanel(M, api) {
 export async function canonClick(t, M, api) {
     const b = t.closest('[data-cact]'); if (!b || !b.closest('.phx-canon')) return false;
     const act = b.dataset.cact; const cs = api.canonSettings();
-    if (act === 'scan') { await api.checkConflicts(null, { quiet: false }); return true; }
+    if (act === 'scan') { await api.checkConflicts(null, { quiet: false, manual: true }); return true; }
     if (act === 'up' || act === 'down') { const k = b.closest('[data-ck]').dataset.ck; const r = cs.ranking.slice(); const i = r.indexOf(k); const j = act === 'up' ? i - 1 : i + 1; if (j < 0 || j >= r.length) return false; [r[i], r[j]] = [r[j], r[i]]; api.setDashboard('canon.ranking', r); return true; }
     const id = b.closest('[data-cid]')?.dataset.cid; if (!id) return false;
     await api.conflictAction(id, act); return true;

@@ -232,7 +232,7 @@ export function renderImagesTab(host, api, ui) {
             <select class="text_pole" data-cf="kind">${opt('', c.kind, 'type: let the AI decide')}${Object.keys(KIND_TYPE).filter(k => k !== 'expression').map(k => opt(k, c.kind, KIND_TYPE[k])).join('')}</select>
             <select class="text_pole" data-cf="eventId">${opt('', c.eventId, 'no event')}${(m.events || []).map(e => opt(e.id, c.eventId, '📣 ' + e.name)).join('')}</select>
             <select class="text_pole" data-cf="scope">${opt('chat', c.scope || s.photos.scope, 'this chat only')}${opt('story', c.scope || s.photos.scope, 'all chats')}</select></div>
-          <div class="phx-row"><button class="menu_button" data-mi="createGo">🎨 Create</button><button class="menu_button" data-mi="createX">Cancel</button></div></div>`;
+          <div class="phx-row"><button class="menu_button" data-mi="createGo">🎨 Create</button>${api.estimateCall ? `<span class="phx-est">${esc(api.estimateCall('pictures', { images: 1 }).badge)}</span>` : ''}<button class="menu_button" data-mi="createX">Cancel</button></div></div>`;
     }
     const after = () => { api.rebuildEngine(); api.refreshPopout(); draw(); };
 
@@ -349,6 +349,14 @@ export function renderImagesTab(host, api, ui) {
             if (a === 'picknone') { ui.picked = new Set(); return draw(); }
             if (a === 'inboxname') {
                 const keys = (ui.picked && ui.picked.size ? [...ui.picked] : lib.inbox.map(it => it.key)).slice(0, 60);
+                if (api.S().vision.enabled) {
+                    const n = Math.min(20, keys.filter(k => lib.byKey.get(k)).length);
+                    if (n > 1) {
+                        const est = api.estimateCall('vision', { count: n });
+                        const ok = await ctx().callGenericPopup(`<p>Read and name <b>${n}</b> pictures with your vision model? This sends <b>${n}</b> separate vision calls (capped at 20 per batch).</p><p><span class="phx-est">${esc(est.badge)}</span></p>`, ctx().POPUP_TYPE.CONFIRM, '', { okButton: `Run ${n} calls`, cancelButton: 'Cancel' });
+                        if (!ok) return;
+                    }
+                }
                 busy = api.S().vision.enabled ? 'Looking at the pictures…' : 'Reading file names…'; draw(); let rows = [];
                 try { rows = await api.aiNameMedia(keys); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); }
                 busy = ''; draw(); if (rows.length) await reviewNames(rows, api, lib, m); else toastr.info('Nothing to name.', 'Phone Sim'); return after();
@@ -357,6 +365,14 @@ export function renderImagesTab(host, api, ui) {
             if (a === 'rename' && cardEl) { busy = 'Renaming…'; draw(); try { await api.applySchemaNames([cardEl.dataset.key]); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } busy = ''; return after(); }
             if (a === 'ainame' && cardEl) { busy = api.S().vision.enabled ? 'Looking at the picture…' : 'Reading the file name…'; draw(); let rows = []; try { rows = await api.aiNameMedia([cardEl.dataset.key]); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } busy = ''; draw(); if (rows.length) await reviewNames(rows, api, lib, m); return after(); }
             if (a === 'ainameall') {
+                if (api.S().vision.enabled) {
+                    const n = Math.min(20, (lib.items || []).filter(it => !it.named && !it.hidden && !it.dupOf && (it.src === 'folder' || it.src === 'phonesim') && !['expression', 'profile', 'wallpaper'].includes(it.kind) && !/^profile__|^ui__/.test(it.file)).length);
+                    if (n > 1) {
+                        const est = api.estimateCall('vision', { count: n });
+                        const ok = await ctx().callGenericPopup(`<p>Read and name <b>${n}</b> pictures with your vision model? This sends <b>${n}</b> separate vision calls (capped at 20 per batch).</p><p><span class="phx-est">${esc(est.badge)}</span></p>`, ctx().POPUP_TYPE.CONFIRM, '', { okButton: `Run ${n} calls`, cancelButton: 'Cancel' });
+                        if (!ok) return;
+                    }
+                }
                 busy = api.S().vision.enabled ? 'Looking at the pictures…' : 'Reading file names…'; draw(); let rows = [];
                 try { rows = await api.aiNameMedia(); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); }
                 busy = ''; draw(); if (rows.length) await reviewNames(rows, api, lib, m); return after();

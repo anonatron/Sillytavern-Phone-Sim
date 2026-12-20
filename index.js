@@ -17,7 +17,7 @@ import * as V from './src/vault.js';
 import { MediaLibrary, MEDIA_KINDS, SHAREABLE, SCHEMA_TYPES, schemaName } from './src/media.js';
 import { PhoneMemory } from './src/memory.js';
 import { STYLE_DEFAULTS, psychologyOn, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, TIER_LABEL, SETTING_LABEL } from './src/style.js';
-import { callPhoneAI as callPhoneAIRaw, lastFinishReason, parseJsonLoose, callVisionAI, visionStatus, testVision } from './src/ai.js';
+import { callPhoneAI as callPhoneAIRaw, parseJsonLoose, callVisionAI, visionStatus, testVision as testVisionRaw } from './src/ai.js';
 import * as P from './src/prompts.js';
 import * as W from './src/watcher.js';
 import * as WEB from './src/web.js';
@@ -26,17 +26,19 @@ import * as NPC from './src/npcs.js';
 import { initSettingsUi, openManager, syncSettingsUi } from './src/ui.js';
 import { rankScene, selectHandoff, compactHandoff, knowersText } from './src/story.js';
 import { normalizeSheet, worldBlock, mergePulled } from './src/world.js';
-import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeywords, dateMatches, EVENT_PLACES, triggersHold, triggerSnapshot, triggerText, TRIGGER_TYPES, newTrigger } from './src/events.js';
+import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeywords, dateMatches, EVENT_PLACES, triggersHold, explainTriggers, triggerSnapshot, triggerText, TRIGGER_TYPES, newTrigger } from './src/events.js';
 import { newQuest, pickSeed, seedBlock, recordSeed, checkAdvance } from './src/quests.js';
 import { defaultImageSettings, findSlots, templatePrompt, underCaps, slashSafe, customEndpoint, fileSafe, idToWords } from './src/images.js';
 import { KINDS, FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf, ENTITY_TYPES, PUBLIC_CHANNELS, defaultMystery } from './src/profiles.js';
-import { newRule, ruleHolds, markRule, scopeIds, ruleSummary, PHOTO_WHERE } from './src/rules.js';
+import { newRule, ruleHolds, markRule, scopeIds, ruleSummary, ruleUsesAi, PHOTO_WHERE } from './src/rules.js';
 import { KITS, KIT_LEVERS, kitDefaults, kitCode } from './src/appkits.js';
 import { defaultIntegrationSettings, parseBunnyBlocks, tagsFor, skipKeywords, tunnelVisionInstalled, desInstalled, desTracker, DES_EVENT } from './src/integrations.js';
 import * as NAMES from './src/names.js';
 import * as WX from './src/weather.js';
 import { defaultLoreSettings, effectiveDefaults, bookName, defaultsText, toEntry, gateEntries } from './src/lore.js';
 import * as EPI from './src/epistemic.js';
+import * as BUD from './src/budget.js';
+export const { BACKGROUND_KINDS, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META } = BUD;
 
 const MODULE = 'phone_sim';
 const MODULE_STATIC = 'phone_sim_static';
@@ -73,7 +75,7 @@ const DEFAULTS = {
     narrator: { inject: true, depth: 1, tiered: true, staticDepth: 6, worldDepth: 4, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5 },
     // phone AI
     context: { castScope: 'scene' }, // v4.31: 'scene' = only the people a call needs; 'all' = whole cast
-    ai: { appTokens: 8000, tokensByKind: {}, enabled: true, auto: true, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
+    ai: { appTokens: 8000, tokensByKind: {}, tierByKind: {}, tiers: BUD.defaultTiers(), enabled: true, auto: true, pauseBackground: false, maxPromptChars: 0, maxContextChars: 24000, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
     imgBase: '',                  // blank = <ST>/user/images/
     paths: { ...DEFAULT_PATHS },
     actions: DEFAULT_ACTIONS,
@@ -87,14 +89,14 @@ const DEFAULTS = {
     outreach: { enabled: true, perTurn: 1, tokens: 900, mode: 'surprise', contactsCount: 5, fillMessages: 20 }, // entities/NPCs reaching out (per profile rules)
     lore: defaultLoreSettings(),
     images: defaultImageSettings(), // picture generation, OFF by default
-    usage: { inPrice: 0, outPrice: 0, imagePrice: 0 }, // $ per 1M tokens / per picture, for the usage meter (0 = don't show cost)
+    usage: { inPrice: 0, outPrice: 0, cachedPrice: 0, imagePrice: 0 }, // $ per 1M tokens / per picture, for the usage meter (0 = don't show cost)
     npcs: { enabled: true, narrator: 'auto', narratorMax: 1, phoneMax: 3, privacy: 'auto', offscreen: 'auto', offscreenMax: 3, promoteAfter: 5 }, // v4.29 NPCs and scene privacy
-    automations: { combine: true, combinedMax: 2400 },
+    automations: { combine: true, combinedMax: 2400, afterReply: false },
     // v4.37 off-screen life: every N messages, a few people who are away from the scene live their own lives on their phones (no knowledge of the scene)
     memories: { enabled: false, every: 6, approve: false, maxMessages: 16, timeFormat: '24', perChar: false },
     offscreenLife: { enabled: false, every: 6, maxPeople: 2, minAbsent: 4, tokens: 1500, images: false, networks: true }, // v4.34 one call for everything due on the same message (0 = no cap)
-    budget: { perMessage: 0, overflow: 'defer', horizon: 12, dayTurns: 10 }, // v4.33 Budget center: 0 = no ceiling
-    weather: { enabled: true, every: 1, units: 'C', climate: 'auto', inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
+    budget: { perMessage: 0, maxCallsPerTurn: 0, retryInBudget: true, overflow: 'defer', horizon: 12, dayTurns: 10 }, // v4.33/v4.41 Cost Center: 0 = no ceiling
+    weather: { enabled: true, every: 1, units: 'C', climate: 'auto', hemisphere: 'north', inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
     names: { tellReal: false, leakToast: true }, // v4.30 secret names: default off so real names stay out of prompts (existing saves keep their value)
     canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {} }, // v4.28 canon and conflicts
     feeds: { newsDaily: true, forumDaily: false, // v4.27 (kept in step with schedule.news / schedule.forum)
@@ -124,6 +126,7 @@ export const state = {
     pop: { pov: null, ckey: null, key: null, screen: null }, popFrame: null, settingsScope: 'global',
     handoff: { ids: [], text: '' }, inflight: null, woven: { sig: '', text: '' }, sceneCache: null, trayOpen: false,
     chatEpoch: 0, chatAbort: null, askStartTimer: null, decorateTimer: null,
+    promptLog: [], injectionBlocks: [], pendingAfterReply: false, afterReplyBusy: false, drainingDeferred: false,
 };
 
 /* ------------------------------------------------------------------ phone AI calls: usage meter + undo snapshots */
@@ -144,30 +147,80 @@ export function undoLast() {
     state.memory.save(); rebuildEngine(); updateInjection(); refreshQueueUi(); renderPopout(); decorateAll();
     toastr.info(`Undid: ${snap.label}`, 'Phone Sim'); return true;
 }
-const tokGuess = t => Math.ceil(String(t || '').length / 4);
-const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules', 'actions', 'appfill', 'calls', 'combined', 'cadence', 'offscreen', 'offscreen-life', 'presence']);
-const PUBLIC_KINDS = new Set(['news', 'forum', 'feed:social', 'feed:calendar', 'feed:jobs', 'search', 'pictures']);
-const SKIP_LEAK_KINDS = new Set(['mystery', 'watcher', 'canon', 'profiles', 'scan', 'suggest', 'copilot', 'lore', 'quests', 'world', 'secret-brief']);
-/* v4.33 Budget center: every call is logged; background calls wait for the next turn when a message's total would pass the ceiling. */
-export const BACKGROUND_KINDS = new Set(['memories', 'mystery', 'presence', 'feed:social', 'feed:calendar', 'feed:jobs', 'combined', 'events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'offscreen-life', 'backlog', 'canon', 'weave', 'lore', 'other']);
-class BudgetWait extends Error { constructor(msg) { super(msg); this.budget = true; } }
-function turnSpend() { const m = mem(); const t = (m && m.turn) || 0; if (!state.spend || state.spend.turn !== t) state.spend = { turn: t, tokens: 0, calls: 0, waited: 0 }; return state.spend; }
-function budgetGate(kind, estimate, label) {
-    const b = S().budget || {}; const lim = Number(b.perMessage) || 0; if (!lim || !BACKGROUND_KINDS.has(kind)) return;
-    const sp = turnSpend(); if (sp.tokens + estimate <= lim) return;
-    if (b.overflow === 'allow') { if (!sp.warned) { sp.warned = true; toastr.warning(`This message's calls passed your ceiling of ${lim} tokens.`, 'Phone Sim budget'); } return; }
-    sp.waited++; if (sp.waited === 1) toastr.info(`Over this message's ceiling (${lim} tokens): ${label || kind} and later background calls wait for your next message.`, 'Phone Sim budget', { timeOut: 4000 });
-    logCall({ kind, label, waited: true, est: estimate });
-    throw new BudgetWait(`Waiting for the next message (budget): ${label || kind}`);
+const { tokGuess, PHOTO_CALLS, PUBLIC_KINDS, SKIP_LEAK_KINDS } = BUD;
+const bgAllowed = (s = S()) => !!(s && s.enabled && s.ai && s.ai.enabled && !s.ai.pauseBackground);
+const ctxMsgs = (s, cap = Infinity) => { const n = Math.max(0, Math.round(numOr(s && s.ai ? s.ai.contextMessages : 8, 8))); return Number.isFinite(cap) ? Math.min(n, cap) : n; };
+/* v4.41 Cost Center: synchronous per-(chatId, turn) reservations, real usage, and in-memory prompt log. */
+class BudgetWait extends Error { constructor(msg, est = 0, reason = 'tokens') { super(msg); this.budget = true; this.est = est; this.reason = reason; } }
+function curChatKey() {
+    const m = mem();
+    if (m && m.chatId) return String(m.chatId);
+    if (state.memory && state.memory.chatId) return String(state.memory.chatId);
+    try { return String((ctx().getCurrentChatId && ctx().getCurrentChatId()) || ''); } catch (e) { return ''; }
+}
+function turnSpend() { const m = mem(); return BUD.getTurnSpend(state, curChatKey(), (m && m.turn) || 0); }
+function budgetGate(kind, estimate, label, opts = {}) {
+    const r = BUD.reserveBudget(turnSpend(), S().budget || {}, Object.assign({ kind, estimate }, opts));
+    if (!r.ok) {
+        const why = r.reason === 'calls' ? `max ${r.maxCalls} background call${r.maxCalls === 1 ? '' : 's'}` : `${r.limit} tokens`;
+        if (r.firstWait) toastr.info(`Over this message's ceiling (${why}): ${label || kind} and later background calls wait for your next message.`, 'Phone Sim budget', { timeOut: 4000 });
+        logCall({ kind, label: label || '', waited: true, est: r.estimate, reason: r.reason });
+        throw new BudgetWait(`Waiting for the next message (budget): ${label || kind}`, r.estimate, r.reason);
+    }
+    if (r.warn) {
+        const why = r.reason === 'calls' ? `${r.maxCalls} background calls` : `${r.limit} tokens`;
+        toastr.warning(`This message's calls passed your ceiling of ${why}.`, 'Phone Sim budget');
+    }
+    if (r.oversize) {
+        toastr.info(`Running deferred "${label || kind}" (~${r.reserved} tok) once despite your ${r.limit}-token ceiling so it does not stall.`, 'Phone Sim budget', { timeOut: 4000 });
+    }
+    return r;
 }
 function logCall(x) { const m = mem(); if (!m) return; m.callLog = [...(m.callLog || []), Object.assign({ at: Date.now(), turn: m.turn || 0 }, x)].slice(-50); }
+function pushPromptLog(entry) {
+    const m = mem();
+    state.promptLog = [...(state.promptLog || []), Object.assign({ id: 'pl' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), at: Date.now(), turn: (m && m.turn) || 0 }, entry)].slice(-15);
+}
+function shouldRedactLog(kind, o) {
+    if (o && o.redactLog) return true;
+    if (kind === 'mystery') return !o || o.hideFromMe !== false;
+    return false;
+}
+function capPromptText(p, maxChars) {
+    const sys = String(p.system || ''); const u = String(p.user || '');
+    if (!(maxChars > 0) || sys.length + u.length <= maxChars) return p;
+    const room = Math.max(400, maxChars - sys.length);
+    if (u.length <= room) return p;
+    const head = Math.floor(room * 0.25);
+    const tail = Math.max(200, room - head - 40);
+    return Object.assign({}, p, { user: u.slice(0, head) + '\n\n[… trimmed to maxPromptChars …]\n\n' + u.slice(-tail) });
+}
+async function resolveAttemptUsage(p, outText, rawUsage) {
+    if (rawUsage && rawUsage.source === 'actual') return rawUsage;
+    const fn = ctx().getTokenCountAsync;
+    if (typeof fn === 'function') {
+        const [inC, outC] = await Promise.all([
+            BUD.countTokens([p.system, p.user].filter(Boolean).join('\n'), fn),
+            BUD.countTokens(outText || '', fn),
+        ]);
+        if (inC.source === 'tokenizer' && outC.source === 'tokenizer') {
+            return { inTok: inC.tokens, outTok: outC.tokens, cachedTok: 0, reasoningTok: 0, totalTok: inC.tokens + outC.tokens, source: 'tokenizer' };
+        }
+    }
+    const inTok = tokGuess(p.system) + tokGuess(p.user);
+    const outTok = tokGuess(outText);
+    return { inTok, outTok, cachedTok: 0, reasoningTok: 0, totalTok: inTok + outTok, source: 'est' };
+}
+function hasDeferred(dedupeKey) { const m = mem(); return !!(m && Array.isArray(m.deferred) && m.deferred.some(x => x && x.dedupeKey === dedupeKey)); }
+function deferJob(item) { const m = mem(); if (!m) return null; const row = BUD.enqueueDeferred(m, item); state.memory.save(); return row; }
 async function callPhoneAI(p, s, o = {}) {
     const epoch = state.chatEpoch;
     const sig = combineSignals(o.signal, state.chatAbort && state.chatAbort.signal);
-    if (sig) o = Object.assign({}, o, { signal: sig });
-    const kind = o.kind || callKind(p.system);
+    const kind = BUD.normalizeKind(o.kind || callKind(p.system));
     const isPub = !!(o.isPublic || PUBLIC_KINDS.has(kind));
-    { const cap = Number(((s && s.ai && s.ai.tokensByKind) || {})[kind]); if (cap > 0) o = Object.assign({}, o, { maxTokens: cap }); }
+    const route = o.route || BUD.resolveAiRoute(s, kind);
+    const outCap = BUD.getKindCap(s, kind, o.maxTokens, { m: mem(), preferFallback: Number(o.maxTokens) > 0 });
+    o = Object.assign({}, o, { maxTokens: outCap, route }, sig ? { signal: sig } : {});
     if (PHOTO_CALLS.has(kind)) {
         if (!o.noPsyche && !isPub) { try { const extra = psycheSheet(p.user, o.psycheIds || o.ids, !!(o.isolated || o.psycheOnly)); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] psyche', e); } }
         if (!o.noPhotos && !o.isolated && !o.noNpcs && !isPub) { try { const extra = npcSheet(o.pov); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] npc list', e); } }
@@ -184,39 +237,113 @@ async function callPhoneAI(p, s, o = {}) {
             }
         } catch (e) { console.warn('[Phone Sim] names', e); }
     }
-    budgetGate(kind, tokGuess(p.system) + tokGuess(p.user) + (Number(o.maxTokens) || Number(s.ai.maxTokens) || 1600), o.label);
-    if (!o.noUndo && !o.preview) snapshot(o.label || 'phone AI result');
-    let out = await callPhoneAIRaw(p, s, o);
-    if (epoch !== state.chatEpoch) throw new ChatChangedError();
-    // JSON calls: a reply with no JSON at all (prose, or a reasoning model that spent the budget thinking) gets one stricter retry with more room
+    const maxPC = Math.max(0, Number((s && s.ai && s.ai.maxPromptChars) || 0));
+    if (maxPC > 0) p = capPromptText(p, maxPC);
+    const redacted = shouldRedactLog(kind, o);
+    if (o.dryRun) {
+        const estIn = tokGuess(p.system) + tokGuess(p.user);
+        return {
+            dryRun: true, kind, tier: route.tier, source: route.source,
+            model: route.customModel || route.profileId || route.source,
+            redacted, system: redacted ? '[redacted]' : String(p.system || ''),
+            user: redacted ? '[redacted]' : String(p.user || ''),
+            estIn, outCap, total: estIn + outCap,
+            cost: BUD.calcCost({ inTok: estIn, outTok: outCap }, (s && s.usage) || {}),
+        };
+    }
+    const isBg = !o.manual && (o.background !== undefined ? !!o.background : BACKGROUND_KINDS.has(kind));
+    const runAttempt = async (ap, ao, { isRetry = false, takeSnapshot = false } = {}) => {
+        const aEstIn = tokGuess(ap.system) + tokGuess(ap.user);
+        const aCap = Number(ao.maxTokens) || outCap;
+        const gate = budgetGate(kind, aEstIn + aCap, ao.label, { isBackground: isBg, manual: !!ao.manual, deferredCount: ao.deferredCount || 0, allowOversize: !!ao.allowOversize, isRetry });
+        let usedTokens = 0; let counted = false;
+        try {
+            if (takeSnapshot) snapshot(ao.label || 'phone AI result');
+            const rawRes = await callPhoneAIRaw(ap, s, ao);
+            if (epoch !== state.chatEpoch) throw new ChatChangedError();
+            const res = typeof rawRes === 'string' ? { text: rawRes, finishReason: '', usage: null, source: route.source, model: '' } : rawRes;
+            const u = await resolveAttemptUsage(ap, res.text, res.usage);
+            if (epoch !== state.chatEpoch) throw new ChatChangedError();
+            usedTokens = u.inTok + u.outTok; counted = true;
+            const m = mem();
+            if (m) {
+                BUD.recordUsage(m, { kind, inTok: u.inTok, outTok: u.outTok, cachedTok: u.cachedTok, reasoningTok: u.reasoningTok, source: u.source, isBackground: isBg, retry: isRetry });
+                logCall({ kind, label: ao.label || '', in: u.inTok, out: u.outTok, cached: u.cachedTok || 0, reasoning: u.reasoningTok || 0, cap: aCap, src: u.source, tier: route.tier, model: res.model || '', finish: res.finishReason || '', retry: isRetry || undefined, oversize: gate.oversize || undefined, manual: ao.manual || undefined });
+            }
+            pushPromptLog({
+                kind, label: ao.label || '', tier: route.tier, source: res.source || route.source, model: res.model || '',
+                inTok: u.inTok, outTok: u.outTok, cachedTok: u.cachedTok || 0, reasoningTok: u.reasoningTok || 0, cap: aCap,
+                tokSource: u.source, finishReason: res.finishReason || '', retry: isRetry, failed: false, oversize: !!gate.oversize, redacted,
+                system: redacted ? '[redacted]' : String(ap.system || '').slice(0, 20000),
+                user: redacted ? '[redacted]' : String(ap.user || '').slice(0, 40000),
+                out: redacted ? '[redacted]' : String(res.text || '').slice(0, 30000),
+            });
+            return Object.assign({}, res, { usage: u });
+        } catch (err) {
+            if (!isChatAbort(err) && epoch === state.chatEpoch) {
+                const eu = (err && err.usage) || { inTok: aEstIn, outTok: 0, cachedTok: 0, reasoningTok: 0, source: 'est' };
+                usedTokens = eu.inTok + eu.outTok; counted = true;
+                const msg = String((err && err.message) || err).slice(0, 200);
+                const m = mem();
+                if (m) {
+                    BUD.recordUsage(m, { kind, inTok: eu.inTok, outTok: eu.outTok, cachedTok: eu.cachedTok, reasoningTok: eu.reasoningTok, source: eu.source, isBackground: isBg, failed: true, retry: isRetry });
+                    logCall({ kind, label: ao.label || '', in: eu.inTok, out: eu.outTok, cap: aCap, src: eu.source, tier: route.tier, failed: true, error: msg, retry: isRetry || undefined });
+                }
+                pushPromptLog({
+                    kind, label: ao.label || '', tier: route.tier, source: (err && err.source) || route.source, model: (err && err.model) || '',
+                    inTok: eu.inTok, outTok: eu.outTok, cachedTok: eu.cachedTok || 0, reasoningTok: eu.reasoningTok || 0, cap: aCap,
+                    tokSource: eu.source, finishReason: (err && err.finishReason) || '', retry: isRetry, failed: true, error: msg, redacted,
+                    system: redacted ? '[redacted]' : String(ap.system || '').slice(0, 20000),
+                    user: redacted ? '[redacted]' : String(ap.user || '').slice(0, 40000),
+                    out: '',
+                });
+            }
+            throw err;
+        } finally {
+            BUD.reconcileBudget(gate.token, { usedTokens, counted });
+        }
+    };
+    let res = await runAttempt(p, o, { isRetry: false, takeSnapshot: !o.noUndo && !o.preview });
+    // JSON calls: a reply with no JSON, invalid JSON, or truncated JSON gets one stricter, budget-gated retry
     const wantsJson = /JSON/.test(p.system || '') && kind !== 'apps' && !o.noJsonRetry;
-    let bad = ''; if (wantsJson) { const vis = String(out).replace(/<think>[\s\S]*?(<\/think>|$)/gi, ''); if (!/[{[]/.test(vis)) bad = 'had no JSON'; else { try { parseJsonLoose(out); } catch (e) { bad = 'was not valid JSON'; } } }
+    let bad = '';
+    if (wantsJson) {
+        const vis = String(res.text).replace(/<think>[\s\S]*?(<\/think>|$)/gi, '');
+        if (!/[{[]/.test(vis)) bad = 'had no JSON';
+        else { try { parseJsonLoose(res.text, { allowFlat: false, allowRepair: false }); } catch (e) { bad = /length|max_tokens|MAX_TOKENS/.test(res.finishReason || '') ? 'was truncated JSON' : 'was not valid JSON'; } }
+    }
     if (bad) {
-        console.warn(`[Phone Sim] reply ${bad}, retrying once. It began:`, (kind === 'mystery' || o.redactLog) ? '[redacted]' : String(out).slice(0, 600));
-        const more = Math.min(200000, Math.max(2000, (o.maxTokens || Number(s.ai.maxTokens) || 1600) * 2));
-        out = await callPhoneAIRaw(Object.assign({}, p, { user: p.user + '\n\nIMPORTANT: Reply with ONLY the JSON object described above, starting with { and ending with }. Valid JSON: double quotes around every key and string, \\" for quotes inside text, no line breaks inside strings. No thinking out loud, no prose, no code fences.' }), s, Object.assign({}, o, { maxTokens: more }));
-        if (epoch !== state.chatEpoch) throw new ChatChangedError();
+        console.warn(`[Phone Sim] reply ${bad}, retrying once. It began:`, (kind === 'mystery' || o.redactLog) ? '[redacted]' : String(res.text).slice(0, 600));
+        const retryCeil = Math.max(outCap, Number(o.retryMax) || 32000);
+        const more = Math.min(retryCeil, Math.max(2000, outCap * 2));
+        const rp = Object.assign({}, p, { user: p.user + '\n\nIMPORTANT: Reply with ONLY the JSON object described above, starting with { and ending with }. Valid JSON: double quotes around every key and string, \\" for quotes inside text, no line breaks inside strings. No thinking out loud, no prose, no code fences.' });
+        res = await runAttempt(rp, Object.assign({}, o, { maxTokens: more }), { isRetry: true, takeSnapshot: false });
     }
     const m = mem();
-    if (m) {
-        const u = m.usage || (m.usage = { calls: 0, inTok: 0, outTok: 0, images: 0, since: Date.now() });
-        u.calls++; u.inTok += tokGuess(p.system) + tokGuess(p.user); u.outTok += tokGuess(out);
-        const k = kind; const b = (u.byKind = u.byKind || {})[k] || (u.byKind[k] = { calls: 0, inTok: 0, outTok: 0, last: 0 });
-        b.calls++; b.inTok += tokGuess(p.system) + tokGuess(p.user); b.outTok += tokGuess(out); b.last = Date.now();
-        const sp = turnSpend(); const used = tokGuess(p.system) + tokGuess(p.user) + tokGuess(out); sp.tokens += used; sp.calls++;
-        logCall({ kind: k, label: o.label || '', in: tokGuess(p.system) + tokGuess(p.user), out: tokGuess(out), cap: Number(o.maxTokens) || 0 });
-        if (!o.preview && !o.noLeakCheck && !SKIP_LEAK_KINDS.has(kind)) {
-            try { recordLeakFlags(out, { source: kind, audience: o.audience || o.ids || [], isPublic: isPub, quiet: !!o.noLeakToast, mesId: o.mesId != null ? o.mesId : Math.max(0, (ctx().chat || []).length - 1) }); } catch (e) { console.warn('[Phone Sim] leak check', e); }
-        }
+    if (m && !o.preview && !o.noLeakCheck && !SKIP_LEAK_KINDS.has(kind)) {
+        try { recordLeakFlags(res.text, { source: kind, audience: o.audience || o.ids || [], isPublic: isPub, quiet: !!o.noLeakToast, mesId: o.mesId != null ? o.mesId : Math.max(0, (ctx().chat || []).length - 1) }); } catch (e) { console.warn('[Phone Sim] leak check', e); }
     }
-    return out;
+    try { api && api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
+    return o.withMeta ? res : res.text;
 }
-const CALL_KINDS = () => new Map([[P.EXPAND_SYSTEM, 'expand'], [P.REPLY_SYSTEM, 'replies'], [P.CALL_SYSTEM, 'calls'], [P.SEARCH_SYSTEM, 'search'], [P.SCAN_SYSTEM, 'scan'], [P.APP_SYSTEM, 'apps'], [P.APP_EDIT_SYSTEM, 'apps'], [P.KIT_EDIT_SYSTEM, 'apps'], [P.APP_CONTENT_SYSTEM, 'appfill'], [P.KIT_FILL_SYSTEM, 'appfill'], [P.KIT_PROFILE_SYSTEM, 'apps'], [P.ACTION_SYSTEM, 'actions'], [P.WEAVE_SYSTEM, 'weave'], [P.WORLD_SYSTEM, 'world'], [P.SUGGEST_EVENTS_SYSTEM, 'suggest'], [P.SUGGEST_RULES_SYSTEM, 'suggest'], [P.LORE_SYSTEM, 'lore'], [P.QUEST_BRIEF_SYSTEM, 'quests'], [P.IMAGE_SYSTEM, 'pictures'], [P.PROFILE_FILL_SYSTEM, 'profiles'], [P.CONTACTS_SYSTEM, 'profiles'], [P.ASSIST_SYSTEM, 'suggest'], [P.COPILOT_SYSTEM, 'copilot'], [P.WATCHER_SYSTEM, 'watcher'], [P.NEWS_SYSTEM, 'appfill'], [P.FORUM_SYSTEM, 'appfill'], [P.SOCIAL_POST_SYSTEM, 'actions'], [P.SECRET_BRIEF_SYSTEM, 'secret-brief']]);
-let _ck = null; function callKind(sys) { _ck = _ck || [...CALL_KINDS()].map(([k, v]) => [String(k).split('{{')[0].slice(0, 200), v]).sort((a, b) => b[0].length - a[0].length); const t = String(sys || ''); const hit = _ck.find(([k]) => k && t.startsWith(k)); return hit ? hit[1] : 'other'; }
+const PROMPT_KIND_MAP = () => new Map([[P.EXPAND_SYSTEM, 'expand'], [P.REPLY_SYSTEM, 'replies'], [P.CALL_SYSTEM, 'calls'], [P.SEARCH_SYSTEM, 'search'], [P.SCAN_SYSTEM, 'scan'], [P.APP_SYSTEM, 'apps'], [P.APP_EDIT_SYSTEM, 'apps'], [P.KIT_EDIT_SYSTEM, 'apps'], [P.APP_CONTENT_SYSTEM, 'appfill'], [P.KIT_FILL_SYSTEM, 'appfill'], [P.KIT_PROFILE_SYSTEM, 'apps'], [P.ACTION_SYSTEM, 'actions'], [P.WEAVE_SYSTEM, 'weave'], [P.WORLD_SYSTEM, 'world'], [P.SUGGEST_EVENTS_SYSTEM, 'suggest'], [P.SUGGEST_RULES_SYSTEM, 'suggest'], [P.LORE_SYSTEM, 'lore'], [P.QUEST_BRIEF_SYSTEM, 'quests'], [P.IMAGE_SYSTEM, 'pictures'], [P.PROFILE_FILL_SYSTEM, 'profiles'], [P.CONTACTS_SYSTEM, 'profiles'], [P.ASSIST_SYSTEM, 'suggest'], [P.COPILOT_SYSTEM, 'copilot'], [P.WATCHER_SYSTEM, 'watcher'], [P.NEWS_SYSTEM, 'news'], [P.FORUM_SYSTEM, 'forum'], [P.SOCIAL_POST_SYSTEM, 'actions'], [P.SECRET_BRIEF_SYSTEM, 'secret-brief']]);
+let _ck = null; function callKind(sys) { _ck = _ck || [...PROMPT_KIND_MAP()].map(([k, v]) => [String(k).split('{{')[0].slice(0, 200), v]).sort((a, b) => b[0].length - a[0].length); const t = String(sys || ''); const hit = _ck.find(([k]) => k && t.startsWith(k)); return hit ? hit[1] : 'other'; }
 export function usageText() {
-    const m = mem(); const u = (m && m.usage) || { calls: 0, inTok: 0, outTok: 0, images: 0 }; const pr = S().usage || {};
-    const cost = (u.inTok * (Number(pr.inPrice) || 0) + u.outTok * (Number(pr.outPrice) || 0)) / 1e6 + u.images * (Number(pr.imagePrice) || 0);
-    return { ...u, cost, text: `${u.calls} phone AI calls · ~${(u.inTok / 1000).toFixed(1)}k in / ~${(u.outTok / 1000).toFixed(1)}k out tokens · ${u.images} picture${u.images === 1 ? "" : "s"}${cost ? ` · ≈ $${cost.toFixed(cost < 1 ? 3 : 2)}` : ''}` };
+    const m = mem(); const u = m && m.usage ? Object.assign(BUD.emptyUsage(m.usage.since), m.usage) : BUD.emptyUsage();
+    const cost = BUD.calcCost({ inTok: u.inTok, outTok: u.outTok, cachedTok: u.cachedTok, images: u.images }, S().usage || {});
+    const allActual = u.calls > 0 && u.actualCalls === u.calls;
+    const pre = allActual ? '' : '~';
+    const tag = u.calls ? (allActual ? ' (actual)' : u.actualCalls > 0 ? ` (${u.actualCalls} actual / ${u.calls - u.actualCalls} est)` : ' (est)') : '';
+    const costStr = BUD.formatCost(cost);
+    return { ...u, cost, text: `${u.calls} phone AI call${u.calls === 1 ? '' : 's'} · ${pre}${BUD.formatTokens(u.inTok)} in / ${pre}${BUD.formatTokens(u.outTok)} out tokens${tag} · ${u.images} picture${u.images === 1 ? '' : 's'}${costStr ? ` · ≈ ${costStr}` : ''}` };
+}
+export function resetUsage() {
+    const m = mem(); if (!m) return;
+    m.usage = BUD.emptyUsage();
+    m.callLog = [];
+    state.promptLog = [];
+    state.memory.save();
+    try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
 }
 
 /* ------------------------------------------------------------------ settings + story */
@@ -250,6 +377,10 @@ export function S() {
         if ((s.photosV || 0) < 1) { s.photos.scope = 'story'; s.photos.eventScope = 'chat'; if (Number(s.photos.maxOffered) === 30) s.photos.maxOffered = 15; s.photosV = 1; changed = true; }
         // v4.26: one folder per chat + an opt-in library; chats are closed by default
         if ((s.layoutV || 0) < 3) { s.paths = { ...DEFAULT_PATHS }; s.photos = Object.assign({}, s.photos, { scope: 'chat', eventScope: 'chat' }); s.layoutV = 3; changed = true; }
+        if (s.ai && isPlain(s.ai.tokensByKind) && Object.prototype.hasOwnProperty.call(s.ai.tokensByKind, 'assist')) {
+            if (!s.ai.tokensByKind.suggest && Number(s.ai.tokensByKind.assist) > 0) s.ai.tokensByKind.suggest = s.ai.tokensByKind.assist;
+            delete s.ai.tokensByKind.assist; changed = true;
+        }
         if (changed && typeof ctx().saveSettingsDebounced === 'function') saveSettings();
     }
     return settingsView(s);
@@ -657,13 +788,16 @@ function storyContext(n, uptoIdx, opt = {}) {
     const chat = ctx().chat || []; const end = uptoIdx == null ? chat.length : uptoIdx + 1;
     const pub = opt.viewer === 'public' || (Array.isArray(opt.viewer) && opt.viewer.includes('public'));
     const resolveId = v => (state.memory ? state.memory.resolveId(v) : slug(v));
-    return chat.slice(Math.max(0, end - cnt), end).filter(x => x && !x.is_system).map(x => {
+    const joined = chat.slice(Math.max(0, end - cnt), end).filter(x => x && !x.is_system).map(x => {
         let t = EPI.stripHiddenText(String(x.mes || ''), { phoneMode: 'tag', viewer: opt.viewer, resolveId })
             .replace(/\[phone \(([^)]*)\): ([\s\S]*?)\]/g, (m0, who, body) => `[phone (${who}): ${body.replace(/\n+/g, ' / ')}]`)
             .replace(LEGACY_RE, pub ? '' : '[phone screen]');
         if (t.length > 2200) t = t.slice(0, 600) + ' […] ' + t.slice(-1500);
         return `${x.name}: ${t}`;
     }).join('\n\n');
+    const maxC = opt.maxChars != null ? Number(opt.maxChars) : numOr((S().ai || {}).maxContextChars, 24000);
+    if (maxC > 0 && joined.length > maxC) return '[… earlier messages trimmed …]\n\n' + joined.slice(-Math.max(200, Math.round(maxC)));
+    return joined;
 }
 /** Cast ids named in this text (by id, name, handle, alias or saved-as name others gave them). */
 function mentionedIds(text) {
@@ -977,7 +1111,8 @@ function weatherModel() {
 function todayWeather() {
     const m = mem(); const today = storyDate(); const s = S(); if (!m || !today || !m.weather || (s.weather && s.weather.enabled === false)) return null;
     const d = (m.weather.days || {})[today]; if (!d) return null;
-    return { cond: d.cond || '', f: d.hi != null ? Number(d.hi) : d.temp != null ? Number(d.temp) : null };
+    const rawF = d.now != null ? d.now : (d.temp != null ? d.temp : d.hi);
+    return { cond: d.cond || '', f: rawF != null ? Number(rawF) : null, now: d.now != null ? Number(d.now) : null, hi: d.hi != null ? Number(d.hi) : null, lo: d.lo != null ? Number(d.lo) : null };
 }
 function weatherInjection() { const s = S(); const m = mem(); const today = storyDate(); if (!m || !s.weather || s.weather.enabled === false || s.weather.inject === false || !today || !m.weather) return ''; return WX.weatherNote(m.weather, today, s.weather.units || 'C', Math.max(0, numOr(s.weather.ahead, 3))); }
 /** Set the story's start date: mmdd 'MM-DD', time 'HH:MM', weekday, optional year. */
@@ -1275,11 +1410,11 @@ const HANDOFF_HEAD = '[Background continuity: things that happened on phones sin
 export function updateInjection(opt = {}) {
     const c = ctx(); const s = S();
     const clearAll = () => { if (!c.setExtensionPrompt) return; for (const k of [MODULE_STATIC, MODULE_WORLD, MODULE]) { try { c.setExtensionPrompt(k, '', 1, 0); } catch (e) { /* ignore */ } } };
-    if (!s.enabled || !c.setExtensionPrompt || !mem()) { clearAll(); state.injection = {}; state.injectionText = ''; state._injKey = null; return; }
+    if (!s.enabled || !c.setExtensionPrompt || !mem()) { clearAll(); state.injection = {}; state.injectionBlocks = []; state.injectionText = ''; state._injKey = null; return; }
     const mode = opt.mode || state.genMode || 'normal';
     const view = epistemicNow(mode);
     const tiers = { static: [], world: [], now: [] }; const tagged = [];
-    const add = (tier, key, text) => { if (!text) return; tiers[tier].push(text); tagged.push({ key, tokens: tokGuess(text) }); };
+    const add = (tier, key, text) => { if (!text) return; tiers[tier].push(text); tagged.push({ key, tier, text, tokens: tokGuess(text) }); };
     const m = mem();
     const r = scene(); const presentIds = r.present || r.top || [];
     // Static tier (deep, cache-friendly): direction, style, secret-name rules
@@ -1312,7 +1447,7 @@ export function updateInjection(opt = {}) {
         }
         if (rows.length) add('world', 'secrets', `[Hidden guidance for the characters in this scene. Never state, reveal or hint at these directly, and no other character knows them; let them steer only what each person chooses to do, say or avoid: ${rows.join(' | ')}]`);
     }
-    if (!view.isImpersonate) add('world', 'npcs', npcNarratorHint());
+    if (!view.isImpersonate) add('world', 'npcs', npcNarratorHint({ dryRun: !!opt.dryRun }));
     // Immediate tier: recap, offscreen, group beat, quest hints, handoff
     const gb = groupBeat(view); state.groupBeat = gb ? gb.ckey : null;
     if (s.narrator.recap) {
@@ -1356,13 +1491,15 @@ export function updateInjection(opt = {}) {
     }
     const tStatic = tiers.static.join('\n'), tWorld = tiers.world.join('\n'), tNow = tiers.now.join('\n');
     const allText = [tStatic, tWorld, tNow].filter(Boolean).join('\n');
+    const dNow = Math.max(0, numOr(s.narrator.depth, 1));
+    const dStatic = Math.max(0, numOr(s.narrator.staticDepth, 6));
+    const dWorld = Math.max(0, numOr(s.narrator.worldDepth, 4));
+    const tiered = s.narrator.tiered !== false;
     state.injection = tagged.reduce((o, t) => { o[t.key] = (o[t.key] || 0) + t.tokens; return o; }, {});
+    state.injectionBlocks = tagged.map(t => ({ key: t.key, tier: t.tier, depth: tiered ? (t.tier === 'static' ? dStatic : t.tier === 'world' ? dWorld : dNow) : dNow, tokens: t.tokens, source: 'est', text: t.text }));
     state.injectionText = allText; state._injKey = null;
     if (!allText) { clearAll(); updateBadge(); return; }
-    const dNow = Math.max(0, numOr(s.narrator.depth, 1));
-    if (s.narrator.tiered !== false) {
-        const dStatic = Math.max(0, numOr(s.narrator.staticDepth, 6));
-        const dWorld = Math.max(0, numOr(s.narrator.worldDepth, 4));
+    if (tiered) {
         c.setExtensionPrompt(MODULE_STATIC, tStatic, 1, tStatic ? dStatic : 0, false, 0);
         c.setExtensionPrompt(MODULE_WORLD, tWorld, 1, tWorld ? dWorld : 0, false, 0);
         c.setExtensionPrompt(MODULE, tNow, 1, tNow ? dNow : 0, false, 0);
@@ -1373,9 +1510,23 @@ export function updateInjection(opt = {}) {
     }
     updateBadge();
 }
+export async function inspectInjection({ refresh = false } = {}) {
+    if (refresh || !Array.isArray(state.injectionBlocks) || (!state.injectionBlocks.length && mem() && S().enabled)) {
+        updateInjection({ dryRun: true });
+    }
+    const fn = ctx().getTokenCountAsync;
+    const raw = (state.injectionBlocks || []).slice();
+    const blocks = await Promise.all(raw.map(async b => {
+        const r = await BUD.countTokens(b.text, fn);
+        return Object.assign({}, b, { tokens: r.tokens, source: r.source });
+    }));
+    const totalTokens = blocks.reduce((a, b) => a + b.tokens, 0);
+    const source = blocks.length && blocks.every(b => b.source === 'tokenizer') ? 'tokenizer' : (typeof fn === 'function' && !blocks.length ? 'tokenizer' : 'est');
+    return { blocks, totalTokens, source, tiered: S().narrator.tiered !== false, mode: state.genMode || 'normal' };
+}
 /** Optional: turn the chosen queue items into 2-4 sentences of prose with one small phone AI call. */
 async function weaveHandoff() {
-    const s = S(); if (s.story.queueStyle !== 'woven' || !s.ai.enabled) return;
+    const s = S(); if (s.story.queueStyle !== 'woven' || !bgAllowed(s)) return;
     const view = epistemicNow(state.genMode || 'normal');
     const h = computeHandoff(state.forceHandoff || [], view); if (!h.chosen.length) return;
     const sig = hash32(h.chosen.map(q => q.id).join(','));
@@ -1394,8 +1545,8 @@ async function weaveHandoff() {
 export async function onBeforeGenerate(type, _opts, dryRun) {
     if (!S().enabled || !mem()) return;
     const epoch = state.chatEpoch;
-    if (type === 'impersonate') { if (!dryRun) state.genMode = 'impersonate'; state.forceHandoff = null; state.forceOffscreen = null; updateInjection({ mode: 'impersonate' }); return; }
-    if (dryRun || type === 'quiet') { state.genMode = 'normal'; state.forceHandoff = null; state.forceOffscreen = null; updateInjection({ mode: 'normal' }); return; }
+    if (type === 'impersonate') { if (!dryRun) state.genMode = 'impersonate'; state.forceHandoff = null; state.forceOffscreen = null; updateInjection({ mode: 'impersonate', dryRun: !!dryRun }); return; }
+    if (dryRun || type === 'quiet') { state.genMode = 'normal'; state.forceHandoff = null; state.forceOffscreen = null; updateInjection({ mode: 'normal', dryRun: true }); return; }
     state.genMode = 'normal';
     // a swipe/regenerate re-sends what the replaced reply was told, so continuity survives rerolls
     const isReroll = type === 'swipe' || type === 'regenerate';
@@ -1516,7 +1667,7 @@ export function renderPopout() {
       const strip = host.querySelector('.phx-pop-unread'); if (strip) strip.innerHTML = ids.filter(id => counts[id]).map(id => `<button class="phx-unread-chip" data-unread-pov="${esc(id)}" title="Open ${esc(e.charById(id).name)}'s phone">${esc(e.charById(id).name)} <b>${counts[id]}</b></button>`).join(''); }
     const history = sums.filter(su => su.ckey !== th.ckey).reverse();
     const ph = phoneOf(pov);
-    if (s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !state.memory.noPhoneContent(pov) && !ph.backlogAt && !(state.backlogBusy || {})[pov] && s.ai && s.ai.enabled) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
+    if (s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !state.memory.noPhoneContent(pov) && !ph.backlogAt && !(state.backlogBusy || {})[pov] && bgAllowed(s)) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
     const html = e.renderPhone(th, { plotModel: plotModel(pov), settingsModel: settingsModel(pov), noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, seen: seenOf(pov), extraFeeds: ph.feeds, photoRoll: photoRoll(pov), backlog: backlogView(pov), hiddenChats: Object.keys(hiddenFor(pov)), ...appsFor(pov), appState: ph.appState, openPhoto: state.pop.openPhoto || '', picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: state.pop.screen || (sums.length || state.pop.fresh ? 'chat' : 'chats') });
     state.pop.screen = null; state.pop.openPhoto = null; state.pop.lockOnce = false; state.pop.event = false; state.pop.key = null;
     const emp = body && body.querySelector('.phx-empty'); if (emp) emp.remove();
@@ -1711,13 +1862,15 @@ function eventEnv() {
     const text = chat.filter(x => x && !x.is_system).slice(-(Number(s.story.sceneWindow) || 6)).map(x => EPI.stripHiddenText(String(x.mes || ''))).join('\n');
     const recent = validRecords().slice(-3).map(rr => parseCached(rr.script)).filter(Boolean);
     const day = m.clock && m.clock.day;
-    const firedToday = (m.eventLog || []).filter(l => l.day != null && l.day === day).length;
+    const isRoutineLog = l => !!(l && (l.routine || /^(outreach|rule|cad|photo|offlife):/.test(String(l.eventId || ''))));
+    const firedToday = (m.eventLog || []).filter(l => l.day != null && l.day === day && !isRoutineLog(l)).length;
     const wx = todayWeather();
     return {
         cast: m.cast || {}, prev: m.trigPrev || null, weather: wx ? Object.assign({}, wx, { prev: (m.trigPrev || {}).weather || '' }) : null,
+        hemisphere: (s.weather && s.weather.hemisphere) || 'north',
         quests: (m.quests || []).filter(q => q.enabled), acts: (m.acts || []).filter(a => a.turn === (m.turn || 0) - 1 || a.turn === (m.turn || 0)),
         turn: m.turn || 0, clock: m.clock, now: Date.now(), text, sceneTop: r.top, sceneAll: r.ranked.map(x => x.id), flags: new Set(m.flags || []),
-        firedToday, perDay: Number(s.events.perDay) || 0, location: [state.des && s.integrations.des.location ? state.des.location : '', (worldSheet().sections.current || {}).text || ''].filter(Boolean).join('\n'), weatherTags: [...recent.flatMap(t => t.moods || []), ...(state.des && s.integrations.des.weather && state.des.weather ? [state.des.weather] : [])],
+        firedToday, perDay: Number(s.events.perDay) || 0, location: [state.des && s.integrations.des.location ? state.des.location : '', (worldSheet().sections.current || {}).text || ''].filter(Boolean).join('\n'), weatherTags: [...recent.flatMap(t => t.moods || []), ...(wx && wx.cond ? [wx.cond] : []), ...(state.des && s.integrations.des.weather && state.des.weather ? [state.des.weather] : [])],
     };
 }
 /** Runs before each new user turn: fire due events (up to the per-turn cap) so the narrator hears about them this turn. */
@@ -1736,18 +1889,20 @@ function cadenceEvent(c) {
         prompt: `Routine activity: ${c.who === 'ai' ? 'pick the few people who would plausibly be active right now (people in the scene and their circles first)' : 'members of ' + tg.text} engage in ${where}${app && app.type === 'forum' ? ' (forum posts and replies, use "public" with app "forum")' : ''}: posting, replying and reacting to what is going on in the story now, each in their own voice. Keep it small (a few items), no big plot moves.${c.prompt ? ' Focus: ' + c.prompt : ''}` };
 }
 async function runCadence() {
-    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !s.ai || !s.ai.enabled || !s.ai.auto) return;
+    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !bgAllowed(s)) return;
     const turn = m.turn || 0;
     for (const c of cadenceList()) {
         if (!c.enabled || !(Number(c.every) > 0)) continue;
+        if (hasDeferred('cadence:' + c.id)) continue;
         if (c.last != null && turn - c.last < Number(c.every)) continue;
         if (c.last == null) { c.last = turn; continue; } // start counting from now
-        if ((c.triggers || []).length && !triggersHold(c.triggers, c.trigMatch, eventEnv(), {})) continue;
-        await fireEvent(cadenceEvent(c), { quiet: true, onDone: () => { c.last = turn; } });
+        if ((c.triggers || []).length && !triggersHold(c.triggers, c.trigMatch, eventEnv(), { lastTurn: c.last })) continue;
+        const cev = cadenceEvent(c);
+        await fireEvent(cev, { quiet: true, onDone: () => { c.last = turn; }, deferItem: { type: 'cadence', kind: 'cadence', dedupeKey: 'cadence:' + c.id, label: cev.name, payload: { id: c.id } } });
         if (epoch !== state.chatEpoch || mem() !== m) return;
     }
 }
-export async function runCadenceNow(id) { const c = cadenceList().find(x => x.id === id); if (!c) return false; const turn = (mem() && mem().turn) || 0; return fireEvent(cadenceEvent(c), { onDone: () => { c.last = turn; } }); }
+export async function runCadenceNow(id) { const c = cadenceList().find(x => x.id === id); if (!c) return false; const turn = (mem() && mem().turn) || 0; return fireEvent(cadenceEvent(c), { manual: true, onDone: () => { c.last = turn; } }); }
 const evAllowsPub = ev => !!ev && (ev.reach !== 'private' || !!ev.offscreenLife || (ev.outputs || []).some(x => ['social', 'news', 'forum'].includes(x)));
 /** v4.34: combine due automations within matching reach/knower buckets so public and disjoint private items never merge. */
 export async function flushBatch() {
@@ -1771,7 +1926,7 @@ export async function flushBatch() {
         if (epoch !== state.chatEpoch || !mem()) break;
         if (grp.length === 1) {
             const it = grp[0];
-            if (await fireEvent(it.ev, { prompt: it.prompt, env: it.env, quiet: it.quiet, noBatch: true, onDone: it.onDone })) count++;
+            if (await fireEvent(it.ev, { prompt: it.prompt, env: it.env, quiet: it.quiet, noBatch: true, onDone: it.onDone, approvedPrompt: it.approvedPrompt, deferItem: it.deferItem })) count++;
             continue;
         }
         const povName = nameOf(activePovNow() || defaultPov());
@@ -1784,17 +1939,129 @@ export async function flushBatch() {
             name: grp.map(it => it.ev.name).join(' + '), type: 'social', mode: 'surprise',
             reach: grp[0].ev.reach || 'mixed', offscreenLife: grp.some(it => !!it.ev.offscreenLife), targets: uniq(grp.flatMap(it => it.ev.targets || [])), outputs: uniq(grp.flatMap(it => it.ev.outputs || [])),
             tokens: cap ? Math.min(cap, sum) : sum, state: {}, conditions: {}, timing: {},
-            contextMessages: Math.max(...grp.map(it => it.ev.contextMessages != null && it.ev.contextMessages !== '' ? Number(it.ev.contextMessages) : Number(s.ai.contextMessages) || 8)),
+            contextMessages: Math.max(...grp.map(it => it.ev.contextMessages != null && it.ev.contextMessages !== '' ? Number(it.ev.contextMessages) : ctxMsgs(s))),
             prompt: `Several separate things happen on the phones this message. Write each one as its own small beat (they may touch each other only if it is natural):\n${parts.join('\n')}`,
         };
         const runAllDone = () => { for (const it of grp) if (typeof it.onDone === 'function') it.onDone(); };
-        if (await fireEvent(merged, { prompt: merged.prompt, env: grp[0].env, quiet: grp.every(it => it.quiet), noBatch: true, onDone: runAllDone })) count += grp.length;
+        const deferItems = grp.map(it => it.deferItem || { type: 'event', kind: it.ev.outreachFrom ? 'outreach' : it.ev.cadence ? 'cadence' : it.ev.routine ? 'rules' : 'events', dedupeKey: 'event:' + it.ev.id, label: it.ev.name, approvedPrompt: it.approvedPrompt ?? null, payload: ((mem() && mem().events) || []).some(x => x.id === it.ev.id) ? { evId: it.ev.id } : { evId: it.ev.id, ev: JSON.parse(JSON.stringify(it.ev)) } });
+        if (await fireEvent(merged, { prompt: merged.prompt, env: grp[0].env, quiet: grp.every(it => it.quiet), noBatch: true, onDone: runAllDone, deferItems })) count += grp.length;
     }
     return count;
 }
-/** v4.34 the one scheduler: events, outreach, rules and app activity, then one combined call, then the change snapshot. */
+const POST_REPLY_TYPES = new Set(['offscreen-life', 'memories', 'feed', 'offscreen', 'watcher', 'canon', 'lore']);
+async function executeDeferredItem(item, { manual = false } = {}) {
+    const m = mem(); if (!m || !item) return false;
+    const p = item.payload || {}; const dc = Math.max(1, Number(item.attempts) || 1);
+    switch (item.type) {
+        case 'event': {
+            const ev = (m.events || []).find(x => x.id === p.evId) || p.ev;
+            if (!ev) return true;
+            return await fireEvent(ev, { prompt: item.approvedPrompt || p.prompt || ev.prompt, quiet: !manual, noBatch: true, manual, deferredCount: dc, approvedPrompt: item.approvedPrompt, deferItem: { type: 'event', kind: item.kind, dedupeKey: item.dedupeKey, label: item.label, approvedPrompt: item.approvedPrompt, payload: p } });
+        }
+        case 'outreach':
+            return await sendOutreach(p.id || item.charId, { prompt: item.approvedPrompt || p.prompt, skipApprove: item.approvedPrompt != null || manual, rawPrompt: item.approvedPrompt != null, manual, deferredCount: dc });
+        case 'rule': {
+            const r = (m.rules || []).find(x => x.id === p.id);
+            if (!r) return true;
+            return await runRule(r, { force: true, approvedPrompt: item.approvedPrompt, manual, deferredCount: dc });
+        }
+        case 'cadence': {
+            const c = cadenceList().find(x => x.id === p.id);
+            if (!c) return true;
+            const turn = m.turn || 0; const cev = cadenceEvent(c);
+            return await fireEvent(cev, { quiet: !manual, noBatch: true, manual, deferredCount: dc, onDone: () => { c.last = turn; }, deferItem: { type: 'cadence', kind: 'cadence', dedupeKey: 'cadence:' + c.id, label: cev.name, payload: { id: c.id } } });
+        }
+        case 'offscreen-life':
+            return await runOffscreenLife({ force: true, ids: p.ids || null, manual, deferredCount: dc });
+        case 'memories':
+            return await runMemories({ force: true, ids: p.ids || null, manual, deferredCount: dc });
+        case 'feed': {
+            const st = { ok: false };
+            await runSharedFeed(p.feedKind, { quiet: !manual, manual, deferredCount: dc, _outerStatus: st, day: p.day });
+            if (st.ok && p.day != null && mem() === m) { m.feedsDoneDay = m.feedsDoneDay || {}; m.feedsDoneDay[p.feedKind] = Math.max(Number(m.feedsDoneDay[p.feedKind]) || 0, Number(p.day)); state.memory.save(); }
+            return st.ok;
+        }
+        case 'offscreen':
+            return await offscreenDay(p.day, { ids: p.ids || null, manual, deferredCount: dc, markDay: !!p.markDay });
+        case 'watcher':
+            return await runWatcher({ upTo: p.upTo, quiet: !manual, manual, deferredCount: dc });
+        case 'canon':
+            return await checkConflicts(p.entries || null, { quiet: !manual, manual, deferredCount: dc });
+        case 'lore':
+            return await draftLore(p.source, p.facts, { charId: p.charId || null, knowers: p.knowers || ['public'], ref: p.ref || null, force: true, manual, deferredCount: dc });
+        case 'copilot':
+            return await copilotAskAI({ manual, deferredCount: dc });
+        case 'mystery':
+            return await developMystery(p.id || item.charId, { quiet: !manual, manual, deferredCount: dc });
+        default:
+            return true;
+    }
+}
+/** Drain persistent budget-deferred jobs in priority order (never re-runs items deferred on the same turn). */
+export async function drainDeferred({ postOnly = false, excludePost = false } = {}) {
+    const epoch = state.chatEpoch; const m = mem(); const s = S();
+    if (!m || !bgAllowed(s) || state.drainingDeferred) return 0;
+    const curTurn = Number(m.turn) || 0;
+    const queue = BUD.sortedDeferred(m).filter(it => {
+        if ((Number(it.lastDeferredTurn) || 0) >= curTurn) return false;
+        const isPost = POST_REPLY_TYPES.has(it.type);
+        if (postOnly && !isPost) return false;
+        if (excludePost && isPost) return false;
+        return true;
+    });
+    if (!queue.length) return 0;
+    state.drainingDeferred = true;
+    let ran = 0; let dirty = false;
+    try {
+        for (const item of queue) {
+            if (epoch !== state.chatEpoch || mem() !== m || !bgAllowed(S())) break;
+            const live = (m.deferred || []).find(x => x && x.id === item.id);
+            if (!live) continue;
+            const prevAttempts = Number(live.attempts) || 1;
+            const beforeWaited = turnSpend().waited;
+            try { await executeDeferredItem(live, { manual: false }); }
+            catch (e) { if (isChatAbort(e)) break; console.warn('[Phone Sim] deferred job', live.type, e); }
+            if (epoch !== state.chatEpoch || mem() !== m) break;
+            const reDeferred = (Number(live.lastDeferredTurn) === curTurn && (Number(live.attempts) || 1) > prevAttempts) || (turnSpend().waited > beforeWaited && Number(live.lastDeferredTurn) === curTurn);
+            if (reDeferred) { dirty = true; break; } // preserve priority order; don't starve head item
+            if (BUD.removeDeferred(m, live.id)) { dirty = true; ran++; }
+        }
+        if (dirty && epoch === state.chatEpoch && mem() === m) state.memory.save();
+    } finally { if (epoch === state.chatEpoch) state.drainingDeferred = false; }
+    return ran;
+}
+export function deferredQueue() { return BUD.sortedDeferred(mem()); }
+export async function runDeferredNow(id) {
+    const epoch = state.chatEpoch; const m = mem(); if (!m) return false;
+    const item = (m.deferred || []).find(x => x && x.id === id); if (!item) return false;
+    BUD.removeDeferred(m, id); state.memory.save();
+    const res = await executeDeferredItem(item, { manual: true });
+    if (epoch === state.chatEpoch) { try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ } }
+    return res;
+}
+export function dropDeferred(id) { const m = mem(); if (!m) return false; const ok = BUD.removeDeferred(m, id); if (ok) { state.memory.save(); try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ } } return ok; }
+export function clearDeferred() { const m = mem(); if (!m) return; m.deferred = []; state.memory.save(); try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ } }
+export async function runAfterReplyAutomations() {
+    const epoch = state.chatEpoch; const alive = () => epoch === state.chatEpoch && !!mem();
+    if (!alive() || state.afterReplyBusy) return;
+    state.afterReplyBusy = true;
+    try {
+        try { await drainDeferred({ postOnly: true }); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] deferred post-reply', e); }
+        if (!alive()) return;
+        try { await runOffscreenLife(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] off-screen life', e); }
+        if (!alive()) return;
+        try { await runMemories(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] memories', e); }
+        if (!alive()) return;
+        try { await runSharedFeeds(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] shared feeds', e); }
+        if (alive()) { try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ } }
+    } finally { if (epoch === state.chatEpoch) state.afterReplyBusy = false; }
+}
+/** v4.34/v4.41 the one scheduler: drain deferred, run due automations, then optional post-reply jobs and change snapshot. */
 async function runAutomations() {
     const epoch = state.chatEpoch; const alive = () => epoch === state.chatEpoch && !!mem();
+    const afterReply = !!(S().automations && S().automations.afterReply);
+    try { await drainDeferred({ excludePost: afterReply }); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] deferred drain', e); }
+    if (!alive()) return;
     state.batch = [];
     try {
         try { await runEvents(); } catch (e) { if (!isChatAbort(e)) console.error('[Phone Sim] events', e); }
@@ -1809,13 +2076,18 @@ async function runAutomations() {
     } finally { if (epoch === state.chatEpoch) state.batch = null; }
     if (!alive()) return;
     try { runQuestTriggers(); } catch (e) { console.warn('[Phone Sim] quest triggers', e); }
-    try { await runOffscreenLife(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] off-screen life', e); }
-    if (!alive()) return;
-    try { sceneSeenTick(); } catch (e) { /* */ }
-    try { await runMemories(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] memories', e); }
-    if (!alive()) return;
-    try { await runSharedFeeds(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] shared feeds', e); }
-    if (!alive()) return;
+    if (afterReply) {
+        try { sceneSeenTick(); } catch (e) { /* */ }
+        state.pendingAfterReply = true;
+    } else {
+        try { await runOffscreenLife(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] off-screen life', e); }
+        if (!alive()) return;
+        try { sceneSeenTick(); } catch (e) { /* */ }
+        try { await runMemories(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] memories', e); }
+        if (!alive()) return;
+        try { await runSharedFeeds(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] shared feeds', e); }
+        if (!alive()) return;
+    }
     const m = mem(); if (m) { const wx = todayWeather(); m.trigPrev = triggerSnapshot(m.cast, wx && wx.cond); state.memory.save(); }
 }
 /** v4.37: who was in the scene when (m.sceneSeen[id] = last message they were in the scene). */
@@ -1857,9 +2129,9 @@ function memoryEntry(x, stamp) {
     };
 }
 /** Batched (or per-character when memories.perChar is on) memory extraction; writes the chat's lorebook or approval inbox. */
-export async function runMemories({ force = false, ids = null } = {}) {
+export async function runMemories({ force = false, ids = null, manual = false, deferredCount = 0 } = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); const o = s.memories || {}; if (!m) return 0;
-    if (!force && (!o.enabled || !s.ai.enabled || !s.ai.auto)) return 0;
+    if (!force && !manual && (!o.enabled || !bgAllowed(s) || hasDeferred('memories:all'))) return 0;
     const chat = ctx().chat || []; const maxMsg = Math.max(2, Number(o.maxMessages) || 16);
     if (m.memCursor == null) m.memCursor = Math.max(0, chat.length - (force ? maxMsg : 1));
     else m.memCursor = Math.min(m.memCursor, chat.length);
@@ -1884,8 +2156,8 @@ export async function runMemories({ force = false, ids = null } = {}) {
         const others = Object.values(m.cast).filter(c => c && !grp.includes(c) && (c.kind || 'character') !== 'entity' && c.kind !== 'mystery' && memNames(c.id).some(n => EPI.wordMatch(recent, n))).slice(0, 12).map(c => `- ${c.id}: ${c.name || c.id}`).join('\n');
         const user = `WHEN: ${stamp} (${clockText()})\n\nWHO MAY REMEMBER (write memories only for these, and only if they were physically there and aware):\n${sheet}\n\nOTHER PEOPLE WHO APPEAR (ids for "about"; they get no memories here):\n${others || '(none)'}\n\nWHAT HAPPENED (the story text since the last memories; the narration knows more than any one character did):\n${recent}`;
         let j;
-        try { j = parseJsonLoose(await callPhoneAI({ system: P.MEMORIES_SYSTEM, user }, s, { maxTokens: memoryTokens(grp.map(c => c.id)), label: 'memories', kind: 'memories', noPhotos: true, noPsyche: true, ids: grp.map(c => c.id), audience: grp.map(c => c.id) })); }
-        catch (err) { allOk = false; if (isChatAbort(err)) return 0; if (err && err.budget) break; console.warn('[Phone Sim] memories', err); continue; }
+        try { j = parseJsonLoose(await callPhoneAI({ system: P.MEMORIES_SYSTEM, user }, s, { maxTokens: memoryTokens(grp.map(c => c.id)), label: 'memories', kind: 'memories', noPhotos: true, noPsyche: true, ids: grp.map(c => c.id), audience: grp.map(c => c.id), manual, deferredCount })); }
+        catch (err) { allOk = false; if (isChatAbort(err)) return 0; if (err && err.budget) { if (!manual && epoch === state.chatEpoch && mem() === m) deferJob({ type: 'memories', kind: 'memories', dedupeKey: 'memories:all', label: 'Character memories', est: err.est, payload: { ids: ids || null } }); break; } console.warn('[Phone Sim] memories', err); continue; }
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const okIds = new Set(grp.map(c => c.id));
         const list = ((j && j.memories) || []).filter(x => x && x.content && okIds.has(state.memory.resolveId(x.who) || x.who)).map(x => Object.assign(x, { who: state.memory.resolveId(x.who) || x.who, about: (x.about || []).map(a => state.memory.resolveId(a) || a) }));
@@ -1918,11 +2190,12 @@ export async function memoryAction(id, act, text) {
     if (act === 'ok') await writeMemory(it);
 }
 /** One isolated call: the picked people message their own circles, post, and move their own lives forward. */
-export async function runOffscreenLife({ force = false, ids = null } = {}) {
-    const m = mem(); const s = S(); const o = s.offscreenLife || {}; if (!m || (!force && (!o.enabled || !s.ai.enabled || !s.ai.auto))) return false;
+export async function runOffscreenLife({ force = false, ids = null, manual = false, deferredCount = 0 } = {}) {
+    const m = mem(); const s = S(); const o = s.offscreenLife || {}; if (!m || (!force && !manual && (!o.enabled || !bgAllowed(s)))) return false;
     m.offLifeLast = m.offLifeLast ?? m.turn ?? 0;
     if (!force && (m.turn || 0) - m.offLifeLast < Math.max(1, Number(o.every) || 6)) return false;
-    const pick = (ids || offscreenCandidates().map(x => x.id)).slice(0, Math.max(1, Number(o.maxPeople) || 2)); if (!pick.length) return false;
+    if (!force && !manual && hasDeferred('offscreen-life:all')) return false;
+    const pick = (ids || offscreenCandidates().map(x => x.id)).filter(id => m.cast[id]).slice(0, Math.max(1, Number(o.maxPeople) || 2)); if (!pick.length) return false;
     const turn = m.turn || 0;
     const e = E();
     const circles = pick.map(id => { const c = m.cast[id]; const nets = Object.keys(c.networks || {}).map(n => ((m.networks || []).find(x => x.id === n) || {}).name || n); const grps = (e.GROUPS || []).filter(g => (g.real || [...(g.set || [])]).includes(id)).map(g => g.name); return `${nameOf(id)} (${id}): networks ${nets.join(', ') || 'none'}; group chats ${grps.join(', ') || 'none'}`; }).join('\n');
@@ -1931,7 +2204,7 @@ export async function runOffscreenLife({ force = false, ids = null } = {}) {
         outputs: ['dm', 'group', 'social'], tokens: Number(o.tokens) || 1500, state: {}, conditions: {}, timing: {},
         media: o.images ? { generate: true, where: 'ai', prompt: '' } : undefined,
         prompt: `OFF-SCREEN LIFE. These people are away from the main story right now, living their own lives:\n${circles}\nFor each person: what they are doing today because of THEIR OWN motivations, situation and priorities (their profile, inner world and secret agenda), and how it shows on phones: texts with people in their own circles, their group chats (members reply in their own voices), and at most one social post. Their networks may be active too. They know only what is listed for them under WHAT THEY KNOW and public news: they never mention, react to or hint at the main characters' current scene, places they are not at, or anything they could not know. Small, natural steps that develop their own threads; no big reveals and no resolving plot lines. Main characters who are not listed above may RECEIVE messages, but they do not reply in this content.\nAlso add to your JSON: "offscreen": [ { "id": "person id", "did": "one or two plain sentences of what they did (for continuity)" } ].` };
-    try { const ok = await fireEvent(ev, { prompt: ev.prompt, quiet: true, noBatch: true, onDone: () => { m.offLifeLast = turn; } }); return ok ? pick.length : 0; } catch (e) { console.warn('[Phone Sim] off-screen life', e); return 0; }
+    try { const ok = await fireEvent(ev, { prompt: ev.prompt, quiet: !manual, noBatch: true, manual, deferredCount, onDone: () => { m.offLifeLast = turn; }, deferItem: { type: 'offscreen-life', kind: 'offscreen-life', dedupeKey: 'offscreen-life:all', label: ev.name, payload: { ids: pick } } }); return ok ? pick.length : 0; } catch (e) { console.warn('[Phone Sim] off-screen life', e); return 0; }
 }
 /** Quest stages can move on by shared triggers too (stage.triggers, all must hold). */
 function runQuestTriggers() {
@@ -1939,8 +2212,8 @@ function runQuestTriggers() {
     const mesId = Math.max(0, (ctx().chat || []).length - 1);
     for (const q of m.quests || []) {
         const st = q.enabled && q.stages[q.stage]; if (!st || !(st.triggers || []).length || q.stage >= q.stages.length - 1) continue;
-        if (triggersHold(st.triggers, st.trigMatch, env, {})) {
-            const from = q.stage; q.stage++;
+        if (triggersHold(st.triggers, st.trigMatch, env, { lastTurn: q.stageTurn ?? 0 })) {
+            const from = q.stage; q.stage++; q.stageTurn = env.turn;
             q.stageHistory = [...(q.stageHistory || []), { from, to: q.stage, mesId, at: Date.now() }].slice(-40);
             state.memory.save(); toastr.info(`Quest "${q.name}" moved to stage ${q.stage + 1}.`, 'Phone Sim', { timeOut: 2500 });
         }
@@ -1948,9 +2221,12 @@ function runQuestTriggers() {
 }
 async function runEvents() {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !s.events.enabled || !(m.events || []).length) return;
+    const allowAi = bgAllowed(s);
     const env = eventEnv(); let fired = 0;
     for (const ev of m.events) {
         if (fired >= (Number(s.events.perTurn) || 1)) break;
+        if (ev.mode !== 'suggest' && !allowAi) continue;
+        if (hasDeferred('event:' + ev.id)) continue;
         const d = isDue(ev, env);
         if (d.arm) { armRandom(ev, env.turn); continue; }
         if (!d.due) continue;
@@ -1961,15 +2237,15 @@ async function runEvents() {
             toastr.info(`Event idea ready in the 🎬 Plot app: ${ev.name}`, 'Phone Sim', { timeOut: 3500 });
             continue;
         }
-        let prompt = ev.prompt;
+        let prompt = ev.prompt; let approvedPrompt = null;
         if (ev.mode === 'approve') {
             const ans = await approveEvent(ev, env);
             if (epoch !== state.chatEpoch || mem() !== m) return;
             if (ans.action === 'skip') { ev.enabled = ev.recurring; ev.state.lastTurn = env.turn; continue; }
             if (ans.action === 'delay') { ev.state.delayedUntil = env.turn + ans.turns; continue; }
-            prompt = ans.prompt;
+            prompt = ans.prompt; approvedPrompt = ans.prompt;
         }
-        const ok = await fireEvent(ev, { prompt, env, quiet: ev.mode === 'surprise' });
+        const ok = await fireEvent(ev, { prompt, env, quiet: ev.mode === 'surprise', approvedPrompt, deferItem: { type: 'event', kind: 'events', dedupeKey: 'event:' + ev.id, label: ev.name, approvedPrompt, payload: { evId: ev.id } } });
         if (epoch !== state.chatEpoch || mem() !== m) return;
         if (ok) fired++;
     }
@@ -1979,9 +2255,11 @@ async function runEvents() {
 async function approveEvent(ev, env) {
     const c = ctx(); const e = E();
     const reach = ev.reach === 'public' ? 'every phone' : ev.reach === 'private' ? 'only the phones involved' : 'a public headline + private reactions';
+    const evKind = ev.presence ? 'presence' : ev.outreachFrom ? 'outreach' : ev.routine ? 'rules' : 'events';
+    const est = BUD.estimateCall(evKind, S(), mem(), { fallbackCap: Number(ev.tokens) || S().events.tokens, preferFallback: true });
     const box = document.createElement('div'); box.className = 'phx-approve';
     box.innerHTML = `<h3>📣 Trigger event: ${esc(ev.name)}?</h3>
-      <small>${esc(ev.type)} · reaches ${esc(reach)} · outputs: ${esc((ev.outputs || []).join(', '))}${(ev.targets || []).length ? ' · about ' + esc(expandTargets(ev.targets).text) : ''} · up to ${Number(ev.tokens) || S().events.tokens} tokens</small>
+      <small>${esc(ev.type)} · reaches ${esc(reach)} · outputs: ${esc((ev.outputs || []).join(', '))}${(ev.targets || []).length ? ' · about ' + esc(expandTargets(ev.targets).text) : ''} · <span class="phx-est">${esc(est.badge)}</span></small>
       <label>What happens (edit before sending)<textarea class="text_pole" rows="4" data-ap="prompt">${esc(ev.prompt || '')}</textarea></label>
       <div class="phx-row"><label>Delay by <input class="text_pole" type="number" min="1" max="50" value="3" data-ap="turns" style="width:60px"> turns</label></div>`;
     let action = 'allow';
@@ -2010,13 +2288,14 @@ function eventExtras(ev) {
     return out.length ? '\n\n' + out.join('\n\n') : '';
 }
 /** One event call. Saves phone screens, public feed items and a Story Queue item; logs everything so it can be undone. */
-export async function fireEvent(ev, { prompt, env, quiet = false, preview = false, noBatch = false, onDone = null } = {}) {
+export async function fireEvent(ev, { prompt, env, quiet = false, preview = false, noBatch = false, onDone = null, manual = false, dryRun = false, deferredCount = 0, approvedPrompt = null, deferItem = null, deferItems = null } = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return false;
     env = env || eventEnv();
+    const evKind = ev.batchOf ? 'combined' : ev.offscreenLife ? 'offscreen-life' : ev.presence ? 'presence' : ev.outreachFrom ? 'outreach' : ev.cadence ? 'cadence' : ev.routine ? 'rules' : 'events';
     // v4.34: automations that come due on the same message share one call per reach/knower bucket (see flushBatch)
-    if (state.batch && !noBatch && !preview && !ev.photoId && !ev.isolated && S().automations.combine !== false) { state.batch.push({ ev, prompt, env, quiet, onDone }); return true; }
+    if (state.batch && !noBatch && !preview && !manual && !dryRun && !ev.photoId && !ev.isolated && S().automations.combine !== false) { state.batch.push({ ev, prompt, env, quiet, onDone, approvedPrompt, deferItem }); return true; }
     const e = E();
-    const t = quiet ? null : toastr.info(`${ev.name}…`, '📣 Phone Sim event', { timeOut: 0 });
+    const t = (quiet || dryRun) ? null : toastr.info(`${ev.name}…`, '📣 Phone Sim event', { timeOut: 0 });
     try {
         const tg = expandTargets(ev.targets || []); const targets = tg.text;
         const isPubEv = ev.reach === 'public';
@@ -2034,11 +2313,13 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
             reach: (ev.reach || 'mixed').toUpperCase(), targets: targets ? ` – about / reaching: ${targets}` : '', outputs: (ev.outputs || []).join(', ') || 'any',
             prompt: P.fillTemplate(prompt || ev.prompt || ev.name, { target: targets, pov: nameOf(activePovNow() || defaultPov()), user: ctx().name1, char: ctx().name2 }),
         });
-        const seed = preview ? { text: '', done: () => {} } : questSeed('event');
+        const seed = (preview || dryRun) ? { text: '', done: () => {} } : questSeed('event');
         let extras = eventExtras(ev);
         if (ev.isolated) { const who = (ev.knowIds || tg.ids).filter(id => m.cast[id] && (m.cast[id].kind || 'character') !== 'entity').slice(0, 5); extras += `\n\nPUBLIC EVENTS (the only shared news):\n${publicEventsSheet(6)}${who.length ? '\n\nWHAT THEY KNOW (each person knows ONLY their own list; never let anyone mention, react to or hint at anything outside it):\n' + who.map(id => `${nameOf(id)}:\n${knowledgeSheet(id)}`).join('\n\n') : ''}`; }
         const callIds = ev.isolated ? (ev.knowIds || tg.ids) : (isPrivEv ? privIds : undefined);
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + extras + seed.text }, s, { maxTokens: Number(ev.tokens) || s.events.tokens || 1200, kind: ev.batchOf ? 'combined' : ev.offscreenLife ? 'offscreen-life' : ev.presence ? 'presence' : ev.outreachFrom ? 'outreach' : ev.cadence ? 'cadence' : ev.routine ? 'rules' : 'events', label: ev.name, eventId: ev.id, eventIds: evIds, isolated: !!ev.isolated, isPublic: isPubEv, noPsyche: isPubEv, psycheOnly: isPrivEv && privIds.length > 0, psycheIds: senderIds || callIds, ids: callIds, viewer: senderIds || callIds, audience: isPubEv ? [] : (isPrivEv ? privIds : undefined), noUndo: !!preview, preview: !!preview }));
+        const rawOut = await callPhoneAI({ system: sys, user: user + extras + seed.text }, s, { maxTokens: Number(ev.tokens) || s.events.tokens || 1200, kind: evKind, label: ev.name, eventId: ev.id, eventIds: evIds, isolated: !!ev.isolated, isPublic: isPubEv, noPsyche: isPubEv, psycheOnly: isPrivEv && privIds.length > 0, psycheIds: senderIds || callIds, ids: callIds, viewer: senderIds || callIds, audience: isPubEv ? [] : (isPrivEv ? privIds : undefined), noUndo: !!(preview || dryRun), preview: !!(preview || dryRun), manual, dryRun, deferredCount });
+        if (dryRun) return rawOut;
+        const j = parseJsonLoose(rawOut);
         if (epoch !== state.chatEpoch || mem() !== m) return false;
         const scripts = (j.phones || []).map(p => typeof p === 'string' ? p : p && p.script).filter(x => x && HEADER_RE.test(x));
         if (preview) return { scripts, j };
@@ -2047,7 +2328,8 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         const worldUpd = Object.assign({}, j, { phones: [] });
         if (!allowPubFeed && Array.isArray(worldUpd.apps)) worldUpd.apps = worldUpd.apps.filter(a => a && !state.memory.sharedFeeds.has(slug(a.app)));
         applyWorldUpdates(worldUpd); rebuildEngine();
-        const log = { id: 'el' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), eventId: ev.id, name: ev.name, at: Date.now(), turn: env.turn, day: m.clock && m.clock.day, summary: j.summary || ev.name, recordKeys: [], publicIds: [], queueId: null, flags: [] };
+        const isRoutine = !!(ev.routine || ev.outreachFrom || ev.cadence || ev.offscreenLife || (ev.batchOf && ev.batchOf.length && ev.batchOf.every(x => x.routine || x.outreachFrom || x.cadence || x.offscreenLife)));
+        const log = { id: 'el' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), eventId: ev.id, name: ev.name, routine: isRoutine, at: Date.now(), turn: env.turn, day: m.clock && m.clock.day, summary: j.summary || ev.name, recordKeys: [], publicIds: [], queueId: null, flags: [] };
         scripts.forEach(sc => { const r = addUserRecord('event', sc, { eventLog: log.id }); log.recordKeys.push(r.key); });
         if (allowPubFeed) (j.public || []).forEach(pf => {
             if (!pf || !Array.isArray(pf.items)) return; const k = slug(pf.app === 'alert' ? 'news' : pf.app || 'news') || 'news';
@@ -2092,7 +2374,21 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         decorateAll();
         return true;
     } catch (err) {
-        if ((err && err.budget) || isChatAbort(err) || epoch !== state.chatEpoch) return false; // waits for the next message or chat changed
+        if (err && err.budget) {
+            if (!manual && !preview && !dryRun && epoch === state.chatEpoch && mem() === m) {
+                if (Array.isArray(deferItems) && deferItems.length) {
+                    for (const di of deferItems) BUD.enqueueDeferred(m, Object.assign({}, di, { est: err.est }));
+                    state.memory.save();
+                } else if (deferItem) {
+                    deferJob(Object.assign({}, deferItem, { est: err.est, approvedPrompt: deferItem.approvedPrompt ?? approvedPrompt }));
+                } else {
+                    const known = (m.events || []).some(x => x.id === ev.id);
+                    deferJob({ type: 'event', kind: evKind, dedupeKey: 'event:' + ev.id, label: ev.name, est: err.est, approvedPrompt, payload: known ? { evId: ev.id } : { evId: ev.id, ev: JSON.parse(JSON.stringify(ev)) } });
+                }
+            }
+            return false;
+        }
+        if (isChatAbort(err) || epoch !== state.chatEpoch) return false;
         console.error('[Phone Sim] event failed', err); toastr.warning(String(err.message || err), `Phone Sim: event "${ev.name}" failed`);
         return false;
     } finally { if (t) toastr.clear(t); }
@@ -2123,7 +2419,7 @@ export async function suggestEvents() {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return [];
     const t = toastr.info('Thinking up events…', 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseJsonLoose(await callPhoneAI({ system: P.SUGGEST_EVENTS_SYSTEM, user: `STORY SO FAR:\n${storyContext(Math.max(10, s.ai.contextMessages))}\n\n${worldFor('events')}\n\nCAST:\n${relevantCastSheet(storyContext(6))}\n\nWrite the JSON now.` }, s, { maxTokens: 1200, kind: 'suggest', label: 'Suggest events' }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.SUGGEST_EVENTS_SYSTEM, user: `STORY SO FAR:\n${storyContext(ctxMsgs(s))}\n\n${worldFor('events')}\n\nCAST:\n${relevantCastSheet(storyContext(ctxMsgs(s, 6)))}\n\nWrite the JSON now.` }, s, { maxTokens: 1200, kind: 'suggest', label: 'Suggest events' }));
         if (epoch !== state.chatEpoch || mem() !== m) return [];
         const out = (j.events || []).map(x => newEvent({ name: x.name, type: x.type || 'world', reach: x.reach || 'mixed', outputs: Array.isArray(x.outputs) && x.outputs.length ? x.outputs : ['alert', 'news', 'group'], prompt: x.prompt || '', chance: Math.max(1, Math.min(100, Number(x.chance) || s.events.chance)), conditions: { keywords: x.keywords || '' }, enabled: false, mode: s.events.mode, tokens: s.events.tokens }));
         m.events.push(...out); state.memory.save();
@@ -2158,7 +2454,7 @@ export async function fillAutomation(ev, direction) {
     const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !String(direction || '').trim()) return null;
     const t = toastr.info('Setting it up…', 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_FILL_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR (short):\n${storyContext(6)}\n\nCURRENT SETTINGS (keep what the direction does not change):\n${JSON.stringify({ name: ev.name, prompt: ev.prompt, triggers: ev.triggers || [], targets: ev.targets, outputs: ev.outputs })}\n\nTHE USER WANTS:\n${direction}\n\nWrite the JSON now.` }, s, { maxTokens: 900, kind: 'suggest', label: 'Fill automation' }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_FILL_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR (short):\n${storyContext(ctxMsgs(s, 6))}\n\nCURRENT SETTINGS (keep what the direction does not change):\n${JSON.stringify({ name: ev.name, prompt: ev.prompt, triggers: ev.triggers || [], targets: ev.targets, outputs: ev.outputs })}\n\nTHE USER WANTS:\n${direction}\n\nWrite the JSON now.` }, s, { maxTokens: 900, kind: 'suggest', label: 'Fill automation' }));
         if (epoch !== state.chatEpoch || mem() !== m) return null;
         const c = cleanAutomation(j.automation || j); const why = j.why || '';
         Object.assign(ev, c); ev.state = ev.state || {}; state.memory.save();
@@ -2171,7 +2467,7 @@ export async function automationIdeas(direction = '') {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return [];
     const t = toastr.info('Thinking up automations…', 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_IDEAS_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR:\n${storyContext(Math.max(10, s.ai.contextMessages))}\n\n${worldFor('events')}\n\n${direction ? 'THE USER WANTS IDEAS ABOUT: ' + direction + '\n\n' : ''}Write the JSON now.` }, s, { maxTokens: 1800, kind: 'suggest', label: 'Automation ideas' }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.AUTOMATION_IDEAS_SYSTEM, user: `${automationLists()}\n\nSTORY SO FAR:\n${storyContext(ctxMsgs(s))}\n\n${worldFor('events')}\n\n${direction ? 'THE USER WANTS IDEAS ABOUT: ' + direction + '\n\n' : ''}Write the JSON now.` }, s, { maxTokens: 1800, kind: 'suggest', label: 'Automation ideas' }));
         if (epoch !== state.chatEpoch || mem() !== m) return [];
         const out = (j.automations || j.events || []).map(x => newEvent(Object.assign(cleanAutomation(x), { enabled: false, why: x.why || '' })));
         m.events.push(...out); state.memory.save();
@@ -2233,7 +2529,7 @@ export async function pullWorld({ refresh = false, only = null, preview = true }
         const sources = await gatherWorldSources(sheet.sources);
         if (epoch !== state.chatEpoch || mem() !== m) return null;
         if (!sources.trim()) throw new Error('No sources selected.');
-        const j = parseJsonLoose(await callPhoneAI({ system: P.WORLD_SYSTEM, user: P.fillTemplate(P.WORLD_USER, { sources, focus: only ? `Only fill these sections: ${only.join(', ')}.\n` : '' }) }, s, { maxTokens: 2000 }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.WORLD_SYSTEM, user: P.fillTemplate(P.WORLD_USER, { sources, focus: only ? `Only fill these sections: ${only.join(', ')}.\n` : '' }) }, s, { maxTokens: 2000, kind: 'world', label: 'world sheet pull' }));
         if (epoch !== state.chatEpoch || mem() !== m) return null;
         if (preview) return j;
         mergePulled(sheet, j, { refresh, only }); state.memory.save(); return j;
@@ -2252,7 +2548,7 @@ function questSeed(kind) {
 }
 export async function draftQuestStages(q) {
     const s = S();
-    const j = parseJsonLoose(await callPhoneAI({ system: P.QUEST_BRIEF_SYSTEM, user: `HIDDEN PREMISE (for planning only; it will never be shown):\n${q.premise}\n\n${worldFor('quests')}\n\nWrite the JSON now.` }, s, { maxTokens: 900 }));
+    const j = parseJsonLoose(await callPhoneAI({ system: P.QUEST_BRIEF_SYSTEM, user: `HIDDEN PREMISE (for planning only; it will never be shown):\n${q.premise}\n\n${worldFor('quests')}\n\nWrite the JSON now.` }, s, { maxTokens: 900, kind: 'quests', label: 'quest stage draft' }));
     return (j.stages || []).map(x => ({ name: x.name || '', brief: x.brief || '', obviousness: x.obviousness || 'faint', every: Number(x.every) || 8, advance: x.advance || '' }));
 }
 function questHintsForNarrator() {
@@ -2274,14 +2570,14 @@ function loreBookFor(source, charId) {
 }
 const loreOn = (source, charId) => { const c = loreCfg(source, charId); return !!(c.on || (charId && mem().cast[charId] && mem().cast[charId].lore && mem().cast[charId].lore.on)); };
 /** Ask the phone AI to draft entries for some confirmed facts; they go to the Lore inbox (or straight into the book). */
-export async function draftLore(source, facts, { charId = null, knowers = ['public'], ref = null, force = false } = {}) {
+export async function draftLore(source, facts, { charId = null, knowers = ['public'], ref = null, force = false, manual = false, deferredCount = 0 } = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !facts || !String(facts).trim()) return [];
-    if (!force && !loreOn(source, charId)) return [];
+    if (!force && !manual && (!loreOn(source, charId) || !bgAllowed(s))) return [];
     const d = loreCfg(source, charId);
     try {
         const kindText = { world: 'world facts (setting)', events: 'something that happened (an event)', quests: 'faint foreshadowing texture for the narrator (never a reveal)', characters: `facts about ${charId ? nameOf(charId) : 'a character'}` }[source];
         const who = knowers.includes('public') ? 'public / common knowledge' : knowers.map(nameOf).join(', ');
-        const j = parseJsonLoose(await callPhoneAI({ system: P.LORE_SYSTEM, user: P.fillTemplate(P.LORE_USER, { kind: kindText, knowers: who, defaults: defaultsText(d), facts }) }, s, { maxTokens: 1500 }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.LORE_SYSTEM, user: P.fillTemplate(P.LORE_USER, { kind: kindText, knowers: who, defaults: defaultsText(d), facts }) }, s, { maxTokens: 1500, kind: 'lore', label: `lore: ${source}`, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return [];
         const book = loreBookFor(source, charId);
         const items = (j.entries || []).filter(x => x && x.content).map(x => ({ id: 'lo' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), source, charId, book, entry: tvEntry(toEntry(x, d)), knowers, ref, at: Date.now() }));
@@ -2290,7 +2586,10 @@ export async function draftLore(source, facts, { charId = null, knowers = ['publ
         if (epoch !== state.chatEpoch || mem() !== m) return [];
         state.memory.save();
         return items;
-    } catch (err) { if ((err && err.budget) || isChatAbort(err) || epoch !== state.chatEpoch) return []; console.error('[Phone Sim] lore', err); toastr.warning(String(err.message || err), 'Phone Sim: lorebook draft failed'); return []; }
+    } catch (err) {
+        if (err && err.budget) { if (!manual && epoch === state.chatEpoch && mem() === m) deferJob({ type: 'lore', kind: 'lore', dedupeKey: `lore:${source}:${ref || charId || hash32(String(facts))}`, label: `Lore draft (${source})`, est: err.est, charId: charId || '', payload: { source, facts: String(facts).slice(0, 8000), charId, knowers, ref } }); return []; }
+        if (isChatAbort(err) || epoch !== state.chatEpoch) return []; console.error('[Phone Sim] lore', err); toastr.warning(String(err.message || err), 'Phone Sim: lorebook draft failed'); return [];
+    }
 }
 let WI = null;
 async function wiModule() { if (!WI) { try { WI = await import('/scripts/world-info.js'); } catch (e) { WI = {}; } } return WI; }
@@ -2386,19 +2685,20 @@ export async function imagesPass({ scripts = [], j = {}, event = null } = {}) {
         if (!slots.length) return [];
         const env = { turn: m.turn, day: (m.clock && m.clock.day) || 0 };
         const go = [];
+        const paused = !bgAllowed(s);
         for (const sl of slots) {
             const capped = !underCaps([...(m.imageLog || []), ...go.map(() => env)], im, env);
-            if (im.approval === 'manual' || capped) m.imageSlots.push(Object.assign({}, sl, { at: Date.now(), reason: capped ? 'limit' : 'manual' }));
+            if (paused || im.approval === 'manual' || capped) m.imageSlots.push(Object.assign({}, sl, { at: Date.now(), reason: paused ? 'paused' : capped ? 'limit' : 'manual' }));
             else go.push(sl);
         }
         m.imageSlots = m.imageSlots.slice(-60); state.memory.save();
         if (!go.length) return [];
-        return await generateImages(go, { ask: im.approval === 'ask' });
+        return await generateImages(go, { ask: im.approval === 'ask', background: true });
     } catch (e) { console.warn('[Phone Sim] images', e); return []; }
 }
 /** Join comma-separated term lists without repeats ("text, watermark" twice -> once). */
 const uniqTerms = parts => { const seen = new Set(); return parts.filter(Boolean).join(',').split(',').map(t => t.trim()).filter(t => t && !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase())).join(', '); };
-async function imagePrompts(slots, mode) {
+async function imagePrompts(slots, mode, { background = false, manual = false } = {}) {
     const s = S(); const im = s.images;
     const ready = slots.filter(x => x.prompt), need = slots.filter(x => !x.prompt);
     const tpl = x => Object.assign({}, x, { prompt: templatePrompt(x, im, ((E().charById(x.owner) || {}).look) || ''), negative: im.negative });
@@ -2409,26 +2709,31 @@ async function imagePrompts(slots, mode) {
         try {
             const castIds = [...new Set([...need.map(x => x.owner), ...scene().top])];
             const user = P.fillTemplate(P.IMAGE_USER, {
-                style: im.style || '(none)', world: worldFor('images', { includeHidden: false }), context: storyContext(Math.min(6, s.ai.contextMessages), null, { viewer: 'public' }), looks: looksSheet(castIds),
+                style: im.style || '(none)', world: worldFor('images', { includeHidden: false }), context: storyContext(ctxMsgs(s, 6), null, { viewer: 'public' }), looks: looksSheet(castIds),
                 slots: need.map(x => `- id: ${x.id} | kind: ${x.use} | on ${nameOf(x.owner)}'s phone | shows: ${x.desc}${x.near ? `\n  around it: ${x.near.replace(/\n/g, ' / ')}` : ''}`).join('\n'),
             });
-            const j = parseJsonLoose(await callPhoneAI({ system: P.IMAGE_SYSTEM, user }, s, { maxTokens: 900, noUndo: true, isPublic: true, noPsyche: true, kind: 'pictures' }));
+            const j = parseJsonLoose(await callPhoneAI({ system: P.IMAGE_SYSTEM, user }, s, { maxTokens: 900, noUndo: true, isPublic: true, noPsyche: true, kind: 'pictures', label: 'picture prompt', background, manual }));
             const by = new Map((j.prompts || []).map(p => [String(p.id || '').toLowerCase(), p]));
             made = need.map(x => { const p = by.get(x.id); return p && p.prompt ? Object.assign({}, x, { nameParts: { kind: SCHEMA_TYPES[String(p.type || '').toLowerCase()] || '', situation: Array.isArray(p.situation) ? p.situation : [], desc: p.desc || '' }, prompt: [im.style, p.prompt].filter(Boolean).join(', '), negative: uniqTerms([im.negative, p.negative]), people: p.people || [] }) : tpl(x); });
-        } catch (e) { console.warn('[Phone Sim] image prompt AI failed, using the template', e); made = need.map(tpl); }
+        } catch (e) { if (isChatAbort(e)) throw e; console.warn('[Phone Sim] image prompt AI failed, using the template', e); made = need.map(tpl); }
     }
     return [...ready.map(x => Object.assign({ negative: im.negative }, x)), ...made];
 }
-async function askImage(slot) {
+async function askImage(slot, { needsAiPrompt = false } = {}) {
     const c = ctx(); const id = 'phx-imgask-' + Date.now();
-    let text = slot.prompt;
+    let text = slot.prompt || '';
     const onInput = ev => { if (ev.target && ev.target.id === id) text = ev.target.value; };
     document.addEventListener('input', onInput, true);
     try {
-        const html = `<div class="phx-imgask"><h3>🎨 Generate a picture?</h3><p><b>${esc(slot.desc)}</b> · ${esc(slot.use)} on ${esc(nameOf(slot.owner))}'s phone</p><label>Prompt (edit freely)</label><textarea id="${id}" class="text_pole" rows="6">${esc(slot.prompt)}</textarea><small>Negative: ${esc(slot.negative || '(none)')}</small></div>`;
-        const r = await c.callGenericPopup(html, c.POPUP_TYPE.TEXT, '', { okButton: 'Generate', cancelButton: 'Skip', customButtons: [{ text: 'Later', result: 3 }, { text: 'Always generate', result: 4 }], wide: true });
+        const est = needsAiPrompt ? BUD.estimateCall('pictures', S(), mem(), { images: 1 }) : null;
+        const imgCost = !needsAiPrompt ? BUD.formatCost(BUD.calcCost({ images: 1 }, S().usage || {})) : '';
+        const note = needsAiPrompt
+            ? `<small class="phx-est">No AI call spent yet · ${esc(est.badge)}</small><label>Optional custom prompt (leave blank to let the phone AI write it after you approve)</label>`
+            : `${imgCost ? `<small class="phx-est">≈${esc(imgCost)} per picture</small>` : ''}<label>Prompt (edit freely)</label>`;
+        const html = `<div class="phx-imgask"><h3>🎨 Generate a picture?</h3><p><b>${esc(slot.desc)}</b> · ${esc(slot.use)} on ${esc(nameOf(slot.owner))}'s phone</p>${note}<textarea id="${id}" class="text_pole" rows="${needsAiPrompt ? 4 : 6}" placeholder="${needsAiPrompt ? 'Leave blank for AI-written prompt…' : ''}">${esc(text)}</textarea><small>Negative: ${esc(slot.negative || S().images.negative || '(none)')}</small></div>`;
+        const r = await c.callGenericPopup(html, c.POPUP_TYPE.TEXT, '', { okButton: needsAiPrompt ? 'Write prompt & generate' : 'Generate', cancelButton: 'Skip', customButtons: [{ text: 'Later', result: 3 }, { text: 'Always generate', result: 4 }], wide: true });
         if (r === 4) { S().images.approval = 'auto'; saveSettings(); }
-        return r === 1 || r === 4 ? { go: true, prompt: text } : { go: false, later: r === 3 };
+        return r === 1 || r === 4 ? { go: true, prompt: String(text || '').trim() } : { go: false, later: r === 3 };
     } finally { document.removeEventListener('input', onInput, true); }
 }
 /** Where a picture is stored: user/images/PhoneSim_chat_<chat id>/<owner>__<kind>__<event>__<condition>__<name>.<ext> (library when scope says so) */
@@ -2503,15 +2808,32 @@ async function renderImage(prompt, negative, slot) {
     } catch (e) { if (isChatAbort(e) || (e && e.name === 'AbortError') || epoch !== state.chatEpoch) throw e; console.warn('[Phone Sim] could not move the picture into the phone folders, keeping SillyTavern\'s copy', e); return url; }
 }
 /** Generate pictures for slots. ask=true shows the prompt first. Returns the ids that got a picture. */
-export async function generateImages(slots, { ask = false, force = false, promptMode = '' } = {}) {
+export async function generateImages(slots, { ask = false, force = false, promptMode = '', background = false, manual = false } = {}) {
     const epoch = state.chatEpoch; const m = mem(); if (!m || !slots.length) return [];
     const done = [];
-    const withPrompts = await imagePrompts(slots, promptMode);
+    const aiPromptMode = (promptMode || S().images.promptMode) === 'ai';
+    let withPrompts; let alreadyAsked = false;
+    if (ask && aiPromptMode && slots.some(x => !x.prompt)) {
+        // Ask BEFORE spending the AI image-prompt call so skipped/later slots cost zero tokens.
+        alreadyAsked = true;
+        const approved = [];
+        for (const sl of slots) {
+            if (epoch !== state.chatEpoch || mem() !== m) return done;
+            const a = await askImage(sl, { needsAiPrompt: !sl.prompt });
+            if (epoch !== state.chatEpoch || mem() !== m) return done;
+            if (!a.go) { if (a.later && !m.imageSlots.some(x => x.id === sl.id)) m.imageSlots.push(Object.assign({}, sl, { at: Date.now(), reason: 'later' })); continue; }
+            approved.push(a.prompt ? Object.assign({}, sl, { prompt: a.prompt }) : sl);
+        }
+        if (!approved.length) { state.memory.save(); return done; }
+        withPrompts = await imagePrompts(approved, promptMode, { background: false, manual: true });
+    } else {
+        withPrompts = await imagePrompts(slots, promptMode, { background, manual });
+    }
     if (epoch !== state.chatEpoch || mem() !== m) return done;
     for (const sl of withPrompts) {
         if (epoch !== state.chatEpoch || mem() !== m) return done;
         let prompt = sl.prompt;
-        if (ask) {
+        if (ask && !alreadyAsked) {
             const a = await askImage(sl);
             if (epoch !== state.chatEpoch || mem() !== m) return done;
             if (!a.go) { if (a.later && !m.imageSlots.some(x => x.id === sl.id)) m.imageSlots.push(Object.assign({}, sl, { at: Date.now(), reason: 'later' })); continue; }
@@ -2529,7 +2851,8 @@ export async function generateImages(slots, { ask = false, force = false, prompt
             if (epoch !== state.chatEpoch || mem() !== m) return done;
             m.images[sl.id] = { url, prompt, negative: sl.negative || '', use: sl.use, owner: sl.owner, desc: sl.desc, at: Date.now(), day: (m.clock && m.clock.day) || 0, turn: m.turn };
             m.imageSlots = (m.imageSlots || []).filter(x => x.id !== sl.id);
-            if (m.usage) m.usage.images++; else m.usage = { calls: 0, inTok: 0, outTok: 0, images: 1, since: Date.now() };
+            BUD.recordUsage(m, { kind: 'pictures', images: 1, countCall: false, isBackground: background && !manual && !alreadyAsked });
+            logCall({ kind: 'pictures', label: `image: ${sl.desc || sl.id}`, image: true, in: 0, out: 0 });
             (m.imageLog || (m.imageLog = [])).push({ id: sl.id, turn: m.turn, day: (m.clock && m.clock.day) || 0, at: Date.now() }); m.imageLog = m.imageLog.slice(-100);
             if (sl.use === 'portraits' || sl.use === 'wallpapers') { const cc = m.cast[sl.owner]; if (cc) { if (sl.use === 'portraits') cc.avatar = url; else cc.bgDay = url; } }
             if (S().images.queue && sl.use !== 'portraits' && sl.use !== 'wallpapers') queueStory({ kind: 'image', text: `${nameOf(sl.owner)}'s phone shows a photo: ${sl.desc}`, chars: [sl.owner], knowers: [sl.owner], by: sl.owner, minor: false });
@@ -2599,13 +2922,49 @@ async function thumbB64(url, max = 512) {
     const cv = document.createElement('canvas'); cv.width = Math.max(1, Math.round((img.naturalWidth || max) * k)); cv.height = Math.max(1, Math.round((img.naturalHeight || max) * k));
     cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height); return cv.toDataURL('image/jpeg', 0.8).split(',')[1];
 }
+/** Logged wrapper around callVisionAI so vision calls count in usage, callLog, and turn spend. */
+async function callVisionLogged(prompt, b64, s = S(), { label = 'read picture', manual = true } = {}) {
+    const epoch = state.chatEpoch;
+    const cap = BUD.getKindCap(s, 'vision', 500, { m: mem() });
+    const estIn = tokGuess(prompt) + 258; // ~1 image tile estimate when API omits usage
+    const isBg = !manual;
+    const gate = budgetGate('vision', estIn + cap, label, { isBackground: isBg, manual });
+    let usedTokens = 0; let counted = false;
+    try {
+        const res = await callVisionAI(prompt, b64, s, { maxTokens: cap, signal: state.chatAbort && state.chatAbort.signal });
+        if (epoch !== state.chatEpoch) throw new ChatChangedError();
+        const u = res.usage || { inTok: estIn, outTok: tokGuess(res.text), cachedTok: 0, reasoningTok: 0, source: 'est' };
+        usedTokens = u.inTok + u.outTok; counted = true;
+        const m = mem();
+        if (m) {
+            BUD.recordUsage(m, { kind: 'vision', inTok: u.inTok, outTok: u.outTok, cachedTok: u.cachedTok, reasoningTok: u.reasoningTok, source: u.source, isBackground: isBg, vision: true });
+            logCall({ kind: 'vision', label, in: u.inTok, out: u.outTok, cached: u.cachedTok || 0, reasoning: u.reasoningTok || 0, cap, src: u.source, model: res.model || '', finish: res.finishReason || '', manual: manual || undefined });
+        }
+        try { api && api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
+        return res;
+    } catch (err) {
+        if (!isChatAbort(err) && epoch === state.chatEpoch) {
+            const eu = (err && err.usage) || { inTok: estIn, outTok: 0, cachedTok: 0, reasoningTok: 0, source: 'est' };
+            usedTokens = eu.inTok + eu.outTok; counted = true;
+            const m = mem();
+            if (m) {
+                BUD.recordUsage(m, { kind: 'vision', inTok: eu.inTok, outTok: eu.outTok, source: eu.source, isBackground: isBg, vision: true, failed: true });
+                logCall({ kind: 'vision', label, in: eu.inTok, out: eu.outTok, cap, src: eu.source, failed: true, error: String((err && err.message) || err).slice(0, 200) });
+            }
+        }
+        throw err;
+    } finally { BUD.reconcileBudget(gate.token, { usedTokens, counted }); }
+}
+export async function testVision(s = S()) {
+    return testVisionRaw(s, { caller: (prompt, b64) => callVisionLogged(prompt, b64, s, { label: 'vision test', manual: true }) });
+}
 /** Look at one picture with the picture reader and say what it shows. */
-export async function visionDescribe(it) {
+export async function visionDescribe(it, { manual = true } = {}) {
     const s = S(); const cast = castForMedia();
     const ids = cast.map(c => c.id);
     const prompt = `${P.VISION_NAME_SYSTEM}\n\nCAST (id | name | other names):\n${cast.map(c => `${c.id} | ${c.name || nameOf(c.id)}${c.aliases.length ? ' | ' + c.aliases.join(', ') : ''}`).join('\n')}\n\nLOOKS:\n${looksSheet(ids.slice(0, 12))}\n\nFOLDER: ${it.folder || it.src} (a hint only)`;
-    const text = await callVisionAI(prompt, await thumbB64(it.url), s);
-    if (mem() && mem().usage) mem().usage.calls = (mem().usage.calls || 0) + 1;
+    const res = await callVisionLogged(prompt, it._b64 || await thumbB64(it.url), s, { label: `vision: ${it.file || it.key || 'picture'}`, manual });
+    const text = res.text;
     let j; try { j = parseJsonLoose(text); } catch (e) { j = { desc: String(text).replace(/[^\w\s'-]/g, ' ').trim().split(/\s+/).slice(0, 4).join(' ') }; }
     const owner = j.owner === 'shared' ? 'shared' : state.memory.resolveId(j.owner || '') || '';
     return { key: it.key, owner, kind: MEDIA_KINDS.some(k => k[0] === j.kind) ? j.kind : '', desc: String(j.desc || '').trim(), situation: Array.isArray(j.situation) ? j.situation.map(String).slice(0, 3) : [], share: j.share || '', tags: Array.isArray(j.tags) ? j.tags.map(String).slice(0, 8) : [], seen: true };
@@ -2685,7 +3044,9 @@ async function paintMedia(j, { request = '', owner = '', kind = '', eventId = ''
     const slot = { id: '', use: 'photos', owner: who, desc: j.desc || request, role: ev ? 'event' : '', scope: scope || (ev ? s.photos.eventScope || 'chat' : s.photos.scope || 'story'), fileName: schemaName({ kind: k, eventId: ev, situation: j.situation || [], owner: who, desc: j.desc || request }) };
     const t = toastr.info(`Painting “${slot.desc}”…`, '🎨 Phone Sim', { timeOut: 0 });
     try { await renderImage([im.style, j.prompt].filter(Boolean).join(', '), uniqTerms([im.negative, j.negative]), slot); } finally { toastr.clear(t); }
-    if (m.usage) m.usage.images++;
+    BUD.recordUsage(m, { kind: 'pictures', images: 1, countCall: false, isBackground: false });
+    logCall({ kind: 'pictures', label: `image: ${slot.desc || 'picture'}`, image: true, in: 0, out: 0 });
+    state.memory.save();
     if (slot._key) await state.media.setOverride(slot._key, clean({ kind: k, share: ['private', 'friends', 'public'].includes(j.share) ? j.share : undefined, eventId: ev || undefined, generated: true, prompt: j.prompt }));
     await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
     return slot._key || '';
@@ -2778,8 +3139,9 @@ function backlogView(pov) {
     return { dms, groups, at: ph.backlogAt || 0 };
 }
 /** Older, everyday text history: one phone AI call writes a short thread for each contact that has no shared history yet (and one group), in their voices. */
-export async function generateBacklog(pov, { force = false } = {}) {
+export async function generateBacklog(pov, { force = false, manual = false } = {}) {
     const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !pov || !m.cast[pov]) return null;
+    if (!force && !manual && !bgAllowed(s)) return null;
     const ph = state.memory.phone(pov); const store = backlogStore(); if (ph.backlogAt && !force) return backlogView(pov);
     state.backlogBusy = state.backlogBusy || {}; if (state.backlogBusy[pov]) return null; state.backlogBusy[pov] = true;
     try {
@@ -2791,7 +3153,7 @@ export async function generateBacklog(pov, { force = false } = {}) {
         const who = id => { const x = e.charById(id); const cc = m.cast[id] || {}; return `${id} | ${x.name} | saved as "${(c.nick || {})[id] || x.name}" | they are the owner's ${(c.rel || {})[id] || 'contact'}${cc.bio ? ' | ' + cc.bio : ''}${cc.texting ? ' | texts: ' + cc.texting : ''}`; };
         const groups = groupList.map(({ key, g }) => `${key} | ${g.name} | members: ${(g.members || []).map(slug).filter(x => x !== pov).join(', ')}`);
         const user = `OWNER: ${pov} | ${me.name}${c.bio ? ' | ' + c.bio : ''}${c.texting ? ' | texts: ' + c.texting : ''}${c.tags ? ' | traits: ' + String(c.tags).slice(0, 200) : ''}\n\nWHAT THE OWNER KNOWS:\n${mindSheet(pov)}\n\nCONTACTS (id | name | saved as | what they are to the owner | about | texting):\n${contacts.map(who).join('\n') || '(none)'}\n\nGROUPS (key | name | members):\n${groups.join('\n') || '(none)'}\n\nWORLD:\n${worldFor('texts')}\n\nThese threads are shared: the same chat also appears on the other person's phone, so write them as a real two-sided conversation.\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.BACKLOG_SYSTEM, user }, s, { maxTokens: 1600, label: `older chats for ${me.name}`, noUndo: true, kind: 'backlog', noPhotos: true }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.BACKLOG_SYSTEM, user }, s, { maxTokens: 1600, label: `older chats for ${me.name}`, noUndo: true, kind: 'backlog', noPhotos: true, manual: !!(manual || force) }));
         if (epoch !== state.chatEpoch || mem() !== m) return null;
         for (const [k, v] of Object.entries((j && j.dms) || {})) { const id = state.memory.resolveId(k); if (id && contacts.includes(id) && Array.isArray(v)) { const lines = v.filter(x => x && x.text).slice(0, 8).map(x => ({ by: x.from === 'me' ? pov : id, text: x.text })); if (lines.length) store.pairs[pairKey(pov, id)] = datedThread(pairKey(pov, id), lines); } }
         for (const [k, v] of Object.entries((j && j.groups) || {})) { const key = String(k).toUpperCase().replace(/[^A-Z0-9]+/g, ''); if (!Array.isArray(v) || !groupList.some(x => x.key === key)) continue; const lines = v.filter(x => x && x.text).slice(0, 10).map(x => ({ by: state.memory.resolveId(x.by) || '', text: x.text })); if (lines.length) store.groups[key] = datedThread('G:' + key, lines); }
@@ -2879,12 +3241,12 @@ async function onPlotAction(d) {
     if (d.a === 'action') return runCustomAction(Number(d.i));
     const ev = m.events.find(x => x.id === d.id);
     if (d.a === 'toggle' && ev) { ev.enabled = !ev.enabled; if (ev.enabled) Object.assign(ev.state, { delayedUntil: null }); state.memory.save(); }
-    if (d.a === 'fire' && ev) await fireEvent(ev, { prompt: ev.prompt });
+    if (d.a === 'fire' && ev) await fireEvent(ev, { prompt: ev.prompt, manual: true });
     if (d.a === 'edit') return openManager(state.pop.pov, { tab: 'events', event: d.id });
     if (d.a === 'sugg-run' || d.a === 'sugg-drop') {
         const sg = m.suggestions.find(x => x.id === d.id); m.suggestions = m.suggestions.filter(x => x.id !== d.id);
         const sev = sg && m.events.find(x => x.id === sg.eventId);
-        if (d.a === 'sugg-run' && sev) await fireEvent(sev, { prompt: sg.prompt });
+        if (d.a === 'sugg-run' && sev) await fireEvent(sev, { prompt: sg.prompt, manual: true });
         state.memory.save();
     }
     if (d.a === 'undo') { if (await ctx().callGenericPopup('Undo this event? Its phone screens and public posts are removed (the narrator is told it did not happen if it was already sent).', ctx().POPUP_TYPE.CONFIRM)) undoEvent(d.id); }
@@ -3020,7 +3382,7 @@ async function onPhoneMessage(d) {
         if (d.phx === 'search') return phoneSearch(d.q, d.app);
         if (d.phx === 'post') return socialPost(state.pop.pov, d.app, d.text);
         if (d.phx === 'postattach') return pickPostPhoto(state.pop.pov, d.app, d.text);
-        if (d.phx === 'refreshfeed') { state.pop.screen = d.app; return d.kind === 'forum' ? refreshForum(state.pop.pov) : refreshNews(); }
+        if (d.phx === 'refreshfeed') { state.pop.screen = d.app; return d.kind === 'forum' ? refreshForum(state.pop.pov, { manual: true }) : refreshNews({ manual: true }); }
         if (d.phx === 'forumfav') { setForumFav(state.pop.pov, d.board, !!d.on); return; }
         if (d.phx === 'seen' && typeof d.key === 'string' && d.key && !BAD_KEYS.has(d.key)) { const sn = seenOf(state.pop.pov); sn[d.key] = Math.max(Number(d.n) || 0, 0); state.memory.save(); return; }
         if (d.phx === 'homelayout') { const m = mem(); if (m) { m.homeLayout = d.layout; state.memory.save(); rebuildEngine(); } return; }
@@ -3169,7 +3531,7 @@ export async function scanCast() {
     const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m) return;
     const t = toastr.info('Reading the story for characters…', 'Phone Sim', { timeOut: 0 });
     try {
-        const context = storyContext(Math.max(20, s.ai.contextMessages * 3));
+        const context = storyContext(ctxMsgs(s));
         const j = parseJsonLoose(await callPhoneAI({ system: P.SCAN_SYSTEM, user: P.fillTemplate(P.SCAN_USER, { cast: relevantCastSheet(context, { all: true }), context }) }, s, { maxTokens: 2500, kind: 'scan', label: 'scan cast' }));
         if (epoch !== state.chatEpoch || mem() !== m) return;
         // pull library details for known names before applying
@@ -3230,17 +3592,18 @@ function parseAppReply(text, { partial = false } = {}) {
 }
 /** App build/edit call: if the reply stops before the end, ask the model to continue from where it stopped (up to 3 times). */
 async function callAppAI(p, s, o = {}) {
-    o = Object.assign({}, o, { rawFinish: true });
-    let out = await callPhoneAI(p, s, o); const finishes = [lastFinishReason()];
+    o = Object.assign({}, o, { kind: o.kind || 'apps', rawFinish: true, withMeta: true });
+    const first = await callPhoneAI(p, s, o);
+    let out = String((first && first.text) || ''); const finishes = [(first && first.finishReason) || ''];
     for (let i = 0; i < 3; i++) {
         let j; try { j = parseAppReply(out, { partial: true }); } catch (e) { return parseAppReply(out); }
         if (j.complete) return j;
         // the model says it finished on purpose: trust the code it wrote instead of asking for more
         if (/^(stop|end_turn|stop_sequence|STOP|eos)$/.test(finishes[finishes.length - 1]) && (j.html != null || j.css != null || j.js != null) && i > 0) return Object.assign(j, { complete: true });
         console.log(`[Phone Sim] app reply stopped after ~${tokGuess(out)} tokens; asking the model to continue (${i + 1}/3)`);
-        const more = await callPhoneAI({ system: p.system, user: `${p.user}\n\nYOUR REPLY SO FAR (it stopped before the end):\n${out}\n\nContinue exactly from the last character above. Do not repeat anything already written and do not add commentary. Finish the current section, add any remaining sections, and end with ===END===.` }, s, Object.assign({}, o, { noUndo: true }));
-        const seam = String(more || '').replace(/^\s*```[a-z]*\n?/i, '');
-        out = out + (/^\s*===/.test(seam) ? '\n' : '') + seam; finishes.push(lastFinishReason());
+        const moreRes = await callPhoneAI({ system: p.system, user: `${p.user}\n\nYOUR REPLY SO FAR (it stopped before the end):\n${out}\n\nContinue exactly from the last character above. Do not repeat anything already written and do not add commentary. Finish the current section, add any remaining sections, and end with ===END===.` }, s, Object.assign({}, o, { noUndo: true }));
+        const seam = String((moreRes && moreRes.text) || '').replace(/^\s*```[a-z]*\n?/i, '');
+        out = out + (/^\s*===/.test(seam) ? '\n' : '') + seam; finishes.push((moreRes && moreRes.finishReason) || '');
     }
     try { return parseAppReply(out); } catch (err) {
         const f = finishes.filter(Boolean);
@@ -3301,7 +3664,7 @@ const feedCfg = k => ((S().feeds || {}).schedule || {})[k] || {};
 const feedRules = f => `\n\nFEED RULES: Keep it immersive, everyday and world-building. Only public knowledge: nothing hidden, private or secret, and no plot reveals or big turns unless they are in PUBLIC EVENTS above.${f && f.focus ? '\nFOCUS: ' + f.focus : ''}`;
 function sharedFeedApp(kind) { const type = (SHARED_FEEDS.find(x => x[0] === kind) || [])[2] || kind; const a = withBuiltinApps(library().apps).find(x => x.type === type || slug(x.id) === kind); return a || null; }
 /** Social, Calendar and Jobs: one call adds shared items every phone sees. */
-export async function refreshSharedFeed(kind, { quiet = false, _status = null } = {}) {
+export async function refreshSharedFeed(kind, { quiet = false, manual = false, deferredCount = 0, _status = null } = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return 0; const app = sharedFeedApp(kind); if (!app) return 0; const id = slug(app.id);
     const busy = 'feedBusy_' + kind; if (state[busy]) return 0; state[busy] = true;
     const t = quiet ? null : toastr.info(`Updating ${app.label}…`, 'Phone Sim', { timeOut: 0 });
@@ -3309,55 +3672,72 @@ export async function refreshSharedFeed(kind, { quiet = false, _status = null } 
         const f = feedCfg(kind); const prev = ((m.publicFeeds || {})[id] || []).slice(-12).map(x => '- ' + ((x && (x.title || x.text)) || x)).join('\n') || '(none yet)';
         const pub = Object.values(m.cast).filter(c => c && c.kind !== 'mystery' && (!state.memory.noPhoneContent(c.id) || c.kind === 'entity')).filter(c => !NAMES.secretOf(c)).slice(0, 40).map(c => { const bio = c.kind === 'entity' ? (c.publicBio || c.bio) : c.publicBio; return `${c.id} = ${c.name || c.id}${c.kind && c.kind !== 'character' ? ' (' + c.kind + ')' : ''}${bio ? ': ' + String(bio).slice(0, 80) : ''}`; }).join('\n');
         const what = { social: 'public social media posts (each { "by": "id from PEOPLE or a new public account handle", "text": "", "comments": [{ "by": "", "text": "" }] }) from public figures, organisations and the people below, about everyday life and public happenings', calendar: `public dates in this world (each { "date": "YYYY-MM-DD", "title": "", "body": "one line", "kind": "holiday|sports|school|work|local|culture|deadline" }) from ${storyDate() || 'now'} to about six weeks ahead: holidays, matches, festivals, term dates, public deadlines`, jobs: 'job or task postings (each { "title": "", "body": "", "where": "place", "reward": "pay", "rank": "S|A|B|C|D|E if the world ranks jobs, else omit", "area": "optional" }) that fit this world' }[kind];
-        const user = `WORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}${storyDate() ? ' · date ' + storyDate() : ''}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nPEOPLE AND ACCOUNTS:\n${pub || '(none)'}\n\nALREADY IN THE APP (do not repeat):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(Math.min(6, s.ai.contextMessages), null, { viewer: 'public' })}${feedRules(f)}\n\nWrite 3 to 6 new items: ${what}. Reply with ONLY JSON: { "items": [ ... ] }${sceneNetworksFocus()}`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.SHARED_FEED_SYSTEM, user }, s, { maxTokens: Number(f.tokens) || 1000, label: kind, kind: 'feed:' + kind, isPublic: true, noPsyche: true }));
+        const user = `WORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}${storyDate() ? ' · date ' + storyDate() : ''}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nPEOPLE AND ACCOUNTS:\n${pub || '(none)'}\n\nALREADY IN THE APP (do not repeat):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(ctxMsgs(s, 6), null, { viewer: 'public' })}${feedRules(f)}\n\nWrite 3 to 6 new items: ${what}. Reply with ONLY JSON: { "items": [ ... ] }${sceneNetworksFocus()}`;
+        const j = parseJsonLoose(await callPhoneAI({ system: P.SHARED_FEED_SYSTEM, user }, s, { maxTokens: Number(f.tokens) || 1000, label: kind, kind: 'feed:' + kind, isPublic: true, noPsyche: true, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const items = (j.items || []).filter(x => x && (x.title || x.text)).map(x => clean(Object.assign({}, x, { by: x.by ? slug(x.by) : undefined, day: m.clock && m.clock.day })));
         const added = state.memory.addPublic(id, items); state.memory.save(); rebuildEngine(); refreshPopout(); if (added.length && kind === 'social') imagesPass({ j: { public: [{ app: id, items: added }] } });
         if (!quiet) toastr.success(`${added.length} new in ${app.label}.`, 'Phone Sim');
         if (_status) _status.ok = true;
         return added.length;
-    } catch (err) { if (!quiet && !(err && err.budget) && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), `Phone Sim: ${kind} failed`); return 0; } finally { if (epoch === state.chatEpoch) state[busy] = false; if (t) toastr.clear(t); }
+    } catch (err) {
+        if (err && err.budget && epoch === state.chatEpoch && mem() === m) {
+            if (_status) { _status.budget = true; _status.est = err.est; }
+            else if (!manual) deferJob({ type: 'feed', kind: 'feed:' + kind, dedupeKey: 'feed:' + kind, label: `Feed: ${kind}`, est: err.est, payload: { feedKind: kind, day: null } });
+        } else if (!quiet && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), `Phone Sim: ${kind} failed`);
+        return 0;
+    } finally { if (epoch === state.chatEpoch) state[busy] = false; if (t) toastr.clear(t); }
 }
 export async function runSharedFeed(kind, o = {}) {
     if (!appEnabled(slug((sharedFeedApp(kind) || { id: kind }).id))) return 0;
     const epoch = state.chatEpoch; const m = mem(); const turn = (m && m.turn) || 0;
-    const st = { ok: false }; const opts = Object.assign({}, o, { _status: st });
+    const st = { ok: false, budget: false, est: 0 }; const opts = Object.assign({}, o, { _status: st });
     const n = kind === 'news' ? await refreshNews(opts) : kind === 'forum' ? await refreshForum(null, opts) : await refreshSharedFeed(kind, opts);
+    if (o._outerStatus) { o._outerStatus.ok = !!(n > 0 || st.ok); o._outerStatus.budget = !!st.budget; }
     if ((n > 0 || st.ok) && m && epoch === state.chatEpoch && mem() === m) { m.feedLast = m.feedLast || {}; m.feedLast[kind] = turn; state.memory.save(); }
+    else if (st.budget && !o.manual && m && epoch === state.chatEpoch && mem() === m) {
+        deferJob({ type: 'feed', kind: kind === 'news' || kind === 'forum' ? kind : 'feed:' + kind, dedupeKey: 'feed:' + kind, label: `Feed: ${kind}`, est: st.est, payload: { feedKind: kind, day: o.day ?? null } });
+    }
     return n;
 }
 /** Before each of your messages: feeds set to "every N messages" that are due. */
 async function runSharedFeeds() {
-    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !s.ai.enabled || !s.ai.auto) return; m.feedLast = m.feedLast || {};
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !bgAllowed(s)) return; m.feedLast = m.feedLast || {};
     for (const [k, f] of Object.entries((s.feeds || {}).schedule || {})) {
         if (epoch !== state.chatEpoch || mem() !== m) return;
         if (f.mode !== 'every') continue; const n = Math.max(1, Number(f.every) || 10);
+        if (hasDeferred('feed:' + k)) continue;
         if (m.feedLast[k] == null) { m.feedLast[k] = m.turn || 0; continue; }
         if ((m.turn || 0) - m.feedLast[k] < n) continue;
         await runSharedFeed(k, { quiet: true }).catch(() => {});
     }
 }
 /** One AI call adds fresh articles to the shared News feed (same for every phone). */
-export async function refreshNews({ quiet = false, _status = null } = {}) {
+export async function refreshNews({ quiet = false, manual = false, deferredCount = 0, _status = null } = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return 0; const id = sharedAppId('news');
     if (state.newsBusy) return 0; state.newsBusy = true;
     const t = quiet ? null : toastr.info('Writing the news…', '📰 Phone Sim', { timeOut: 0 });
     try {
         const prev = ((m.publicFeeds || {})[id] || []).slice(-12).map(x => `- ${(x && (x.title || x.text)) || x}${x && x.area ? ' [' + x.area + ']' : ''}`).join('\n') || '(none yet)';
         const areas = [...new Set(Object.values(m.cast || {}).map(c => c && c.area).filter(Boolean))];
-        const user = `WORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nEARLIER HEADLINES (do not repeat; follow-ups are fine):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(Math.min(6, s.ai.contextMessages), null, { viewer: 'public' })}${areas.length ? `\n\nAREAS PEOPLE LIVE IN: ${areas.join(', ')}` : ''}\n\nWrite 4-6 new articles. Write the JSON now.${sceneNetworksFocus()}`;
-        const f = feedCfg('news'); const j = parseJsonLoose(await callPhoneAI({ system: P.NEWS_SYSTEM, user: user + feedRules(f) }, s, { maxTokens: Number(f.tokens) || 1800, label: 'news', kind: 'news', isPublic: true, noPsyche: true }));
+        const user = `WORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nEARLIER HEADLINES (do not repeat; follow-ups are fine):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(ctxMsgs(s, 6), null, { viewer: 'public' })}${areas.length ? `\n\nAREAS PEOPLE LIVE IN: ${areas.join(', ')}` : ''}\n\nWrite 4-6 new articles. Write the JSON now.${sceneNetworksFocus()}`;
+        const f = feedCfg('news'); const j = parseJsonLoose(await callPhoneAI({ system: P.NEWS_SYSTEM, user: user + feedRules(f) }, s, { maxTokens: Number(f.tokens) || 1800, label: 'news', kind: 'news', isPublic: true, noPsyche: true, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const items = (j.items || []).filter(x => x && x.title).map(x => clean({ title: String(x.title), body: x.body, source: x.source, tag: x.tag, area: x.area || undefined, day: m.clock && m.clock.day, img: x.img }));
         const added = state.memory.addPublic(id, items); state.memory.save(); rebuildEngine(); refreshPopout(); if (added.length) imagesPass({ j: { public: [{ app: id, items: added }] } });
         if (!quiet) toastr.success(`${added.length} new article${added.length === 1 ? '' : 's'}.`, '📰 Phone Sim');
         if (_status) _status.ok = true;
         return added.length;
-    } catch (err) { if (!quiet && !(err && err.budget) && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: news failed'); return 0; } finally { if (epoch === state.chatEpoch) state.newsBusy = false; if (t) toastr.clear(t); }
+    } catch (err) {
+        if (err && err.budget && epoch === state.chatEpoch && mem() === m) {
+            if (_status) { _status.budget = true; _status.est = err.est; }
+            else if (!manual) deferJob({ type: 'feed', kind: 'news', dedupeKey: 'feed:news', label: 'Feed: news', est: err.est, payload: { feedKind: 'news', day: null } });
+        } else if (!quiet && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: news failed');
+        return 0;
+    } finally { if (epoch === state.chatEpoch) state.newsBusy = false; if (t) toastr.clear(t); }
 }
 /** One AI call adds threads to the shared Forum; boards are remembered per chat. The asking phone's favourite boards get most of the new threads. */
-export async function refreshForum(pov, { quiet = false, _status = null } = {}) {
+export async function refreshForum(pov, { quiet = false, manual = false, deferredCount = 0, _status = null } = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return 0; const id = sharedAppId('forum');
     if (state.forumBusy) return 0; state.forumBusy = true;
     const t = quiet ? null : toastr.info('Loading new threads…', '🗨️ Phone Sim', { timeOut: 0 });
@@ -3368,7 +3748,7 @@ export async function refreshForum(pov, { quiet = false, _status = null } = {}) 
         const nets = (m.networks || []).filter(n => n && !n.secret && n.vibe !== 'secret').map(n => n.name).filter(Boolean); const groups = (buildStory().groups || []).filter(g => g && g.vibe !== 'secret').map(g => g.name).filter(Boolean);
         const pubCharIds = Object.keys(m.cast || {}).filter(cid => m.cast[cid] && m.cast[cid].kind !== 'mystery').slice(0, 30);
         const user = `WORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nRECENT HEADLINES:\n${((m.publicFeeds || {})[sharedAppId('news')] || []).slice(-6).map(x => '- ' + ((x && x.title) || x)).join('\n') || '(none)'}\n\nBOARDS SO FAR:\n${boards.map(b => `${b.name} | ${b.about || ''}`).join('\n') || '(none: invent 5-8 that fit this world)'}\n\nINTERESTS IN THIS STORY (networks, group chats): ${[...nets, ...groups].slice(0, 20).join(', ') || '(none)'}\n${favs.length ? `\nFOCUS BOARDS (most new threads go here): ${favs.join(', ')}\n` : ''}\nEARLIER THREADS (do not repeat):\n${prev}\n\nCHARACTER IDS (only if they would post publicly): ${pubCharIds.join(', ')}\n\nWrite 5-8 new threads, each with 2-5 comments. Write the JSON now.`;
-        const f = feedCfg('forum'); const j = parseJsonLoose(await callPhoneAI({ system: P.FORUM_SYSTEM, user: user + feedRules(f) }, s, { maxTokens: Number(f.tokens) || 2600, label: 'forum', kind: 'forum', isPublic: true, noPsyche: true }));
+        const f = feedCfg('forum'); const j = parseJsonLoose(await callPhoneAI({ system: P.FORUM_SYSTEM, user: user + feedRules(f) }, s, { maxTokens: Number(f.tokens) || 2600, label: 'forum', kind: 'forum', isPublic: true, noPsyche: true, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
         for (const b of j.communities || []) { const name = String((b && b.name) || '').replace(/^r\//i, '').trim(); if (name && !boards.some(x => x.name.toLowerCase() === name.toLowerCase())) boards.push(clean({ name, about: b.about, icon: b.icon })); }
         const items = (j.items || []).filter(x => x && x.title && x.community).map(x => {
@@ -3380,7 +3760,13 @@ export async function refreshForum(pov, { quiet = false, _status = null } = {}) 
         if (!quiet) toastr.success(`${added.length} new thread${added.length === 1 ? '' : 's'}.`, '🗨️ Phone Sim');
         if (_status) _status.ok = true;
         return added.length;
-    } catch (err) { if (!quiet && !(err && err.budget) && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: forum failed'); return 0; } finally { if (epoch === state.chatEpoch) state.forumBusy = false; if (t) toastr.clear(t); }
+    } catch (err) {
+        if (err && err.budget && epoch === state.chatEpoch && mem() === m) {
+            if (_status) { _status.budget = true; _status.est = err.est; }
+            else if (!manual) deferJob({ type: 'feed', kind: 'forum', dedupeKey: 'feed:forum', label: 'Feed: forum', est: err.est, payload: { feedKind: 'forum', day: null } });
+        } else if (!quiet && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: forum failed');
+        return 0;
+    } finally { if (epoch === state.chatEpoch) state.forumBusy = false; if (t) toastr.clear(t); }
 }
 /** Boards a character follows: their own stars, plus boards that match their networks, group chats, job or traits (unless they un-starred them). */
 export function forumFavs(pov) {
@@ -3455,16 +3841,17 @@ export async function socialPost(pov, appId, text) {
         return item;
     } finally { toastr.clear(t); }
 }
-export async function runCustomAction(i, povOverride, requestOverride) {
+export async function runCustomAction(i, povOverride, requestOverride, opt = {}) {
     const epoch = state.chatEpoch; const m = mem(); const s = S(); const a = s.actions[i] || { label: 'Phone event', prompt: requestOverride || '' }; if (!m) return;
+    const isBg = !!(opt && opt.background);
     const pov = povOverride || state.pop.pov || defaultPov(); const e = E();
     const request = P.fillTemplate(requestOverride || a.prompt, { pov: e.charById(pov).name, user: ctx().name1, char: ctx().name2 });
-    const t = toastr.info(`${a.label}…`, 'Phone Sim', { timeOut: 0 });
+    const t = isBg ? null : toastr.info(`${a.label}…`, 'Phone Sim', { timeOut: 0 });
     try {
         const sys = P.fillTemplate(P.ACTION_SYSTEM, { dsl: P.PHONE_DSL, povName: e.charById(pov).name });
-        const user = P.fillTemplate(P.ACTION_USER, { context: storyContext(s.ai.contextMessages), cast: relevantCastSheet(storyContext(4)), povName: e.charById(pov).name, history: historySheet([pov], 3, 10), request, scene: sceneSheet(), world: worldFor('texts'), mind: mindSheet(pov), notes: (mem().notes || []).slice(-8).map(n => '- ' + n).join('\n') || '(none)' });
+        const user = P.fillTemplate(P.ACTION_USER, { context: storyContext(ctxMsgs(s)), cast: relevantCastSheet(storyContext(ctxMsgs(s, 4))), povName: e.charById(pov).name, history: historySheet([pov], 3, 10), request, scene: sceneSheet(), world: worldFor('texts'), mind: mindSheet(pov), notes: (mem().notes || []).slice(-8).map(n => '- ' + n).join('\n') || '(none)' });
         const seed = questSeed('director');
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'actions', label: a.label }));
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'actions', label: a.label, background: isBg, manual: !isBg }));
         if (epoch !== state.chatEpoch || mem() !== m) return;
         seed.done(j);
         applyWorldUpdates(j); rebuildEngine();
@@ -3475,7 +3862,7 @@ export async function runCustomAction(i, povOverride, requestOverride) {
         if (j.summary) queueStory({ kind: 'director', text: j.summary, chars: who.length ? who : [pov], knowers: who.length ? who : [pov], by: pov });
         state.memory.save(); updateInjection();
         if (last) openPopout({ key: last.key }); else refreshPopout();
-    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: action failed'); } finally { toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && !(err && err.budget) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: action failed'); } finally { if (t) toastr.clear(t); }
 }
 
 /* ------------------------------------------------------------------ events */
@@ -3499,6 +3886,7 @@ async function onChatChanged() {
     if (state.askStartTimer) { clearTimeout(state.askStartTimer); state.askStartTimer = null; }
     if (state.decorateTimer) { clearTimeout(state.decorateTimer); state.decorateTimer = null; }
     state.undo = []; state.spend = null; state.batch = null;
+    state.promptLog = []; state.injectionBlocks = []; state.pendingAfterReply = false; state.afterReplyBusy = false; state.drainingDeferred = false;
     state.copilotAi = []; state.copilotDismissed = []; state.activeLore = [];
     state.desSig = null; state.des = null; state.groupBeat = null; state.hintQuests = [];
     state.injection = null; state.injectionText = ''; state.npcHint = null; state.genMode = 'normal'; state.offscreenShown = []; state.inflightOffscreen = null; state.forceOffscreen = null;
@@ -3570,16 +3958,20 @@ function recordLeakFlags(text, { source = 'ai', mesId = null, audience = [], isP
     }
     return added;
 }
-function onReceived(mesId) {
+export function onReceived(mesId) {
     mesId = Number(mesId); const s = S(); const msg = ctx().chat[mesId];
     if (!msg || msg.is_user || !s.enabled || !mem()) return;
     const styleChanged = readStyleFrom(mesId, msg);
     onReplyDone();
     if (styleChanged) { try { syncSettingsUi(); } catch (e) { /* ignore */ } }
     try { const r = scene(); recordLeakFlags(msg.mes, { source: 'story', mesId, audience: r.present || r.top || [] }); } catch (e) { console.warn('[Phone Sim] leak check', e); }
-    feedsTick();
+    feedsTick().catch(e => { if (!isChatAbort(e)) console.warn('[Phone Sim] feedsTick', e); });
     npcSeenTick(msg.mes);
     watcherTick(mesId);
+    if (state.pendingAfterReply) {
+        state.pendingAfterReply = false;
+        runAfterReplyAutomations().catch(e => { if (!isChatAbort(e)) console.warn('[Phone Sim] after-reply', e); });
+    }
     (mem().quests || []).forEach(q => { if (q.enabled && checkAdvance(q, msg.mes, matchKeywords, { mesId })) { state.memory.save(); toastr.info(`Quest "${q.name}" moved to stage ${q.stage + 1}.`, 'Phone Sim', { timeOut: 2500 }); } });
     const tags = extractBlocks(msg.mes).filter(b => b.kind === 'tag');
     if (!tags.length) { syncRecords(); refreshPopout(); return; }
@@ -3588,12 +3980,42 @@ function onReceived(mesId) {
 }
 
 /** v4.27: when the story moves to a new day, the shared News (and optionally the Forum) gets a new edition. */
-function feedsTick() {
-    const s = S(), m = mem(); if (!m || !s.ai.enabled || !m.clock || !m.clock.day) return;
-    if (m.feedsDay == null) { m.feedsDay = m.clock.day; return; }
-    if (m.clock.day <= m.feedsDay) return; m.feedsDay = m.clock.day;
-    for (const [k, f] of Object.entries(s.feeds.schedule || {})) if (f.mode === 'day') runSharedFeed(k, { quiet: true }).catch(() => {});
-    if (offscreenOn()) offscreenDay(m.clock.day);
+export async function feedsTick() {
+    const epoch = state.chatEpoch; const s = S(), m = mem();
+    if (!m || !bgAllowed(s) || !m.clock || !m.clock.day) return;
+    const day = Number(m.clock.day);
+    if (m.feedsDay == null) { m.feedsDay = day; return; }
+    const doneMap = m.feedsDoneDay = m.feedsDoneDay || {};
+    const dayKeys = []; const tasks = [];
+    for (const [k, f] of Object.entries((s.feeds && s.feeds.schedule) || {})) {
+        if (!f || f.mode !== 'day') continue;
+        if (!appEnabled(slug((sharedFeedApp(k) || { id: k }).id))) continue;
+        dayKeys.push(k);
+        const done = doneMap[k] != null ? Number(doneMap[k]) : Number(m.feedsDay);
+        if (day > done && !hasDeferred('feed:' + k)) {
+            const st = { ok: false };
+            tasks.push(runSharedFeed(k, { quiet: true, day, _outerStatus: st }).then(() => {
+                if (st.ok && epoch === state.chatEpoch && mem() === m) {
+                    m.feedsDoneDay = m.feedsDoneDay || {};
+                    m.feedsDoneDay[k] = Math.max(Number(m.feedsDoneDay[k]) || 0, day);
+                    state.memory.save();
+                }
+            }).catch(() => {}));
+        }
+    }
+    if (offscreenOn()) {
+        dayKeys.push('__offscreen');
+        const done = doneMap.__offscreen != null ? Number(doneMap.__offscreen) : Number(m.feedsDay);
+        if (day > done && !hasDeferred('offday:' + day)) {
+            tasks.push(offscreenDay(day, { markDay: true }).catch(() => {}));
+        }
+    }
+    if (tasks.length) await Promise.all(tasks);
+    if (epoch !== state.chatEpoch || mem() !== m) return;
+    if (day > Number(m.feedsDay) && dayKeys.every(k => (Number((m.feedsDoneDay || {})[k]) || 0) >= day)) {
+        m.feedsDay = day;
+        state.memory.save();
+    }
 }
 /* ------------------------------------------------------------------ v4.23 continuity watcher */
 const watchText = raw => {
@@ -3602,14 +4024,14 @@ const watchText = raw => {
     return t.length > 2600 ? t.slice(0, 800) + ' […] ' + t.slice(-1700) : t;
 };
 function watcherTick(mesId) {
-    const s = S(), m = mem(); if (!m || !s.ai.enabled) return;
+    const s = S(), m = mem(); if (!m || !bgAllowed(s)) return;
     const ws = s.watcher || {}; if ((ws.mode || 'auto') === 'off') return;
     const w = W.watchState(m); w.since++;
-    if (w.since >= Math.max(1, Number(ws.every) || 5)) runWatcher({ upTo: mesId, quiet: true }); else state.memory.save();
+    if (w.since >= Math.max(1, Number(ws.every) || 5) && !hasDeferred('watcher:all')) runWatcher({ upTo: mesId, quiet: true }); else state.memory.save();
 }
 /** Reads the story since the last check and updates relationships/profiles. Returns { applied, asked } or null. */
-export async function runWatcher({ upTo, quiet = false } = {}) {
-    const epoch = state.chatEpoch; const s = S(), m = mem(); if (!m || state.watching) return null;
+export async function runWatcher({ upTo, quiet = false, manual = false, deferredCount = 0 } = {}) {
+    const epoch = state.chatEpoch; const s = S(), m = mem(); if (!m || state.watching || (!manual && !bgAllowed(s))) return null;
     const chat = ctx().chat || []; const w = W.watchState(m);
     const hi = Math.min(upTo == null ? chat.length - 1 : Number(upTo), chat.length - 1);
     const lo = Math.max(w.lastMes + 1, hi - 11, 0);
@@ -3626,19 +4048,27 @@ export async function runWatcher({ upTo, quiet = false } = {}) {
             const facts = ((m.minds && m.minds[id] && m.minds[id].facts) || []).slice(-5).map(f => f && f.text).filter(Boolean);
             return facts.length ? `- ${nameOf(id)} (${id}): ${facts.join('; ')}` : '';
         }).filter(Boolean).join('\n') || '(none yet)';
-        const out = await callPhoneAI({ system: sys, user: P.fillTemplate(P.WATCHER_USER, { cast: relevantCastSheet(text), messages: text, links: WEB.linksSheet(m, ids, nameOf) || '(none yet)', pov: ap ? `${nameOf(ap)} (${ap})` : '(unset)', present: pres.map(id => `${nameOf(id)} (${id})`).join(', ') || '(none)', locked: EPI.lockedThreadDirective(m.lockedThreads, { rawSecrets: false }) || '(none)', minds }) }, s, { kind: 'watcher', noUndo: true, noPhotos: true, noPsyche: true, label: 'continuity watcher' });
+        const out = await callPhoneAI({ system: sys, user: P.fillTemplate(P.WATCHER_USER, { cast: relevantCastSheet(text), messages: text, links: WEB.linksSheet(m, ids, nameOf) || '(none yet)', pov: ap ? `${nameOf(ap)} (${ap})` : '(unset)', present: pres.map(id => `${nameOf(id)} (${id})`).join(', ') || '(none)', locked: EPI.lockedThreadDirective(m.lockedThreads, { rawSecrets: false }) || '(none)', minds }) }, s, { maxTokens: BUD.CALL_KINDS.watcher.defaultCap, kind: 'watcher', noUndo: true, noPhotos: true, noPsyche: true, label: 'continuity watcher', manual, deferredCount });
         if (epoch !== state.chatEpoch || mem() !== m) return null;
         const j = parseJsonLoose(out);
         const res = W.intake(state.memory, W.normalizeChanges(j.changes, state.memory, [lo, hi]), (s.watcher || {}).mode || 'auto');
         w.lastMes = hi; w.since = 0; w.lastRun = Date.now();
         state.memory.save();
-        if (res.applied.length) { rebuildEngine(); refreshPopout(); if (CANON.canonSettings(s).check && (styleOf(s).world || '') !== 'whimsical') checkConflicts(res.applied, { quiet: true }); }
+        if (res.applied.length) { rebuildEngine(); refreshPopout(); if (CANON.canonSettings(s).check && (styleOf(s).world || '') !== 'whimsical' && (manual || bgAllowed(s))) checkConflicts(res.applied, { quiet: true, manual }); }
         const fl = Number(res.flagged) || 0;
         if (res.applied.length || res.asked.length || fl) toastr.info(`📝 Story updates: ${[res.applied.length ? `${res.applied.length} applied` : '', res.asked.length ? `${res.asked.length} to review` : '', fl ? `${fl} continuity flag${fl === 1 ? '' : 's'}` : ''].filter(Boolean).join(', ')}. See Characters & phones.`, 'Phone Sim', { timeOut: 4000 });
         else if (!quiet) toastr.info('No relationship or profile changes found.', 'Phone Sim');
         syncSettingsUi();
         return res;
-    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) { console.warn('[Phone Sim] watcher', err); if (!quiet && !(err && err.budget)) toastr.error(String(err.message || err), 'Phone Sim: continuity check failed'); } return null; }
+    } catch (err) {
+        if (err && err.budget && !manual && epoch === state.chatEpoch && mem() === m) {
+            deferJob({ type: 'watcher', kind: 'watcher', dedupeKey: 'watcher:all', label: 'Continuity watcher', est: err.est, payload: { upTo: hi } });
+        } else if (!isChatAbort(err) && epoch === state.chatEpoch) {
+            if (!(err && err.budget)) console.warn('[Phone Sim] watcher', err);
+            if (!quiet && !(err && err.budget)) toastr.error(String(err.message || err), 'Phone Sim: continuity check failed');
+        }
+        return null;
+    }
     finally { if (epoch === state.chatEpoch) state.watching = false; if (t0) toastr.clear(t0); }
 }
 /** A message was swiped, edited or deleted: roll back watcher, memories, quests, conflicts, minds, and style state from it on. */
@@ -3779,30 +4209,58 @@ function npcSheet(pov) {
 function npcNarratorOn() { const ns = npcS(); if (!ns.enabled || ns.narrator === 'off') return false; if (ns.narrator === 'on') return true; const st = styleOf(S()); return st.world !== 'concentrated' && st.plot !== 'roleplay' && st.plot !== 'nonprose'; }
 const loreNames = () => (state.activeLore || []).map(e => String(e.content || '') + ' ' + String(e.comment || '')).join(' ').toLowerCase();
 /** At most N lines (default 1): who may be around in a public scene. Chosen once per turn. */
-function npcNarratorHint() {
+function npcNarratorHint({ dryRun = false } = {}) {
     const m = mem(); if (!m || !npcNarratorOn()) return '';
     const turn = m.turn || 0; if (state.npcHint && state.npcHint.turn === turn && state.npcHint.chat === m.chatId) return state.npcHint.text;
     const r = sceneRating(); const picks = NPC.narratorPicks(npcPicks(), r.effective, Math.max(1, Number(npcS().narratorMax) || 1));
     const ln = loreNames();
     const text = picks.length ? `[Optional background, ignore freely (no dialogue or plot from them): may be around — ${picks.map(x => npcLine(x.id, ln.includes(nameOf(x.id).toLowerCase()))).join('; ')}.]` : '';
+    if (dryRun) return text;
     if (picks.length) { m.npcUsed = m.npcUsed || {}; picks.forEach(x => { m.npcUsed[x.id] = turn; }); state.memory.save(); }
     state.npcHint = { turn, chat: m.chatId, text, ids: picks.map(x => x.id), rating: r };
     return text;
 }
 /* off-screen life: Immersive (or switched on) gives absent core characters one short line per story day */
 function offscreenOn() { const o = npcS().offscreen; return o === 'on' || (o !== 'off' && styleOf(S()).world === 'immersive'); }
-async function offscreenDay(day) {
-    const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !s.ai.enabled || state.offscreenBusy) return 0; state.offscreenBusy = true;
+async function offscreenDay(day, { ids: onlyIds = null, manual = false, deferredCount = 0, markDay = false, _status = null } = {}) {
+    const epoch = state.chatEpoch; const m = mem(); const s = S();
+    if (!m || (!manual && !bgAllowed(s)) || state.offscreenBusy) return 0;
+    state.offscreenBusy = true;
     try {
         const r = scene(); const present = new Set(r.present || r.top || []); const pov = activePovNow();
-        const ids = Object.entries(m.cast).filter(([id, c]) => c && !c.pending && (c.kind || 'character') === 'character' && c.hasPhone !== false && !present.has(id) && id !== pov && !((c.offscreen || []).some(o => o.day === day - 1))).map(([id]) => id).slice(0, Math.max(0, numOr(npcS().offscreenMax, 3)));
-        let n = 0;
-        for (const id of ids) {
+        const allowSet = Array.isArray(onlyIds) ? new Set(onlyIds) : null;
+        const ids = Object.entries(m.cast).filter(([id, c]) => c && !c.pending && (c.kind || 'character') === 'character' && c.hasPhone !== false && !present.has(id) && id !== pov && (!allowSet || allowSet.has(id)) && !((c.offscreen || []).some(o => o.day === day - 1))).map(([id]) => id).slice(0, Math.max(0, numOr(npcS().offscreenMax, 3)));
+        let n = 0; let allOk = true; const failedIds = [];
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i];
             if (epoch !== state.chatEpoch || mem() !== m) return n;
             const user = `CHARACTER:\n${charSheetFor(id)}\n\nWHAT THEY KNOW:\n${mindSheet(id)}\n\nWORLD:\n${worldFor('texts', { includeHidden: false })}\n\nPUBLIC EVENTS:\n${publicEventsSheet(4)}\n\nDAY THAT JUST ENDED: ${day - 1}\n\nWrite the JSON now.`;
-            try { const j = parseJsonLoose(await callPhoneAI({ system: P.OFFSCREEN_SYSTEM, user }, s, { maxTokens: 400, label: `off-screen: ${nameOf(id)}`, kind: 'offscreen', noUndo: true, noPhotos: true, isolated: true, ids: [id], psycheIds: [id], psycheOnly: true })); if (epoch !== state.chatEpoch || mem() !== m) return n; const t = String(j.text || '').trim(); if (t && m.cast[id]) { const c = m.cast[id]; c.offscreen = [...(c.offscreen || []), { day: day - 1, text: t.slice(0, 300), at: Date.now() }].slice(-10); n++; } } catch (e) { if (isChatAbort(e) || epoch !== state.chatEpoch) return n; if (!(e && e.budget)) console.warn('[Phone Sim] off-screen', e); }
+            try {
+                const j = parseJsonLoose(await callPhoneAI({ system: P.OFFSCREEN_SYSTEM, user }, s, { maxTokens: 400, label: `off-screen: ${nameOf(id)}`, kind: 'offscreen', noUndo: true, noPhotos: true, isolated: true, ids: [id], psycheIds: [id], psycheOnly: true, manual, deferredCount }));
+                if (epoch !== state.chatEpoch || mem() !== m) return n;
+                const t = String(j.text || '').trim();
+                if (t && m.cast[id]) { const c = m.cast[id]; c.offscreen = [...(c.offscreen || []), { day: day - 1, text: t.slice(0, 300), at: Date.now() }].slice(-10); n++; }
+            } catch (e) {
+                if (isChatAbort(e) || epoch !== state.chatEpoch || mem() !== m) return n;
+                allOk = false;
+                if (e && e.budget) {
+                    if (!manual) {
+                        const remaining = [...failedIds, ...ids.slice(i)];
+                        deferJob({ type: 'offscreen', kind: 'offscreen', dedupeKey: `offday:${day}`, label: `Off-screen day ${day - 1}`, est: e.est, payload: { day, ids: remaining, markDay: !!(markDay || !onlyIds) } });
+                    }
+                    break;
+                }
+                failedIds.push(id);
+                console.warn('[Phone Sim] off-screen', e);
+            }
         }
-        if (n && epoch === state.chatEpoch && mem() === m) { state.memory.save(); updateInjection(); }
+        if (epoch === state.chatEpoch && mem() === m) {
+            if (_status) _status.ok = allOk;
+            let dirty = n > 0;
+            if (allOk && (!onlyIds || markDay)) { m.feedsDoneDay = m.feedsDoneDay || {}; m.feedsDoneDay.__offscreen = Math.max(Number(m.feedsDoneDay.__offscreen) || 0, Number(day)); dirty = true; }
+            if (dirty) state.memory.save();
+            if (n) updateInjection();
+        }
         return n;
     } finally { if (epoch === state.chatEpoch) state.offscreenBusy = false; }
 }
@@ -3875,8 +4333,8 @@ async function conflictTexts(ids) {
 function namesFor(id) { const m = mem(); const c = (m && m.cast[id]) || {}; const sec = NAMES.secretOf(c); let e = null; try { e = E().charById(id); } catch (x) { /* */ } return [...new Set([c.name, e && e.name, c.handle, ...(c.aliases || []), ...(sec ? sec.names : []), ...NAMES.revealedNames(c)].filter(Boolean).map(String))]; }
 const conflictList = () => { const m = mem(); if (!m) return []; return m.conflicts || (m.conflicts = []); };
 /** Check facts against older notes. entries = watcher log entries (what the story just changed); with none, checks the scene's current relationships. */
-export async function checkConflicts(entries, { quiet = true } = {}) {
-    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || state.conflictBusy) return 0; const cs = CANON.canonSettings(s);
+export async function checkConflicts(entries, { quiet = true, manual = false, deferredCount = 0 } = {}) {
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || state.conflictBusy || (!manual && !bgAllowed(s))) return 0; const cs = CANON.canonSettings(s);
     const desc = e => W.describe(state.memory, e, nameOf);
     let facts = (entries || []).filter(e => ['rel', 'detail', 'network', 'know', 'thread'].includes(e.kind) && e.a).map(e => ({ id: e.id, wid: e.id, text: desc(e), a: e.a, b: e.b || '', kind: e.kind, mesId: e.mesId, topic: CANON.topicWords(e), src: 'story' }));
     if (!entries) { const ids = scene().top.filter(id => m.cast[id]); facts = []; for (const a of ids) { const c = m.cast[a]; for (const [b, type] of Object.entries(c.rel || {})) if (ids.includes(b) && type) facts.push({ id: `rel:${a}:${b}`, text: `${nameOf(b)} is ${nameOf(a)}'s ${type}`, a, b, kind: 'rel', topic: CANON.topicWords({ kind: 'rel', value: type }), src: 'phonesim' }); } }
@@ -3890,7 +4348,7 @@ export async function checkConflicts(entries, { quiet = true } = {}) {
         const pairs = CANON.candidatePairs(facts, texts, namesFor, 6).filter(p => !known.has(conflictKey(p)));
         if (!pairs.length) { if (!quiet) toastr.success('No disagreements found.', '⚖ Phone Sim'); return 0; }
         const user = `CLOCK: ${clockText()}\n\n${pairs.map(p => `PAIR ${p.id}\nFACT: ${p.fact.text}\nTEXT (${p.text.src === 'lore' ? `lorebook "${p.text.book}", entry "${p.text.comment || p.text.uid}"` : p.text.comment}):\n${p.text.excerpt}`).join('\n\n')}\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.CONFLICT_SYSTEM, user }, s, { maxTokens: 1500, label: 'conflict check', kind: 'canon', noUndo: true, noPhotos: true }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.CONFLICT_SYSTEM, user }, s, { maxTokens: 1500, label: 'conflict check', kind: 'canon', noUndo: true, noPhotos: true, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
         let n = 0;
         for (const r of (j.results || [])) {
@@ -3904,7 +4362,15 @@ export async function checkConflicts(entries, { quiet = true } = {}) {
         m.conflicts = conflictList().slice(-60); state.memory.save();
         if (n) toastr.info(`${n} older note${n === 1 ? '' : 's'} disagree${n === 1 ? 's' : ''} with the story. See ⚖ Canon & conflicts in Characters.`, '⚖ Phone Sim', { timeOut: 6000 }); else if (!quiet) toastr.success('No disagreements found.', '⚖ Phone Sim');
         syncSettingsUi(); return n;
-    } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) { console.warn('[Phone Sim] conflicts', err); if (!quiet && !(err && err.budget)) toastr.error(String(err.message || err), 'Phone Sim: conflict check failed'); } return 0; }
+    } catch (err) {
+        if (err && err.budget && !manual && epoch === state.chatEpoch && mem() === m) {
+            deferJob({ type: 'canon', kind: 'canon', dedupeKey: 'canon:all', label: 'Conflict check', est: err.est, payload: { entries: entries ? entries.slice(0, 12) : null } });
+        } else if (!isChatAbort(err) && epoch === state.chatEpoch) {
+            if (!(err && err.budget)) console.warn('[Phone Sim] conflicts', err);
+            if (!quiet && !(err && err.budget)) toastr.error(String(err.message || err), 'Phone Sim: conflict check failed');
+        }
+        return 0;
+    }
     finally { if (epoch === state.chatEpoch) state.conflictBusy = false; if (t0) toastr.clear(t0); }
 }
 const conflictKey = p => `${p.fact.text}|${p.text.src}|${p.text.book}|${p.text.uid}`.toLowerCase();
@@ -4041,11 +4507,12 @@ function outreachEnv() {
 }
 /** Runs before each user turn, after events: profiles whose outreach rules are due send something. */
 async function runOutreach() {
-    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !s.outreach.enabled) return;
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !s.outreach.enabled || !bgAllowed(s)) return;
     const env = outreachEnv(); let sent = 0;
-    const list = Object.values(m.cast).filter(c => c.outreach && c.outreach.enabled).sort(() => Math.random() - 0.5);
+    const list = Object.values(m.cast).filter(c => c && c.outreach && c.outreach.enabled).sort(() => Math.random() - 0.5);
     for (const c of list) {
         if (sent >= (Number(s.outreach.perTurn) || 1)) break;
+        if (hasDeferred('outreach:' + c.id)) continue;
         const d = outreachDue(c, env, matchKeywords); if (!d.due) continue;
         if (c.outreach.schedule !== 'every' && Math.random() * 100 >= (Number(c.outreach.chance) || 0)) continue;
         const ok = await sendOutreach(c.id, { env });
@@ -4055,7 +4522,7 @@ async function runOutreach() {
     if (epoch === state.chatEpoch && mem() === m) state.memory.save();
 }
 /** Fire one outreach now (also used by the "Send now" button). */
-export async function sendOutreach(id, { env, prompt, onDone = null } = {}) {
+export async function sendOutreach(id, { env, prompt, onDone = null, manual = false, deferredCount = 0, skipApprove = false, rawPrompt = false, deferItem = null } = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); const c = m && m.cast[id]; if (!c) return false;
     normalizeProfile(c); if (!c.outreach) c.outreach = defaultOutreach();
     env = env || outreachEnv();
@@ -4082,23 +4549,32 @@ export async function sendOutreach(id, { env, prompt, onDone = null } = {}) {
         excludeKnowers: linkedTo && !targets.includes(linkedTo) ? [linkedTo] : undefined, presence: offScene,
         prompt: `${P.fillTemplate(base, { from: c.name || id })}\nSENDER: ${id} (${kind}${kind === 'entity' ? ', writes as the organisation' : ''}). CHANNEL: ${chText}.${entText} ${targets.length ? `RECIPIENTS (one message per recipient's phone, or one group message): ${targets.join(', ')}.` : 'PUBLIC: no private recipients; it appears in the public feed.'}${offScene ? ' The sender is NOT in the current scene: they act from their own life, plans and motivations, and know only what is listed for them.' : ''} Keep it routine-sized: one beat, not a storyline.`,
     };
+    let approvedPrompt = null;
+    if (rawPrompt && prompt) { ev.prompt = prompt; approvedPrompt = prompt; }
     const mode = o.mode || s.outreach.mode;
-    if (mode === 'approve') { const ans = await approveEvent(ev, env); if (epoch !== state.chatEpoch || mem() !== m) return false; if (ans.action !== 'allow') { o.state.lastTurn = env.turn; return false; } ev.prompt = ans.prompt; }
+    if (mode === 'approve' && !skipApprove && !manual) {
+        const ans = await approveEvent(ev, env);
+        if (epoch !== state.chatEpoch || mem() !== m) return false;
+        if (ans.action === 'delay') { o.state = o.state || {}; o.state.delayedUntil = env.turn + Math.max(1, Number(ans.turns) || 3); state.memory.save(); return false; }
+        if (ans.action !== 'allow') { o.state = o.state || {}; o.state.lastTurn = env.turn; state.memory.save(); return false; }
+        approvedPrompt = ans.prompt; ev.prompt = ans.prompt;
+    }
     const afterOk = () => {
         markOutreach(c, env);
         if (kind === 'mystery') {
             const y = c.mystery = Object.assign(defaultMystery(), c.mystery || {});
             y.sent = (y.sent || 0) + 1;
             if (y.nextHint) { y.clues = ((y.clues ? y.clues + '; ' : '') + y.nextHint).slice(-1200); y.nextHint = ''; }
-            if (y.decide === 'ai' && Number(y.developEvery) > 0 && y.sent % Number(y.developEvery) === 0) developMystery(id, { quiet: true }).catch(() => {});
+            if (y.decide === 'ai' && Number(y.developEvery) > 0 && y.sent % Number(y.developEvery) === 0 && bgAllowed(S())) developMystery(id, { quiet: true }).catch(() => {});
         }
         if (typeof onDone === 'function') onDone();
     };
-    return await fireEvent(ev, { prompt: ev.prompt, env, quiet: mode === 'surprise', onDone: afterOk });
+    const dItem = deferItem ? Object.assign({}, deferItem, { approvedPrompt }) : { type: 'outreach', kind: offScene ? 'presence' : 'outreach', dedupeKey: 'outreach:' + id, label: ev.name, charId: id, approvedPrompt, payload: { id, prompt: rawPrompt ? null : (prompt || null) } };
+    return await fireEvent(ev, { prompt: ev.prompt, env, quiet: mode === 'surprise', onDone: afterOk, manual, deferredCount, approvedPrompt, deferItem: dItem });
 }
 /** v4.38: plan who a mystery really is, what they want and the next clue. Writer-level call: sees the story, never shown to characters. */
-export async function developMystery(id, { quiet = false } = {}) {
-    const epoch = state.chatEpoch; const s = S(); const m = mem(); const c = m && m.cast[id]; if (!c) return null;
+export async function developMystery(id, { quiet = false, manual = false, deferredCount = 0 } = {}) {
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); const c = m && m.cast[id]; if (!c || (!manual && !bgAllowed(s))) return null;
     const y = c.mystery = Object.assign(defaultMystery(), c.mystery || {});
     const cands = Object.values(m.cast).filter(x => x.id !== id && ['character', 'npc'].includes(x.kind || 'character') && !x.pending).slice(0, 40).map(x => `- ${x.id}: ${x.name || x.id}${x.bio ? ' – ' + String(x.bio).slice(0, 160) : ''}`).join('\n');
     const user = `MYSTERY PROFILE: ${c.name || id} (${id})${c.bio ? '\nAbout: ' + c.bio : ''}
@@ -4107,10 +4583,10 @@ CURRENT PLAN: truth: ${y.truth || '(none)'} | motive: ${y.motive || '(none)'} | 
 CLUES GIVEN SO FAR: ${y.clues || '(none)'}
 MESSAGES SENT: ${y.sent || 0}
 
-WORLD:\n${worldFor('events')}\n\nCAST (possible identities):\n${cands || '(none)'}\n\nPUBLIC EVENTS:\n${publicEventsSheet(6)}\n\nSTORY SO FAR:\n${storyContext(Number(s.ai.contextMessages) || 12)}`;
+WORLD:\n${worldFor('events')}\n\nCAST (possible identities):\n${cands || '(none)'}\n\nPUBLIC EVENTS:\n${publicEventsSheet(6)}\n\nSTORY SO FAR:\n${storyContext(ctxMsgs(s))}`;
     const t = quiet ? null : toastr.info(`Developing ${c.name || id}…`, '🎭 Phone Sim', { timeOut: 0 });
     try {
-        const j = parseJsonLoose(await callPhoneAI({ system: P.MYSTERY_DEVELOP_SYSTEM, user }, s, { maxTokens: 900, label: 'mystery: ' + (c.name || id), kind: 'mystery', redactLog: true, noLeakCheck: true }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.MYSTERY_DEVELOP_SYSTEM, user }, s, { maxTokens: 900, label: 'mystery: ' + (c.name || id), kind: 'mystery', redactLog: true, noLeakCheck: true, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m || !j) return null;
         const fixed = !!y.linkedTo || (y.decide === 'me' && y.truth);
         if (!fixed && j.truth) y.truth = String(j.truth);
@@ -4121,7 +4597,14 @@ WORLD:\n${worldFor('events')}\n\nCAST (possible identities):\n${cands || '(none)
         state.memory.save();
         if (!quiet) toastr.success(y.hideFromMe ? 'Updated (kept hidden from you).' : String(j.note || 'Updated.'), '🎭 ' + (c.name || id));
         return y;
-    } catch (err) { if (isChatAbort(err) || epoch !== state.chatEpoch) return null; throw err; } finally { if (t) toastr.clear(t); }
+    } catch (err) {
+        if (err && err.budget && !manual && epoch === state.chatEpoch && mem() === m) {
+            deferJob({ type: 'mystery', kind: 'mystery', dedupeKey: 'mystery:' + id, label: 'mystery: ' + (c.name || id), charId: id, est: err.est, payload: { id } });
+            return null;
+        }
+        if (isChatAbort(err) || epoch !== state.chatEpoch) return null;
+        throw err;
+    } finally { if (t) toastr.clear(t); }
 }
 export function outreachStatus(id) { const m = mem(); const c = m && m.cast[id]; if (!c || !c.outreach) return 'off'; const d = outreachDue(c, outreachEnv(), matchKeywords); return d.due ? (c.outreach.schedule === 'every' ? 'due this turn' : `due (rolls ${c.outreach.chance}% each turn)`) : d.why; }
 
@@ -4210,8 +4693,8 @@ export async function generateContacts({ kind = 'mix', count = 5, network = '', 
     const t = toastr.info('Inventing contacts…', 'Phone Sim', { timeOut: 0 });
     try {
         const net = network && (m.networks || []).find(n => n.id === network);
-        const user = `STORY SO FAR:\n${storyContext(Math.max(8, s.ai.contextMessages))}\n\n${worldFor('texts')}\n\nCAST:\n${relevantCastSheet(storyContext(6))}\n\nMAKE ${Math.max(1, Math.min(15, Number(count) || 5))} contacts. Kind: ${kind === 'mix' ? 'a mix of entities and minor NPCs' : kind === 'entity' ? 'entities (businesses, organisations, admin/group accounts, services)' : 'minor NPCs'}.${net ? ` They belong to the network ${net.id} (${net.name}, ${net.type}${net.about ? ': ' + net.about : ''}).` : ''}${prompt ? '\nUSER REQUEST: ' + prompt : ''}\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.CONTACTS_SYSTEM, user }, s, { maxTokens: 1800, label: 'contact generator', noUndo: true }));
+        const user = `STORY SO FAR:\n${storyContext(ctxMsgs(s))}\n\n${worldFor('texts')}\n\nCAST:\n${relevantCastSheet(storyContext(ctxMsgs(s, 6)))}\n\nMAKE ${Math.max(1, Math.min(15, Number(count) || 5))} contacts. Kind: ${kind === 'mix' ? 'a mix of entities and minor NPCs' : kind === 'entity' ? 'entities (businesses, organisations, admin/group accounts, services)' : 'minor NPCs'}.${net ? ` They belong to the network ${net.id} (${net.name}, ${net.type}${net.about ? ': ' + net.about : ''}).` : ''}${prompt ? '\nUSER REQUEST: ' + prompt : ''}\n\nWrite the JSON now.`;
+        const j = parseJsonLoose(await callPhoneAI({ system: P.CONTACTS_SYSTEM, user }, s, { maxTokens: 1800, kind: 'profiles', label: 'contact generator', noUndo: true }));
         if (epoch !== state.chatEpoch || mem() !== m) return [];
         return (j.contacts || []).filter(x => x && (x.id || x.name)).map(x => Object.assign(x, { id: slug(x.id || x.name), kind: ['entity', 'npc', 'character'].includes(x.kind) ? x.kind : 'npc', networks: net && !(x.networks || []).some(n => (n.id || n) === net.id) ? [...(x.networks || []), { id: net.id }] : (x.networks || []) })).filter(x => !m.cast[x.id]);
     } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: contact generator failed'); return []; } finally { toastr.clear(t); }
@@ -4246,9 +4729,12 @@ function rulesEnv() {
 /** Runs before each user turn, after events and outreach. */
 async function runRules() {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !s.rules.enabled || !(m.rules || []).length) return;
+    const allowAi = bgAllowed(s);
     const env = rulesEnv(); let ran = 0;
     for (const r of m.rules) {
         if (ran >= (Number(s.rules.perTurn) || 1)) break;
+        if (ruleUsesAi(r) && !allowAi) continue;
+        if (hasDeferred('rule:' + r.id)) continue;
         const h = ruleHolds(r, env); if (!h.ok) continue;
         if (Math.random() * 100 >= (Number(r.when.chance) || 0)) continue;
         if (await runRule(r, { env })) ran++;
@@ -4267,10 +4753,17 @@ function ruleActors(r, env, k) {
     return pick.slice(0, 3);
 }
 /** Run one rule's THEN now (force = the Test button; skips the conditions). */
-export async function runRule(r, { env, force = false } = {}) {
+export async function runRule(r, { env, force = false, manual = false, deferredCount = 0, approvedPrompt = null } = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !r) return false; env = env || rulesEnv();
     const t = r.then; const pov = activePovNow() || defaultPov(); let ok = false; let deferred = false;
-    const commitRule = () => { markRule(r, env); (m.ruleLog = m.ruleLog || []).push({ at: Date.now(), turn: env.turn, rule: r.id, name: r.name }); m.ruleLog = m.ruleLog.slice(-60); };
+    const commitRule = () => {
+        markRule(r, env);
+        const fl = 'fired:rule:' + r.id;
+        if (!(m.flags || []).includes(fl)) m.flags = [...(m.flags || []), fl];
+        (m.ruleLog = m.ruleLog || []).push({ at: Date.now(), turn: env.turn, rule: r.id, name: r.name });
+        m.ruleLog = m.ruleLog.slice(-60);
+    };
+    const ruleDefer = ap => ({ type: 'rule', kind: 'rules', dedupeKey: 'rule:' + r.id, label: r.name, approvedPrompt: ap != null ? ap : undefined, payload: { id: r.id } });
     try {
         if (t.action === 'flag') {
             const f = String(t.flag || '').trim(); if (!f) return false;
@@ -4282,13 +4775,14 @@ export async function runRule(r, { env, force = false } = {}) {
         } else if (t.action === 'event') {
             const ev = (m.events || []).find(x => x.id === t.eventId); if (!ev) { toastr.warning(`Rule “${r.name}”: pick an event.`, 'Phone Sim'); return false; }
             deferred = true;
-            ok = await fireEvent(ev, { prompt: t.prompt || ev.prompt, env, onDone: commitRule });
+            ok = await fireEvent(ev, { prompt: t.prompt || ev.prompt, env, onDone: commitRule, manual, deferredCount, deferItem: ruleDefer(null) });
         } else if (t.action === 'photo') {
-            ok = await runPhotoRule(r, env, force);
+            ok = await runPhotoRule(r, env, force, { manual, deferredCount, approvedPrompt });
             if (ok === 'skip') return false;
         } else if (t.action === 'outreach') {
             deferred = true;
-            const who = ruleActors(r, env, 'outreach'); for (const id of who.slice(0, 1)) ok = (await sendOutreach(id, { env, prompt: t.prompt || undefined, onDone: commitRule })) || ok;
+            const who = ruleActors(r, env, 'outreach');
+            for (const id of who.slice(0, 1)) ok = (await sendOutreach(id, { env, prompt: approvedPrompt != null ? approvedPrompt : (t.prompt || undefined), skipApprove: approvedPrompt != null || manual, rawPrompt: approvedPrompt != null, onDone: commitRule, manual, deferredCount, deferItem: ruleDefer(approvedPrompt) })) || ok;
         } else {
             const actors = t.action === 'content' ? [] : ruleActors(r, env, t.action);
             if (t.action !== 'content' && !actors.length) { if (force) toastr.info(`Rule “${r.name}”: nobody fits right now.`, 'Phone Sim'); return false; }
@@ -4300,9 +4794,17 @@ export async function runRule(r, { env, force = false } = {}) {
                 prompt: `RULE "${r.name}": ${verb}. ${t.prompt || ''} Keep it one small beat that fits the scene.`,
             };
             const mode = r.mode || s.rules.mode;
-            if (mode === 'approve' && !force) { const ans = await approveEvent(ev, env); if (epoch !== state.chatEpoch || mem() !== m) return false; if (ans.action !== 'allow') { r.state.lastTurn = env.turn; return false; } ev.prompt = ans.prompt; }
+            let ap = approvedPrompt;
+            if (ap != null) { ev.prompt = ap; }
+            else if (mode === 'approve' && !force && !manual) {
+                const ans = await approveEvent(ev, env);
+                if (epoch !== state.chatEpoch || mem() !== m) return false;
+                if (ans.action === 'delay') { r.state = r.state || {}; r.state.delayedUntil = env.turn + Math.max(1, Number(ans.turns) || 3); state.memory.save(); return false; }
+                if (ans.action !== 'allow') { r.state = r.state || {}; r.state.lastTurn = env.turn; state.memory.save(); return false; }
+                ap = ans.prompt; ev.prompt = ap;
+            }
             deferred = true;
-            ok = await fireEvent(ev, { prompt: ev.prompt, env, quiet: mode === 'surprise', onDone: commitRule });
+            ok = await fireEvent(ev, { prompt: ev.prompt, env, quiet: mode === 'surprise', onDone: commitRule, manual, deferredCount, approvedPrompt: ap, deferItem: ruleDefer(ap) });
         }
     } catch (err) { if ((err && err.budget) || isChatAbort(err) || epoch !== state.chatEpoch) return false; console.error('[Phone Sim] rule', err); toastr.warning(String(err.message || err), `Phone Sim: rule “${r.name}” failed`); return false; }
     if (epoch !== state.chatEpoch || mem() !== m) return false;
@@ -4439,7 +4941,7 @@ async function removeHolder(key, owner) {
     o.holders = (o.holders || []).filter(h => h.id !== owner); if (!o.holders.length) { delete o.holders; delete o.released; }
     await lib.saveStore(); lib.rebuild();
 }
-async function runPhotoRule(r, env, force) {
+async function runPhotoRule(r, env, force, { manual = false, deferredCount = 0, approvedPrompt = null } = {}) {
     const epoch = state.chatEpoch; const m = mem(); const s = S(); const t = r.then; const lib = state.media;
     const it = lib.byKey.get(t.photo) || lib.byId.get(t.photo);
     if (!it) { if (force) toastr.warning(`Rule “${r.name}”: pick a photo.`, 'Phone Sim'); return 'skip'; }
@@ -4464,8 +4966,16 @@ async function runPhotoRule(r, env, force) {
         const prompt = `PHOTO: ${verb}. The photo is "${desc}" with id ${it.id}. Use exactly that id once: [SOCIAL:${it.id}] as its own line in texts, "img":"${it.id}" on posts, news and emails. ${t.prompt ? 'Caption / mood: ' + t.prompt + '.' : 'Write only the few words around it, in the sender\'s voice.'}${never.size ? ` Never send it to, show it to or mention it to: ${[...never].map(nameOf).join(', ')}.` : ''} One small beat.`;
         const ev = { id: 'photo:' + r.id, routine: true, name: `${nameOf(sender)} shared a photo`, type: 'social', reach: ['social', 'news'].includes(where) ? 'public' : 'private', targets: [sender, ...to], outputs, tokens: Number(s.rules.tokens) || 900, state: {}, conditions: {}, timing: {}, prompt, photoId: it.id };
         const mode = r.mode || s.rules.mode;
-        if (mode === 'approve' && !force) { const ans = await approveEvent(ev, env); if (epoch !== state.chatEpoch || mem() !== m) return 'skip'; if (ans.action !== 'allow') { r.state.lastTurn = env.turn; return 'skip'; } ev.prompt = ans.prompt; }
-        ok = await fireEvent(ev, { prompt: ev.prompt, env, quiet: mode === 'surprise' });
+        let ap = approvedPrompt;
+        if (ap != null) { ev.prompt = ap; }
+        else if (mode === 'approve' && !force && !manual) {
+            const ans = await approveEvent(ev, env);
+            if (epoch !== state.chatEpoch || mem() !== m) return 'skip';
+            if (ans.action === 'delay') { r.state = r.state || {}; r.state.delayedUntil = env.turn + Math.max(1, Number(ans.turns) || 3); state.memory.save(); return 'skip'; }
+            if (ans.action !== 'allow') { r.state = r.state || {}; r.state.lastTurn = env.turn; state.memory.save(); return 'skip'; }
+            ap = ans.prompt; ev.prompt = ap;
+        }
+        ok = await fireEvent(ev, { prompt: ev.prompt, env, quiet: mode === 'surprise', manual, deferredCount, approvedPrompt: ap, deferItem: { type: 'rule', kind: 'rules', dedupeKey: 'rule:' + r.id, label: r.name, approvedPrompt: ap, payload: { id: r.id } } });
         if (epoch !== state.chatEpoch || mem() !== m) return false;
     }
     if (ok) {
@@ -4495,8 +5005,8 @@ export async function suggestRules(prompt = '') {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return [];
     const t = toastr.info('Thinking up rules…', 'Phone Sim', { timeOut: 0 });
     try {
-        const user = `STORY SO FAR:\n${storyContext(Math.max(10, s.ai.contextMessages))}\n\n${worldFor('events')}\n\nCAST:\n${relevantCastSheet(storyContext(6))}\n\nGROUP CHATS:\n${groupsSheet()}\n\nEXISTING RULES:\n${(m.rules || []).map(r => '- ' + ruleSummary(r)).join('\n') || '(none)'}\n${prompt ? '\nUSER REQUEST: ' + prompt + '\n' : ''}\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.SUGGEST_RULES_SYSTEM, user }, s, { maxTokens: 1500, label: 'rule ideas', noUndo: true }));
+        const user = `STORY SO FAR:\n${storyContext(ctxMsgs(s))}\n\n${worldFor('events')}\n\nCAST:\n${relevantCastSheet(storyContext(ctxMsgs(s, 6)))}\n\nGROUP CHATS:\n${groupsSheet()}\n\nEXISTING RULES:\n${(m.rules || []).map(r => '- ' + ruleSummary(r)).join('\n') || '(none)'}\n${prompt ? '\nUSER REQUEST: ' + prompt + '\n' : ''}\nWrite the JSON now.`;
+        const j = parseJsonLoose(await callPhoneAI({ system: P.SUGGEST_RULES_SYSTEM, user }, s, { maxTokens: 1500, kind: 'suggest', label: 'rule ideas', noUndo: true }));
         if (epoch !== state.chatEpoch || mem() !== m) return [];
         return (j.rules || []).map(x => { const r = newRule(Object.assign({}, x, { enabled: true })); if (r.scope.id) r.scope.id = slug(r.scope.id); r.when.present = (r.when.present || []).map(slug); r.then.whoIds = (r.then.whoIds || []).map(slug); r.why = x.why || ''; return r; });
     } catch (err) { if (!isChatAbort(err) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: rule ideas failed'); return []; } finally { toastr.clear(t); }
@@ -4601,7 +5111,7 @@ export async function editAppAI(id, change) {
         if (!base) { toastr.info('This app has no code to edit. Built-in apps change through their content and settings.', 'Phone Sim'); return false; }
         const owner = (p.installedOn || [])[0]; const saved = p.kit ? { 'PHX.data (shared by every phone)': p.data || kitDefaults(p.kit), 'PHX.levers': Object.assign({}, KIT_LEVERS[p.kit] || {}, p.levers || {}) } : owner && m.phones && m.phones[owner] && m.phones[owner].appState ? m.phones[owner].appState[id] || m.phones[owner].appState[id.replace(/^x-/, '')] : null;
         const cur = `===META===\n${JSON.stringify({ label: p.label, icon: p.icon, color: p.color, about: p.about })}\n===HTML===\n${base.html || ''}\n===CSS===\n${base.css || ''}\n===JS===\n${base.js || ''}\n===END===`;
-        const user = `CURRENT APP:\n${cur}\n\nSAVED DATA (PHX.state on ${owner ? nameOf(owner) : 'a'} phone; keep it compatible):\n${JSON.stringify(saved || {}).slice(0, 3000)}\n\nOWNER: ${owner ? charSheetFor(owner) : '(several characters)'}\n\nSTORY RIGHT NOW:\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nCHANGE: ${change}\n\nWrite the changed sections now.`;
+        const user = `CURRENT APP:\n${cur}\n\nSAVED DATA (PHX.state on ${owner ? nameOf(owner) : 'a'} phone; keep it compatible):\n${JSON.stringify(saved || {}).slice(0, 3000)}\n\nOWNER: ${owner ? charSheetFor(owner) : '(several characters)'}\n\nSTORY RIGHT NOW:\n${storyContext(ctxMsgs(s, 6))}\n\nCHANGE: ${change}\n\nWrite the changed sections now.`;
         const j = (await callAppAI({ system: appSys(P.APP_EDIT_SYSTEM), user }, s, { maxTokens: APP_TOKENS(), label: `edit ${p.label}` }));
         if (epoch !== state.chatEpoch || mem() !== m) return false;
         if (j.html == null && j.js == null && j.css == null && !j.patches && !j.label) throw new Error('The AI returned no changes.');
@@ -4625,12 +5135,12 @@ export async function fillApp(id, request = '') {
         const isSharedApp = !!(p.kit || state.memory.sharedFeeds.has(slug(p.id)));
         const owners = (p.installedOn && p.installedOn.length ? p.installedOn : Object.keys(m.cast).filter(c => m.cast[c].hasPhone !== false && kindOf(m.cast[c]) !== 'entity')).filter(c => !state.memory.noPhoneContent(c)).slice(0, 4);
         const ctxViewer = !isSharedApp && owners.length === 1 ? owners : 'public';
-        const cast = relevantCastSheet(storyContext(6, null, { viewer: ctxViewer }), isSharedApp ? {} : { ids: owners });
-        const ctxText = storyContext(s.ai.contextMessages, null, { viewer: ctxViewer }) + '\n\n' + worldFor('apps', { includeHidden: !isSharedApp });
+        const cast = relevantCastSheet(storyContext(ctxMsgs(s, 6), null, { viewer: ctxViewer }), isSharedApp ? {} : { ids: owners });
+        const ctxText = storyContext(ctxMsgs(s), null, { viewer: ctxViewer }) + '\n\n' + worldFor('apps', { includeHidden: !isSharedApp });
         if (p.kit) {
             const lv = Object.assign({}, KIT_LEVERS[p.kit] || {}, p.levers || {}); const data = Object.assign(kitDefaults(p.kit), p.data || {});
             const dataSummary = Object.assign({}, data); delete dataSummary.orders;
-            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_FILL_SYSTEM, user: `APP: ${p.label} (${p.kit})${p.about ? ' – ' + p.about : ''}\nLEVERS: ${JSON.stringify(lv)}\nINSTALLED ON: ${(p.installedOn || []).join(', ') || 'nobody yet'}\nCURRENT DATA (summary): ${JSON.stringify(dataSummary).slice(0, 2500)}\n${request ? 'REQUEST: ' + request + '\n' : ''}\nCAST:\n${cast}\n\nSTORY:\n${ctxText}\n\nWrite the JSON now.` }, s, { maxTokens: 2200, label: `fill ${p.label}`, isPublic: true, noPsyche: true }));
+            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_FILL_SYSTEM, user: `APP: ${p.label} (${p.kit})${p.about ? ' – ' + p.about : ''}\nLEVERS: ${JSON.stringify(lv)}\nINSTALLED ON: ${(p.installedOn || []).join(', ') || 'nobody yet'}\nCURRENT DATA (summary): ${JSON.stringify(dataSummary).slice(0, 2500)}\n${request ? 'REQUEST: ' + request + '\n' : ''}\nCAST:\n${cast}\n\nSTORY:\n${ctxText}\n\nWrite the JSON now.` }, s, { maxTokens: 2200, kind: 'appfill', label: `fill ${p.label}`, isPublic: true, noPsyche: true }));
             if (epoch !== state.chatEpoch || mem() !== m) return false;
             if (p.kit === 'forum') {
                 (j.boards || []).forEach(b => { const id2 = slug(b.id || b.name) || 'board'; let cur = data.boards.find(x => x.id === id2); if (!cur) { cur = { id: id2, name: b.name || id2, about: b.about || '', threads: [] }; data.boards.push(cur); }
@@ -4643,7 +5153,7 @@ export async function fillApp(id, request = '') {
             }
             saveAppProfile(id, { data });
         } else {
-            const j = parseJsonLoose(await callPhoneAI({ system: P.APP_CONTENT_SYSTEM, user: P.fillTemplate(P.APP_CONTENT_USER, { character: owners.map(charSheetFor).join('\n'), cast, context: ctxText, request: `Fill only the "${p.id}" app (${p.kind}) for owners ${owners.join(', ')}.${p.context ? ' App context: ' + p.context : ''}${request ? ' ' + request : ''}` }) }, s, { maxTokens: 2000, label: `fill ${p.label}`, ids: isSharedApp ? [] : owners, viewer: isSharedApp ? [] : owners, isPublic: isSharedApp, noPsyche: isSharedApp || owners.length !== 1 }));
+            const j = parseJsonLoose(await callPhoneAI({ system: P.APP_CONTENT_SYSTEM, user: P.fillTemplate(P.APP_CONTENT_USER, { character: owners.map(charSheetFor).join('\n'), cast, context: ctxText, request: `Fill only the "${p.id}" app (${p.kind}) for owners ${owners.join(', ')}.${p.context ? ' App context: ' + p.context : ''}${request ? ' ' + request : ''}` }) }, s, { maxTokens: 2000, kind: 'appfill', label: `fill ${p.label}`, ids: isSharedApp ? [] : owners, viewer: isSharedApp ? [] : owners, isPublic: isSharedApp, noPsyche: isSharedApp || owners.length !== 1 }));
             if (epoch !== state.chatEpoch || mem() !== m) return false;
             (j.apps || []).forEach(a => { if (a && Array.isArray(a.items) && slug(a.app) === p.id) state.memory.addFeed(slug(a.owner || owners[0]), a.app, a.items); });
             state.memory.save(); refreshPopout(); imagesPass({ j });
@@ -4716,12 +5226,21 @@ function onKitAction(pov, d) {
 
 /* ------------------------------------------------------------------ v4.12 Context & calls dashboard, presets, co-pilot, ✨/⚡ assist */
 const getPath = (o, p) => p.split('.').reduce((a, k) => (a == null ? a : a[k]), o);
-function setPath(p, v) { const s = S(); const ks = p.split('.'); let o = s; while (ks.length > 1) o = o[ks.shift()]; o[ks[0]] = v; saveSettings(); }
-/** Every injection and AI call the phone makes: [{ key, kind:'inject'|'call', label, when, on, toggle, budget:{path,label,min,max,step}, tokens, ran, inTok, outTok }] */
+function setPath(p, v) { BUD.writePath(S(), p, v); saveSettings(); }
+/** Every injection and AI call the phone makes: [{ key, kind:'inject'|'call', label, when, on, toggle, budget:{path,label,min,max,step}, tokens, tier, depth, ran, inTok, outTok }] */
 export function contextDashboard() {
     const s = S(); const m = mem(); const by = (m && m.usage && m.usage.byKind) || {}; const inj = state.injection || {};
+    const tiered = s.narrator.tiered !== false;
+    const dNow = Math.max(0, numOr(s.narrator.depth, 1));
+    const dStatic = Math.max(0, numOr(s.narrator.staticDepth, 6));
+    const dWorld = Math.max(0, numOr(s.narrator.worldDepth, 4));
+    const TIER_OF = { direction: 'static', style: 'static', names: 'static', canon: 'world', weather: 'world', web: 'world', secrets: 'world', npcs: 'world' };
     const st = (k) => by[k] || { calls: 0, inTok: 0, outTok: 0 };
-    const row = (key, kind, label, when, toggle, budget, extra = {}) => Object.assign({ key, kind, label, when, toggle, on: toggle ? !!getPath(s, toggle) : true, budget: budget ? Object.assign({ value: getPath(s, budget.path) }, budget) : null, tokens: kind === 'inject' ? (inj[key] || 0) : 0 }, kind === 'call' ? { ran: st(key).calls, inTok: st(key).inTok, outTok: st(key).outTok, cap: ((s.ai.tokensByKind || {})[key]) || '' } : {}, extra);
+    const row = (key, kind, label, when, toggle, budget, extra = {}) => {
+        const tier = TIER_OF[key] || 'now';
+        const depth = tiered ? (tier === 'static' ? dStatic : tier === 'world' ? dWorld : dNow) : dNow;
+        return Object.assign({ key, kind, label, when, toggle, on: toggle ? !!getPath(s, toggle) : true, budget: budget ? Object.assign({ value: getPath(s, budget.path) }, budget) : null, tokens: kind === 'inject' ? (inj[key] || 0) : 0 }, kind === 'inject' ? { tier, depth } : { ran: st(key).calls, inTok: st(key).inTok, outTok: st(key).outTok, cap: ((s.ai.tokensByKind || {})[key]) || '' }, extra);
+    };
     return [
         row('direction', 'inject', 'Narrator direction (how to write <phone> tags)', 'every narrator turn', 'narrator.inject', null),
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
@@ -4760,54 +5279,104 @@ export function contextDashboard() {
         row('other', 'call', 'Everything else (older chats, picture naming…)', 'when needed', null, null),
     ];
 }
-/* ---------- v4.33 Budget center: what can run after a message, how often, and what it costs at most */
-const lcm = (a, b) => { const g = (x, y) => y ? g(y, x % y) : x; return a / g(a, b) * b; };
+/* ---------- v4.41 Cost Center: phase-aware projection, single-source caps, dry-run & proportional adjust */
 export function budgetModel() {
-    const s = S(); const m = mem(); const by = (m && m.usage && m.usage.byKind) || {}; const tk = (s.ai && s.ai.tokensByKind) || {};
-    const avgIn = (k, d) => { const b = by[k]; return b && b.calls ? Math.round(b.inTok / b.calls) : d; };
-    const cap = (k, d) => Number(tk[k]) > 0 ? Number(tk[k]) : d;
-    const dayTurns = Math.max(1, Number((s.budget || {}).dayTurns) || 10);
-    const rows = [];
-    const add = (key, label, period, count, inTok, outCap, extra = {}) => { if (period > 0 && count > 0) rows.push(Object.assign({ key, label, period: Math.round(period), count, inTok, outCap }, extra)); };
-    if (s.ai && s.ai.enabled !== false) {
-        if (s.ai.auto) add('expand', 'Phone screens from <phone> tags', 1, 1, avgIn('expand', 3000), cap('expand', Number(s.ai.maxTokens) || 1600), { note: 'each narrator reply with a phone tag' });
-        if ((s.watcher || {}).mode !== 'off') { add('watcher', 'Continuity watcher', Number(s.watcher.every) || 5, 1, avgIn('watcher', 3000), cap('watcher', 1500)); if ((s.canon || {}).check !== false) add('canon', 'Conflict check (after the watcher changes something)', Number(s.watcher.every) || 5, 1, avgIn('canon', 1500), cap('canon', 1500), { note: 'only when something changed' }); }
-        if (s.events.enabled && ((m && m.events) || []).some(e => e.enabled)) add('events', 'Events', 1, Number(s.events.perTurn) || 1, avgIn('events', 3500), cap('events', Number(s.events.tokens) || 1200), { note: 'only when one is due' });
-        if (s.outreach.enabled) add('outreach', 'Outreach', 1, Number(s.outreach.perTurn) || 1, avgIn('outreach', 3000), cap('outreach', Number(s.outreach.tokens) || 900), { note: 'by chance' });
-        if (s.rules.enabled && ((m && m.rules) || []).some(r => r.enabled !== false)) add('rules', 'IF/THEN rules', 1, Number(s.rules.perTurn) || 1, avgIn('rules', 3000), cap('rules', Number(s.rules.tokens) || 900), { note: 'when conditions hold' });
-        ((m && m.appCadence) || []).filter(c => c.enabled).forEach(c => add('cadence:' + c.id, `App activity: ${c.space}${c.who && c.who !== 'ai' ? ' · ' + c.who.replace(/^(net|grp):/, '') : ''}`, Number(c.every) || 5, 1, avgIn('cadence', 3000), Number(tk.cadence) > 0 ? Number(tk.cadence) : Number(c.tokens) || 900, { cadence: c.id }));
-        if (s.copilot && s.copilot.ai) add('copilot', 'Co-pilot ideas (AI)', Number(s.copilot.every) || 3, 1, avgIn('copilot', 2500), cap('copilot', 800));
-        { const mo = s.memories || {}; const n = memoryPeople().length; if (mo.enabled && n) add('memories', `Character memories (${n} ${n === 1 ? 'person' : 'people'})`, Number(mo.every) || 6, 1, avgIn('memories', 3000), memoryTokens(), { memOff: true }); }
-        { const ol = s.offscreenLife || {}; if (ol.enabled) add('offscreen-life', `Off-screen life (${ol.maxPeople || 2} people away from the scene)`, Number(ol.every) || 6, 1, avgIn('offscreen-life', 3500), Number(ol.tokens) || 1500, { feedOff: true }); }
-        for (const [k, lab] of SHARED_FEEDS) { const f = ((s.feeds || {}).schedule || {})[k]; if (!f || f.mode === 'off') continue; const kk = k === 'news' || k === 'forum' ? k : 'feed:' + k;
-            add(kk, `${lab} (${f.mode === 'day' ? 'once per story day' : 'every ' + f.every + ' messages'})`, f.mode === 'day' ? dayTurns : Number(f.every) || 10, 1, avgIn(kk, 2500), Number(f.tokens) || 1000, Object.assign({ feed: k }, f.mode === 'day' ? { note: `counted as every ${dayTurns} messages` } : {})); }
-        try { if (offscreenOn()) add('offscreen', 'Off-screen life (once per story day)', dayTurns, Math.max(0, numOr(NPC.npcSettings(s).offscreenMax, 3)), avgIn('offscreen', 1200), cap('offscreen', 400), { note: `counted as every ${dayTurns} messages` }); } catch (e) { /* */ }
-        if (s.story && s.story.queueStyle === 'woven') add('weave', 'Woven hand-off', 1, 1, avgIn('weave', 1500), cap('weave', 600), { note: 'when the queue changes' });
-    }
-    const horizon = Math.min(60, Math.max(Number((s.budget || {}).horizon) || 12, rows.reduce((n, r) => Math.min(60, lcm(n, r.period)), 1)));
-    const perTurn = Array.from({ length: horizon }, (_, i) => { const t = i + 1; let inT = 0, outT = 0; rows.forEach(r => { if (t % r.period === 0) { inT += r.inTok * r.count; outT += r.outCap * r.count; } }); return { t, inT, outT, total: inT + outT }; });
-    const worst = perTurn.reduce((a, b) => b.total > a.total ? b : a, { total: 0, inT: 0, outT: 0, t: 0 });
-    const sum = n => perTurn.slice(0, n).reduce((a, b) => a + b.total, 0);
-    const injected = Object.values(state.injection || {}).reduce((a, b) => a + b, 0);
-    return { rows: rows.map(r => Object.assign(r, { worst: (r.inTok + r.outCap) * r.count })), perTurn, worst, after1: perTurn[0] ? perTurn[0].total : 0, after2: sum(2), horizon, total: sum(horizon), avg: Math.round(sum(horizon) / Math.max(1, horizon)), limit: Number((s.budget || {}).perMessage) || 0, injected, spend: Object.assign({}, turnSpend()), log: ((m && m.callLog) || []).slice(-50).reverse() };
+    const s = S(); const m = mem();
+    let r = {}; try { if (m) r = scene() || {}; } catch (e) { /* */ }
+    let safeOff = false; try { safeOff = !!offscreenOn(); } catch (e) { /* */ }
+    let sw = ''; try { sw = styleOf(s).world || ''; } catch (e) { /* */ }
+    let ap = ''; try { if (m) ap = activePovNow() || ''; } catch (e) { /* */ }
+    const injected = Object.values(state.injection || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+    return BUD.buildBudgetModel({
+        s, m, chatLen: (ctx().chat || []).length, sharedFeeds: SHARED_FEEDS,
+        memoryPeople: m ? memoryPeople() : [], memoryTokensFn: memoryTokens,
+        offscreenOn: safeOff, offscreenMax: Math.max(0, numOr(NPC.npcSettings(s).offscreenMax, 3)),
+        ruleUsesAi, injected, spend: turnSpend(),
+        presentIds: r.present || r.top || [], activePov: ap,
+        loreSourcesOn: Object.values((s.lore && s.lore.sources) || {}).filter(x => x && x.on).length,
+        styleWorld: sw,
+    });
 }
-/** Scale every output cap by one factor so the most expensive message fits the ceiling. Returns the factor (1 = nothing to do). */
-export function adjustBudget() {
-    const s = S(); const b = budgetModel(); const L = b.limit; if (!L) throw new Error('Set a ceiling per message first.');
-    const w = b.worst; if (!w.total || w.total <= L) return 1;
-    const f = (L - w.inT) / Math.max(1, w.outT);
-    if (f <= 0.15) throw new Error(`The prompts alone in the busiest message take about ${w.inT} tokens, so caps can't bring it under ${L}. Raise the ceiling, or turn off or space out some calls.`);
-    s.ai.tokensByKind = s.ai.tokensByKind || {}; const m = mem();
-    for (const r of b.rows) {
-        const nv = Math.max(200, Math.floor(r.outCap * f / 50) * 50);
-        if (r.cadence) { const c = ((m && m.appCadence) || []).find(x => x.id === r.cadence); if (c) c.tokens = nv; }
-        else if (r.feed) { const f = ((s.feeds || {}).schedule || {})[r.feed]; if (f) f.tokens = nv; }
-        else if (r.feedOff) { s.offscreenLife.tokens = nv; }
-        else if (r.memOff) { const ppl = memoryPeople(); ppl.forEach(c => { c.memories.tokens = Math.max(100, Math.round((nv - 150) / Math.max(1, ppl.length))); }); state.memory.save(); }
-        else s.ai.tokensByKind[r.key] = nv;
+export function setKindCap(kind, val) {
+    const res = BUD.setKindCap(S(), mem(), kind, val);
+    if ((res.target === 'memory' || res.target === 'both') && mem()) state.memory.save();
+    saveSettings();
+    try { syncSettingsUi(); } catch (e) { /* drawer closed */ }
+    try { api && api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
+    return res;
+}
+export function estimateCall(kind, opts = {}) { return BUD.estimateCall(kind, S(), mem(), opts); }
+export function promptLog() { return (state.promptLog || []).slice().reverse(); }
+/** Preview or apply proportional reply-cap scaling (and optional cadence spacing) to fit the per-message ceiling. */
+export function adjustBudget({ preview = false, allowSpacing = false } = {}) {
+    const plan = BUD.planBudgetAdjust(budgetModel(), { allowSpacing });
+    if (preview) return plan;
+    if (!plan.ok) throw new Error(plan.reason);
+    const s = S(); const m = mem();
+    for (const sc of plan.spacingChanges || []) {
+        if (String(sc.path).startsWith('cadence:')) {
+            const id = String(sc.path).slice(8);
+            const c = ((m && m.appCadence) || []).find(x => x && x.id === id);
+            if (c) c.every = sc.toValue;
+        } else {
+            BUD.writePath(s, sc.path, sc.toValue);
+        }
     }
-    if (m) state.memory.save(); saveSettings();
-    return f;
+    for (const ch of plan.changes || []) BUD.setKindCap(s, m, ch.key, ch.to);
+    if (m) state.memory.save();
+    saveSettings();
+    try { syncSettingsUi(); } catch (e) { /* drawer closed */ }
+    try { api && api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
+    return plan;
+}
+/** Zero-cost evaluation of every automation's current due status and shared triggers. */
+export function dryRunAutomations() {
+    const s = S(); const m = mem();
+    const paused = !bgAllowed(s);
+    if (!m) return { paused, turn: 0, firedToday: 0, perDay: Number((s.events || {}).perDay) || 0, events: [], rules: [], outreach: [], cadences: [], quests: [] };
+    const env = rulesEnv();
+    const events = (m.events || []).map(ev => {
+        const d = isDue(ev, env);
+        const tList = ev.triggers || (ev.conditions && ev.conditions.triggers) || [];
+        const tMode = ev.trigMatch || (ev.conditions && ev.conditions.trigMatch);
+        const tr = explainTriggers(tList, tMode, env, ev.state || {}, nameOf);
+        return { id: ev.id, name: ev.name || ev.id, enabled: !!ev.enabled, mode: ev.mode || s.events.mode, due: !!d.due, sure: !!d.sure, arm: !!d.arm, why: d.why || (d.due ? (d.sure ? 'due now' : `due (${ev.chance ?? 100}% roll)`) : (d.arm ? 'will arm random interval' : 'not due')), deferred: hasDeferred('event:' + ev.id), triggers: tr };
+    });
+    const rules = (m.rules || []).map(r => {
+        const h = ruleHolds(r, env);
+        const tList = (r.when && r.when.triggers) || r.triggers || [];
+        const tMode = (r.when && r.when.trigMatch) || r.trigMatch;
+        const tr = explainTriggers(tList, tMode, env, r.state || {}, nameOf);
+        const ch = Number(r.when && r.when.chance);
+        return { id: r.id, name: r.name || r.id, enabled: r.enabled !== false, usesAi: ruleUsesAi(r), ok: !!h.ok, why: h.why || (h.ok ? (ch < 100 ? `holds (${ch}% roll)` : 'holds now') : 'not met'), deferred: hasDeferred('rule:' + r.id), triggers: tr };
+    });
+    const outreach = Object.values(m.cast || {}).filter(c => c && c.outreach && c.outreach.enabled).map(c => {
+        const d = outreachDue(c, env, matchKeywords);
+        return { id: c.id, name: c.name || c.id, due: !!d.due, why: d.why || (d.due ? (c.outreach.schedule === 'every' ? 'due now' : `due (${c.outreach.chance ?? 0}% roll)`) : 'not due'), deferred: hasDeferred('outreach:' + c.id) };
+    });
+    const cadences = cadenceList().map(c => {
+        const every = Number(c.every) || 0; const turn = env.turn || 0;
+        const tr = explainTriggers(c.triggers || [], c.trigMatch, env, { lastTurn: c.last }, nameOf);
+        let due = false, why = '';
+        if (!c.enabled || !(every > 0)) why = 'off';
+        else if (c.last == null) why = `starts counting next turn (every ${every})`;
+        else if (turn - c.last < every) why = `in ${every - (turn - c.last)} turn(s)`;
+        else if ((c.triggers || []).length && !tr.ok) why = 'waiting on triggers';
+        else { due = true; why = 'due now'; }
+        return { id: c.id, name: `${c.space}${c.who && c.who !== 'ai' ? ' · ' + String(c.who).replace(/^(net|grp):/, '') : ''}`, enabled: !!c.enabled, due, why, deferred: hasDeferred('cadence:' + c.id), triggers: tr };
+    });
+    const quests = (m.quests || []).filter(q => q && q.enabled).map(q => {
+        const stages = q.stages || []; const st = stages[q.stage];
+        const hasNext = !!(st && q.stage < stages.length - 1);
+        const tr = hasNext && (st.triggers || []).length ? explainTriggers(st.triggers, st.trigMatch, env, { lastTurn: q.stageTurn ?? 0 }, nameOf) : { ok: false, mode: 'all', items: [] };
+        return { id: q.id, name: q.name || q.id, stage: (Number(q.stage) || 0) + 1, totalStages: stages.length, ready: !!(hasNext && (st.triggers || []).length && tr.ok), why: !hasNext ? 'final stage' : !(st.triggers || []).length ? 'no stage triggers' : (tr.ok ? 'ready to advance' : 'waiting on triggers'), triggers: tr };
+    });
+    return { paused, turn: env.turn || 0, firedToday: env.firedToday || 0, perDay: env.perDay || Number((s.events || {}).perDay) || 0, events, rules, outreach, cadences, quests };
+}
+export async function dryRunEvent(id) {
+    const m = mem(); const ev = m && (m.events || []).find(x => x && x.id === id);
+    if (!ev) return null;
+    return await fireEvent(ev, { prompt: ev.prompt, dryRun: true, noBatch: true });
 }
 export const CONTEXT_PRESETS = {
     light: { label: 'Light', about: 'Small prompts, few background calls', set: { 'narrator.recapLines': 6, 'story.queueBudget': 3, 'ai.contextMessages': 4, 'ai.maxTokens': 1000, 'ai.expansion': 'faithful', 'events.perTurn': 1, 'outreach.perTurn': 1, 'rules.perTurn': 1, 'copilot.ai': false, 'images.enabled': false } },
@@ -4817,11 +5386,11 @@ export const CONTEXT_PRESETS = {
 export function applyContextPreset(k) { const p = CONTEXT_PRESETS[k]; if (!p) return; Object.entries(p.set).forEach(([path, v]) => setPath(path, v)); updateInjection(); }
 export function setDashboard(path, v) { setPath(path, v); updateInjection(); try { syncSettingsUi(); } catch (e) { /* drawer closed */ } }
 export function turnEstimate() {
-    const s = S(); const d = contextDashboard(); const inj = d.filter(r => r.kind === 'inject' && r.on).reduce((n, r) => n + r.tokens, 0);
+    const d = contextDashboard(); const inj = d.filter(r => r.kind === 'inject' && r.on).reduce((n, r) => n + r.tokens, 0);
+    const b = budgetModel();
     const avg = k => { const r = d.find(x => x.key === k); return r && r.ran ? Math.round((r.inTok + r.outTok) / r.ran) : 0; };
-    const bg = ['events', 'outreach', 'rules'].filter(k => d.find(r => r.key === k).on);
-    const maxCalls = bg.reduce((n, k) => n + (Number(getPath(s, k + '.perTurn')) || 1), 0);
-    return { inj, maxCalls, perCall: Math.max(avg('events'), avg('outreach'), avg('rules')), expand: avg('expand') };
+    const maxCalls = (b.perTurn || []).reduce((n, t) => Math.max(n, t.bgCalls || 0), 0);
+    return { inj, maxCalls, next: b.after1, worst: (b.worst && b.worst.total) || 0, paused: b.paused, perCall: Math.max(avg('events'), avg('outreach'), avg('rules')), expand: avg('expand') };
 }
 
 /** Co-pilot: cheap, local ideas for what the phones could do next (no AI unless switched on). */
@@ -4850,32 +5419,41 @@ export function copilotIdeas() {
     const dismissed = new Set(state.copilotDismissed || []);
     return ideas.filter(x => !dismissed.has(x.id)).sort((a, b) => b.weight - a.weight).slice(0, 8);
 }
-export async function runIdea(idea) {
+export async function runIdea(idea, { manual = false, background = false } = {}) {
     const r = idea && idea.run; if (!r) return false; const m = mem();
-    if (r.kind === 'action') return runCustomAction(-1, r.pov, r.prompt);
-    if (r.kind === 'outreach') return sendOutreach(r.id);
-    if (r.kind === 'rule') { const ru = (m.rules || []).find(x => x.id === r.id); return ru ? runRule(ru, { force: true }) : false; }
-    if (r.kind === 'event') { const ev = (m.events || []).find(x => x.id === r.id); if (r.sg) m.suggestions = (m.suggestions || []).filter(x => x.id !== r.sg); return ev ? fireEvent(ev, { prompt: r.prompt || ev.prompt }) : false; }
+    if (r.kind === 'action') return runCustomAction(-1, r.pov, r.prompt, { background: !!background && !manual });
+    if (r.kind === 'outreach') return sendOutreach(r.id, { manual });
+    if (r.kind === 'rule') { const ru = (m.rules || []).find(x => x.id === r.id); return ru ? runRule(ru, { force: true, manual }) : false; }
+    if (r.kind === 'event') { const ev = (m.events || []).find(x => x.id === r.id); if (r.sg) m.suggestions = (m.suggestions || []).filter(x => x.id !== r.sg); return ev ? fireEvent(ev, { prompt: r.prompt || ev.prompt, manual }) : false; }
     return false;
 }
 export function dismissIdea(id) { state.copilotDismissed = [...(state.copilotDismissed || []), id].slice(-50); }
-export async function copilotAskAI() {
-    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return [];
+export async function copilotAskAI({ manual = false, deferredCount = 0 } = {}) {
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || (!manual && !bgAllowed(s))) return [];
     try {
-        const user = `STORY SO FAR:\n${storyContext(Math.max(8, s.ai.contextMessages))}\n\nSTORY CLOCK: ${clockText()}\n\nCAST:\n${relevantCastSheet(storyContext(6))}\n\nRECENT PHONE TEXTS:\n${historySheet(null, 3, 6)}\n\nPOV: ${defaultPov()}\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.COPILOT_SYSTEM, user }, s, { maxTokens: 700, kind: 'copilot', noUndo: true, label: 'co-pilot ideas' }));
+        const user = `STORY SO FAR:\n${storyContext(ctxMsgs(s))}\n\nSTORY CLOCK: ${clockText()}\n\nCAST:\n${relevantCastSheet(storyContext(ctxMsgs(s, 6)))}\n\nRECENT PHONE TEXTS:\n${historySheet(null, 3, 6)}\n\nPOV: ${defaultPov()}\n\nWrite the JSON now.`;
+        const j = parseJsonLoose(await callPhoneAI({ system: P.COPILOT_SYSTEM, user }, s, { maxTokens: 700, kind: 'copilot', noUndo: true, label: 'co-pilot ideas', manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return [];
         const stamp = Date.now().toString(36);
         state.copilotAi = (j.moves || []).slice(0, 3).map((x, i) => Object.assign({}, x, { _id: `ai:${stamp}:${i}:${Math.random().toString(36).slice(2, 6)}` }));
         return state.copilotAi;
-    } catch (err) { if (!isChatAbort(err) && !(err && err.budget)) console.warn('[Phone Sim] co-pilot', err); return []; }
+    } catch (err) {
+        if (err && err.budget && !manual && epoch === state.chatEpoch && mem() === m) {
+            deferJob({ type: 'copilot', kind: 'copilot', dedupeKey: 'copilot:all', label: 'Co-pilot ideas', est: err.est, payload: {} });
+        } else if (!isChatAbort(err) && !(err && err.budget)) console.warn('[Phone Sim] co-pilot', err);
+        return [];
+    }
 }
 async function runCopilot() {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || s.copilot.mode === 'off') return;
     if ((m.turn || 0) % Math.max(1, Number(s.copilot.every) || 3) !== 0) return;
-    if (s.copilot.ai) { await copilotAskAI(); if (epoch !== state.chatEpoch || mem() !== m) return; }
+    const allowAi = bgAllowed(s);
+    if (s.copilot.ai && allowAi && !hasDeferred('copilot:all')) { await copilotAskAI(); if (epoch !== state.chatEpoch || mem() !== m) return; }
     const ideas = copilotIdeas(); if (!ideas.length) return;
-    if (s.copilot.mode === 'auto') { const top = ideas[0]; dismissIdea(top.id); toastr.info(`${top.icon} ${top.text}`, '🧭 Co-pilot', { timeOut: 3000 }); await runIdea(top); return; }
+    if (s.copilot.mode === 'auto') {
+        if (!allowAi) return;
+        const top = ideas[0]; dismissIdea(top.id); toastr.info(`${top.icon} ${top.text}`, '🧭 Co-pilot', { timeOut: 3000 }); await runIdea(top, { background: true }); return;
+    }
     toastr.info(`${ideas.length} idea${ideas.length > 1 ? 's' : ''}: ${ideas[0].icon} ${ideas[0].text} Click to see them.`, '🧭 Phone co-pilot', { timeOut: 7000, onclick: () => openManager(defaultPov(), { tab: 'copilot' }) });
 }
 
@@ -4884,7 +5462,7 @@ export async function assistField({ label, value = '', form = '', mode = 'sugges
     const s = S();
     const t = toastr.info(mode === 'suggest' ? 'Thinking of options…' : 'Writing…', 'Phone Sim', { timeOut: 0 });
     try {
-        const user = `FIELD: ${label}\nCURRENT VALUE: ${value || '(empty)'}\nTHE REST OF THIS FORM:\n${String(form).slice(0, 2500)}\n${direction ? 'USER DIRECTION: ' + direction + '\n' : ''}${picks.length ? 'COMBINE THESE CHOSEN IDEAS:\n' + picks.map(x => '- ' + x).join('\n') + '\n' : ''}MODE: ${picks.length ? 'merge' : mode}\n\nSTORY SO FAR:\n${storyContext(Math.max(6, Math.min(12, s.ai.contextMessages)))}\n\nCAST:\n${relevantCastSheet(storyContext(4))}\n\nWrite the JSON now.`;
+        const user = `FIELD: ${label}\nCURRENT VALUE: ${value || '(empty)'}\nTHE REST OF THIS FORM:\n${String(form).slice(0, 2500)}\n${direction ? 'USER DIRECTION: ' + direction + '\n' : ''}${picks.length ? 'COMBINE THESE CHOSEN IDEAS:\n' + picks.map(x => '- ' + x).join('\n') + '\n' : ''}MODE: ${picks.length ? 'merge' : mode}\n\nSTORY SO FAR:\n${storyContext(ctxMsgs(s, 12))}\n\nCAST:\n${relevantCastSheet(storyContext(ctxMsgs(s, 4)))}\n\nWrite the JSON now.`;
         const j = parseJsonLoose(await callPhoneAI({ system: P.ASSIST_SYSTEM, user }, s, { maxTokens: 700, kind: 'suggest', noUndo: true, label: `assist: ${String(label || '').slice(0, 30)}` }));
         return mode === 'suggest' && !picks.length ? (j.options || []).map(String).filter(Boolean) : String(j.value || (j.options || [])[0] || '');
     } catch (err) { if (!isChatAbort(err)) toastr.error(String(err.message || err), 'Phone Sim'); return mode === 'suggest' ? [] : ''; } finally { toastr.clear(t); }
@@ -5518,7 +6096,7 @@ export async function compileSecretBrief(charId, { target = 'persona' } = {}) {
 export const knowledgeLedger = () => EPI.knowledgeLedger(mem(), nameOf);
 export const activePov = (mode = 'normal') => activePovNow(mode);
 
-export const api = { compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

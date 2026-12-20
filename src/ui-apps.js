@@ -1,6 +1,7 @@
 // Phones manager, v4.11: the 📲 Apps tab (app profiles, install sync, AI create/edit, kits).
 import { esc } from './engine.js';
 import { KITS, KIT_LEVERS } from './appkits.js';
+import { estBadge } from './ui-budget.js';
 
 const ctx = () => SillyTavern.getContext();
 const LEVER_LABELS = { postsPerFill: 'Posts per fill', activeIds: 'Active posters (ids, comma)', tone: 'Tone', title: 'Game title', seconds: 'Round length (seconds)', npcScores: 'Characters post scores', difficulty: 'Difficulty (easy, normal, hard)', currency: 'Currency', priceLevel: 'Price level', delivery: 'Delivery time', itemsPerFill: 'Items per fill' };
@@ -29,7 +30,7 @@ export function renderAppsTab(host, api, ui) {
             const ha = api.homeApps();
             right = `<h3>🏠 Home screen: names & icons</h3>
             <small>Rename the built-in apps and change their icons and colours so they fit this story's world. Saved for this chat. Blank = the default.</small>
-            <div class="phx-row" style="margin:8px 0"><input class="text_pole" data-hnote placeholder="Optional: a direction for the AI (e.g. 'gritty cyberpunk brands', 'Victorian')" style="flex:1"><button class="menu_button" data-aa="hometheme">✨ Theme with AI</button><button class="menu_button" data-aa="homereset">↺ Reset all</button></div>
+            <div class="phx-row" style="margin:8px 0"><input class="text_pole" data-hnote placeholder="Optional: a direction for the AI (e.g. 'gritty cyberpunk brands', 'Victorian')" style="flex:1"><button class="menu_button" data-aa="hometheme">✨ Theme with AI</button>${estBadge(api, 'suggest')}<button class="menu_button" data-aa="homereset">↺ Reset all</button></div>
             <div class="phx-homeapps">${ha.map(a => `<div class="phx-row phx-homeapp" data-hid="${esc(a.id)}"><span class="phx-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</span>
               <input class="text_pole" data-hf="label" value="${esc(a.label)}" placeholder="${esc(a.base.label)}" style="flex:2">
               <input class="text_pole" data-hf="icon" value="${esc(a.icon)}" placeholder="${esc(a.base.icon)}" style="width:3.2em;text-align:center">
@@ -41,7 +42,7 @@ export function renderAppsTab(host, api, ui) {
             <label>Built as <select class="text_pole" data-an="kit"><option value="">✨ Custom app (the AI writes the HTML)</option>${KITS.map(([k, l, d]) => `<option value="${k}">${l}: ${esc(d)}</option>`).join('')}</select></label>
             <label>Name (optional) <input class="text_pole" data-an="label"></label>
             <label>Install on <span class="phx-chips">${owners.map(c => `<label><input type="checkbox" data-anon="${esc(c.id)}">${esc(c.name || c.id)}</label>`).join('') || '<small>No phones yet.</small>'}</span></label>
-            <div class="phx-row"><button class="menu_button" data-aa="create">⚡ Create with AI</button></div>
+            <div class="phx-row"><button class="menu_button" data-aa="create">⚡ Create with AI</button>${estBadge(api, 'apps', { showMulti: true, multiCallNote: 'up to 4 calls: 1 + up to 3 continuations' })}</div>
             <small>The AI also writes the app's profile (description, context, triggers). Kit apps get their first content straight away.</small>`;
         } else if (sel) {
             const lv = sel.kit ? Object.assign({}, KIT_LEVERS[sel.kit] || {}, sel.levers || {}) : null;
@@ -60,8 +61,8 @@ export function renderAppsTab(host, api, ui) {
             </div>
             <label>Installed on <small>(characters and NPCs with phones; entities can't install apps)</small><span class="phx-chips">${owners.map(c => `<label><input type="checkbox" data-ainst="${esc(c.id)}" ${installedFor(sel, m).includes(c.id) ? 'checked' : ''}>${esc(c.name || c.id)}</label>`).join('') || '<small>No phones yet.</small>'}</span></label>
             ${lv ? `<details class="phx-sec" open><summary><b>🎚 Levers</b> <small>${esc(sel.kit)}</small></summary><div class="phx-grid2">${Object.entries(lv).map(([k, v]) => typeof v === 'boolean' ? `<label class="checkbox_label"><input type="checkbox" data-alv="${esc(k)}" ${v ? 'checked' : ''}> ${esc(ll(k))}</label>` : `<label>${esc(ll(k))} <input class="text_pole" ${typeof v === 'number' ? 'type="number"' : ''} data-alv="${esc(k)}" value="${esc(v)}"></label>`).join('')}</div></details>` : ''}
-            <div class="phx-row"><input class="text_pole" data-afill placeholder="${sel.kit === 'forum' ? 'e.g. a heated thread about the finale' : sel.kit === 'shop' ? 'e.g. late-night snacks' : 'Direction (optional)'}"><button class="menu_button" data-aa="fill">🔄 Fill content</button></div>
-            ${sel.html || sel.js || sel.kit ? `<div class="phx-row"><textarea class="text_pole" rows="3" data-aedit placeholder="Describe new features or changes, e.g. add a calendar tab where they book sessions with people (bookings become story events), keep the existing data"></textarea><button class="menu_button" data-aa="aiedit">✨ Edit with AI</button></div>
+            <div class="phx-row"><input class="text_pole" data-afill placeholder="${sel.kit === 'forum' ? 'e.g. a heated thread about the finale' : sel.kit === 'shop' ? 'e.g. late-night snacks' : 'Direction (optional)'}"><button class="menu_button" data-aa="fill">🔄 Fill content</button>${estBadge(api, 'appfill')}</div>
+            ${sel.html || sel.js || sel.kit ? `<div class="phx-row"><textarea class="text_pole" rows="3" data-aedit placeholder="Describe new features or changes, e.g. add a calendar tab where they book sessions with people (bookings become story events), keep the existing data"></textarea><button class="menu_button" data-aa="aiedit">✨ Edit with AI</button></div><div>${estBadge(api, 'apps', { showMulti: true, multiCallNote: 'up to 4 calls: 1 + up to 3 continuations' })}</div>
               <details class="phx-sec"><summary><b>Code</b> <small>edit by hand</small></summary><label>HTML<textarea class="text_pole phx-mono" rows="8" data-acode="html">${esc(sel.html || '')}</textarea></label><label>CSS<textarea class="text_pole phx-mono" rows="5" data-acode="css">${esc(sel.css || '')}</textarea></label><label>JS<textarea class="text_pole phx-mono" rows="6" data-acode="js">${esc(sel.js || '')}</textarea></label><button class="menu_button" data-aa="savecode">Save code</button></details>` : ''}
             ${sel.kit ? `<details class="phx-sec"><summary><b>Data</b> <small>${esc(dataSummary(sel))}</small></summary><textarea class="text_pole phx-mono" rows="10" data-adata>${esc(JSON.stringify(sel.data || {}, null, 1))}</textarea><button class="menu_button" data-aa="savedata">Save data</button></details>` : ''}
             ${sel.source === 'custom' ? `<div class="phx-row"><button class="menu_button phx-red" data-aa="delete">Delete app</button></div>` : ''}`;

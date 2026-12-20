@@ -1,6 +1,7 @@
 /** 📝 Story updates (v4.23): what the continuity watcher changed or wants to change, plus relationship history. */
 import { esc } from './engine.js';
 import { describe, watchState } from './watcher.js';
+import { estBadge, estTitle } from './ui-budget.js';
 
 const ctx = () => SillyTavern.getContext();
 
@@ -14,7 +15,7 @@ export function watcherPanel(M, api) {
       <div class="phx-row phx-wctl">
         <label>Mode <select class="text_pole" data-wset="mode">${[['auto', 'Auto with undo (implied changes ask)'], ['ask', 'Ask about every change'], ['off', 'Off']].map(([v, l]) => `<option value="${v}" ${(ws.mode || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         <label>Every <input class="text_pole" type="number" min="1" max="50" data-wset="every" value="${esc(ws.every || 5)}" style="width:5em"> replies</label>
-        <button class="menu_button" data-wact="run">🔍 Check now</button>
+        <button class="menu_button" data-wact="run" title="${esc(estTitle(api, 'watcher'))}">🔍 Check now</button>${estBadge(api, 'watcher')}
       </div>
       <small>Reads new story replies and updates relationships, numbers, saved names, profile details and networks. Changes the story states or shows are applied (undo below); implied ones and anything you set by hand wait here. Swiping, editing or deleting a message undoes what it caused.</small>
       ${pend.length ? `<h4>To review</h4>${pend.map(p => `<div class="phx-witem" data-wid="${esc(p.id)}"><div>${tag(p)} ${esc(describe(M, p, nameOf))}${p.why ? ` <small>(${esc(p.why)})</small>` : ''}</div>${q(p)}
@@ -36,7 +37,7 @@ export function relHistorySection(c, M, api) {
 export async function watcherClick(t, M, api) {
     const b = t.closest('[data-wact]'); if (!b) return false;
     const act = b.dataset.wact; const id = b.closest('[data-wid]')?.dataset.wid;
-    if (act === 'run') { await api.runWatcher({}); return true; }
+    if (act === 'run') { await api.runWatcher({ manual: true }); return true; }
     if (act === 'dismissall' || act === 'clearflags') return api.watcherAction(act);
     if (act === 'edit') {
         const p = watchState(M.mem).pending.find(x => x.id === id); if (!p) return false;
