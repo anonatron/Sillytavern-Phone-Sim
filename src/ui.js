@@ -14,6 +14,7 @@ import { enhanceAssist } from './ui-assist.js';
 import { IMAGE_USES, IMAGE_BACKENDS, IMAGE_APPROVAL } from './images.js';
 import { STYLE_DIALS } from './style.js';
 import { watcherPanel, watcherClick, watcherChange, relHistorySection } from './ui-watcher.js';
+import { canonPanel, canonClick, canonChange } from './ui-canon.js';
 import { renderWebTab, psychSection, psychChange, psychClick } from './ui-web.js';
 import { pinDiff } from './watcher.js';
 
@@ -330,7 +331,7 @@ export async function openManager(focusId, opts = {}) {
         if (tab === 'cast') {
             const c = sel && m.cast[sel]; const full = sel ? e.charById(sel) : null; const ph = sel ? M.phone(sel) : null;
             const libOnly = (lib().characters || []).filter(x => !m.cast[x.id] && !e.SYSTEM_IDS.has(x.id));
-            body = `${watcherPanel(M, api)}<div class="phx-cast">
+            body = `${watcherPanel(M, api)}${canonPanel(M, api)}<div class="phx-cast">
         <div class="phx-cast-list">${duplicatesNote(M, api)}
           ${(() => { const pend = api.pendingCast(); return pend.length ? `<div class="phx-note">🆕 ${pend.length} new character${pend.length === 1 ? '' : 's'} found: ${esc(pend.slice(0, 4).map(c => c.name || c.id).join(', '))}${pend.length > 4 ? '…' : ''}<div class="phx-row"><button class="menu_button phx-mini" data-act="keepnew">✓ Keep all</button><button class="menu_button phx-mini" data-tab="images">Review</button></div></div>` : ''; })()}
           <select class="text_pole" data-kindfilter>${[['', 'Everyone'], ['character', '👤 Characters'], ['npc', '🧍 NPCs'], ['entity', '🏢 Entities']].map(([k, l]) => `<option value="${k}" ${kindFilter === k ? 'selected' : ''}>${l} (${k ? castIds.filter(id => kindOf(m.cast[id]) === k).length : castIds.length})</option>`).join('')}</select>
@@ -482,6 +483,7 @@ export async function openManager(focusId, opts = {}) {
         const tb = t.closest('[data-tab]'); if (tb) { tab = tb.dataset.tab; draw(); return; }
         const si = t.closest('[data-sel]'); if (si) { sel = si.dataset.sel; draw(); return; }
         if (await watcherClick(t, M, api)) { draw(); return; }
+        if (await canonClick(t, M, api)) { draw(); return; }
         const dup = await duplicatesClick(t, M, api); if (dup) { if (dup.sel) sel = dup.sel; save(); draw(); return; }
         if (sel && M.mem.cast[sel]) { const pz = psychClick(t, M.mem.cast[sel], root); if (pz) { M.mem.cast[sel].locked = true; save(); draw(); return; } }
         if (sel && M.mem.cast[sel]) { const pc0 = M.mem.cast[sel]; const snap0 = JSON.parse(JSON.stringify(pc0)); const pk = await peopleClick(t, pc0, M, api); if (pk) { pc0.locked = true; pinDiff(pc0, snap0); save(); if (pk === 'redraw') draw(); return; } }
@@ -574,6 +576,7 @@ export async function openManager(focusId, opts = {}) {
         if (t.dataset.g !== undefined || t.dataset.madd !== undefined || t.dataset.blockrejoin !== undefined) return;
         if (t.dataset.kindfilter !== undefined) { kindFilter = t.value; draw(); return; }
         if (watcherChange(t, api)) { draw(); return; }
+        if (canonChange(t, api)) { draw(); return; }
         if (t.dataset.inst !== undefined && sel) { api.setAppInstalled(t.dataset.inst, sel, t.checked); draw(); return; }
         if (!c) return;
         const snap = JSON.parse(JSON.stringify(c)); const pinNow = () => pinDiff(c, snap); // what you set by hand, the watcher asks about

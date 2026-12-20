@@ -235,3 +235,9 @@
 .phx-bel { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
 .phx-bel span { flex: 1; }
 .phx-bel.is-wrong span { font-style: italic; color: #e0a030; }
+/* v4.28 canon & conflicts */
+.phx-canon-rank { margin: 4px 0 8px 18px; padding: 0; }
+.phx-canon-rank li { margin: 2px 0; }
+.phx-canon-rank .phx-mini-btns { display: inline-flex; gap: 2px; margin-left: 6px; }
+.phx-conflict { border-left: 3px solid #f5a524; padding-left: 8px; }
+.phx-canon .phx-wctl label, .phx-canon [data-cbook] label { display: inline-flex; align-items: center; gap: 4px; }

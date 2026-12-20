@@ -21,6 +21,7 @@ import { callPhoneAI as callPhoneAIRaw, lastFinishReason, parseJsonLoose, callVi
 import * as P from './src/prompts.js';
 import * as W from './src/watcher.js';
 import * as WEB from './src/web.js';
+import * as CANON from './src/canon.js';
 import { initSettingsUi, openManager, syncSettingsUi } from './src/ui.js';
 import { rankScene, selectHandoff, compactHandoff, knowersText } from './src/story.js';
 import { normalizeSheet, worldBlock, mergePulled } from './src/world.js';
@@ -80,6 +81,7 @@ const DEFAULTS = {
     lore: defaultLoreSettings(),
     images: defaultImageSettings(), // picture generation, OFF by default
     usage: { inPrice: 0, outPrice: 0, imagePrice: 0 }, // $ per 1M tokens / per picture, for the usage meter (0 = don't show cost)
+    canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {} }, // v4.28 canon and conflicts
     feeds: { newsDaily: true, forumDaily: false }, // v4.27: a new edition of the shared News (and Forum) each story day
     phoneLook: { textSize: 1.15, frost: 0.55 }, // phone text size (×) and how frosted/dark message bubbles are (0-0.9)
     fx: true,          // screen effects master switch (per-phone override in Phones & cast)
@@ -800,6 +802,8 @@ export function updateInjection() {
     if (!s.enabled || !c.setExtensionPrompt) { try { c.setExtensionPrompt(MODULE, '', 1, 0); } catch (e) { /* ignore */ } return; }
     const parts = []; const tagged = []; const push0 = parts.push.bind(parts);
     parts.push = (...xs) => { xs.forEach(x => tagged.push({ key: state._injKey || 'other', tokens: tokGuess(x) })); return push0(...xs); };
+    state._injKey = 'canon';
+    { const cb = mem() ? canonInjection() : ''; if (cb) parts.push(cb); }
     state._injKey = 'direction';
     if (s.narrator.inject) parts.push(s.narrator.direction || P.DEFAULT_NARRATOR_DIRECTION);
     state._injKey = 'style';
@@ -1357,6 +1361,7 @@ export async function writeLore(item) {
 }
 const managedBooks = () => new Set([...Object.keys((mem() && mem().loreMap) || {}).map(k => k.split('::')[0])]);
 async function onWorldInfoLoaded(lists) {
+    try { state.activeLore = [...lists.globalLore, ...lists.characterLore, ...lists.chatLore, ...lists.personaLore].slice(0, 120).map(e => ({ world: e.world, uid: e.uid, comment: e.comment, content: e.content, disable: e.disable })); } catch (e) { /* older ST */ }
     try {
         const s = S(); const m = mem(); if (!m || !s.enabled || !Object.keys(m.loreMap || {}).length) return;
         const books = managedBooks();
@@ -2326,7 +2331,7 @@ export async function runWatcher({ upTo, quiet = false } = {}) {
         const res = W.intake(state.memory, W.normalizeChanges(j.changes, state.memory, [lo, hi]), (s.watcher || {}).mode || 'auto');
         w.lastMes = hi; w.since = 0; w.lastRun = Date.now();
         state.memory.save();
-        if (res.applied.length) { rebuildEngine(); refreshPopout(); }
+        if (res.applied.length) { rebuildEngine(); refreshPopout(); if (CANON.canonSettings(s).check && (styleOf(s).world || '') !== 'whimsical') checkConflicts(res.applied, { quiet: true }); }
         const fl = Number(res.flagged) || 0;
         if (res.applied.length || res.asked.length || fl) toastr.info(`📝 Story updates: ${[res.applied.length ? `${res.applied.length} applied` : '', res.asked.length ? `${res.asked.length} to review` : '', fl ? `${fl} continuity flag${fl === 1 ? '' : 's'}` : ''].filter(Boolean).join(', ')}. See Characters & phones.`, 'Phone Sim', { timeOut: 4000 });
         else if (!quiet) toastr.info('No relationship or profile changes found.', 'Phone Sim');
@@ -2358,6 +2363,90 @@ export function watcherAction(act, id, edit) {
     return ok;
 }
 
+/* ------------------------------------------------------------------ v4.28 canon and conflicts */
+const loreText = e => String((e && e.content) || '');
+/** Texts that might hold older versions of a fact: lorebook entries active this turn (or the chat's books), the card, the DES tracker. */
+async function conflictTexts(ids) {
+    const c = ctx(); const out = []; const seen = new Set();
+    const names = ids.flatMap(id => namesFor(id)).map(x => String(x).toLowerCase());
+    const push = (book, e) => { const k = book + '::' + e.uid; if (seen.has(k) || e.disable || !loreText(e).trim()) return; seen.add(k); out.push({ src: 'lore', book, uid: e.uid, comment: e.comment || '', content: loreText(e).slice(0, 4000), memory: CANON.isMemoryEntry(book, e), override: !!(e.comment && /^Phone Sim canon:/.test(e.comment)) }); };
+    for (const e of state.activeLore || []) push(e.world, e);
+    for (const b of activeBooks()) { try { const book = await c.loadWorldInfo(b); Object.values((book && book.entries) || {}).forEach(e => { if (names.some(n => n && loreText(e).toLowerCase().includes(n))) push(b, e); }); } catch (e) { /* skip */ } }
+    try { const f = c.getCharacterCardFields(); const t = [f.description, f.personality, f.scenario].filter(Boolean).join('\n'); if (t) out.push({ src: 'card', book: '', uid: '', comment: 'Character card', content: t.slice(0, 8000) }); } catch (e) { /* no card */ }
+    const d = state.des; if (d && (d.location || (d.present || []).length)) out.push({ src: 'des', book: '', uid: '', comment: 'DES tracker', content: `Location: ${d.location || ''}. Present: ${(d.present || []).join(', ')}.` });
+    return out.filter(t => !t.override);
+}
+function namesFor(id) { const m = mem(); const c = (m && m.cast[id]) || {}; let e = null; try { e = E().charById(id); } catch (x) { /* */ } return [...new Set([c.name, e && e.name, c.handle, ...(c.aliases || [])].filter(Boolean).map(String))]; }
+const conflictList = () => { const m = mem(); if (!m) return []; return m.conflicts || (m.conflicts = []); };
+/** Check facts against older notes. entries = watcher log entries (what the story just changed); with none, checks the scene's current relationships. */
+export async function checkConflicts(entries, { quiet = true } = {}) {
+    const s = S(); const m = mem(); if (!m || state.conflictBusy) return 0; const cs = CANON.canonSettings(s);
+    const desc = e => W.describe(state.memory, e, nameOf);
+    let facts = (entries || []).filter(e => ['rel', 'detail', 'network', 'know', 'thread'].includes(e.kind) && e.a).map(e => ({ id: e.id, wid: e.id, text: desc(e), a: e.a, b: e.b || '', kind: e.kind, topic: CANON.topicWords(e), src: 'story' }));
+    if (!entries) { const ids = scene().top.filter(id => m.cast[id]); facts = []; for (const a of ids) { const c = m.cast[a]; for (const [b, type] of Object.entries(c.rel || {})) if (ids.includes(b) && type) facts.push({ id: `rel:${a}:${b}`, text: `${nameOf(a)} is ${type} to ${nameOf(b)}`, a, b, kind: 'rel', topic: CANON.topicWords({ kind: 'rel', value: type }), src: 'phonesim' }); } }
+    if (!facts.length) { if (!quiet) toastr.info('No current facts to check for this scene.', 'Phone Sim'); return 0; }
+    state.conflictBusy = true; const t0 = quiet ? null : toastr.info('Looking for older notes that disagree…', '⚖ Phone Sim', { timeOut: 0 });
+    try {
+        const ids = [...new Set(facts.flatMap(f => [f.a, f.b]).filter(Boolean))];
+        const texts = (await conflictTexts(ids)).filter(t => !t.memory);
+        const known = new Set(conflictList().map(x => x.key));
+        const pairs = CANON.candidatePairs(facts, texts, namesFor, 6).filter(p => !known.has(conflictKey(p)));
+        if (!pairs.length) { if (!quiet) toastr.success('No disagreements found.', '⚖ Phone Sim'); return 0; }
+        const user = `CLOCK: ${clockText()}\n\n${pairs.map(p => `PAIR ${p.id}\nFACT: ${p.fact.text}\nTEXT (${p.text.src === 'lore' ? `lorebook "${p.text.book}", entry "${p.text.comment || p.text.uid}"` : p.text.comment}):\n${p.text.excerpt}`).join('\n\n')}\n\nWrite the JSON now.`;
+        const j = parseJsonLoose(await callPhoneAI({ system: P.CONFLICT_SYSTEM, user }, s, { maxTokens: 1500, label: 'conflict check', kind: 'watcher', noUndo: true, noPhotos: true }));
+        let n = 0;
+        for (const r of (j.results || [])) {
+            const p = pairs.find(x => x.id === r.id); if (!p || !r.conflict || r.past) continue;
+            const win = CANON.winner(cs, p.fact.src, p.text.src);
+            const item = { id: 'cf' + Date.now().toString(36) + n, key: conflictKey(p), at: Date.now(), day: (m.clock || {}).day || null, fact: p.fact.text, factSrc: p.fact.src, wid: p.fact.wid || '', a: p.fact.a, b: p.fact.b,
+                src: p.text.src, book: p.text.book, uid: p.text.uid, comment: p.text.comment, excerpt: p.text.excerpt.slice(0, 600), why: String(r.why || '').slice(0, 240), fix: String(r.fix || p.fact.text).slice(0, 400), rewrite: String(r.rewrite || '').slice(0, 8000), winner: win, status: 'open' };
+            conflictList().push(item); n++;
+            if (win === item.factSrc) { const bk = cs.books[item.book] || {}; if (item.src === 'lore' && bk.auto) await conflictAction(item.id, bk.mode === 'edit' ? 'edit' : 'override', { quiet: true }); }
+        }
+        m.conflicts = conflictList().slice(-60); state.memory.save();
+        if (n) toastr.info(`${n} older note${n === 1 ? '' : 's'} disagree${n === 1 ? 's' : ''} with the story. See ⚖ Canon & conflicts in Characters.`, '⚖ Phone Sim', { timeOut: 6000 }); else if (!quiet) toastr.success('No disagreements found.', '⚖ Phone Sim');
+        syncSettingsUi(); return n;
+    } catch (err) { console.warn('[Phone Sim] conflicts', err); if (!quiet) toastr.error(String(err.message || err), 'Phone Sim: conflict check failed'); return 0; }
+    finally { state.conflictBusy = false; if (t0) toastr.clear(t0); }
+}
+const conflictKey = p => `${p.fact.text}|${p.text.src}|${p.text.book}|${p.text.uid}`.toLowerCase();
+/** The chat's own lorebook (made and bound on first use), so overrides never touch books other chats use. */
+async function chatLoreBook() {
+    const c = ctx(); const md = c.chatMetadata || {}; if (md.world_info && (c.getWorldInfoNames() || []).includes(md.world_info)) return md.world_info;
+    const W0 = await wiModule(); const name = `Phone Sim canon - ${String(storyNameNow() || 'chat').slice(0, 40)} - ${String(c.getCurrentChatId() || '').slice(-8)}`.replace(/[\\/:*?"<>|]/g, '');
+    if (!(c.getWorldInfoNames() || []).includes(name)) { if (W0.createNewWorldInfo) await W0.createNewWorldInfo(name); else await c.saveWorldInfo(name, { entries: {} }, true); try { await c.updateWorldInfoList(); } catch (e) { /* */ } }
+    md.world_info = name; c.chatMetadata.world_info = name; await (c.saveMetadata || c.saveMetadataDebounced)();
+    return name;
+}
+/** Fix one conflict. act: override (chat-only lorebook line), edit (rewrite the entry), copy (copy text), keep (the older note wins: undo the story update), dismiss. */
+export async function conflictAction(id, act, { quiet = false } = {}) {
+    const m = mem(); const it = conflictList().find(x => x.id === id); if (!m || !it) return false; const c = ctx();
+    try {
+        if (act === 'dismiss') { it.status = 'dismissed'; }
+        else if (act === 'copy') { const t = it.src === 'lore' && it.rewrite ? it.rewrite : it.fix; try { await navigator.clipboard.writeText(t); } catch (e) { /* */ } if (!quiet) toastr.success('Copied. Paste it where you keep this text.', 'Phone Sim'); it.status = 'copied'; }
+        else if (act === 'keep') { if (it.wid) W.undoEntry(state.memory, it.wid); it.status = 'kept'; rebuildEngine(); refreshPopout(); }
+        else if (act === 'override') {
+            const book = await chatLoreBook(); const W0 = await wiModule(); const data = await c.loadWorldInfo(book); if (!data) throw new Error('Could not open the chat lorebook');
+            let e = Object.values(data.entries || {}).find(x => x.comment === `Phone Sim canon: ${it.fact}`);
+            if (!e) { if (W0.createWorldInfoEntry) e = W0.createWorldInfoEntry(book, data); else { const uid = Math.max(-1, ...Object.keys(data.entries || {}).map(Number)) + 1; e = { uid }; (data.entries = data.entries || {})[uid] = e; } }
+            Object.assign(e, { comment: `Phone Sim canon: ${it.fact}`, content: `[Current fact${it.day ? ` (since Day ${it.day})` : ''}; older notes that say otherwise are out of date: ${it.fix}]`, constant: true, key: [], keysecondary: [], selective: false, disable: false, order: 900, position: 1, depth: 4 });
+            await c.saveWorldInfo(book, data, true); it.status = 'fixed'; it.fixedIn = book;
+        }
+        else if (act === 'edit') {
+            if (it.src !== 'lore' || !it.rewrite) throw new Error('No rewrite for this entry. Use the chat override instead.');
+            const data = await c.loadWorldInfo(it.book); const e = data && data.entries && data.entries[it.uid]; if (!e) throw new Error('That entry no longer exists.');
+            if (!/^(true|1)$/.test(String(((CANON.canonSettings(S()).books[it.book]) || {}).allowEdit)) && !quiet) { if (!await c.callGenericPopup(`Edit the entry “${it.comment || it.uid}” in “${it.book}”? Every chat that uses this book will see the change.`, c.POPUP_TYPE.CONFIRM)) return false; }
+            it.before = e.content; e.content = it.rewrite; await c.saveWorldInfo(it.book, data, true); it.status = 'fixed'; it.fixedIn = it.book;
+        }
+        state.memory.save(); if (!quiet && act !== 'copy' && act !== 'dismiss') toastr.success(act === 'keep' ? 'Kept the older note and undid the story update.' : `Fixed in “${it.fixedIn}”.`, '⚖ Phone Sim', { timeOut: 2500 });
+        updateInjection(); return true;
+    } catch (err) { if (!quiet) toastr.error(String(err.message || err), 'Phone Sim'); return false; }
+}
+function canonInjection() {
+    const s = S(); const m = mem(); if (!m) return ''; const cs = CANON.canonSettings(s); if (!cs.block) return '';
+    const ids = [...new Set([...(scene().top || []), ...(m.cast[m.currentPov] ? [m.currentPov] : [])])].filter(id => m.cast[id]);
+    return CANON.canonBlock(m, ids, nameOf, Number(cs.tokens) || 250, W.watchState(m), e => W.describe(state.memory, e, nameOf).replace(/ \(was [^)]*\)$/, '').replace(' is now ', ' is '));
+}
 /* ------------------------------------------------------------------ chip clicks in chat */
 document.addEventListener('click', e => {
     const b = e.target.closest('.phx-slot [data-phx]'); if (!b) return;
@@ -2940,6 +3029,7 @@ export function contextDashboard() {
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
         row('style', 'inject', 'Narrative style guidance (+ locked plot lines, hidden notes, POV)', 'every narrator turn', 'style.inject', null),
         row('web', 'inject', 'Relationship dynamics of the characters present (feelings, open threads, what they know; POV beliefs with deep styles)', 'every narrator turn', 'web.hint', { path: 'web.hintTokens', label: 'max tokens', min: 40, max: 1000, step: 10 }),
+        row('canon', 'inject', 'Canon block: current facts for the people in the scene (wins over older notes)', 'every narrator turn, when on', 'canon.block', { path: 'canon.tokens', label: 'max tokens', min: 50, max: 1000, step: 10 }),
         row('groupbeat', 'inject', 'Group chat beat (recent lines of a group chat someone present is in)', 'every N story replies, when one fits', 'narrator.groupBeat', { path: 'narrator.groupBeatEvery', label: 'every N replies', min: 1, max: 50, step: 1 }),
         row('handoff', 'inject', 'Story Queue hand-off (what happened on phones)', 'when the queue has items', 'story.queue', { path: 'story.queueBudget', label: 'items', min: 0, max: 30, step: 1 }),
         row('quests', 'inject', 'Quest texture hints (reader-only)', 'when a quest stage allows it', null, null),
@@ -3515,7 +3605,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

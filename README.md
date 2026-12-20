@@ -63,6 +63,7 @@
 | **Forum** | A Reddit-style app with boards and threads. Each character follows boards that match their networks and group chats, and you can star or unstar any board. |
 | **Social** | Profiles for everyone in a character's networks and everyone whose number they have. Type what a post is about and the phone AI writes the caption in their voice, with a generated photo when pictures are on. |
 | **Home screen** | Apps start in Inbox, World, Utilities and Media folders. Drag to rearrange, hold one app over another for 5 seconds to make a folder, tap a folder's name to rename it. Messages, Contacts, Phone, Photos and Social sit on a frosted copy of the wallpaper. |
+| **Canon and conflicts** | Rank your sources (story, Phone Sim, DES, lorebooks, card). An optional Canon block tells the narrator which facts are current. When the story changes a fact, Phone Sim checks only the notes that name the same people and topic, and offers a fix: a chat-only override entry, an edit to the entry, or copy-ready text for the card. History entries are never treated as wrong. |
 | **Story Queue** | What you do on the phone is handed to the narrator on your next turn. You choose what counts and can retract it. |
 | **Knowledge boundaries** | Each character only knows their own chats. Hidden notes stay hidden. A lorebook gate keeps character secrets out of scenes they're not in. |
 | **Events & rules** | Breaking news, storms, birthdays and leaks, triggered by time, place, keywords or chance. IF/THEN rules make networks and apps feel alive. |

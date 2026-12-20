@@ -483,3 +483,12 @@ export const FORUM_SYSTEM = `You write the discussion boards (a Reddit-like foru
 Reply with ONLY JSON: { "communities": [ { "name": "short board name, no prefix", "about": "one line", "icon": "one emoji" } ], "items": [ { "community": "board name", "title": "", "body": "1-4 sentences", "by": "username or character id", "votes": 0, "flair": "optional", "comments": [ { "by": "username or id", "text": "", "votes": 0 } ] } ] }`;
 export const SOCIAL_POST_SYSTEM = `A story character is posting on social media from their phone. The user typed what the post is about. Write the post the way THIS character would: their voice, emoji habits and what they would choose to show in public (never secrets they would hide). If PICTURES are on, also describe the photo they attach, as a social-media style picture (framing, filter, setting, who is in it).
 Reply with ONLY JSON: { "text": "the caption", "image": "picture description for the image generator, or empty when PICTURES are off or the post is text only", "type": "post|selfie|scene", "comments": [ { "by": "character id or username", "text": "" } ] }`;
+
+/* v4.28: conflict check between what the story established and older notes */
+export const CONFLICT_SYSTEM = `You check an interactive story's notes for contradictions. Each PAIR has a FACT (what the story now establishes) and a TEXT (a lorebook entry, the character card, or a tracker). Decide for each pair:
+- "conflict": true only if the TEXT states, as CURRENT, something that cannot be true together with the FACT (e.g. TEXT says they are dating, FACT says they broke up). Different wording, extra detail or unrelated content is not a conflict.
+- "past": true if the TEXT describes history (what happened before, a summary of earlier events). History stays true even after things change, so past text is never a conflict.
+- "why": one short sentence.
+- "fix": for a conflict, ONE short sentence stating the current fact in the TEXT's own style, usable as a lorebook override line (e.g. "Since Day 14, Alex and Sam are no longer together.").
+- "rewrite": for a conflict in a lorebook TEXT, the full TEXT rewritten with only the outdated part changed (keep everything else word for word).
+Reply with ONLY JSON: { "results": [ { "id": "p0", "conflict": false, "past": false, "why": "", "fix": "", "rewrite": "" } ] }`;
