@@ -145,6 +145,33 @@ export function resolveAiRoute(s, kind) {
 
 const pos = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
 const memPeopleOf = m => (m && m.cast ? Object.values(m.cast).filter(c => c && c.memories && c.memories.on && !c.pending) : []);
+const memDefaultCap = (s, ppl, memoryTokensFn = null) => {
+    if (!ppl || !ppl.length) return 0;
+    if (s && s.memories && s.memories.perChar) {
+        return Math.min(8000, Math.round(ppl.reduce((a, c) => a + (Number(c.memories && c.memories.tokens) || 400), 0) / ppl.length) + 150);
+    }
+    return typeof memoryTokensFn === 'function'
+        ? memoryTokensFn()
+        : Math.min(8000, ppl.reduce((a, c) => a + (Number(c.memories && c.memories.tokens) || 400), 0) + 150);
+};
+/** Read effective combined batch cap, preserving explicit 0 ("no cap / sum of parts") vs blank/null default. */
+export function readCombinedMax(s) {
+    const tk = (s && s.ai && s.ai.tokensByKind) || {};
+    if (pos(tk.combined) > 0) return pos(tk.combined);
+    const raw = s && s.automations ? s.automations.combinedMax : undefined;
+    if (raw !== '' && raw != null && String(raw).trim() !== '') {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n === 0) return 0;
+        if (Number.isFinite(n) && n > 0) return Math.round(n);
+    }
+    return CALL_KINDS.combined.defaultCap;
+}
+/** Clear a tokensByKind entry, masking any still-visible global override with 0 in chat scope. */
+const clearTk = (tk, key) => {
+    delete tk[key];
+    if (pos(tk[key]) > 0) delete tk[key];
+    if (pos(tk[key]) > 0) tk[key] = 0;
+};
 
 /** Read the effective reply-token cap for a call kind (respects tokensByKind overrides and canonical settingsPath). */
 export function getKindCap(s, kind, fallback = 0, { m = null, preferFallback = false } = {}) {
@@ -160,6 +187,10 @@ export function getKindCap(s, kind, fallback = 0, { m = null, preferFallback = f
     const ov = pos(tk[norm]) || (norm === 'suggest' ? pos(tk.assist) : 0);
     if (ov) return ov;
     if (preferFallback && pos(fallback)) return pos(fallback);
+    if (norm === 'memories' && !pos(fallback) && m) {
+        const mc = memDefaultCap(s, memPeopleOf(m));
+        if (mc) return mc;
+    }
     if (meta.settingsPath) {
         const sv = pos(readPath(s, meta.settingsPath));
         if (sv) return sv;
@@ -169,21 +200,28 @@ export function getKindCap(s, kind, fallback = 0, { m = null, preferFallback = f
 
 /**
  * Write a reply-token cap to its single canonical location and clear any stale conflicting
- * tokensByKind override so UI inputs never snap back. Blank/0 resets to the default.
+ * tokensByKind override so UI inputs never snap back. Blank/0 resets to the default
+ * (except `combined`, where explicit 0 means "no cap / sum of parts").
+ * For `events` and `outreach`, a positive cap also writes `tokensByKind` so existing
+ * per-event / per-profile `tokens` fields are capped instead of bypassing the Cost Center.
  */
 export function setKindCap(s, m, kind, val) {
     const raw = String(kind || 'other').trim();
-    const num = val === '' || val == null ? 0 : Number(val);
+    const isBlank = val === '' || val == null || String(val).trim() === '';
+    const num = isBlank ? 0 : Number(val);
     const n = Number.isFinite(num) && num > 0 ? Math.min(200000, Math.max(50, Math.round(num))) : 0;
     const ai = s.ai || (s.ai = {});
     const tk = ai.tokensByKind || (ai.tokensByKind = {});
     if (raw.startsWith('cadence:')) {
         const id = raw.slice(8);
-        const c = m && Array.isArray(m.appCadence) ? m.appCadence.find(x => x && x.id === id) : null;
+        const list = m && Array.isArray(m.appCadence) ? m.appCadence : [];
+        const c = list.find(x => x && x.id === id) || null;
+        const prevCad = pos(tk.cadence);
+        if (prevCad > 0) list.forEach(x => { if (x && x.id !== id) x.tokens = prevCad; });
         const v = n || CALL_KINDS.cadence.defaultCap;
         if (c) c.tokens = v;
-        if (tk.cadence !== undefined) delete tk.cadence;
-        return { target: c ? 'both' : 'settings', path: raw, value: v };
+        if (tk.cadence !== undefined) clearTk(tk, 'cadence');
+        return { target: (c || (prevCad > 0 && list.length)) ? 'both' : 'settings', path: raw, value: v };
     }
     const norm = normalizeKind(raw);
     const meta = CALL_KINDS[norm];
@@ -193,20 +231,26 @@ export function setKindCap(s, m, kind, val) {
             const perChar = !!(s.memories && s.memories.perChar);
             const each = n ? Math.max(100, Math.round((n - 150) / (perChar ? 1 : ppl.length))) : 400;
             ppl.forEach(c => { c.memories.tokens = each; });
-            delete tk.memories;
+            clearTk(tk, 'memories');
             const total = perChar ? Math.min(8000, each + 150) : Math.min(8000, each * ppl.length + 150);
             return { target: 'both', path: 'cast.*.memories.tokens', value: total };
         }
     }
+    if (norm === 'combined' && !isBlank && Number.isFinite(num) && num === 0) {
+        writePath(s, meta.settingsPath, 0);
+        clearTk(tk, 'combined');
+        return { target: 'settings', path: meta.settingsPath, value: 0 };
+    }
     if (meta.settingsPath) {
         const v = n || meta.defaultCap;
         writePath(s, meta.settingsPath, v);
-        delete tk[norm];
-        if (norm === 'suggest') delete tk.assist;
+        if ((norm === 'events' || norm === 'outreach') && n > 0) tk[norm] = n;
+        else clearTk(tk, norm);
+        if (norm === 'suggest') clearTk(tk, 'assist');
         return { target: 'settings', path: meta.settingsPath, value: v };
     }
-    if (n) tk[norm] = n; else delete tk[norm];
-    if (norm === 'suggest') delete tk.assist;
+    if (n) tk[norm] = n; else clearTk(tk, norm);
+    if (norm === 'suggest') clearTk(tk, 'assist');
     return { target: 'settings', path: `ai.tokensByKind.${norm}`, value: n || meta.defaultCap };
 }
 
@@ -258,9 +302,11 @@ export function extractUsage(raw) {
         const cachedTok = Math.min(inTok, nn(gm.cachedContentTokenCount));
         return { inTok, outTok, cachedTok, reasoningTok, totalTok: inTok + outTok, source: 'actual' };
     }
-    if (raw.prompt_eval_count != null || raw.eval_count != null) {
-        const inTok = nn(raw.prompt_eval_count);
-        const outTok = nn(raw.eval_count);
+    const ol = (raw.prompt_eval_count != null || raw.eval_count != null) ? raw
+        : (inner && (inner.prompt_eval_count != null || inner.eval_count != null) ? inner : null);
+    if (ol) {
+        const inTok = nn(ol.prompt_eval_count);
+        const outTok = nn(ol.eval_count);
         return { inTok, outTok, cachedTok: 0, reasoningTok: 0, totalTok: inTok + outTok, source: 'actual' };
     }
     return null;
@@ -312,12 +358,15 @@ export function estimateCall(kind, s, m, opts = {}) {
         oneIn = meta.defaultIn;
     }
     const oneOut = pos(opts.outCap) || getKindCap(s, kind, opts.fallbackCap, { m, preferFallback: !!opts.preferFallback });
-    const count = Math.max(1, Math.round(Number(opts.count) || 1));
+    const autoCount = (opts.count == null && norm === 'memories' && s && s.memories && s.memories.perChar && m)
+        ? Math.max(1, Math.min(8, memPeopleOf(m).length))
+        : (Number(opts.count) || 1);
+    const count = Math.max(1, Math.round(autoCount));
     const inTok = oneIn * count;
     const outCap = oneOut * count;
     const images = Math.max(0, Number(opts.images) || 0);
     const cost = calcCost({ inTok, outTok: outCap, images }, (s && s.usage) || {});
-    const tier = resolveAiRoute(s, norm).tier;
+    const tier = norm === 'vision' ? 'vision settings' : resolveAiRoute(s, norm).tier;
     const multiCallNote = opts.multiCallNote !== undefined ? opts.multiCallNote : (meta.multiCallNote || '');
     const badge = `~${formatTokens(inTok)} in / ≤${formatTokens(outCap)} out tok${cost > 0 ? ` (≈${formatCost(cost)})` : ''}${count > 1 ? ` · ${count} calls` : ''}`;
     return { kind: norm, label: meta.label, inTok, outCap, total: inTok + outCap, cost, source, tier, count, multiCallNote, badge };
@@ -334,6 +383,17 @@ export const emptyUsage = (since = Date.now()) => ({
     byKind: {}, since,
 });
 
+const mergeKindStat = (a, b) => {
+    const out = Object.assign({ calls: 0, inTok: 0, outTok: 0, cachedTok: 0, reasoningTok: 0, actualCalls: 0, estCalls: 0, failedCalls: 0, retries: 0, last: 0 }, a || {});
+    if (b && typeof b === 'object') {
+        for (const f of ['calls', 'inTok', 'outTok', 'cachedTok', 'reasoningTok', 'actualCalls', 'estCalls', 'failedCalls', 'retries']) out[f] = (Number(out[f]) || 0) + (Number(b[f]) || 0);
+        out.last = Math.max(Number(out.last) || 0, Number(b.last) || 0);
+    }
+    const calls = Number(out.calls) || 0; const act = Number(out.actualCalls) || 0;
+    if (act + (Number(out.estCalls) || 0) < calls) out.estCalls = Math.max(0, calls - act);
+    return out;
+};
+
 export function ensureUsage(m) {
     if (!m) return emptyUsage();
     const base = emptyUsage();
@@ -342,6 +402,17 @@ export function ensureUsage(m) {
         if (m.usage[k] == null) m.usage[k] = k === 'byKind' ? {} : v;
     }
     if (typeof m.usage.byKind !== 'object' || !m.usage.byKind) m.usage.byKind = {};
+    if (m.usage.byKind.assist && typeof m.usage.byKind.assist === 'object') {
+        m.usage.byKind.suggest = mergeKindStat(m.usage.byKind.suggest, m.usage.byKind.assist);
+        delete m.usage.byKind.assist;
+    }
+    const calls = Number(m.usage.calls) || 0; const act = Number(m.usage.actualCalls) || 0;
+    if (act + (Number(m.usage.estCalls) || 0) < calls) m.usage.estCalls = Math.max(0, calls - act);
+    for (const b of Object.values(m.usage.byKind)) {
+        if (!b || typeof b !== 'object') continue;
+        const bc = Number(b.calls) || 0; const ba = Number(b.actualCalls) || 0;
+        if (ba + (Number(b.estCalls) || 0) < bc) b.estCalls = Math.max(0, bc - ba);
+    }
     return m.usage;
 }
 
@@ -479,7 +550,19 @@ export function enqueueDeferred(m, item = {}, maxLen = 40) {
         existing.lastDeferredTurn = turn;
         if (Number(item.est) > 0) existing.est = Math.round(Number(item.est));
         if (item.approvedPrompt != null && item.approvedPrompt !== '') existing.approvedPrompt = String(item.approvedPrompt);
-        if (item.payload && typeof item.payload === 'object') existing.payload = Object.assign({}, existing.payload || {}, item.payload);
+        if (item.payload && typeof item.payload === 'object') {
+            const nextP = Object.assign({}, existing.payload || {});
+            const inc = JSON.parse(JSON.stringify(item.payload));
+            for (const [pk, pv] of Object.entries(inc)) {
+                if (pk === 'day') {
+                    if (pv == null) continue;
+                    nextP.day = nextP.day != null ? Math.max(Number(nextP.day), Number(pv)) : Number(pv);
+                } else {
+                    nextP[pk] = pv;
+                }
+            }
+            existing.payload = nextP;
+        }
         if (item.label) existing.label = String(item.label).slice(0, 120);
         sortDeferred(m.deferred);
         return existing;
@@ -536,7 +619,7 @@ export function simulateTurns(rows, { horizon = 12, combine = true, combinedMax 
     const active = (rows || []).filter(r => r && !r.paused && r.period > 0 && r.count > 0);
     const perTurn = [];
     for (let t = 1; t <= H; t++) {
-        let inT = 0; let outT = 0; let calls = 0; let bgCalls = 0; let bgTotal = 0;
+        let inT = 0; let outT = 0; let calls = 0; let bgCalls = 0; let bgInT = 0; let bgOutT = 0; let bgTotal = 0;
         let batchCount = 0; let batchIn = 0; let batchOut = 0;
         const due = [];
         for (const r of active) {
@@ -550,23 +633,25 @@ export function simulateTurns(rows, { horizon = 12, combine = true, combinedMax 
             } else {
                 const ri = r.inTok * r.count; const ro = r.outCap * r.count;
                 inT += ri; outT += ro; calls += r.count;
-                if (r.isBackground !== false) { bgCalls += r.count; bgTotal += ri + ro; }
+                if (r.isBackground !== false) { bgCalls += r.count; bgInT += ri; bgOutT += ro; bgTotal += ri + ro; }
             }
         }
         let combinedSaved = 0;
         if (batchCount === 1) {
-            inT += batchIn; outT += batchOut; calls += 1; bgCalls += 1; bgTotal += batchIn + batchOut;
+            inT += batchIn; outT += batchOut; calls += 1; bgCalls += 1; bgInT += batchIn; bgOutT += batchOut; bgTotal += batchIn + batchOut;
         } else if (batchCount >= 2) {
             const cIn = Math.max(combinedIn, Math.round(batchIn / batchCount));
             const cOut = combinedMax > 0 ? Math.min(combinedMax, batchOut) : batchOut;
             combinedSaved = Math.max(0, (batchIn + batchOut) - (cIn + cOut));
-            inT += cIn; outT += cOut; calls += 1; bgCalls += 1; bgTotal += cIn + cOut;
+            inT += cIn; outT += cOut; calls += 1; bgCalls += 1; bgInT += cIn; bgOutT += cOut; bgTotal += cIn + cOut;
         }
         const total = inT + outT;
-        perTurn.push({ t, inT, outT, total, calls, bgCalls, bgTotal, combined: batchCount >= 2, combinedSaved, uncombinedTotal: total + combinedSaved, cost: calcCost({ inTok: inT, outTok: outT }, pricing), due });
+        perTurn.push({ t, inT, outT, total, calls, bgCalls, bgInT, bgOutT, bgTotal, combined: batchCount >= 2, combinedSaved, uncombinedTotal: total + combinedSaved, cost: calcCost({ inTok: inT, outTok: outT }, pricing), due });
     }
-    const worst = perTurn.reduce((a, b) => b.total > a.total ? b : a, { t: 0, inT: 0, outT: 0, total: 0, calls: 0, bgCalls: 0, bgTotal: 0, cost: 0, due: [] });
-    return { perTurn, worst };
+    const empty = { t: 0, inT: 0, outT: 0, total: 0, calls: 0, bgCalls: 0, bgInT: 0, bgOutT: 0, bgTotal: 0, cost: 0, due: [] };
+    const worst = perTurn.reduce((a, b) => b.total > a.total ? b : a, empty);
+    const worstBg = perTurn.reduce((a, b) => b.bgTotal > a.bgTotal ? b : a, empty);
+    return { perTurn, worst, worstBg };
 }
 
 export function buildBudgetModel({
@@ -577,15 +662,14 @@ export function buildBudgetModel({
     const ai = (s && s.ai) || {};
     const bCfg = (s && s.budget) || {};
     const pricing = (s && s.usage) || {};
-    const by = (m && m.usage && m.usage.byKind) || {};
+    const rawBy = (m && m.usage && m.usage.byKind) || {};
+    const by = rawBy.assist ? Object.assign({}, rawBy, { suggest: mergeKindStat(rawBy.suggest, rawBy.assist) }) : rawBy;
     const turn = (m && Number(m.turn)) || 0;
     const paused = !!ai.pauseBackground;
-    const aiOn = ai.enabled !== false && s.enabled !== false;
+    const aiOn = !!(s && ai.enabled !== false && s.enabled !== false);
     const dayTurns = Math.max(1, Math.round(Number(bCfg.dayTurns) || 10));
     const combine = ((s && s.automations) || {}).combine !== false;
-    const combinedMax = Math.max(0, Number(getKindCap(s, 'combined', 0, { m })) || 0);
-    const rawCombinedMax = Number(((s && s.automations) || {}).combinedMax);
-    const effCombinedMax = Number(((ai.tokensByKind || {}).combined)) > 0 ? Number(ai.tokensByKind.combined) : (rawCombinedMax === 0 ? 0 : (rawCombinedMax || combinedMax));
+    const effCombinedMax = readCombinedMax(s);
     const avgIn = k => { const b = by[normalizeKind(k)]; return b && b.calls ? Math.round(b.inTok / b.calls) : kindMeta(k).defaultIn; };
     const rows = [];
     const add = (key, label, period, count, outCap, extra = {}) => {
@@ -618,15 +702,17 @@ export function buildBudgetModel({
             const wp = Math.max(1, Number(ws.every) || 5);
             const wSince = (m && m.watcher && Number(m.watcher.since)) || 0;
             const wNext = Math.max(1, wp - wSince);
-            add('watcher', 'Continuity watcher', wp, 1, getKindCap(s, 'watcher', 0, { m }), { nextDueIn: wNext, periodPath: 'watcher.every' });
+            add('watcher', 'Continuity watcher', wp, 1, getKindCap(s, 'watcher', 0, { m }), { nextDueIn: wNext, periodPath: 'watcher.every', schedKind: 'elapsed', elapsed: wSince });
             if ((s.canon || {}).check !== false && styleWorld !== 'whimsical') {
-                add('canon', 'Conflict check', wp, 1, getKindCap(s, 'canon', 0, { m }), { nextDueIn: wNext, note: 'only when watcher applies a change' });
+                add('canon', 'Conflict check', wp, 1, getKindCap(s, 'canon', 0, { m }), { nextDueIn: wNext, schedKind: 'elapsed', elapsed: wSince, note: 'only when watcher applies a change' });
             }
         }
         const enEvents = ((m && m.events) || []).filter(e => e && e.enabled && e.mode !== 'suggest');
         if (s.events && s.events.enabled && enEvents.length) {
             const cnt = Math.min(enEvents.length, Math.max(1, Number(s.events.perTurn) || 1));
-            add('events', 'Events', 1, cnt, getKindCap(s, 'events', 0, { m }), { nextDueIn: 1, note: `${enEvents.length} enabled · only when due` });
+            const baseEvCap = getKindCap(s, 'events', 0, { m });
+            const evCap = pos((ai.tokensByKind || {}).events) > 0 ? baseEvCap : Math.max(baseEvCap, ...enEvents.map(e => pos(e.tokens)));
+            add('events', 'Events', 1, cnt, evCap, { nextDueIn: 1, note: `${enEvents.length} enabled · only when due` });
             if (loreSourcesOn > 0) {
                 add('lore', 'Lorebook drafts', 1, 1, getKindCap(s, 'lore', 0, { m }), { nextDueIn: 1, note: `${loreSourcesOn} source${loreSourcesOn === 1 ? '' : 's'} on · after events/quests` });
             }
@@ -640,7 +726,9 @@ export function buildBudgetModel({
             const onList = outProfiles.filter(c => !isOff(c));
             const perTurn = Math.max(1, Number(s.outreach.perTurn) || 1);
             if (onList.length) {
-                add('outreach', 'Outreach', 1, Math.min(perTurn, onList.length), getKindCap(s, 'outreach', 0, { m }), { nextDueIn: 1, note: `${onList.length} in-scene/entity profile${onList.length === 1 ? '' : 's'}` });
+                const baseOutCap = getKindCap(s, 'outreach', 0, { m });
+                const outCap = pos((ai.tokensByKind || {}).outreach) > 0 ? baseOutCap : Math.max(baseOutCap, ...onList.map(c => pos(c.outreach && c.outreach.tokens)));
+                add('outreach', 'Outreach', 1, Math.min(perTurn, onList.length), outCap, { nextDueIn: 1, note: `${onList.length} in-scene/entity profile${onList.length === 1 ? '' : 's'}` });
             }
             if (offList.length) {
                 const rem = onList.length ? Math.max(0, perTurn - Math.min(perTurn, onList.length)) : Math.min(perTurn, offList.length);
@@ -670,7 +758,7 @@ export function buildBudgetModel({
         ((m && m.appCadence) || []).filter(c => c && c.enabled && Number(c.every) > 0).forEach(c => {
             const cp = Math.max(1, Number(c.every) || 5);
             add('cadence:' + c.id, `App activity: ${c.space}${c.who && c.who !== 'ai' ? ' · ' + String(c.who).replace(/^(net|grp):/, '') : ''}`, cp, 1, getKindCap(s, 'cadence:' + c.id, c.tokens, { m }), {
-                cadence: c.id, nextDueIn: dueFromLast(cp, c.last, turn, true), periodPath: 'cadence:' + c.id,
+                cadence: c.id, nextDueIn: dueFromLast(cp, c.last, turn, true), periodPath: 'cadence:' + c.id, schedKind: 'last', last: c.last,
             });
         });
         const cp = s.copilot || {};
@@ -678,10 +766,10 @@ export function buildBudgetModel({
             const cEvery = Math.max(1, Number(cp.every) || 3);
             const cNext = dueFromModulo(cEvery, turn);
             if (cp.ai) {
-                add('copilot', 'Co-pilot ideas (AI)', cEvery, 1, getKindCap(s, 'copilot', 0, { m }), { nextDueIn: cNext, periodPath: 'copilot.every', note: cp.mode === 'auto' ? 'autopilot also runs the top idea' : '' });
+                add('copilot', 'Co-pilot ideas (AI)', cEvery, 1, getKindCap(s, 'copilot', 0, { m }), { nextDueIn: cNext, periodPath: 'copilot.every', schedKind: 'modulo', note: cp.mode === 'auto' ? 'autopilot also runs the top idea' : '' });
             }
             if (cp.mode === 'auto') {
-                add('copilot:auto', 'Co-pilot autopilot action', cEvery, 1, getKindCap(s, 'actions', 0, { m }), { nextDueIn: cNext, isBackground: true, note: 'runs the top idea automatically' });
+                add('copilot:auto', 'Co-pilot autopilot action', cEvery, 1, getKindCap(s, 'actions', 0, { m }), { nextDueIn: cNext, periodPath: cp.ai ? '' : 'copilot.every', schedKind: 'modulo', isBackground: true, note: 'runs the top idea automatically' });
             }
         }
         const mo = s.memories || {};
@@ -690,15 +778,15 @@ export function buildBudgetModel({
             const everyMsgs = Math.max(1, Number(mo.every) || 6);
             const mPeriod = Math.max(1, Math.ceil(everyMsgs / 2));
             const cursor = m && m.memCursor != null ? Math.min(Number(m.memCursor), chatLen) : Math.max(0, chatLen - 1);
-            const remMsgs = Math.max(0, everyMsgs - Math.max(0, chatLen - cursor));
+            const elapsedMsgs = Math.max(0, chatLen - cursor);
+            const remMsgs = Math.max(0, everyMsgs - elapsedMsgs);
             const mNext = Math.max(1, Math.ceil(remMsgs / 2));
             const perChar = !!mo.perChar;
             const cnt = perChar ? Math.min(8, mPeople.length) : 1;
-            const fallbackCap = perChar
-                ? Math.min(8000, Math.round(mPeople.reduce((a, c) => a + (Number(c.memories.tokens) || 400), 0) / mPeople.length) + 150)
-                : (typeof memoryTokensFn === 'function' ? memoryTokensFn() : Math.min(8000, mPeople.reduce((a, c) => a + (Number(c.memories.tokens) || 400), 0) + 150));
+            const fallbackCap = memDefaultCap(s, mPeople, memoryTokensFn);
             add('memories', `Character memories (${mPeople.length} ${mPeople.length === 1 ? 'person' : 'people'})`, mPeriod, cnt, getKindCap(s, 'memories', fallbackCap, { m }), {
-                memOff: true, nextDueIn: mNext, periodPath: 'memories.every', periodScale: 2,
+                memOff: true, nextDueIn: mNext, periodPath: 'memories.every', periodScale: 2, schedKind: 'msgs', elapsedMsgs,
+                minCap: 100 * (perChar ? 1 : mPeople.length) + 150,
                 note: `${everyMsgs} chat msgs ≈ every ${mPeriod} turn${mPeriod === 1 ? '' : 's'}${perChar ? ' · 1 call/person' : ''}`,
             });
         }
@@ -706,7 +794,7 @@ export function buildBudgetModel({
         if (ol.enabled) {
             const op = Math.max(1, Number(ol.every) || 6);
             add('offscreen-life', `Off-screen life (${ol.maxPeople || 2} away)`, op, 1, getKindCap(s, 'offscreen-life', 0, { m }), {
-                feedOff: true, nextDueIn: dueFromLast(op, m && m.offLifeLast, turn, true), periodPath: 'offscreenLife.every',
+                feedOff: true, nextDueIn: dueFromLast(op, m && m.offLifeLast, turn, true), periodPath: 'offscreenLife.every', schedKind: 'last', last: m ? m.offLifeLast : null,
             });
         }
         const sched = (s.feeds && s.feeds.schedule) || {};
@@ -720,6 +808,7 @@ export function buildBudgetModel({
                 feed: k,
                 nextDueIn: isDay ? dayTurns : dueFromLast(fp, feedLast[k], turn, true),
                 periodPath: isDay ? '' : `feeds.schedule.${k}.every`,
+                schedKind: isDay ? '' : 'last', last: feedLast[k],
                 note: isDay ? `counted as every ${dayTurns} messages` : '',
             });
         }
@@ -738,42 +827,51 @@ export function buildBudgetModel({
     const horizon = Math.min(60, Math.max(1, Math.round(Number(bCfg.horizon) || 12)));
     const combinedIn = avgIn('combined');
     const simOpts = { horizon, combine, combinedMax: effCombinedMax, combinedIn, pricing };
-    const { perTurn, worst } = simulateTurns(rows, simOpts);
+    const { perTurn, worst, worstBg } = simulateTurns(rows, simOpts);
     const beyondHorizon = rows.filter(r => !r.paused && (r.period > horizon || r.nextDueIn > horizon));
     const sum = (n, field = 'total') => perTurn.slice(0, n).reduce((a, b) => a + (b[field] || 0), 0);
     const total = sum(horizon, 'total');
     const totalCost = sum(horizon, 'cost');
     const after1 = perTurn[0] ? perTurn[0].total : 0;
+    const after1Bg = perTurn[0] ? perTurn[0].bgTotal : 0;
     const after1Cost = perTurn[0] ? perTurn[0].cost : 0;
 
     const tk = ai.tokensByKind || {};
+    const mPeopleAll = Array.isArray(memoryPeople) ? memoryPeople : memPeopleOf(m);
     const allKindRows = CALL_KIND_LIST.map(meta => {
         const st = by[meta.key] || {};
-        const runs = st.calls || 0;
+        const runs = Number(st.calls) || 0;
+        const actualCalls = Number(st.actualCalls) || 0;
+        const estCalls = Math.max(Number(st.estCalls) || 0, Math.max(0, runs - actualCalls));
         const inTok = st.inTok || 0; const outTok = st.outTok || 0; const cachedTok = st.cachedTok || 0;
-        const cap = getKindCap(s, meta.key, meta.key === 'memories' && typeof memoryTokensFn === 'function' && (memoryPeople || memPeopleOf(m)).length ? memoryTokensFn() : 0, { m });
-        const hasOverride = meta.settingsPath ? (cap !== meta.defaultCap || pos(tk[meta.key]) > 0) : pos(tk[meta.key]) > 0;
+        const cap = meta.key === 'combined'
+            ? effCombinedMax
+            : getKindCap(s, meta.key, meta.key === 'memories' ? memDefaultCap(s, mPeopleAll, memoryTokensFn) : 0, { m });
+        const hasOverride = meta.key === 'memories'
+            ? (pos(tk.memories) > 0 || mPeopleAll.some(c => (Number(c.memories && c.memories.tokens) || 400) !== 400))
+            : (meta.settingsPath ? (cap !== meta.defaultCap || pos(tk[meta.key]) > 0) : pos(tk[meta.key]) > 0);
         return {
             key: meta.key, label: meta.label, desc: meta.desc,
             isBackground: meta.isBackground, defaultCap: meta.defaultCap, cap, hasOverride,
-            settingsPath: meta.settingsPath, tier: resolveAiRoute(s, meta.key).tier,
+            settingsPath: meta.settingsPath, tier: meta.key === 'vision' ? 'vision settings' : resolveAiRoute(s, meta.key).tier,
             multiCallNote: meta.multiCallNote,
             runs, inTok, outTok, cachedTok, reasoningTok: st.reasoningTok || 0,
             avgIn: runs ? Math.round(inTok / runs) : meta.defaultIn,
             avgOut: runs ? Math.round(outTok / runs) : 0,
-            actualCalls: st.actualCalls || 0, estCalls: st.estCalls || 0,
+            actualCalls, estCalls,
             failedCalls: st.failedCalls || 0, retries: st.retries || 0,
             cost: calcCost({ inTok, outTok, cachedTok }, pricing),
         };
     });
     const onRequestRows = allKindRows.filter(r => !r.isBackground || r.key === 'backlog');
     const u = m && m.usage ? Object.assign(emptyUsage(m.usage.since), m.usage) : emptyUsage();
+    u.estCalls = Math.max(Number(u.estCalls) || 0, Math.max(0, (Number(u.calls) || 0) - (Number(u.actualCalls) || 0)));
     const usageCost = calcCost({ inTok: u.inTok, outTok: u.outTok, cachedTok: u.cachedTok, images: u.images }, pricing);
 
     return {
         rows, onRequestRows, allKindRows, beyondHorizon,
-        perTurn, worst,
-        after1, after1Cost, after2: sum(2),
+        perTurn, worst, worstBg, turn,
+        after1, after1Bg, after1Cost, after2: sum(2),
         horizon, dayTurns, total, totalCost,
         avg: Math.round(total / Math.max(1, horizon)),
         avgCost: totalCost / Math.max(1, horizon),
@@ -798,69 +896,90 @@ export function buildBudgetModel({
  * Preview (without mutating) proportional reply-cap scaling and optional cadence spacing
  * so the busiest projected message fits within `model.limit`.
  */
+const nextDueForPeriod = (r, cand, origP, origNext, turn) => {
+    if (r.schedKind === 'modulo') return dueFromModulo(cand, turn);
+    if (r.schedKind === 'last') return dueFromLast(cand, r.last, turn, true);
+    if (r.schedKind === 'elapsed') return Math.max(1, cand - (Number(r.elapsed) || 0));
+    if (r.schedKind === 'msgs') {
+        const sc = r.periodScale || 2;
+        return Math.max(1, Math.ceil(Math.max(0, cand * sc - (Number(r.elapsedMsgs) || 0)) / sc));
+    }
+    return origNext + (cand - origP);
+};
+const pairedKeyOf = key => (key === 'watcher' ? 'canon' : key === 'copilot' ? 'copilot:auto' : '');
+
 export function planBudgetAdjust(model, { allowSpacing = false } = {}) {
     const L = Math.max(0, Number(model && model.limit) || 0);
-    const beforeWorst = (model && model.worst && model.worst.total) || 0;
+    const simOpts = { horizon: model && model.horizon, combine: model && model.combine, combinedMax: model && model.combinedMax, combinedIn: model && model.combinedIn, pricing: (model && model.pricing) || {} };
+    const work = ((model && model.rows) || []).map(r => Object.assign({}, r));
+    const turn = (model && Number(model.turn)) || 0;
+    const beforeWorst = (model && model.worstBg && model.worstBg.bgTotal != null)
+        ? model.worstBg.bgTotal
+        : (work.length ? simulateTurns(work, simOpts).worstBg.bgTotal : ((model && model.worst && (model.worst.bgTotal ?? model.worst.total)) || 0));
     if (!L) return { ok: false, fits: false, factor: 1, changes: [], spacingChanges: [], beforeWorst, afterWorst: beforeWorst, reason: 'Set a ceiling per message first.' };
-    if (!beforeWorst || beforeWorst <= L) return { ok: true, fits: true, factor: 1, changes: [], spacingChanges: [], beforeWorst, afterWorst: beforeWorst, reason: 'Already under the ceiling: nothing to change.' };
+    if (!beforeWorst || beforeWorst <= L) return { ok: true, fits: true, factor: 1, changes: [], spacingChanges: [], beforeWorst, afterWorst: beforeWorst, reason: 'Background calls are already under the ceiling: nothing to change.' };
 
-    const simOpts = { horizon: model.horizon, combine: model.combine, combinedMax: model.combinedMax, combinedIn: model.combinedIn, pricing: model.pricing || {} };
-    const work = (model.rows || []).map(r => Object.assign({}, r));
     const spacingMap = new Map();
 
     if (allowSpacing) {
         for (let iter = 0; iter < 12; iter++) {
-            const cur = simulateTurns(work, simOpts).worst;
-            if (cur.total <= L) break;
+            const cur = simulateTurns(work, simOpts).worstBg;
+            if (cur.bgTotal <= L) break;
             const dueKeys = new Set(cur.due || []);
             let best = null;
             for (const r of work) {
-                if (r.paused || !r.periodPath || !dueKeys.has(r.key)) continue;
+                if (r.paused || r.isBackground === false || !r.periodPath || !dueKeys.has(r.key)) continue;
                 const origP = r.period; const origNext = r.nextDueIn;
                 const maxP = Math.min(60, Math.max(origP * 2, origP + 6));
+                const pk = pairedKeyOf(r.key);
+                const paired = pk ? work.find(x => x.key === pk) : null;
                 for (let cand = origP + 1; cand <= maxP; cand++) {
                     const delta = cand - origP;
-                    if (origNext <= simOpts.horizon && origNext + delta > simOpts.horizon) continue;
-                    r.period = cand; r.nextDueIn = origNext + delta;
-                    // Keep canon paired with watcher when evaluating watcher spacing
-                    const canon = r.key === 'watcher' ? work.find(x => x.key === 'canon') : null;
-                    const cP = canon && canon.period; const cN = canon && canon.nextDueIn;
-                    if (canon) { canon.period = cand; canon.nextDueIn = r.nextDueIn; }
-                    const w2 = simulateTurns(work, simOpts).worst.total;
-                    if (canon) { canon.period = cP; canon.nextDueIn = cN; }
+                    const candNext = nextDueForPeriod(r, cand, origP, origNext, turn);
+                    if (origNext <= simOpts.horizon && candNext > simOpts.horizon) continue;
+                    r.period = cand; r.nextDueIn = candNext;
+                    const pP = paired && paired.period; const pN = paired && paired.nextDueIn;
+                    if (paired) { paired.period = cand; paired.nextDueIn = candNext; }
+                    const w2 = simulateTurns(work, simOpts).worstBg.bgTotal;
+                    if (paired) { paired.period = pP; paired.nextDueIn = pN; }
                     r.period = origP; r.nextDueIn = origNext;
-                    if (w2 < cur.total && (!best || w2 < best.worst || (w2 === best.worst && delta < best.delta))) {
-                        best = { row: r, cand, delta, worst: w2 };
+                    if (w2 < cur.bgTotal && (!best || w2 < best.worst || (w2 === best.worst && delta < best.delta))) {
+                        best = { row: r, cand, candNext, delta, worst: w2 };
                     }
                 }
             }
             if (!best) break;
             const r = best.row;
             const prev = spacingMap.get(r.key) || { key: r.key, label: r.label, path: r.periodPath, scale: r.periodScale || 1, from: r.period, to: r.period };
-            r.period = best.cand; r.nextDueIn += best.delta;
+            r.period = best.cand; r.nextDueIn = best.candNext;
             prev.to = best.cand;
             prev.fromValue = prev.from * prev.scale;
             prev.toValue = prev.to * prev.scale;
             spacingMap.set(r.key, prev);
-            if (r.key === 'watcher') {
-                const canon = work.find(x => x.key === 'canon');
-                if (canon) { canon.period = r.period; canon.nextDueIn = r.nextDueIn; }
+            const pk = pairedKeyOf(r.key);
+            if (pk) {
+                const paired = work.find(x => x.key === pk);
+                if (paired) { paired.period = r.period; paired.nextDueIn = r.nextDueIn; }
             }
         }
     }
 
-    const afterSpace = simulateTurns(work, simOpts).worst;
+    const afterSpace = simulateTurns(work, simOpts).worstBg;
     const changes = [];
     let factor = 1;
     let nextCombinedMax = simOpts.combinedMax;
-    if (afterSpace.total > L) {
-        const rawF = (L - afterSpace.inT) / Math.max(1, afterSpace.outT);
+    if (afterSpace.bgTotal > L) {
+        const dueSet = new Set(afterSpace.due || []);
+        const fixedOut = work.filter(r => !r.paused && r.isBackground !== false && r.key === 'copilot:auto' && dueSet.has(r.key)).reduce((a, r) => a + r.outCap * r.count, 0);
+        const scalableOut = Math.max(0, afterSpace.bgOutT - fixedOut);
+        const rawF = scalableOut > 0 ? (L - afterSpace.bgInT - fixedOut) / scalableOut : 0;
         if (rawF > 0.15 && rawF < 1) {
             factor = rawF;
             const seen = new Set();
             for (const r of work) {
-                if (r.paused || r.key === 'copilot:auto') continue;
-                const nv = Math.max(200, Math.floor(r.outCap * factor / 50) * 50);
+                if (r.paused || r.isBackground === false || r.key === 'copilot:auto') continue;
+                const floor = Math.max(200, Number(r.minCap) || 200);
+                const nv = Math.max(floor, Math.floor(r.outCap * factor / 50) * 50);
                 if (nv < r.outCap) {
                     if (!seen.has(r.key)) { seen.add(r.key); changes.push({ key: r.key, label: r.label, from: r.outCap, to: nv }); }
                     r.outCap = nv;
@@ -879,7 +998,7 @@ export function planBudgetAdjust(model, { allowSpacing = false } = {}) {
     }
 
     const finalSim = simulateTurns(work, Object.assign({}, simOpts, { combinedMax: nextCombinedMax }));
-    const afterWorst = finalSim.worst.total;
+    const afterWorst = finalSim.worstBg.bgTotal;
     const fits = afterWorst <= L;
     const spacingChanges = [...spacingMap.values()];
     let reason = '';
@@ -887,11 +1006,11 @@ export function planBudgetAdjust(model, { allowSpacing = false } = {}) {
         const parts = [];
         if (spacingChanges.length) parts.push(`spaced ${spacingChanges.length} cadence${spacingChanges.length === 1 ? '' : 's'}`);
         if (changes.length) parts.push(`scaled ${changes.length} reply cap${changes.length === 1 ? '' : 's'} to ~${Math.round(factor * 100)}%`);
-        reason = `Fits under ${L} tokens (${parts.join(' and ') || 'no changes'}).`;
+        reason = `Fits under ${L} background tokens (${parts.join(' and ') || 'no changes'}).`;
     } else if (!changes.length) {
-        reason = `Prompts alone on the busiest message take ~${afterSpace.inT} tokens, so reply caps cannot bring it under ${L}.${allowSpacing ? ' Raise the ceiling, lower context messages, or turn off some calls.' : ' Try enabling "Also space out cadences", lowering context messages, or raising the ceiling.'}`;
+        reason = `Background prompts alone on the busiest message take ~${afterSpace.bgInT} tokens, so reply caps cannot bring it under ${L}.${allowSpacing ? ' Raise the ceiling, lower context messages, or turn off some calls.' : ' Try enabling "Also space out cadences", lowering context messages, or raising the ceiling.'}`;
     } else {
-        reason = `After the 200-token minimum reply floor, the busiest message is still ~${afterWorst} tokens (ceiling ${L}).${allowSpacing ? ' Raise the ceiling or turn off a call.' : ' Try enabling "Also space out cadences" or raising the ceiling.'}`;
+        reason = `After the minimum reply floor, the busiest background message is still ~${afterWorst} tokens (ceiling ${L}).${allowSpacing ? ' Raise the ceiling or turn off a call.' : ' Try enabling "Also space out cadences" or raising the ceiling.'}`;
     }
     return { ok: fits || changes.length > 0 || spacingChanges.length > 0, fits, factor, changes, spacingChanges, beforeWorst, afterWorst, reason };
 }

@@ -69,7 +69,8 @@ export function budgetStripHtml(api) {
     const sp = b.spend || {};
     const u = b.usage || {};
     const L = b.limit || 0;
-    const over = !!(L && b.worst && b.worst.total > L);
+    const worstBg = (b.worstBg && b.worstBg.bgTotal != null) ? b.worstBg.bgTotal : ((b.worst && b.worst.bgTotal != null) ? b.worst.bgTotal : ((b.worst && b.worst.total) || 0));
+    const over = !!(L && worstBg > L);
     const bgUsed = (Number(sp.bgTokens) || 0) + (Number(sp.bgReserved) || 0);
     const userUsed = Number(sp.userTokens) || 0;
     const uCost = fmtC(u.cost);
@@ -87,7 +88,7 @@ export function budgetStripHtml(api) {
         <span title="Per-message background ceiling">cap <b>${esc(ceilBits)}</b></span>
         <span title="Narrator prompt tokens injected each turn">narrator <b>~${esc(fmtT(b.injected))}</b></span>
         ${b.deferredCount ? `<button class="phx-badge phx-badge-warn" type="button" data-bud="open" data-sub="queue" title="Open deferred queue">${esc(b.deferredCount)} deferred</button>` : ''}
-        ${over ? `<span class="phx-badge phx-badge-warn" title="Busiest projected message exceeds your ceiling">worst ~${esc(fmtT(b.worst.total))}</span>` : ''}
+        ${over ? `<span class="phx-badge phx-badge-warn" title="Busiest projected background message exceeds your ceiling">worst bg ~${esc(fmtT(worstBg))}</span>` : ''}
       </div>
       <div class="phx-strip-stats">
         <small>Chat total: <b>${esc(u.calls || 0)}</b> calls · ${u.calls && u.actualCalls === u.calls ? '' : '~'}${esc(fmtT(uTotal))} tok${u.images ? ` · ${esc(u.images)} img` : ''}${uCost ? ` · <b>${esc(uCost)}</b>` : ''}</small>
@@ -118,10 +119,7 @@ export function mountBudgetStrip(host, api, { onOpen } = {}) {
         const t = e.target;
         if (!t || !t.dataset.budpause) return;
         e.stopPropagation();
-        if (api.state && api.state.settingsScope === 'chat' && typeof api.ovSet === 'function') {
-            api.ovSet('ai.pauseBackground', !!t.checked);
-            api.saveSettings();
-        } else if (typeof api.setDashboard === 'function') {
+        if (typeof api.setDashboard === 'function') {
             api.setDashboard('ai.pauseBackground', !!t.checked);
         } else {
             api.S().ai.pauseBackground = !!t.checked;
@@ -141,12 +139,16 @@ function renderOverview(api, b, view) {
     const auto = s.automations || {};
     const L = b.limit || 0;
     const max = Math.max(L || 0, ...(b.perTurn || []).map(t => t.total), 1);
-    const over = !!(L && b.worst && b.worst.total > L);
-    const nextOver = !!(L && b.after1 > L);
+    const worstBg = b.worstBg || b.worst || { t: 0, bgTotal: 0, total: 0 };
+    const worstBgTok = worstBg.bgTotal != null ? worstBg.bgTotal : (worstBg.total || 0);
+    const after1BgTok = b.after1Bg != null ? b.after1Bg : (b.after1 || 0);
+    const over = !!(L && worstBgTok > L);
+    const nextOver = !!(L && after1BgTok > L);
     const bars = (b.perTurn || []).map(t => {
         const tc = fmtC(t.cost);
-        const tip = `Message +${t.t}: ~${t.total} tok (${t.inT} in + ≤${t.outT} out, ${t.calls} call${t.calls === 1 ? '' : 's'}${t.combined ? `, combined saved ~${t.combinedSaved}` : ''}${tc ? `, ${tc}` : ''})`;
-        return `<div class="phx-bud-bar${L && t.total > L ? ' is-over' : ''}" title="${esc(tip)}" style="height:${Math.max(3, Math.round((t.total / max) * 60))}px"></div>`;
+        const bgT = t.bgTotal != null ? t.bgTotal : t.total;
+        const tip = `Message +${t.t}: ~${t.total} tok (${bgT !== t.total ? `bg ~${bgT}, ` : ''}${t.inT} in + ≤${t.outT} out, ${t.calls} call${t.calls === 1 ? '' : 's'}${t.combined ? `, combined saved ~${t.combinedSaved}` : ''}${tc ? `, ${tc}` : ''})`;
+        return `<div class="phx-bud-bar${L && bgT > L ? ' is-over' : ''}" title="${esc(tip)}" style="height:${Math.max(3, Math.round((t.total / max) * 60))}px"></div>`;
     }).join('');
     const sp = b.spend || {};
     const u = b.usage || {};
@@ -198,7 +200,7 @@ function renderOverview(api, b, view) {
         <div><b>${L ? esc(fmtT(L)) : 'none'}</b><small>Ceiling${b.maxCallsPerTurn ? ` · max ${esc(b.maxCallsPerTurn)} bg calls` : ' · no call cap'}</small></div>
       </div>
       <div class="phx-bud-chart" title="Projected worst-case phone AI tokens for each upcoming message (phase-aware).">${bars}${L ? `<div class="phx-bud-line" style="bottom:${Math.round((L / max) * 60)}px" title="ceiling: ${esc(L)} tok"></div>` : ''}</div>
-      <small>${over ? `⚠ Busiest message (#${esc(b.worst.t)}) could use ~${esc(b.worst.total)} tokens, above your ${esc(L)}-token ceiling.` : L ? '✓ Every projected message fits your ceiling at worst case.' : 'No token ceiling set: every due background call runs.'}
+      <small>${over ? `⚠ Busiest background message (#${esc(worstBg.t)}) could use ~${esc(worstBgTok)} bg tokens, above your ${esc(L)}-token background ceiling.` : L ? '✓ Every projected message fits your background ceiling at worst case (on-request &lt;phone&gt; tag expansion is not gated by it).' : 'No token ceiling set: every due background call runs.'}
         Narrator prompt carries ~${esc(fmtT(b.injected))} tok/turn${fmtC(b.injectedCost) ? ` (${esc(fmtC(b.injectedCost))})` : ''} (billed to your main model).
         This turn: bg <b>${esc(fmtT(sp.bgTokens || 0))}</b> tok (${esc(sp.bgCalls || 0)} call${sp.bgCalls === 1 ? '' : 's'}${sp.bgReserved ? `, +${esc(fmtT(sp.bgReserved))} reserved` : ''}) · user <b>${esc(fmtT(sp.userTokens || 0))}</b> tok (${esc(sp.userCalls || 0)} call${sp.userCalls === 1 ? '' : 's'})${b.deferredCount ? ` · <b>${esc(b.deferredCount)}</b> deferred` : ''}.</small>
       ${b.combine ? `<small class="phx-dim" style="display:block">Batching on: compatible automations due together share one combined call (cap ${b.combinedMax ? esc(fmtT(b.combinedMax)) : 'sum of parts'}).</small>` : ''}
@@ -230,7 +232,7 @@ function renderOverview(api, b, view) {
       <h4>Chat usage meter</h4>
       <div class="phx-note">
         <div class="phx-row" style="flex-wrap:wrap;gap:10px">
-          <span><b>${esc(u.calls || 0)}</b> calls (${esc(u.actualCalls || 0)} actual / ${esc(u.estCalls || 0)} est)</span>
+          <span><b>${esc(u.calls || 0)}</b> calls (${esc(u.actualCalls || 0)} actual / ${esc(Math.max(0, (Number(u.calls) || 0) - (Number(u.actualCalls) || 0)))} est)</span>
           <span>In: <b>${esc(fmtT(u.inTok || 0))}</b> · Out: <b>${esc(fmtT(u.outTok || 0))}</b></span>
           <span>Cached: <b>${esc(fmtT(u.cachedTok || 0))}</b> · Reasoning: <b>${esc(fmtT(u.reasoningTok || 0))}</b></span>
           <span>Retries: <b>${esc(u.retries || 0)}</b> · Failed: <b>${esc(u.failedCalls || 0)}</b></span>
@@ -248,7 +250,9 @@ function renderOverview(api, b, view) {
 }
 
 function renderCaps(api, b) {
-    const tierSel = (key, cur) => `<select class="text_pole" data-cc-tier="${esc(key)}" style="width:auto">${AI_TIERS.map(t => `<option value="${esc(t)}" ${cur === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
+    const tierSel = (key, cur) => key === 'vision'
+        ? '<small class="phx-dim" title="Configured under Picture reading (vision) settings">vision settings</small>'
+        : `<select class="text_pole" data-cc-tier="${esc(key)}" style="width:auto">${AI_TIERS.map(t => `<option value="${esc(t)}" ${cur === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
     const schedRows = (b.rows || []).map(r => `<tr class="${r.paused ? 'is-off' : ''}">
       <td><b>${esc(r.label)}</b>${r.count > 1 ? ` <small>×${esc(r.count)}</small>` : ''}${r.paused ? ' <span class="phx-badge phx-badge-warn">paused</span>' : ''}${r.note ? `<br><small class="phx-dim">${esc(r.note)}</small>` : ''}</td>
       <td>in ${esc(r.nextDueIn)}<br><small class="phx-dim">${esc(every(r.period))}</small></td>
@@ -263,9 +267,9 @@ function renderCaps(api, b) {
         ${r.desc ? `<br><small class="phx-dim">${esc(r.desc)}</small>` : ''}
         ${r.multiCallNote ? `<br><small class="phx-warn">⚠ ${esc(r.multiCallNote)}</small>` : ''}</td>
       <td>${tierSel(r.key, r.tier)}</td>
-      <td><span class="phx-row" style="gap:4px;flex-wrap:nowrap"><input class="text_pole" type="number" min="50" max="200000" step="50" data-cc-cap="${esc(r.key)}" value="${esc(r.cap)}" placeholder="${esc(r.defaultCap)}" style="width:84px">${r.hasOverride ? `<button class="menu_button phx-mini" type="button" data-cc-resetcap="${esc(r.key)}" title="Reset to default (${esc(r.defaultCap)})">↺</button>` : ''}</span></td>
+      <td><span class="phx-row" style="gap:4px;flex-wrap:nowrap"><input class="text_pole" type="number" min="${r.key === 'combined' ? 0 : 50}" max="200000" step="50" data-cc-cap="${esc(r.key)}" value="${esc(r.cap)}" placeholder="${esc(r.defaultCap)}" ${r.key === 'combined' ? 'title="0 = sum of parts (no cap); blank resets to default"' : ''} style="width:84px">${r.hasOverride ? `<button class="menu_button phx-mini" type="button" data-cc-resetcap="${esc(r.key)}" title="Reset to default (${esc(r.defaultCap)})">↺</button>` : ''}</span></td>
       <td><small>${esc(r.defaultCap)}</small></td>
-      <td>${esc(r.runs)}${r.runs ? `<br><small class="phx-dim">${esc(r.actualCalls)} act / ${esc(r.estCalls)} est${r.failedCalls ? ` · ${esc(r.failedCalls)} fail` : ''}${r.retries ? ` · ${esc(r.retries)} retry` : ''}</small>` : ''}</td>
+      <td>${esc(r.runs)}${r.runs ? `<br><small class="phx-dim">${esc(r.actualCalls)} act / ${esc(Math.max(0, (Number(r.runs) || 0) - (Number(r.actualCalls) || 0)))} est${r.failedCalls ? ` · ${esc(r.failedCalls)} fail` : ''}${r.retries ? ` · ${esc(r.retries)} retry` : ''}</small>` : ''}</td>
       <td>~${esc(fmtT(r.avgIn))} / ${r.runs ? esc(fmtT(r.avgOut)) : '—'}</td>
       <td>${esc(fmtC(r.cost) || '—')}</td>
     </tr>`).join('');
@@ -330,8 +334,8 @@ function renderInspect(api, view) {
       </div>
       <small class="phx-dim">Dry-run refresh: does not advance NPC cooldowns or save memory. Prompt logs stay in memory only and clear on chat switch.</small>
       ${(inj.blocks || []).map(bl => `<details class="phx-autosec">
-        <summary><b>${esc(bl.key)}</b> <small>${esc(bl.tier || 'now')} @ depth ${esc(bl.depth ?? 1)} · ${esc(bl.tokens || 0)} tok</small> ${srcBadge(bl.source)}</summary>
-        <pre class="phx-inspect-pre">${esc(bl.text || '')}</pre>
+        <summary><b>${esc(bl.key)}</b> <small>${esc(bl.tier || 'now')} @ depth ${esc(bl.depth ?? 1)} · ${esc(bl.tokens || 0)} tok</small> ${srcBadge(bl.source)}${bl.redacted ? ' <span class="phx-badge phx-badge-warn">redacted</span>' : ''}</summary>
+        <pre class="phx-inspect-pre">${esc(bl.redacted ? '[redacted — contains a hidden mystery]' : (bl.text || ''))}</pre>
       </details>`).join('') || '<p><small>No narrator blocks currently injected. Click “Count exact tokens” to refresh.</small></p>'}
       <h4>Recent phone AI calls (last ${esc(logs.length)} of 15, in memory)</h4>
       ${logs.map(l => {
@@ -529,7 +533,13 @@ export function renderCostCenterTab(host, api, ui = {}) {
         const rc = e.target.closest('[data-cc-resetcap]');
         if (rc) { e.stopPropagation(); api.setKindCap(rc.dataset.ccResetcap, ''); view.plan = null; draw(); return; }
         const rn = e.target.closest('[data-cc-run]');
-        if (rn) { e.stopPropagation(); rn.disabled = true; await api.runDeferredNow(rn.dataset.ccRun); draw(); return; }
+        if (rn) {
+            e.stopPropagation(); rn.disabled = true;
+            try { await api.runDeferredNow(rn.dataset.ccRun); }
+            catch (err) { try { toastr.warning(String((err && err.message) || err), 'Phone Sim', { escapeHtml: true }); } catch (_e) { /* */ } }
+            finally { draw(); }
+            return;
+        }
         const dr = e.target.closest('[data-cc-drop]');
         if (dr) { e.stopPropagation(); api.dropDeferred(dr.dataset.ccDrop); draw(); return; }
         const btn = e.target.closest('[data-cc]');
@@ -550,7 +560,13 @@ export function renderCostCenterTab(host, api, ui = {}) {
             draw(); return;
         }
         if (act === 'reset-usage') { api.resetUsage(); toastr.info('Usage meter reset for this chat.', 'Phone Sim'); draw(); return; }
-        if (act === 'inspect-inj') { btn.disabled = true; view.inj = await api.inspectInjection({ refresh: true }); draw(); return; }
+        if (act === 'inspect-inj') {
+            btn.disabled = true;
+            try { view.inj = await api.inspectInjection({ refresh: true }); }
+            catch (err) { try { toastr.warning(String((err && err.message) || err), 'Phone Sim', { escapeHtml: true }); } catch (_e) { /* */ } }
+            finally { draw(); }
+            return;
+        }
         if (act === 'clear-q') { api.clearDeferred(); draw(); return; }
         if (act === 'dry-auto') { view.dry = api.dryRunAutomations(); draw(); return; }
         if (act === 'dry-ev') {
@@ -559,8 +575,9 @@ export function renderCostCenterTab(host, api, ui = {}) {
             if (!id) return;
             view.evId = id;
             btn.disabled = true;
-            view.evPreview = await api.dryRunEvent(id);
-            draw();
+            try { view.evPreview = await api.dryRunEvent(id); }
+            catch (err) { try { toastr.warning(String((err && err.message) || err), 'Phone Sim', { escapeHtml: true }); } catch (_e) { /* */ } }
+            finally { draw(); }
         }
     };
     draw();

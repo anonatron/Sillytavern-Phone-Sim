@@ -57,12 +57,13 @@ export function recordSeed(q, seed, { turn, day, kind, mesId = null }) {
 }
 
 /** Stage advances only by the user's hand, or when the story itself contains the stage's advance keywords. */
-export function checkAdvance(q, storyText, matchKeywords, { mesId = null } = {}) {
+export function checkAdvance(q, storyText, matchKeywords, { mesId = null, turn = null } = {}) {
     const st = q.stages[q.stage]; if (!st || !st.advance || q.stage >= q.stages.length - 1) return false;
     const visible = stripHiddenText(storyText);
     if (matchKeywords(st.advance, visible, 'any')) {
-        const from = q.stage; q.stage++;
-        q.stageHistory = [...(q.stageHistory || []), { from, to: q.stage, mesId, at: Date.now() }].slice(-40);
+        const from = q.stage; const fromTurn = q.stageTurn ?? null; q.stage++;
+        if (turn != null) q.stageTurn = turn;
+        q.stageHistory = [...(q.stageHistory || []), { from, to: q.stage, fromTurn, mesId, at: Date.now() }].slice(-40);
         return true;
     }
     return false;

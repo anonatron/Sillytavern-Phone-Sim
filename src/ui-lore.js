@@ -45,13 +45,13 @@ export function renderQuestsTab(host, api, ui) {
     host.onclick = async e => {
         const si = e.target.closest('[data-qsel]'); if (si) { sel = ui.questSel = si.dataset.qsel; draw(); return; }
         const b = e.target.closest('[data-q]'); if (!b) return; const a = b.dataset.q; const q = cur();
-        if (a === 'new') { const n = api.newQuest(); m.quests.push(n); sel = ui.questSel = n.id; M.save(); draw(); return; }
+        if (a === 'new') { const n = api.newQuest({ stageTurn: m.turn || 0 }); m.quests.push(n); sel = ui.questSel = n.id; M.save(); draw(); return; }
         if (!q) return;
-        if (a === 'draft') { if (!q.premise.trim()) { toastr.info('Write the premise first.', 'Phone Sim'); return; } const t = toastr.info('Drafting stages…', 'Phone Sim', { timeOut: 0 }); try { const st = await api.draftQuestStages(q); if (st.length) { q.stages = st; q.stage = 0; M.save(); draw(); } } catch (err) { toastr.error(String(err.message || err)); } finally { toastr.clear(t); } }
+        if (a === 'draft') { if (!q.premise.trim()) { toastr.info('Write the premise first.', 'Phone Sim'); return; } const t = toastr.info('Drafting stages…', 'Phone Sim', { timeOut: 0 }); try { const st = await api.draftQuestStages(q); if (st.length) { q.stages = st; q.stage = 0; q.stageTurn = m.turn || 0; M.save(); draw(); } } catch (err) { toastr.error(String(err.message || err)); } finally { toastr.clear(t); } }
         if (a === 'addstage') { q.stages.push({ name: '', brief: '', every: 8, obviousness: 'faint', advance: '' }); M.save(); draw(); }
         if (a === 'delstage' && q.stages.length > 1) { q.stages.splice(+b.dataset.i, 1); q.stage = Math.min(q.stage, q.stages.length - 1); M.save(); draw(); }
-        if (a === 'goto') { q.stage = +b.dataset.i; M.save(); draw(); }
-        if (a === 'advance') { if (q.stage < q.stages.length - 1) { q.stage++; M.save(); draw(); } else toastr.info('Already at the last stage.', 'Phone Sim'); }
+        if (a === 'goto') { q.stage = +b.dataset.i; q.stageTurn = m.turn || 0; M.save(); draw(); }
+        if (a === 'advance') { if (q.stage < q.stages.length - 1) { q.stage++; q.stageTurn = m.turn || 0; M.save(); draw(); } else toastr.info('Already at the last stage.', 'Phone Sim'); }
         if (a === 'lore') { const facts = q.stages.slice(0, (Number(q.stage) || 0) + 1).map((st, i) => `Stage ${i + 1}${i === q.stage ? ' (current)' : ''}: background texture — ${st.brief}`).join('\n'); await api.draftLore('quests', facts, { knowers: ['narrator'], ref: q.id, force: true, manual: true }); }
         if (a === 'del') { if (await ctx().callGenericPopup(`Delete the quest "${esc(q.name)}"?`, ctx().POPUP_TYPE.CONFIRM)) { m.quests = m.quests.filter(x => x.id !== q.id); sel = ui.questSel = m.quests[0] ? m.quests[0].id : null; M.save(); draw(); } }
     };

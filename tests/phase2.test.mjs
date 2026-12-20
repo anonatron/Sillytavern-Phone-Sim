@@ -153,8 +153,10 @@ test('budget.js: CALL_KINDS registry, assist->suggest migration, getKindCap/setK
     assert.equal(s2.ai.tiers.fast.customKey, 'sk-global');
     assert.equal(s2.ai.tiers.fast.customUrl, 'https://fast.example/v1');
     assert.equal(s2.ai.tiers.fast.customModel, 'safe-override');
-    IDX.ovSet('ai.tiers.fast.customKey', 'sk-nope');
-    IDX.ovSet('ai.tiers.fast.customUrl', 'https://nope.example');
+    IDX.ovSet(['ai', 'tiers', 'fast', 'customKey'], 'sk-nope');
+    IDX.ovSet(['ai', 'tiers', 'fast', 'customUrl'], 'https://nope.example');
+    assert.notEqual(m.settingsOverride.ai.tiers.fast.customKey, 'sk-nope');
+    assert.notEqual(m.settingsOverride.ai.tiers.fast.customUrl, 'https://nope.example');
     assert.equal(IDX.S().ai.tiers.fast.customKey, 'sk-global');
     assert.equal(IDX.S().ai.tiers.fast.customUrl, 'https://fast.example/v1');
 });
@@ -772,4 +774,264 @@ test('ui-budget.js: renders strip & all 6 Cost Center sub-tabs and escapes XSS p
         assert.ok(!html.includes('<img src=x'), `unescaped <img> in ${sub}`);
         assert.ok(!html.includes('"onclick="'), `unescaped attr quote in ${sub}`);
     }
+});
+
+test('Phase 2 review fixes: chat-scope pause & caps, event cap override, combined=0, memories perChar, bgTotal & spacing, legacy usage, ai.js shapes', async () => {
+    const m = resetSt();
+    const s = IDX.S();
+
+    // #1: mountBudgetStrip toggles pauseBackground in chat scope without mutating global
+    IDX.state.settingsScope = 'chat';
+    const fakeHost = { innerHTML: '', onclick: null, onchange: null };
+    UIB.mountBudgetStrip(fakeHost, IDX.api);
+    fakeHost.onchange({ target: { dataset: { budpause: '1' }, checked: true }, stopPropagation() {} });
+    assert.equal(m.settingsOverride.ai.pauseBackground, true);
+    assert.equal(IDX.rawSettings().ai.pauseBackground, false);
+    assert.equal(IDX.S().ai.pauseBackground, true);
+
+    // #10: paused + ai.auto=true does NOT trigger is-over on strip or scale expand
+    IDX.S().ai.auto = true;
+    IDX.S().budget.perMessage = 1000;
+    const stripPaused = UIB.budgetStripHtml(IDX.api);
+    assert.ok(!stripPaused.includes('is-over'));
+    const adjPaused = IDX.adjustBudget({ preview: true });
+    assert.equal(adjPaused.fits, true);
+    assert.equal(adjPaused.changes.length, 0);
+
+    // #8: setKindCap in chat scope masks global tokensByKind override (no snap-back)
+    IDX.state.settingsScope = 'global';
+    IDX.rawSettings().ai.tokensByKind.news = 999;
+    IDX.state.settingsScope = 'chat';
+    BUD.setKindCap(IDX.S(), m, 'news', 1400);
+    assert.equal(BUD.getKindCap(IDX.S(), 'news', 0, { m }), 1400);
+    assert.equal(IDX.rawSettings().ai.tokensByKind.news, 999);
+    IDX.state.settingsScope = 'global';
+    m.settingsOverride = {};
+
+    // #8: cadence:<id> preserves sibling cadence override
+    m.appCadence = [
+        { id: 'c1', space: 'social', enabled: true, every: 4, tokens: 900 },
+        { id: 'c2', space: 'forum', enabled: true, every: 5, tokens: 900 },
+    ];
+    s.ai.tokensByKind.cadence = 700;
+    BUD.setKindCap(s, m, 'cadence:c1', 1100);
+    assert.equal(m.appCadence[0].tokens, 1100);
+    assert.equal(m.appCadence[1].tokens, 700);
+
+    // #2: setKindCap('events', 400) caps existing events with ev.tokens=1200 (and dryRun reflects it)
+    const ev = EV.newEvent({ id: 'evcap', name: 'Capped', tokens: 1200, prompt: 'Hi', reach: 'public' });
+    m.events = [ev];
+    BUD.setKindCap(s, m, 'events', 400);
+    s.ai.source = 'main';
+    s.ai.customModel = 'stale-custom-model';
+    const dr = await IDX.dryRunEvent('evcap');
+    assert.equal(dr.outCap, 400);
+    assert.equal(dr.model, 'main'); // #17: no stale customModel on main source
+    BUD.setKindCap(s, m, 'events', '');
+    assert.equal(BUD.getKindCap(s, 'events', 1200, { m, preferFallback: true }), 1200);
+
+    // #9: combined explicit 0 = no cap, blank/null = default 2400
+    BUD.setKindCap(s, m, 'combined', '0');
+    assert.equal(BUD.readCombinedMax(s), 0);
+    let bm = BUD.buildBudgetModel({ s, m });
+    const combRow = bm.allKindRows.find(r => r.key === 'combined');
+    assert.equal(combRow.cap, 0);
+    assert.equal(combRow.hasOverride, true);
+    s.automations.combinedMax = '';
+    assert.equal(BUD.readCombinedMax(s), BUD.CALL_KINDS.combined.defaultCap);
+    // #10: buildBudgetModel handles null s
+    assert.equal(BUD.buildBudgetModel({ s: null }).rows.length, 0);
+
+    // #7: memories perChar consistency, hasOverride, estimateCall count, and minCap floor
+    s.memories = { enabled: true, every: 6, perChar: true };
+    m.cast.alice.memories = { on: true, tokens: 400 };
+    m.cast.bob.memories = { on: true, tokens: 400 };
+    bm = BUD.buildBudgetModel({ s, m, memoryTokensFn: () => 950 });
+    assert.equal(bm.allKindRows.find(r => r.key === 'memories').cap, 550);
+    assert.equal(bm.allKindRows.find(r => r.key === 'memories').hasOverride, false);
+    const memEst = BUD.estimateCall('memories', s, m);
+    assert.equal(memEst.count, 2);
+    assert.equal(memEst.outCap, 1100);
+    BUD.setKindCap(s, m, 'memories', 1000);
+    bm = BUD.buildBudgetModel({ s, m, memoryTokensFn: () => 1850 });
+    assert.equal(bm.allKindRows.find(r => r.key === 'memories').cap, 1000);
+    assert.equal(bm.allKindRows.find(r => r.key === 'memories').hasOverride, true);
+
+    // #10: copilot + copilot:auto stay paired and use dueFromModulo (turn=11: 3->4 stays nextDueIn=1)
+    const cpModel = {
+        limit: 1200, horizon: 6, turn: 11, combine: false, combinedMax: 0, combinedIn: 0, pricing: {},
+        rows: [
+            { key: 'copilot', label: 'CP', period: 3, nextDueIn: 1, count: 1, inTok: 600, outCap: 200, isBackground: true, periodPath: 'copilot.every', schedKind: 'modulo' },
+            { key: 'copilot:auto', label: 'CPA', period: 3, nextDueIn: 1, count: 1, inTok: 600, outCap: 200, isBackground: true, schedKind: 'modulo' },
+        ],
+    };
+    const cpPlan = BUD.planBudgetAdjust(cpModel, { allowSpacing: true });
+    assert.equal(cpPlan.spacingChanges.length, 0); // cannot split paired copilot from copilot:auto
+    assert.equal(cpPlan.fits, false);
+
+    // #17: vision tier label & ai.js response shapes (res.data, Cohere v2, OpenAI Responses, Ollama done_reason)
+    assert.equal(BUD.estimateCall('vision', s, m).tier, 'vision settings');
+    assert.ok(UIB.costCenterHtml(IDX.api, { sub: 'caps' }).includes('vision settings'));
+    const cfg = { ai: { source: 'custom', customUrl: 'https://example.com/v1', customModel: 'm', customKey: 'k' } };
+    stCtx.ChatCompletionService.processRequest = async () => ({ data: { model: 'ol-1', response: 'wrapped', done_reason: 'stop', prompt_eval_count: 10, eval_count: 5 } });
+    const rWrap = await AI.callPhoneAI({ system: 's', user: 'u' }, cfg);
+    assert.equal(rWrap.text, 'wrapped'); assert.equal(rWrap.finishReason, 'stop'); assert.equal(rWrap.model, 'ol-1'); assert.equal(rWrap.usage.inTok, 10);
+    stCtx.ChatCompletionService.processRequest = async () => ({ message: { content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: 'cohere' }] } });
+    assert.equal((await AI.callPhoneAI({ system: 's', user: 'u' }, cfg)).text, 'cohere');
+    stCtx.ChatCompletionService.processRequest = async () => ({ output: [{ type: 'reasoning', text: 'skip' }, { type: 'message', content: [{ type: 'output_text', text: 'resp-api' }] }] });
+    assert.equal((await AI.callPhoneAI({ system: 's', user: 'u' }, cfg)).text, 'resp-api');
+
+    // #22: legacy usage estCalls + assist->suggest merge + no-chat Cost Center render
+    m.usage = { calls: 50, inTok: 1000, outTok: 500, byKind: { assist: { calls: 3, inTok: 300, outTok: 90 } } };
+    const bmLeg = BUD.buildBudgetModel({ s, m });
+    assert.equal(bmLeg.usage.estCalls, 50);
+    assert.equal(bmLeg.allKindRows.find(r => r.key === 'suggest').runs, 3);
+    assert.equal(bmLeg.allKindRows.find(r => r.key === 'suggest').estCalls, 3);
+    assert.ok(UIB.costCenterHtml(IDX.api, { sub: 'overview' }).includes('0 actual / 50 est'));
+    BUD.ensureUsage(m);
+    assert.equal(m.usage.byKind.assist, undefined);
+    assert.equal(m.usage.byKind.suggest.calls, 3);
+    IDX.state.memory.mem = null;
+    for (const sub of ['overview', 'caps', 'inject', 'inspect', 'queue', 'routing']) {
+        assert.ok(UIB.costCenterHtml(IDX.api, { sub }).includes('phx-cost-tabs'));
+    }
+});
+
+test('Phase 2 review fixes: perChar memories replay, hideFromMe redaction, deleteChar/merge deferred, busy/starved drain, retry repair, empty rule, stageTurn rollback', async () => {
+    const m = resetSt();
+    const s = IDX.S();
+
+    // #3: perChar deferred runMemories replays only remaining IDs and original window
+    s.memories = { enabled: true, every: 2, approve: true, maxMessages: 16, perChar: true };
+    m.cast.alice.memories = { on: true, tokens: 400 };
+    m.cast.bob.memories = { on: true, tokens: 400 };
+    m.memCursor = 0;
+    m.turn = 1;
+    stCtx.chat = [
+        { name: 'Alice', mes: 'Alice and Bob found the brass key.' },
+        { name: 'Bob', mes: 'Bob nodded to Alice.' },
+    ];
+    s.budget.maxCallsPerTurn = 1;
+    const memCalls = [];
+    stCtx.generateRaw = async req => {
+        const isAlice = req.prompt.split('OTHER PEOPLE WHO APPEAR')[0].includes('- alice: Alice');
+        const who = isAlice ? 'alice' : 'bob';
+        memCalls.push({ who, hasLater: req.prompt.includes('LATER_TURN_MSG') });
+        return JSON.stringify({ memories: [{ who, summary: 'key', content: `${who} saw key` }] });
+    };
+    await IDX.runMemories({ force: true });
+    assert.deepEqual(memCalls.map(x => x.who), ['alice']);
+    assert.equal(m.memCursor, 0);
+    assert.deepEqual(m.deferred[0].payload.ids, ['bob']);
+    assert.equal(m.deferred[0].payload.upTo, 2);
+    // Chat grows before replay on turn 2
+    stCtx.chat.push({ name: 'Carol', mes: 'LATER_TURN_MSG' });
+    m.turn = 2;
+    await IDX.drainDeferred();
+    assert.deepEqual(memCalls.map(x => x.who), ['alice', 'bob']);
+    assert.equal(memCalls[1].hasLater, false);
+    assert.equal(m.memCursor, 2);
+    assert.equal(m.memoryInbox.length, 2);
+    s.budget.maxCallsPerTurn = 0;
+
+    // #4: hideFromMe mystery & quests redaction in dryRunEvent, promptLog, and inspectInjection
+    m.cast.crow = { id: 'crow', name: 'The Crow', kind: 'mystery', mystery: { linkedTo: 'alice', truth: 'ALICE_IS_CROW', nextHint: 'SILVER_RING', hideFromMe: true, revealed: false, hints: 'subtle' } };
+    m.currentPov = 'alice';
+    s.web.secrets = true;
+    s.web.rawSecrets = true;
+    IDX.rebuildEngine();
+    m.events = [EV.newEvent({ id: 'ev_m', name: 'Note', reach: 'private', targets: ['crow', 'bob'], prompt: 'A note arrives.' })];
+    const drM = await IDX.dryRunEvent('ev_m');
+    assert.equal(drM.redacted, true);
+    assert.equal(drM.user, '[redacted]');
+    stCtx.getTokenCountAsync = async txt => txt.length;
+    const insp = await IDX.inspectInjection({ refresh: true });
+    const secBlk = insp.blocks.find(b => b.key === 'secrets');
+    assert.ok(secBlk && secBlk.redacted);
+    assert.ok(!secBlk.text.includes('The Crow') && !secBlk.text.includes('secretly'));
+    assert.ok(secBlk.tokens > 40); // counted against real injected text, not placeholder
+    delete stCtx.getTokenCountAsync;
+    stCtx.generateRaw = async () => '{"stages":[{"name":"S1","brief":"faint"}]}';
+    await IDX.draftQuestStages({ premise: 'TOP_SECRET_PREMISE' });
+    assert.equal(IDX.promptLog()[0].redacted, true);
+    assert.equal(IDX.promptLog()[0].user, '[redacted]');
+
+    // #5 & #19: deleteChar drops emptied private lore job; merge unions knowsSeen & dedupes deferred + rewrites lore:/ref/ev/entries
+    m.deferred = [
+        { id: 'dl1', type: 'lore', kind: 'lore', dedupeKey: 'lore:events:el1', charId: '', payload: { source: 'events', charId: null, knowers: ['carol'] } },
+        { id: 'dl2', type: 'lore', kind: 'lore', dedupeKey: 'lore:characters:char:bob', charId: 'bob', payload: { source: 'characters', charId: 'bob', ref: 'char:bob', knowers: ['bob'] } },
+        { id: 'do1', type: 'outreach', kind: 'outreach', dedupeKey: 'outreach:alice', charId: 'alice', attempts: 1, payload: { id: 'alice' } },
+        { id: 'do2', type: 'outreach', kind: 'outreach', dedupeKey: 'outreach:bob', charId: 'bob', attempts: 3, approvedPrompt: 'KEEP_AP', payload: { id: 'bob' } },
+    ];
+    IDX.state.memory.deleteChar('carol');
+    assert.ok(!m.deferred.some(x => x.id === 'dl1'));
+    m.trigPrev = { knowsSeen: { alice: { crow: ['a1'] }, bob: { crow: ['b1'] } } };
+    IDX.state.memory.mergeChar('alice', 'bob');
+    assert.deepEqual(m.trigPrev.knowsSeen.alice.crow.sort(), ['a1', 'b1']);
+    assert.equal(m.deferred.filter(x => x.dedupeKey === 'outreach:alice').length, 1);
+    assert.equal(m.deferred.find(x => x.dedupeKey === 'outreach:alice').approvedPrompt, 'KEEP_AP');
+    assert.ok(m.deferred.some(x => x.dedupeKey === 'lore:characters:char:alice' && x.payload.ref === 'char:alice'));
+
+    // #6 & #13 & #14: busy deferred item kept (not dropped), enqueueDeferred preserves day, runDeferredNow keeps on throw/busy, starved post-reply drains
+    m.deferred = [];
+    m.turn = 5;
+    BUD.enqueueDeferred(m, { type: 'feed', kind: 'news', dedupeKey: 'feed:news', label: 'News', est: 5000, payload: { feedKind: 'news', day: 4 } });
+    BUD.enqueueDeferred(m, { type: 'feed', kind: 'news', dedupeKey: 'feed:news', label: 'News', est: 5000, payload: { feedKind: 'news', day: null } });
+    assert.equal(m.deferred[0].payload.day, 4);
+    assert.equal(m.deferred[0].attempts, 2);
+    m.turn = 6;
+    IDX.state.newsBusy = true;
+    assert.equal(await IDX.drainDeferred(), 0);
+    assert.equal(m.deferred.length, 1);
+    assert.equal(await IDX.runDeferredNow(m.deferred[0].id), false);
+    assert.equal(m.deferred.length, 1);
+    IDX.state.newsBusy = false;
+    s.budget.perMessage = 1000;
+    stCtx.generateRaw = async () => '{"items":[{"title":"Starved","body":"ok"}]}';
+    assert.equal(await IDX.drainDeferred({ excludePost: true, includeStarvedPost: false }), 0);
+    assert.equal(await IDX.drainDeferred({ excludePost: true, includeStarvedPost: true }), 1);
+    assert.equal(m.deferred.length, 0);
+    s.budget.perMessage = 0;
+
+    // #11: JSON retry blocked by BudgetWait falls back to repairable first reply
+    m.turn = 7;
+    s.budget.maxCallsPerTurn = 1;
+    s.budget.retryInBudget = true;
+    const origWarn = console.warn; console.warn = () => {};
+    try {
+        stCtx.generateRaw = async () => '{"items":[{"title":"Repaired","body":"ok"';
+        const added = await IDX.refreshNews({ quiet: true });
+        assert.equal(added, 1);
+        assert.equal(m.deferred.length, 0);
+    } finally { console.warn = origWarn; }
+    s.budget.maxCallsPerTurn = 0;
+
+    // #20: throwing toastr does not leak reservation
+    const origInfo = globalThis.toastr.info;
+    globalThis.toastr.info = () => { throw new Error('toast crash'); };
+    try {
+        m.turn = 8;
+        s.budget.perMessage = 500;
+        stCtx.generateRaw = async () => '{"items":[]}';
+        await IDX.refreshNews({ quiet: true, deferredCount: 1 });
+        assert.equal(IDX.state.spend.bgReserved, 0);
+        assert.equal(IDX.state.spend.bgReservedCalls, 0);
+    } finally { globalThis.toastr.info = origInfo; s.budget.perMessage = 0; }
+
+    // #21: empty-action rule never calls AI; checkAdvance updates & rollback restores stageTurn; addEventFromTemplate sets armedTurn
+    let emptyCalled = 0;
+    stCtx.generateRaw = async () => { emptyCalled++; return '{}'; };
+    assert.equal(await IDX.runRule({ id: 'rempty', name: 'Empty', then: { action: '' } }), false);
+    assert.equal(emptyCalled, 0);
+    m.turn = 12;
+    const tplEv = IDX.addEventFromTemplate(0);
+    if (tplEv) assert.equal(tplEv.state.armedTurn, 12);
+    const QU = await import('../src/quests.js');
+    const q = QU.newQuest({ id: 'q1', stageTurn: 3, stages: [{ name: 'A', advance: 'lantern' }, { name: 'B', advance: '' }] });
+    m.quests = [q];
+    assert.equal(QU.checkAdvance(q, 'She lit the lantern.', EV.matchKeywords, { mesId: 2, turn: 12 }), true);
+    assert.equal(q.stage, 1); assert.equal(q.stageTurn, 12);
+    stCtx.chat.pop();
+    IDX.watcherRollback(2, 'delete');
+    assert.equal(q.stage, 0); assert.equal(q.stageTurn, 3);
 });

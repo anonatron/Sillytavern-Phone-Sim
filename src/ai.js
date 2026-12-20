@@ -8,7 +8,7 @@ import { extractUsage } from './budget.js';
 const ctx = () => SillyTavern.getContext();
 let warnedStoryApi = false;
 
-function toText(res) {
+function toText(res, depth = 0) {
     if (res == null) return '';
     if (typeof res === 'string') return res;
     if (typeof res.content === 'string') return res.content;
@@ -16,17 +16,33 @@ function toText(res) {
     if (res.choices && res.choices[0]) { const m = res.choices[0].message; const c = m ? m.content : res.choices[0].text; return Array.isArray(c) ? c.filter(x => !x || (x.type !== 'thinking' && !x.thought)).map(x => (x && x.text) || '').join('') : (c ?? ''); }
     if (res.candidates && res.candidates[0]) return ((res.candidates[0].content || {}).parts || []).filter(x => x && !x.thought).map(x => x.text || '').join('');
     if (res.message && typeof res.message.content === 'string') return res.message.content;
+    if (res.message && Array.isArray(res.message.content)) return res.message.content.filter(x => x && (x.type === 'text' || (!x.type && typeof x.text === 'string'))).map(x => x.text || '').join('');
+    if (typeof res.output_text === 'string') return res.output_text;
+    if (Array.isArray(res.output)) {
+        const parts = [];
+        for (const it of res.output) {
+            if (!it || it.type === 'reasoning') continue;
+            if (Array.isArray(it.content)) it.content.forEach(x => { if (x && (x.type === 'output_text' || x.type === 'text') && typeof x.text === 'string') parts.push(x.text); });
+            else if (typeof it.text === 'string') parts.push(it.text);
+        }
+        if (parts.length) return parts.join('');
+    }
     if (Array.isArray(res.results) && res.results[0] && typeof res.results[0].text === 'string') return res.results[0].text;
     if (typeof res.output === 'string') return res.output;
     if (typeof res.text === 'string') return res.text;
     if (typeof res.response === 'string') return res.response;
+    if (depth < 2 && res.data && typeof res.data === 'object') return toText(res.data, depth + 1);
     if (typeof res === 'object') return '';
     return String(res);
 }
-function finishOf(res) {
+function finishOf(res, depth = 0) {
     if (!res || typeof res !== 'object') return '';
-    return String((res.choices && res.choices[0] && res.choices[0].finish_reason) || res.stop_reason || (res.candidates && res.candidates[0] && res.candidates[0].finishReason) || res.finish_reason || '');
+    const f = (res.choices && res.choices[0] && res.choices[0].finish_reason) || res.stop_reason || (res.candidates && res.candidates[0] && res.candidates[0].finishReason) || res.finish_reason || res.done_reason || '';
+    if (f) return String(f);
+    if (depth < 2 && res.data && typeof res.data === 'object') return finishOf(res.data, depth + 1);
+    return '';
 }
+const modelOf = (raw, fallback) => (raw && typeof raw === 'object' && ((typeof raw.model === 'string' && raw.model) || (raw.data && typeof raw.data === 'object' && typeof raw.data.model === 'string' && raw.data.model))) || fallback;
 const cleanKey = k => String(k).replace(/["\\\r\n]/g, '');
 
 /**
@@ -75,7 +91,7 @@ export async function callPhoneAI(p, s, o = {}) {
     }
     const finishReason = finishOf(raw);
     const usage = extractUsage(raw);
-    const usedModel = (raw && typeof raw === 'object' && typeof raw.model === 'string' && raw.model) || model;
+    const usedModel = modelOf(raw, model);
     if (o.rawFinish) console.log(`[Phone Sim] ${source} reply: finish_reason=${finishReason || '?'}, max_tokens sent=${maxTokens}`);
     const text = toText(raw).trim();
     if (!text) {
@@ -158,7 +174,7 @@ export async function callVisionAI(prompt, b64, s, o = {}) {
     }
     const finishReason = finishOf(raw);
     const usage = extractUsage(raw);
-    const usedModel = (raw && typeof raw === 'object' && typeof raw.model === 'string' && raw.model) || model;
+    const usedModel = modelOf(raw, model);
     const text = toText(raw).trim();
     if (!text) {
         const err = new Error('The picture reader returned nothing.');

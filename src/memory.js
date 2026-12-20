@@ -248,13 +248,17 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
     (m.queue || []).forEach(q => { if (!q) return; if (q.by) q.by = sw(q.by); if (q.chars) q.chars = swArr(q.chars); if (q.knowers) q.knowers = swArr(q.knowers); });
     (m.threads || []).forEach(t => { if (!t) return; t.a = sw(t.a); t.b = sw(t.b); if (Array.isArray(t.knowers)) t.knowers = swArr(t.knowers); });
     if (merge && Array.isArray(m.threads)) m.threads = m.threads.filter(t => t && t.a !== t.b);
-    (m.events || []).forEach(ev => {
-        if (!ev) return;
+    const swEv = ev => {
+        if (!ev || typeof ev !== 'object') return;
+        if (ev.id) ev.id = swEventId(ev.id);
+        if (ev.outreachFrom) ev.outreachFrom = sw(ev.outreachFrom);
         if (Array.isArray(ev.targets)) ev.targets = swArr(ev.targets);
         if (Array.isArray(ev.knowIds)) ev.knowIds = swArr(ev.knowIds);
+        if (Array.isArray(ev.excludeKnowers)) ev.excludeKnowers = swArr(ev.excludeKnowers);
         if (ev.conditions) { if (Array.isArray(ev.conditions.present)) ev.conditions.present = swArr(ev.conditions.present); if (Array.isArray(ev.conditions.absent)) ev.conditions.absent = swArr(ev.conditions.absent); if (Array.isArray(ev.conditions.chars)) ev.conditions.chars = swArr(ev.conditions.chars); }
         (ev.triggers || []).forEach(swTrig);
-    });
+    };
+    (m.events || []).forEach(swEv);
     (m.eventLog || []).forEach(el => { if (!el) return; if (el.eventId) el.eventId = swEventId(el.eventId); if (Array.isArray(el.eventIds)) el.eventIds = el.eventIds.map(swEventId); if (Array.isArray(el.flags)) el.flags = [...new Set(el.flags.map(swEventId))]; if (Array.isArray(el.knowers)) el.knowers = swArr(el.knowers); });
     if (Array.isArray(m.flags)) m.flags = [...new Set(m.flags.map(swEventId))];
     (m.rules || []).forEach(r => {
@@ -292,14 +296,14 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         }
     }
     if (Array.isArray(m.appSchedule)) m.appSchedule.forEach(s => { if (!s) return; if (s.owner) s.owner = sw(s.owner); if (Array.isArray(s.with)) s.with = swArr(s.with); });
+    const swW = e => {
+        if (!e || typeof e !== 'object') return;
+        if (e.a) e.a = sw(e.a); if (e.b) e.b = sw(e.b);
+        if (Array.isArray(e.with)) e.with = swArr(e.with);
+        if (e.key) e.key = swWatchKey(e.key);
+        (e.before || []).forEach(b => { if (!b) return; if (b.id) b.id = sw(b.id); if (merge && b.field === 'person' && b.key === oldId) b.created = false; if (['rel', 'num', 'nick', 'feel', 'knows', 'lastSeen', 'person'].includes(b.field) && b.key) b.key = sw(b.key); });
+    };
     if (m.watcher) {
-        const swW = e => {
-            if (!e || typeof e !== 'object') return;
-            if (e.a) e.a = sw(e.a); if (e.b) e.b = sw(e.b);
-            if (Array.isArray(e.with)) e.with = swArr(e.with);
-            if (e.key) e.key = swWatchKey(e.key);
-            (e.before || []).forEach(b => { if (!b) return; if (b.id) b.id = sw(b.id); if (merge && b.field === 'person' && b.key === oldId) b.created = false; if (['rel', 'num', 'nick', 'feel', 'knows', 'lastSeen', 'person'].includes(b.field) && b.key) b.key = sw(b.key); });
-        };
         (m.watcher.log || []).forEach(swW); (m.watcher.pending || []).forEach(swW); (m.watcher.flags || []).forEach(swW);
         if (Array.isArray(m.watcher.rejected)) m.watcher.rejected = [...new Set(m.watcher.rejected.map(swWatchKey))];
     }
@@ -307,10 +311,21 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
     for (const f of ['sceneSeen', 'npcSeen', 'npcUsed']) swMap(m[f]);
     if (Array.isArray(m.npcPromoteNo)) m.npcPromoteNo = swArr(m.npcPromoteNo);
     if (m.trigPrev && typeof m.trigPrev === 'object') {
+        const unionArr = (a, b) => [...new Set([...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])])];
+        const mergeSeenMap = (keep, drop) => {
+            const out = Object.assign({}, keep || {});
+            for (const [k, v] of Object.entries(drop || {})) out[k] = unionArr(out[k], v);
+            return out;
+        };
         for (const f of ['rel', 'feel', 'knows', 'knowsSeen', 'nets']) {
             if (!m.trigPrev[f]) continue;
-            swMap(m.trigPrev[f]);
-            if (f !== 'nets') for (const sub of Object.values(m.trigPrev[f])) swMap(sub);
+            if (f === 'knowsSeen') {
+                swMap(m.trigPrev[f], sw, mergeSeenMap);
+                for (const sub of Object.values(m.trigPrev[f])) swMap(sub, sw, unionArr);
+            } else {
+                swMap(m.trigPrev[f]);
+                if (f !== 'nets') for (const sub of Object.values(m.trigPrev[f])) swMap(sub);
+            }
         }
     }
     if (Array.isArray(m.deferred)) {
@@ -323,16 +338,43 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
                 d.dedupeKey = parts.join(':');
             } else if (d.dedupeKey && d.dedupeKey.startsWith('event:')) {
                 d.dedupeKey = 'event:' + swEventId(d.dedupeKey.slice(6));
+            } else if (d.dedupeKey && d.dedupeKey.startsWith('lore:')) {
+                const parts = d.dedupeKey.split(':');
+                const src = parts[1] || ''; const tail = parts.slice(2).join(':');
+                if (tail === oldId) d.dedupeKey = `lore:${src}:${newId}`;
+                else if (tail === 'char:' + oldId) d.dedupeKey = `lore:${src}:char:${newId}`;
             }
             const p = d.payload;
             if (p && typeof p === 'object') {
                 if (p.charId) p.charId = sw(p.charId);
+                if (p.actorId) p.actorId = sw(p.actorId);
                 if (p.id && ['outreach', 'mystery', 'backlog', 'offscreen'].includes(d.type)) p.id = sw(p.id);
                 if (p.evId) p.evId = swEventId(p.evId);
+                if (p.ref === 'char:' + oldId) p.ref = 'char:' + newId;
                 if (Array.isArray(p.ids)) p.ids = swArr(p.ids);
                 if (Array.isArray(p.knowers)) p.knowers = swArr(p.knowers);
+                if (p.ev && typeof p.ev === 'object') swEv(p.ev);
+                if (Array.isArray(p.entries)) p.entries.forEach(swW);
             }
         });
+        if (merge) {
+            const byKey = new Map(); const deduped = [];
+            for (const d of m.deferred) {
+                if (!d) continue;
+                const k = d.dedupeKey;
+                if (!k || !byKey.has(k)) { if (k) byKey.set(k, d); deduped.push(d); continue; }
+                const cur = byKey.get(k);
+                cur.attempts = Math.max(Number(cur.attempts) || 1, Number(d.attempts) || 1);
+                cur.est = Math.max(Number(cur.est) || 0, Number(d.est) || 0);
+                cur.lastDeferredTurn = Math.max(Number(cur.lastDeferredTurn) || 0, Number(d.lastDeferredTurn) || 0);
+                if (cur.approvedPrompt == null && d.approvedPrompt != null) cur.approvedPrompt = d.approvedPrompt;
+                if (cur.payload && d.payload) {
+                    if (Array.isArray(cur.payload.ids) && Array.isArray(d.payload.ids)) cur.payload.ids = [...new Set([...cur.payload.ids, ...d.payload.ids])];
+                    if (Array.isArray(cur.payload.entries) && Array.isArray(d.payload.entries)) cur.payload.entries = [...cur.payload.entries, ...d.payload.entries].slice(-24);
+                }
+            }
+            m.deferred = deduped;
+        }
     }
     (m.acts || []).forEach(a => { if (!a) return; if (a.who) a.who = sw(a.who); if (Array.isArray(a.to)) a.to = swArr(a.to); else if (a.to) a.to = sw(a.to); if (a.pov) a.pov = sw(a.pov); });
     (m.activityLog || []).forEach(x => { if (!x) return; if (x.holder) x.holder = sw(x.holder); if (x.roll && x.roll.owner) x.roll.owner = sw(x.roll.owner); });
@@ -723,10 +765,13 @@ export class PhoneMemory {
                 if (x.charId === id) return false;
                 const p = x.payload;
                 if (p && typeof p === 'object') {
-                    if (p.charId === id) return false;
+                    if (p.charId === id || p.actorId === id) return false;
                     if (p.id === id && ['outreach', 'mystery', 'backlog', 'offscreen'].includes(x.type)) return false;
                     if (Array.isArray(p.ids) && p.ids.length) { p.ids = p.ids.filter(v => v !== id); if (!p.ids.length) return false; }
-                    if (Array.isArray(p.knowers)) p.knowers = p.knowers.filter(v => v !== id);
+                    if (Array.isArray(p.knowers) && p.knowers.length) {
+                        p.knowers = p.knowers.filter(v => v !== id);
+                        if (!p.knowers.length) { if (x.type === 'lore') return false; p.knowers = ['__none__']; }
+                    }
                 }
                 return true;
             });

@@ -418,7 +418,7 @@ export async function initSettingsUi(api) {
     wrap.addEventListener('change', e => { if (e.target.tagName === 'SELECT' || e.target.type === 'checkbox') e.target.dispatchEvent(new Event('input', { bubbles: true })); });
     wrap.addEventListener('click', e => {
         const ov = e.target.closest('[data-ovclear]');
-        if (ov) { e.preventDefault(); e.stopPropagation(); api.ovClear(ov.dataset.ovclear.split('.')); syncSettingsUi(); api.rebuildEngine(); api.updateInjection(); api.refreshPopout(); api.decorateAll(); return; }
+        if (ov) { e.preventDefault(); e.stopPropagation(); api.ovClear(ov.dataset.ovclear.split('.')); syncSettingsUi(); api.rebuildEngine(); api.updateInjection(); api.refreshPopout(); api.decorateAll(); if (api.redrawBudget) api.redrawBudget(); return; }
         const r = e.target.closest('[data-reset]');
         if (r) {
             e.preventDefault(); const k = r.dataset.reset; const v = getPath(api.DEFAULTS, k); setPath(s, k, JSON.parse(JSON.stringify(v))); api.saveSettings();
@@ -431,7 +431,7 @@ export async function initSettingsUi(api) {
             toastr.success(`${i.changes.length} setting${i.changes.length === 1 ? '' : 's'} set for this style.`, 'Phone Sim'); return;
         }
         if (b.dataset.ui === 'resetpaths') { s.paths = JSON.parse(JSON.stringify(api.DEFAULTS.paths)); api.saveSettings(); api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); wrap.querySelectorAll('[data-path]').forEach(el => { el.value = s.paths[el.dataset.path] || ''; }); toastr.info('Image paths reset.', 'Phone Sim'); }
-        if (b.dataset.ui === 'ovclear') { api.ovClear([]); syncSettingsUi(); api.rebuildEngine(); api.updateInjection(); api.refreshPopout(); api.decorateAll(); toastr.info('This chat uses the all-chats settings again.', 'Phone Sim'); return; }
+        if (b.dataset.ui === 'ovclear') { api.ovClear([]); syncSettingsUi(); api.rebuildEngine(); api.updateInjection(); api.refreshPopout(); api.decorateAll(); if (api.redrawBudget) api.redrawBudget(); toastr.info('This chat uses the all-chats settings again.', 'Phone Sim'); return; }
         if (b.dataset.ui === 'vtest') { const st = wrap.querySelector('.phx-vstat'); if (st) st.textContent = 'Testing…'; api.testVision(s).then(() => { api.saveSettings(); showSrc(); }); return; }
         if (b.dataset.ui === 'open') api.openPopout();
         if (b.dataset.ui === 'manage') openManager();
@@ -452,7 +452,21 @@ const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${
 
 export async function openManager(focusId, opts = {}) {
     const api = API; const M = api.state.memory;
-    if (!M.mem) { toastr.info('Open a chat first.', 'Phone Sim'); return; }
+    if (!M.mem) {
+        if (opts.tab === 'costs') {
+            api.state.settingsScope = 'global';
+            const box = document.createElement('div'); box.className = 'phx-manager';
+            const note = document.createElement('div'); note.className = 'phx-note';
+            note.textContent = 'No chat is open — editing global Cost Center settings.';
+            const host = document.createElement('div');
+            box.appendChild(note); box.appendChild(host);
+            renderCostCenterTab(host, api, { costSub: opts.costSub || 'overview' });
+            await ctx().callGenericPopup(box, ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: 'Done' });
+            syncSettingsUi();
+            return;
+        }
+        toastr.info('Open a chat first.', 'Phone Sim'); return;
+    }
     const root = document.createElement('div'); root.className = 'phx-manager';
     let tab = opts.tab === 'rules' ? 'events' : opts.tab || 'cast', sel = focusId || Object.keys(M.mem.cast)[0] || null;
     let gsel = null, gdraft = null; let dragId = null; let kindFilter = '';
@@ -712,7 +726,7 @@ export async function openManager(focusId, opts = {}) {
         if (a === 'remove') { delete M.mem.cast[sel]; sel = Object.keys(M.mem.cast)[0] || null; save(); syncSettingsUi(); draw(); }
         if (a === 'export') { const copy = JSON.parse(JSON.stringify(M.mem)); const stripKeys = o => { if (!o || typeof o !== 'object') return; for (const k of Object.keys(o)) { if (k === 'customKey' || k === 'apiKey' || k === 'customUrl') delete o[k]; else stripKeys(o[k]); } }; stripKeys(copy.settingsOverride); const blob = new Blob([JSON.stringify(copy, null, 1)], { type: 'application/json' }); const u = URL.createObjectURL(blob); const l = document.createElement('a'); l.href = u; l.download = M.file; l.click(); setTimeout(() => URL.revokeObjectURL(u), 2000); }
         if (a === 'prune') { const keep = new Set(api.validRecords().map(r => r.key)); const drop = Object.keys(M.mem.blocks || {}).filter(k => !keep.has(k)); if (!drop.length) { toastr.info('No old screens to drop.', 'Phone Sim'); return; } if (!(await ctx().callGenericPopup(`Drop ${drop.length} phone screen${drop.length === 1 ? '' : 's'} from deleted or swiped-away messages? This cannot be undone.`, ctx().POPUP_TYPE.CONFIRM))) return; drop.forEach(k => delete M.mem.blocks[k]); save(); draw(); toastr.info(`${drop.length} old screens dropped.`, 'Phone Sim'); }
-        if (a === 'wipe') { const ok = await ctx().callGenericPopup('Wipe all phone memory for this chat? Texts, characters, apps, events, rules, quests and notes in it are deleted. Your chat messages stay.', ctx().POPUP_TYPE.CONFIRM); if (ok) { const fresh = emptyMemory(M.mem.chatId); Object.keys(M.mem).forEach(k => delete M.mem[k]); Object.assign(M.mem, fresh); api.state.sceneCache = null; if (api.state.pop) api.state.pop.pov = ''; sel = null; save(); syncSettingsUi(); api.updateInjection(); draw(); } }
+        if (a === 'wipe') { const ok = await ctx().callGenericPopup('Wipe all phone memory for this chat? Texts, characters, apps, events, rules, quests and notes in it are deleted. Your chat messages stay.', ctx().POPUP_TYPE.CONFIRM); if (ok) { const fresh = emptyMemory(M.mem.chatId); Object.keys(M.mem).forEach(k => delete M.mem[k]); Object.assign(M.mem, fresh); api.state.sceneCache = null; api.state.promptLog = []; api.state.spend = null; api.state.pendingAfterReply = false; if (api.state.pop) api.state.pop.pov = ''; sel = null; save(); syncSettingsUi(); api.updateInjection(); if (api.redrawBudget) api.redrawBudget(); draw(); } }
         if (a === 'savelib') { try { api.S().customLibrary = JSON.parse(root.querySelector('[data-libjson]').value); api.S().library = 'custom'; api.saveSettings(); save(); draw(); toastr.success('Custom library saved.', 'Phone Sim'); } catch (err) { toastr.error('That JSON has an error: ' + err.message); } }
         if (a === 'exportlib') { const j = api.library(); const b = new Blob([JSON.stringify(j, null, 1)], { type: 'application/json' }); const u = URL.createObjectURL(b); const l = document.createElement('a'); l.href = u; l.download = `phonesim-library-${(j.id || 'custom')}.json`; l.click(); setTimeout(() => URL.revokeObjectURL(u), 2000); return; }
         if (a === 'castToLib') {

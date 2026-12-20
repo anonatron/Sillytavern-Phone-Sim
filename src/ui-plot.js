@@ -195,11 +195,11 @@ export function renderEventsTab(host, api, ui) {
         const un = t.closest('[data-evundo]'); if (un) { if (await ctx().callGenericPopup('Undo this event? Its phone screens and public posts are removed.', ctx().POPUP_TYPE.CONFIRM)) { api.undoEvent(un.dataset.evundo); draw(); } return; }
         const b = t.closest('[data-ev]'); if (!b) return; const a = b.dataset.ev; const ev = cur();
         if (a === 'cadnew') { api.newCadence(); draw(); return; }
-        if (a === 'newrule') { const r = newRule(); m.rules = m.rules || []; m.rules.push(r); sel = ui.eventSel = 'rule:' + r.id; save(); draw(); return; }
+        if (a === 'newrule') { const r = newRule({ state: { armedTurn: m.turn || 0 } }); m.rules = m.rules || []; m.rules.push(r); sel = ui.eventSel = 'rule:' + r.id; save(); draw(); return; }
         if (a === 'ideas') { const out = await api.automationIdeas((host.querySelector('[data-ideadir]') || {}).value || ''); if (out.length) sel = ui.eventSel = out[0].id; draw(); return; }
         if (a === 'caddel') { const L = api.cadenceList(); const i = L.findIndex(x => x.id === b.dataset.id); if (i >= 0) L.splice(i, 1); save(); draw(); return; }
         if (a === 'cadrun') { await api.runCadenceNow(b.dataset.id); draw(); return; }
-        if (a === 'new') { const n = newEvent({ mode: s.events.mode, tokens: s.events.tokens, chance: s.events.chance, chanceStep: s.events.chanceStep }); m.events.push(n); sel = ui.eventSel = n.id; save(); draw(); }
+        if (a === 'new') { const n = newEvent({ mode: s.events.mode, tokens: s.events.tokens, chance: s.events.chance, chanceStep: s.events.chanceStep, state: { armedTurn: m.turn || 0 } }); m.events.push(n); sel = ui.eventSel = n.id; save(); draw(); }
         if (a === 'suggest') { const out = await api.suggestEvents(); if (out.length) sel = ui.eventSel = out[0].id; draw(); }
         if (!ev) return;
         if (a === 'fill') { const dir = (host.querySelector('[data-evdir]') || {}).value || ''; if (!dir.trim()) { toastr.info('Write what you want first.', 'Phone Sim'); return; } ui.evDir = dir; if (await api.fillAutomation(ev, dir)) { ui.evOpen = Object.assign({}, ui.evOpen, { when: true, who: true, where: true }); draw(); } return; }
@@ -221,7 +221,7 @@ export function renderEventsTab(host, api, ui) {
                 await ctx().callGenericPopup(box, ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true });
             }
         }
-        if (a === 'dup') { const n = newEvent(Object.assign({}, JSON.parse(JSON.stringify(ev)), { id: undefined, name: ev.name + ' (copy)', runs: 0, state: {} })); delete n.id; const nn = newEvent(n); m.events.push(nn); sel = ui.eventSel = nn.id; save(); draw(); }
+        if (a === 'dup') { const n = newEvent(Object.assign({}, JSON.parse(JSON.stringify(ev)), { id: undefined, name: ev.name + ' (copy)', runs: 0, state: { armedTurn: m.turn || 0 } })); delete n.id; const nn = newEvent(n); m.events.push(nn); sel = ui.eventSel = nn.id; save(); draw(); }
         if (a === 'del') { if (await ctx().callGenericPopup(`Delete the event "${esc(ev.name)}"?`, ctx().POPUP_TYPE.CONFIRM)) { m.events = m.events.filter(x => x.id !== ev.id); sel = ui.eventSel = m.events[0] ? m.events[0].id : null; save(); draw(); } }
     };
     host.onchange = ev0 => {
@@ -253,7 +253,7 @@ export function renderEventsTab(host, api, ui) {
         const holder = kind === 'ev' ? m.events.find(x => x.id === id) : kind === 'rule' ? (m.rules || []).find(x => x.id === id) : kind === 'cad' ? api.cadenceList().find(x => x.id === id) : null;
         return { holder, save, redraw: () => { const y = host.scrollTop; draw(); host.scrollTop = y; } };
     });
-    if (ui.ruleScope) { const r = newRule({ name: 'New rule', scope: ui.ruleScope }); m.rules = m.rules || []; m.rules.push(r); ui.ruleScope = null; sel = ui.eventSel = 'rule:' + r.id; save(); }
+    if (ui.ruleScope) { const r = newRule({ name: 'New rule', scope: ui.ruleScope, state: { armedTurn: m.turn || 0 } }); m.rules = m.rules || []; m.rules.push(r); ui.ruleScope = null; sel = ui.eventSel = 'rule:' + r.id; save(); }
     if (ui.focusEvent !== undefined) { if (ui.focusEvent) sel = ui.eventSel = ui.focusEvent; ui.focusEvent = undefined; }
     draw();
 }

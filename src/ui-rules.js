@@ -8,7 +8,7 @@ const ctx = () => SillyTavern.getContext();
 
 export function renderRulesTab(host, api, ui) {
     const M = api.state.memory; const m = M.mem; m.rules = m.rules || [];
-    if (ui.ruleScope) { const r = newRule({ name: 'New rule', scope: ui.ruleScope }); m.rules.push(r); ui.openRule = r.id; ui.ruleScope = null; M.save(); }
+    if (ui.ruleScope) { const r = newRule({ name: 'New rule', scope: ui.ruleScope, state: { armedTurn: m.turn || 0 } }); m.rules.push(r); ui.openRule = r.id; ui.ruleScope = null; M.save(); }
     const names = () => Object.fromEntries([...Object.values(m.cast).map(c => [c.id, c.name || c.id]), ...(m.networks || []).map(n => [n.id, n.name])]);
     const sel = (attr, opts, cur) => `<select class="text_pole" ${attr}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
     const people = () => Object.values(m.cast).sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
@@ -95,20 +95,20 @@ export function renderRulesTab(host, api, ui) {
         const b = e.target.closest('[data-ra]'); if (!b) return; e.stopPropagation(); e.preventDefault(); const r = rule(b);
         const a = b.dataset.ra;
         if (a === 'undoac') { await api.undoActivity(b.dataset.ac); draw(); return; }
-        if (a === 'new') { const x = newRule(); m.rules.push(x); ui.openRule = x.id; M.save(); draw(); return; }
+        if (a === 'new') { const x = newRule({ state: { armedTurn: m.turn || 0 } }); m.rules.push(x); ui.openRule = x.id; M.save(); draw(); return; }
         if (a === 'suggest') {
             const list = await api.suggestRules(host.querySelector('[data-rsp]').value.trim()); if (!list.length) return;
             const nm = names(); const box = document.createElement('div'); box.className = 'phx-fill';
             box.innerHTML = `<h3>Keep which rules?</h3>${list.map((x, i) => `<div class="phx-fillrow"><label class="checkbox_label"><input type="checkbox" data-k="${i}" checked><b>${esc(x.name)}</b></label><small>${esc(ruleSummary(x, nm))}</small>${x.why ? `<small><i>${esc(x.why)}</i></small>` : ''}</div>`).join('')}<small>Kept rules start switched on; open one to edit it.</small>`;
             if (await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Add ticked', cancelButton: 'Discard', wide: true, allowVerticalScrolling: true })) {
-                const keep = list.filter((x, i) => box.querySelector(`[data-k="${i}"]`).checked); keep.forEach(x => delete x.why); m.rules.push(...keep); M.save(); draw();
+                const keep = list.filter((x, i) => box.querySelector(`[data-k="${i}"]`).checked); keep.forEach(x => { delete x.why; x.state = Object.assign({}, x.state || {}, { armedTurn: m.turn || 0 }); }); m.rules.push(...keep); M.save(); draw();
                 toastr.success(`${keep.length} rules added.`, 'Phone Sim');
             }
             return;
         }
         if (!r) return;
         if (a === 'test') { await api.runRule(r, { force: true, manual: true }); draw(); }
-        if (a === 'dup') { const x = newRule(Object.assign(JSON.parse(JSON.stringify(r)), { id: undefined, name: r.name + ' (copy)', state: {} })); x.id = 'ru' + Date.now().toString(36); m.rules.push(x); ui.openRule = x.id; M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule('rule:' + x.id); return; } draw(); }
+        if (a === 'dup') { const x = newRule(Object.assign(JSON.parse(JSON.stringify(r)), { id: undefined, name: r.name + ' (copy)', state: { armedTurn: m.turn || 0 } })); x.id = 'ru' + Date.now().toString(36); m.rules.push(x); ui.openRule = x.id; M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule('rule:' + x.id); return; } draw(); }
         if (a === 'del' && await ctx().callGenericPopup(`Delete the rule “${esc(r.name)}”?`, ctx().POPUP_TYPE.CONFIRM)) { m.rules = m.rules.filter(x => x !== r); M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule(null); return; } draw(); }
     });
     bindTriggers(host, key => ({ holder: key.startsWith('rule:') ? m.rules.find(x => x.id === key.slice(5)) : null, save: () => M.save(), redraw: draw }));
