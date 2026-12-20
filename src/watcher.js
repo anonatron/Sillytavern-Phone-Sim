@@ -6,6 +6,7 @@
 import { mirrorRel } from './profiles.js';
 import { FEELS, applyFeel, openThreads } from './web.js';
 import { isSecretName, containsSecretName } from './names.js';
+import { threadParties, normalizeThread } from './arcs.js';
 
 export const DETAIL_FIELDS = ['bio', 'texting', 'look', 'aliases', 'kind', 'emoji'];
 const KINDS = ['rel', 'num', 'nick', 'detail', 'network', 'person', 'feel', 'know', 'thread', 'met', 'belief', 'flag'];
@@ -33,7 +34,7 @@ export function pinKey(ch) {
     if (ch.kind === 'network') return `net:${ch.net}`;
     if (ch.kind === 'feel') return `feel:${ch.b}`;
     if (ch.kind === 'know') return `know:${ch.b}`;
-    if (ch.kind === 'thread') return `thread:${[ch.a, ch.b].filter(Boolean).sort().join('+')}`;
+    if (ch.kind === 'thread') return `thread:${threadParties(ch).sort().join('+')}`;
     if (ch.kind === 'belief') return 'beliefs';
     return '';
 }
@@ -65,12 +66,27 @@ export function normalizeChanges(list, M, mesRange) {
             out.push(ch); continue;
         }
         if (r.kind === 'flag') { const a0 = M.resolveId(String(r.a || '')); Object.assign(ch, { a: a0 || '', value: clip(r.value || r.text || r.why, 240) }); if (ch.value) out.push(ch); continue; }
+        if (r.kind === 'thread') {
+            const rawP = [r.a, r.b, ...(Array.isArray(r.parties) ? r.parties : []), ...(Array.isArray(r.with) ? r.with : [])];
+            const parties = [...new Set(rawP.map(x => M.resolveId(String(x || ''))).filter(id => id && M.mem.cast[id]))];
+            if (parties.length < 2) continue;
+            ch.a = parties[0]; ch.b = parties[1]; ch.parties = parties;
+            ch.value = clip(r.value || r.text, 160); if (!ch.value) continue;
+            ch.action = /close|resolv|settl|done|over/i.test(String(r.action || '')) ? 'close' : 'open';
+            if (Array.isArray(r.knowers)) {
+                const kn = [...new Set(r.knowers.map(x => {
+                    const s = String(x || '').trim();
+                    return (s === 'public' || s === '__none__') ? s : M.resolveId(s);
+                }).filter(id => id === 'public' || id === '__none__' || (id && M.mem.cast[id])))];
+                if (kn.length) ch.knowers = kn;
+            }
+            if (isSame(M, ch)) continue; out.push(ch); continue;
+        }
         const a = M.resolveId(String(r.a || '')); if (!a || !M.mem.cast[a]) continue; ch.a = a;
-        if (['feel', 'know', 'thread', 'met'].includes(r.kind)) {
+        if (['feel', 'know', 'met'].includes(r.kind)) {
             const b = M.resolveId(String(r.b || '')); if (!b || b === a || !M.mem.cast[b]) continue; ch.b = b;
             if (r.kind === 'feel') { const src = (r.value && typeof r.value === 'object') ? r.value : r; const d = {}; for (const k of FEELS) { const v = Number(src[k]); if (Number.isFinite(v) && v) d[k] = Math.max(-15, Math.min(15, Math.round(v))); } if (!Object.keys(d).length) continue; ch.value = d; }
             if (r.kind === 'know') { ch.value = clip(r.value || r.text, 200); if (!ch.value) continue; ch.with = (Array.isArray(r.with) ? r.with : []).map(x => M.resolveId(String(x))).filter(Boolean); }
-            if (r.kind === 'thread') { ch.value = clip(r.value || r.text, 160); if (!ch.value) continue; ch.action = /close|resolv|settl|done|over/i.test(String(r.action || '')) ? 'close' : 'open'; }
             if (r.kind === 'met') { ch.value = clip(r.place || r.value || '', 60); }
             if (isSame(M, ch)) continue; out.push(ch); continue;
         }
@@ -130,10 +146,13 @@ export function decide(M, ch, mode) {
         const hit = findOpenThread(M.mem, ch.a, ch.b, ch.value);
         if (!hit) return 'skip';
         if (hit.locked || hit.userSet || hit.by === 'you') return 'ask';
+        const hitPs = threadParties(hit);
+        const hitKey = `thread:${hitPs.slice().sort().join('+')}`;
+        if (hitPs.some(id => isPinned(M.mem.cast[id], hitKey))) return 'ask';
     }
     if (mode !== 'auto' || ch.certainty === 'implied') return 'ask';
     if (isPinned(ca, pinKey(ch))) return 'ask';
-    if (ch.kind === 'thread' && isPinned(M.mem.cast[ch.b], pinKey(ch))) return 'ask';
+    if (ch.kind === 'thread' && threadParties(ch).some(id => isPinned(M.mem.cast[id], pinKey(ch)))) return 'ask';
     if (ch.kind === 'rel' && !ch.typeBA && isPinned(M.mem.cast[ch.b], `rel:${ch.a}`)) return 'auto'; // the mirror is skipped, not the change
     return 'auto';
 }
@@ -149,7 +168,11 @@ export function describe(M, ch, nameOf) {
     if (ch.kind === 'network') { const n = (M.mem.networks || []).find(x => x.id === ch.net); return `${nm(ch.a)} ${ch.value === 'join' ? 'joined' : 'left'} ${(n && n.name) || ch.net}`; }
     if (ch.kind === 'feel') return `${nm(ch.a)} → ${nm(ch.b)}: ${Object.entries(ch.value || {}).map(([k, v]) => `${k} ${v > 0 ? '+' : ''}${v}`).join(', ')}`;
     if (ch.kind === 'know') return `${nm(ch.a)} now knows about ${nm(ch.b)}: ${ch.value}`;
-    if (ch.kind === 'thread') return ch.action === 'open' ? `Open thread, ${nm(ch.a)} & ${nm(ch.b)}: ${ch.value}` : `Resolved between ${nm(ch.a)} & ${nm(ch.b)}: ${ch.value}`;
+    if (ch.kind === 'thread') {
+        const ps = threadParties(ch).map(nm);
+        const who = ps.length > 2 ? `${ps.slice(0, -1).join(', ')} & ${ps[ps.length - 1]}` : ps.join(' & ');
+        return ch.action === 'open' ? `Open thread, ${who}: ${ch.value}` : `Resolved between ${who}: ${ch.value}`;
+    }
     if (ch.kind === 'met') return `${nm(ch.a)} & ${nm(ch.b)} together${ch.value ? ' at ' + ch.value : ''}`;
     if (ch.kind === 'belief') return `${nm(ch.a)} believes: ${ch.value}${ch.wrong ? ' (mistaken)' : ''}`;
     if (ch.kind === 'flag') return `Possible slip${ch.a ? ` (${nm(ch.a)})` : ''}: ${ch.value}`;
@@ -203,7 +226,7 @@ export function applyChange(M, ch, meta = {}) {
     else if (ch.kind === 'belief') { setKey(M, before, ch.a, 'beliefs', null, [...(c.beliefs || []), { text: ch.value, about: ch.b || '', wrong: !!ch.wrong, mesId: ch.mesId, day: (M.mem.clock || {}).day || null }].slice(-30)); }
     else if (ch.kind === 'thread') {
         const m = M.mem; m.threads = m.threads || [];
-        if (ch.action === 'open') { const t = { id: 't' + Date.now().toString(36) + (seq++).toString(36), a: ch.a, b: ch.b, text: ch.value, open: true, since: (m.clock || {}).day || null, mesId: ch.mesId }; m.threads.push(t); before.push({ field: 'thread', key: t.id }); }
+        if (ch.action === 'open') { const t = normalizeThread({ id: 't' + Date.now().toString(36) + (seq++).toString(36), a: ch.a, b: ch.b, parties: ch.parties, knowers: ch.knowers, text: ch.value, open: true, since: (m.clock || {}).day || null, mesId: ch.mesId }); m.threads.push(t); before.push({ field: 'thread', key: t.id }); }
         else { const t = findOpenThread(m, ch.a, ch.b, ch.value); if (!t || (t.locked && !meta.user)) return null; before.push({ field: 'threadstate', key: t.id }); t.open = false; t.closed = (m.clock || {}).day || null; }
     }
     else if (ch.kind === 'num') setKey(M, before, ch.a, 'num', ch.b, !!ch.value);
@@ -225,14 +248,21 @@ function logEntry(M, ch, before, meta) {
 }
 
 const valKey = v => (v && typeof v === 'object') ? JSON.stringify(Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]]))) : String(v ?? '').toLowerCase();
-export const changeKey = ch => `${ch.kind}|${ch.a || ''}|${ch.b || ''}|${ch.field || ch.net || ''}|${valKey(ch.value)}${ch.kind === 'feel' && ch.mesId != null ? '|m' + ch.mesId : ''}`;
+export const changeKey = ch => {
+    const ps = ch.kind === 'thread' ? threadParties(ch).sort() : [];
+    const multi = ps.length > 2;
+    const a = multi ? ps[0] : (ch.a || '');
+    const b = multi ? ps[1] : (ch.b || '');
+    const extra = multi ? ps.join('+') : (ch.field || ch.net || '');
+    return `${ch.kind}|${a}|${b}|${extra}|${valKey(ch.value)}${ch.kind === 'feel' && ch.mesId != null ? '|m' + ch.mesId : ''}`;
+};
 function reject(w, ch) { const k = changeKey(ch); if (!w.rejected.includes(k)) w.rejected.push(k); if (w.rejected.length > 200) w.rejected.splice(0, w.rejected.length - 200); }
 export function undoEntry(M, id, byUser = true) {
     const w = watchState(M.mem); const i = w.log.findIndex(x => x.id === id); if (i < 0) return false;
     const e = w.log[i];
     for (const b of [...(e.before || [])].reverse()) {
         if (b.field === 'person') { if (b.created && b.key && M.mem.cast[b.key] && (byUser || !M.mem.cast[b.key].locked)) { if (typeof M.deleteChar === 'function') M.deleteChar(b.key, false); else delete M.mem.cast[b.key]; } continue; }
-        if (b.field === 'thread') { M.mem.threads = (M.mem.threads || []).filter(t => t.id !== b.key); continue; }
+        if (b.field === 'thread') { M.mem.threads = (M.mem.threads || []).filter(t => t.id !== b.key || (!byUser && (t.locked || t.userSet))); continue; }
         if (b.field === 'threadstate') { const t = (M.mem.threads || []).find(x => x.id === b.key); if (t) { t.open = true; delete t.closed; } continue; }
         const c = M.mem.cast[b.id]; if (!c) continue;
         if (b.field === 'network') { if (b.had) { c.networks = c.networks || {}; M.join(b.id, b.key); c.networks[b.key] = b.val; } else M.leave(b.id, b.key); continue; }

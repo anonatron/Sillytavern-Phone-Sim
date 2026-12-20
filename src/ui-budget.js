@@ -405,7 +405,7 @@ function renderQueue(api, b, view) {
         ${drySec('Rules', dry.rules || [], 'ok', x => x.usesAi ? '' : ' <span class="phx-badge phx-badge-est">no AI</span>')}
         ${drySec('Outreach', dry.outreach || [], 'due')}
         ${drySec('App activity', dry.cadences || [], 'due')}
-        ${drySec('Quest stages', dry.quests || [], 'ready', x => ` <small class="phx-dim">stage ${esc(x.stage)}/${esc(x.totalStages)}</small>`)}
+        ${drySec('Plot arc beats', dry.quests || [], 'ready', x => ` <small class="phx-dim">beat ${esc(x.stage)}/${esc(x.totalStages)}${x.status ? ' · ' + esc(x.status) : ''}${x.advanceMode ? ' · ' + esc(x.advanceMode) : ''}</small>`)}
         ${!(dry.events.length || dry.rules.length || dry.outreach.length || dry.cadences.length || dry.quests.length) ? '<small>No automations configured in this chat.</small>' : ''}` : ''}
       <h4>Preview an event prompt (0 tokens)</h4>
       <div class="phx-row">

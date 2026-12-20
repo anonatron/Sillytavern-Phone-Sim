@@ -121,7 +121,8 @@ export function renderEventsTab(host, api, ui) {
         const legacy = !!(c.keywords || c.location || c.weather || c.requires || (c.chars || []).length);
         const what = `<label>Tell the AI what you want <small>(plain words; it fills every section below, and you can edit anything after)</small><textarea class="text_pole" rows="2" data-evdir placeholder="e.g. when it storms and Alex isn't in the scene, the hero network's group chat gets nervous about the gate">${esc(ui.evDir || '')}</textarea></label>
       <div class="phx-row"><button class="menu_button" data-ev="fill">✨ Fill from my direction</button></div>
-      <label>What happens <small>({{target}} = who it's about, {{pov}} = the current phone)</small><textarea class="text_pole" rows="3" data-e="prompt">${esc(ev.prompt)}</textarea></label>`;
+      <label>What happens <small>({{target}} = who it's about, {{pov}} = the current phone)</small><textarea class="text_pole" rows="3" data-e="prompt">${esc(ev.prompt)}</textarea></label>
+      <label>Linked plot arc <small>(optional; groups this event on the Plot Arcs board)</small><select class="text_pole" data-e="arcId"><option value="">(none)</option>${(m.quests || []).map(q => opt(q.id, ev.arcId || '', q.name || q.id)).join('')}</select></label>`;
         const when = `${triggersBlock('ev:' + ev.id, ev, Object.assign(triggerOptions(api), { hint: 'Triggers are checked before each of your messages. With none, the timing below decides.' }))}
       <div class="phx-grid2">
         <label>Timing <select class="text_pole" data-t="kind">${TIMING_KINDS.map(([v, l]) => opt(v, t.kind, l)).join('')}</select></label>
@@ -222,7 +223,7 @@ export function renderEventsTab(host, api, ui) {
             }
         }
         if (a === 'dup') { const n = newEvent(Object.assign({}, JSON.parse(JSON.stringify(ev)), { id: undefined, name: ev.name + ' (copy)', runs: 0, state: { armedTurn: m.turn || 0 } })); delete n.id; const nn = newEvent(n); m.events.push(nn); sel = ui.eventSel = nn.id; save(); draw(); }
-        if (a === 'del') { if (await ctx().callGenericPopup(`Delete the event "${esc(ev.name)}"?`, ctx().POPUP_TYPE.CONFIRM)) { m.events = m.events.filter(x => x.id !== ev.id); sel = ui.eventSel = m.events[0] ? m.events[0].id : null; save(); draw(); } }
+        if (a === 'del') { if (await ctx().callGenericPopup(`Delete the event "${esc(ev.name)}"?`, ctx().POPUP_TYPE.CONFIRM)) { const dead = ev.id; m.events = m.events.filter(x => x.id !== dead); (m.quests || []).forEach(q => { if (!q) return; if (Array.isArray(q.linkedEvents)) q.linkedEvents = q.linkedEvents.filter(x => x !== dead); (q.stages || []).forEach(st => { if (st && st.linkedEventId === dead) st.linkedEventId = ''; }); }); sel = ui.eventSel = m.events[0] ? m.events[0].id : null; save(); draw(); } }
     };
     host.onchange = ev0 => {
         const t = ev0.target;
@@ -234,7 +235,16 @@ export function renderEventsTab(host, api, ui) {
         const val = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;
         let redraw = false;
         if (t.dataset.e === 'contextMessages' && t.value === '') { delete ev.contextMessages; save(); return; }
-        if (t.dataset.e) { ev[t.dataset.e] = val; if (t.dataset.e === 'enabled' && val) ev.state.delayedUntil = null; redraw = ['name', 'enabled', 'mode', 'recurring', 'type'].includes(t.dataset.e); }
+        if (t.dataset.e) {
+            if (t.dataset.e === 'arcId') {
+                const prev = ev.arcId || '';
+                if (prev && prev !== val) { const pq = (m.quests || []).find(q => q && q.id === prev); if (pq && Array.isArray(pq.linkedEvents)) pq.linkedEvents = pq.linkedEvents.filter(x => x !== ev.id); }
+                if (val) { const nq = (m.quests || []).find(q => q && q.id === val); if (nq) nq.linkedEvents = [...new Set([...(nq.linkedEvents || []), ev.id])]; }
+            }
+            ev[t.dataset.e] = val;
+            if (t.dataset.e === 'enabled' && val) ev.state.delayedUntil = null;
+            redraw = ['name', 'enabled', 'mode', 'recurring', 'type'].includes(t.dataset.e);
+        }
         if (t.dataset.t) { ev.timing[t.dataset.t] = val; if (t.dataset.t === 'kind') { ev.state.nextDue = null; redraw = true; } }
         if (t.dataset.c) ev.conditions[t.dataset.c] = val;
         if (t.dataset.ch) { ev.chain[t.dataset.ch] = val; redraw = t.dataset.ch === 'eventId'; }

@@ -19,6 +19,7 @@ export function sanitizeJsonObject(o, seen = new WeakSet()) {
 const feedKey = it => { const o = it && typeof it === 'object' ? it : { title: it }; const t = String(o.title || o.text || o.q || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); return t ? (o.community ? slug(o.community) + '|' : '') + t.slice(0, 80) : ''; };
 import { normalizeProfile, REL_REVERSE, mirrorRel, kindOf } from './profiles.js';
 import { newRule } from './rules.js';
+import { normalizeArc, normalizeThread, threadParties } from './arcs.js';
 
 const ctx = () => SillyTavern.getContext();
 export const MEMORY_VERSION = 2;
@@ -140,6 +141,14 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         if (typeof k !== 'string') return k;
         const p = k.split('|'); if (p.length < 5) return k;
         p[1] = sw(p[1]); p[2] = sw(p[2]);
+        if (p[0] === 'thread' && p[3]) {
+            const parts = [...new Set(swPair(p[3]).split('+').filter(Boolean))].sort();
+            if (parts.length > 2) { p[1] = parts[0]; p[2] = parts[1]; p[3] = parts.join('+'); }
+            else {
+                if (p[1] === p[2] && parts.length >= 2) { p[1] = parts[0]; p[2] = parts[1]; }
+                p[3] = '';
+            }
+        }
         return p.join('|');
     };
     const swConflictKey = k => {
@@ -246,8 +255,13 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         if (r.ckey) r.ckey = swCkey(r.ckey);
     }
     (m.queue || []).forEach(q => { if (!q) return; if (q.by) q.by = sw(q.by); if (q.chars) q.chars = swArr(q.chars); if (q.knowers) q.knowers = swArr(q.knowers); });
-    (m.threads || []).forEach(t => { if (!t) return; t.a = sw(t.a); t.b = sw(t.b); if (Array.isArray(t.knowers)) t.knowers = swArr(t.knowers); });
-    if (merge && Array.isArray(m.threads)) m.threads = m.threads.filter(t => t && t.a !== t.b);
+    (m.threads || []).forEach(t => {
+        if (!t) return;
+        const parties = swArr(threadParties(t));
+        t.parties = parties; t.a = parties[0] || ''; t.b = parties[1] || '';
+        if (Array.isArray(t.knowers)) t.knowers = swArr(t.knowers);
+    });
+    if (merge && Array.isArray(m.threads)) m.threads = m.threads.filter(t => t && threadParties(t).length >= 2);
     const swEv = ev => {
         if (!ev || typeof ev !== 'object') return;
         if (ev.id) ev.id = swEventId(ev.id);
@@ -272,7 +286,26 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         (r.triggers || []).forEach(swTrig);
     });
     (m.appCadence || []).forEach(cd => { if (cd && Array.isArray(cd.triggers)) cd.triggers.forEach(swTrig); });
-    (m.quests || []).forEach(q => { if (!q) return; if (Array.isArray(q.targets)) q.targets = swArr(q.targets); (q.stages || []).forEach(st => (st && st.triggers || []).forEach(swTrig)); });
+    (m.quests || []).forEach(q => {
+        if (!q) return;
+        if (Array.isArray(q.targets)) q.targets = swArr(q.targets);
+        if (Array.isArray(q.revealTo)) q.revealTo = swArr(q.revealTo);
+        if (Array.isArray(q.linkedMysteries)) q.linkedMysteries = swArr(q.linkedMysteries);
+        if (Array.isArray(q.linkedEvents)) q.linkedEvents = [...new Set(q.linkedEvents.map(swEventId))];
+        if (q.pov) q.pov = sw(q.pov);
+        (q.clues || []).forEach(cl => {
+            if (!cl) return;
+            if (cl.pinnedBy) cl.pinnedBy = sw(cl.pinnedBy);
+            if (Array.isArray(cl.knowers)) cl.knowers = swArr(cl.knowers);
+        });
+        (q.stages || []).forEach(st => {
+            if (!st) return;
+            if (Array.isArray(st.targets)) st.targets = swArr(st.targets);
+            if (st.pov) st.pov = sw(st.pov);
+            if (st.linkedEventId) st.linkedEventId = swEventId(st.linkedEventId);
+            (st.triggers || []).forEach(swTrig);
+        });
+    });
     const swLore = v => { if (!v || typeof v !== 'object') return; if (v.charId) v.charId = sw(v.charId); if (Array.isArray(v.knowers)) v.knowers = swArr(v.knowers); if (Array.isArray(v.prevKnowers)) v.prevKnowers = swArr(v.prevKnowers); if (typeof v.ref === 'string' && v.ref === 'char:' + oldId) v.ref = 'char:' + newId; };
     (m.loreInbox || []).forEach(swLore);
     Object.values(m.loreMap || {}).forEach(swLore);
@@ -299,12 +332,20 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
     const swW = e => {
         if (!e || typeof e !== 'object') return;
         if (e.a) e.a = sw(e.a); if (e.b) e.b = sw(e.b);
+        if (Array.isArray(e.parties)) {
+            e.parties = swArr(e.parties);
+            if (e.kind === 'thread' && e.parties.length >= 2) { e.a = e.parties[0]; e.b = e.parties[1]; }
+        }
+        if (Array.isArray(e.knowers)) e.knowers = swArr(e.knowers);
         if (Array.isArray(e.with)) e.with = swArr(e.with);
         if (e.key) e.key = swWatchKey(e.key);
         (e.before || []).forEach(b => { if (!b) return; if (b.id) b.id = sw(b.id); if (merge && b.field === 'person' && b.key === oldId) b.created = false; if (['rel', 'num', 'nick', 'feel', 'knows', 'lastSeen', 'person'].includes(b.field) && b.key) b.key = sw(b.key); });
     };
     if (m.watcher) {
         (m.watcher.log || []).forEach(swW); (m.watcher.pending || []).forEach(swW); (m.watcher.flags || []).forEach(swW);
+        if (merge && Array.isArray(m.watcher.pending)) {
+            m.watcher.pending = m.watcher.pending.filter(e => !e || e.kind !== 'thread' || threadParties(e).length >= 2);
+        }
         if (Array.isArray(m.watcher.rejected)) m.watcher.rejected = [...new Set(m.watcher.rejected.map(swWatchKey))];
     }
     (m.conflicts || []).forEach(x => { if (!x) return; if (x.a) x.a = sw(x.a); if (x.b) x.b = sw(x.b); if (x.key) x.key = swConflictKey(x.key); });
@@ -445,6 +486,8 @@ export class PhoneMemory {
         mem.clock = Object.assign({ day: null, time: null, date: null, updated: null }, mem.clock || {});
         Object.values(mem.cast || {}).forEach(normalizeProfile);
         mem.rules = (mem.rules || []).map(r => newRule(r));
+        mem.quests = (Array.isArray(mem.quests) ? mem.quests : []).map(q => normalizeArc(q));
+        if (Array.isArray(mem.threads)) mem.threads = mem.threads.map(t => normalizeThread(t));
         mem.version = MEMORY_VERSION;
         this.mem = mem; this.file = file;
         // network group chats follow both sides: group members tick the network, network ticks fill the group
@@ -747,13 +790,84 @@ export class PhoneMemory {
         Object.values(m.cast).forEach(c => {
             for (const f of ['rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory']) if (c[f]) delete c[f][id];
             for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => { if (k && Array.isArray(k.with)) k.with = k.with.filter(x => x !== id); });
-            if (c.userSet) for (const k of Object.keys(c.userSet)) if (/^(rel|num|nick|feel|know):/.test(k) && k.split(':')[1] === id) delete c.userSet[k];
+            if (c.userSet) for (const k of Object.keys(c.userSet)) {
+                if (/^(rel|num|nick|feel|know):/.test(k) && k.split(':')[1] === id) delete c.userSet[k];
+                else if (k.startsWith('thread:') && k.slice(7).split('+').includes(id)) {
+                    const val = c.userSet[k];
+                    delete c.userSet[k];
+                    const rem = [...new Set(k.slice(7).split('+').filter(x => x && x !== id))].sort();
+                    if (rem.length >= 2) c.userSet['thread:' + rem.join('+')] = val;
+                }
+            }
             if (Array.isArray(c.beliefs)) c.beliefs.forEach(b => { if (b && b.about === id) b.about = ''; });
             if (c.secret && Array.isArray(c.secret.knownBy)) c.secret.knownBy = c.secret.knownBy.filter(x => x !== id);
             if (c.mystery && c.mystery.linkedTo === id) c.mystery.linkedTo = '';
             if (c.outreach && Array.isArray(c.outreach.picked)) c.outreach.picked = c.outreach.picked.filter(x => x !== id);
         });
-        if (Array.isArray(m.threads)) m.threads = m.threads.filter(t => t && t.a !== id && t.b !== id);
+        if (Array.isArray(m.threads)) {
+            m.threads = m.threads.filter(t => {
+                if (!t) return false;
+                const parties = threadParties(t).filter(x => x !== id);
+                if (parties.length < 2) return false;
+                t.parties = parties; t.a = parties[0]; t.b = parties[1];
+                if (Array.isArray(t.knowers) && t.knowers.length) {
+                    t.knowers = t.knowers.filter(x => x !== id);
+                    if (!t.knowers.length) t.knowers = ['__none__'];
+                }
+                return true;
+            });
+        }
+        (m.quests || []).forEach(q => {
+            if (!q) return;
+            let emptiedScope = false;
+            if (Array.isArray(q.targets) && q.targets.length) {
+                q.targets = q.targets.filter(x => x !== id);
+                if (!q.targets.length) emptiedScope = true;
+            }
+            if (Array.isArray(q.revealTo) && q.revealTo.length) {
+                q.revealTo = q.revealTo.filter(x => x !== id);
+                if (!q.revealTo.length) {
+                    q.revealUnlocked = false;
+                    if (q.status === 'climax') q.status = 'active';
+                }
+            }
+            if (Array.isArray(q.linkedMysteries)) q.linkedMysteries = q.linkedMysteries.filter(x => x !== id);
+            if (q.pov === id) {
+                q.pov = '';
+                if (!(Array.isArray(q.targets) && q.targets.length)) emptiedScope = true;
+            }
+            if (emptiedScope && q.status !== 'resolved') {
+                q.status = 'dormant';
+                q.enabled = false;
+            }
+            (q.clues || []).forEach(cl => {
+                if (!cl) return;
+                if (cl.pinnedBy === id) cl.pinnedBy = '';
+                if (Array.isArray(cl.knowers) && cl.knowers.length) {
+                    cl.knowers = cl.knowers.filter(x => x !== id);
+                    if (!cl.knowers.length) cl.knowers = ['__none__'];
+                }
+            });
+            (q.stages || []).forEach(st => {
+                if (!st) return;
+                if (Array.isArray(st.targets)) st.targets = st.targets.filter(x => x !== id);
+                if (st.pov === id) st.pov = '';
+            });
+        });
+        if (Array.isArray(m.appSchedule)) m.appSchedule.forEach(s => { if (!s) return; if (s.owner === id) s.owner = ''; if (Array.isArray(s.with)) s.with = s.with.filter(x => x !== id); });
+        if (m.watcher && Array.isArray(m.watcher.pending)) {
+            m.watcher.pending = m.watcher.pending.filter(e => {
+                if (!e || e.kind !== 'thread') return true;
+                const ps = threadParties(e).filter(x => x !== id);
+                if (ps.length < 2) return false;
+                e.parties = ps; e.a = ps[0]; e.b = ps[1];
+                if (Array.isArray(e.knowers) && e.knowers.length) {
+                    e.knowers = e.knowers.filter(x => x !== id);
+                    if (!e.knowers.length) e.knowers = ['__none__'];
+                }
+                return true;
+            });
+        }
         (m.groups || []).forEach(g => { if (g && Array.isArray(g.members)) g.members = g.members.filter(x => x !== id); });
         (m.networks || []).forEach(n => { if (n && n.groupOut) for (const k of Object.keys(n.groupOut)) n.groupOut[k] = (n.groupOut[k] || []).filter(x => x !== id); });
         for (const v of Object.values(m.loreMap || {})) if (v && Array.isArray(v.knowers) && v.knowers.length) { v.knowers = v.knowers.filter(x => x !== id); if (!v.knowers.length) v.knowers = ['__none__']; }
@@ -808,12 +922,15 @@ export class PhoneMemory {
     /** NPCs and people without a phone profile: no app content on their own phone (they can still text). */
     noPhoneContent(id) { const c = this.mem && this.mem.cast && this.mem.cast[id]; return !!(c && (c.kind === 'npc' || c.kind === 'entity' || c.kind === 'mystery' || c.hasPhone === false)); }
     addFeed(owner, appId, items) {
-        if (!owner || !appId || !items) return;
+        if (!owner || !appId || !items) return [];
         let k = slug(appId) || 'notes'; if (k === 'guild') k = 'jobs';
         if (this.sharedFeeds.has(k)) return this.addPublic(k, items);
-        if (this.noPhoneContent(owner)) return; // v4.31: NPCs and people without a phone profile get no app content of their own
+        if (this.noPhoneContent(owner)) return []; // v4.31: NPCs and people without a phone profile get no app content of their own
+        const added = (Array.isArray(items) ? items : [items]).filter(Boolean).map(liftPhoto);
+        if (!added.length) return [];
         const f = this.phone(owner).feeds;
-        f[k] = [...(f[k] || []), ...(Array.isArray(items) ? items : [items]).map(liftPhoto)].slice(-40);
+        f[k] = [...(f[k] || []), ...added].slice(-40);
+        return added;
     }
     /** v4.27: News and the forum are one shared feed for everyone (same world, same headlines). Dedupes by title. */
     addPublic(appId, items, extra) {

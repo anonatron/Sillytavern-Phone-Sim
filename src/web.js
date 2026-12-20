@@ -3,17 +3,22 @@
  *   c.feel[b]     = { trust, warmth, tension }   0..100 (what A feels toward B)
  *   c.knows[b]    = [{ text, with:[ids], mesId, day }]  what A knows about B (and who else knows it)
  *   c.lastSeen[b] = { day, place, mesId }
- *   m.threads     = [{ id, a, b, text, open, since, closed, mesId }]  unresolved things between two people
+ *   m.threads     = [{ id, a, b, parties, knowers, locked, lockLabel, arcId, text, open, since, closed, mesId }]  unresolved threads (2+ people)
  *   c.persona     = { outer, inner }             psychology layer
  *   c.beliefs     = [{ text, about, wrong, mesId, day }]  what A believes (wrong = a misunderstanding)
  */
+import { threadParties, threadVisibleTo } from './arcs.js';
 export const FEELS = ['trust', 'warmth', 'tension'];
 export const FEEL_STEP = 15; // the most one update can move a feeling
 const clamp = n => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
 export const FEEL_BASE = { trust: 50, warmth: 50, tension: 0 };
 
 export const feelOf = (c, b) => ((c && c.feel) || {})[b] || null;
-export const openThreads = (m, a, b) => (m.threads || []).filter(t => t.open && ((t.a === a && t.b === b) || (t.a === b && t.b === a)));
+export const openThreads = (m, a, b) => (!a || !b || a === b ? [] : (m.threads || []).filter(t => {
+    if (!t || !t.open) return false;
+    const ps = threadParties(t);
+    return ps.includes(a) && ps.includes(b);
+}));
 export function applyFeel(cur, delta) {
     const out = Object.assign({}, FEEL_BASE, cur || {});
     for (const k of FEELS) if (delta[k] != null && Number.isFinite(Number(delta[k]))) out[k] = clamp(out[k] + Math.max(-FEEL_STEP, Math.min(FEEL_STEP, Number(delta[k]))));
@@ -44,11 +49,19 @@ export function dynamicsLines(m, ids, nameOf, opt = {}) {
         if (pov && a !== pov) {
             if (opt.knowledge !== false) {
                 const shared = ((A.knows || {})[b] || []).filter(k => k && Array.isArray(k.with) && k.with.includes(pov)).slice(-2);
-                if (shared.length) out.push({ score: 15, text: `${nameOf(a)} → ${nameOf(b)}: shared with ${nameOf(pov)}: ${shared.map(k => k.text).join('; ')}` });
+                const knownTh = b !== pov ? openThreads(m, a, b).filter(t => !shown.has(t.id || t) && !threadParties(t).includes(pov) && threadVisibleTo(t, pov, { present })) : [];
+                knownTh.forEach(t => shown.add(t.id || t));
+                const sbits = [];
+                if (shared.length) sbits.push(`shared with ${nameOf(pov)}: ${shared.map(k => k.text).join('; ')}`);
+                knownTh.slice(0, 2).forEach(t => {
+                    const others = threadParties(t).filter(id => id !== a && id !== b).map(nameOf);
+                    sbits.push(`${others.length ? `open (also with ${others.join(', ')})` : 'open'}: ${t.text}${t.since ? ` (day ${t.since})` : ''}${t.locked ? ' [keep open]' : ''}`);
+                });
+                if (sbits.length) out.push({ score: 15, text: `${nameOf(a)} → ${nameOf(b)}: ${sbits.join('; ')}` });
             }
             continue;
         }
-        const f = feelOf(A, b); const th = openThreads(m, a, b).filter(t => !shown.has(t.id)); th.forEach(t => shown.add(t.id));
+        const f = feelOf(A, b); const th = openThreads(m, a, b).filter(t => !shown.has(t.id || t) && threadVisibleTo(t, pov, { present })); th.forEach(t => shown.add(t.id || t));
         const rel = (A.rel || {})[b]; const ls = (A.lastSeen || {})[b]; const kn = ((A.knows || {})[b] || []).slice(-2);
         const outer = pov && B.persona && B.persona.outer ? String(B.persona.outer).trim() : '';
         if (!f && !th.length && !kn.length && !outer) continue;
@@ -56,7 +69,13 @@ export function dynamicsLines(m, ids, nameOf, opt = {}) {
         if (rel) bits.push(`sees ${nameOf(b)} as their ${rel}`);
         if (f) bits.push(`${word(f) || 'steady'} (trust ${f.trust}, warmth ${f.warmth}, tension ${f.tension})`);
         if (outer) bits.push(`appears outwardly: ${outer}`);
-        th.slice(0, 2).forEach(t => bits.push(`open: ${t.text}${t.since ? ` (day ${t.since})` : ''}`));
+        th.slice(0, 2).forEach(t => {
+            const others = threadParties(t).filter(id => id !== a && id !== b).map(nameOf);
+            const head = others.length ? `open (also with ${others.join(', ')})` : 'open';
+            const tkn = !pov && Array.isArray(t.knowers) && t.knowers.length && !t.knowers.includes('public') ? t.knowers : null;
+            const knTxt = tkn ? ` (known to: ${tkn.map(nameOf).join(', ')})` : '';
+            bits.push(`${head}: ${t.text}${knTxt}${t.since ? ` (day ${t.since})` : ''}${t.locked ? ' [keep open]' : ''}`);
+        });
         if (kn.length && opt.knowledge !== false) bits.push(`${nameOf(a)} knows: ${kn.map(k => k.text).join('; ')}`);
         if (ls && ls.day && day && day - ls.day >= 2) bits.push(`last together day ${ls.day}${ls.place ? ' at ' + ls.place : ''}`);
         out.push({ score: pairScore(m, A, B), text: `${nameOf(a)} → ${nameOf(b)}: ${bits.join('; ')}` });
@@ -83,12 +102,19 @@ export function beliefsHint(m, pov, nameOf, mode) {
 }
 /** Compact current state of the links among these people, for the watcher prompt. */
 export function linksSheet(m, ids, nameOf) {
-    const rows = [];
+    const rows = []; const shown = new Set();
     for (const a of ids) for (const b of ids) {
-        if (a === b || !m.cast[a] || !m.cast[b]) continue; const A = m.cast[a]; const f = feelOf(A, b); const th = openThreads(m, a, b).filter(t => t.a === a);
+        if (a === b || !m.cast[a] || !m.cast[b]) continue; const A = m.cast[a]; const f = feelOf(A, b);
+        const th = openThreads(m, a, b).filter(t => !shown.has(t.id || t)); th.forEach(t => shown.add(t.id || t));
         const kn = ((A.knows || {})[b] || []).slice(-3);
         if (!f && !th.length && !kn.length) continue;
-        rows.push(`${a} → ${b}: ${f ? `trust ${f.trust}, warmth ${f.warmth}, tension ${f.tension}` : 'feelings not set'}${th.length ? `; open threads: ${th.map(t => `"${t.text}"`).join(', ')}` : ''}${kn.length ? `; knows: ${kn.map(k => k.text).join('; ')}` : ''}`);
+        const fmtTh = t => {
+            const others = threadParties(t).filter(id => id !== a && id !== b);
+            const tkn = Array.isArray(t.knowers) && t.knowers.length ? t.knowers : null;
+            const knTxt = tkn ? ` (known to: ${tkn.includes('__none__') ? 'nobody' : tkn.join(', ')})` : '';
+            return `"${t.text}"${others.length ? ` (also with ${others.join(', ')})` : ''}${knTxt}${t.locked ? ' [locked]' : ''}`;
+        };
+        rows.push(`${a} → ${b}: ${f ? `trust ${f.trust}, warmth ${f.warmth}, tension ${f.tension}` : 'feelings not set'}${th.length ? `; open threads: ${th.map(fmtTh).join(', ')}` : ''}${kn.length ? `; knows: ${kn.map(k => k.text).join('; ')}` : ''}`);
     }
     const bel = ids.filter(id => m.cast[id] && (m.cast[id].beliefs || []).length).map(id => `${id} believes: ${m.cast[id].beliefs.slice(-4).map(b => b.text).join('; ')}`);
     return [...rows, ...bel].join('\n');
@@ -102,7 +128,10 @@ export function webEdges(m) {
         out.push({ a, b, typeAB: (A.rel || {})[b] || '', typeBA: (B.rel || {})[a] || '', tension: Math.max(fa.tension || 0, fb.tension || 0), open: openThreads(m, a, b).length });
     };
     for (const a of Object.keys(cast)) for (const b of new Set([...Object.keys(cast[a].rel || {}), ...Object.keys(cast[a].feel || {})])) add(a, b);
-    for (const t of m.threads || []) if (t.open) add(t.a, t.b);
+    for (const t of m.threads || []) if (t && t.open) {
+        const ps = threadParties(t);
+        for (let i = 0; i < ps.length; i++) for (let j = i + 1; j < ps.length; j++) add(ps[i], ps[j]);
+    }
     return out;
 }
 /** A colour family for a relationship type. */

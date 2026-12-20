@@ -4,8 +4,10 @@ import { estBadge } from './ui-budget.js';
 
 const k = n => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0));
 export function renderCopilotTab(host, api, ui = {}) {
+    let lastIdeas = [];
     const draw = () => {
         const s = api.S(); const est = api.turnEstimate(); const ideas = api.copilotIdeas();
+        lastIdeas = Array.isArray(ideas) ? ideas.slice() : [];
         const st = api.integrationStatus(); const t = st.des.tracker;
         host.innerHTML = `
       <div class="phx-dash-top">
@@ -17,7 +19,7 @@ export function renderCopilotTab(host, api, ui = {}) {
       <div class="phx-idea">🔭 <span style="flex:1">TunnelVision ${st.tunnel.installed ? 'found' : 'not found'}; lorebook keywords ${st.tunnel.skipping ? 'skipped' : 'written'}.</span></div>
       <div class="phx-idea">💀 <span style="flex:1">Doom's Enhancement Suite ${st.des.installed ? 'found' : 'not found'}${t ? `: ${esc([t.time, t.date, t.weather, t.temperature, t.location].filter(Boolean).join(' · '))}${st.des.present.length ? ' · present: ' + esc(st.des.present.join(', ')) : ''}` : '.'}</span></div>
       <h4>🧭 Co-pilot</h4>
-      <small>Using your levers, the phone notices good moments for phone moves: someone close who has gone quiet, outreach that is due, a rule that fits, an event idea, a quiet spot for a quest clue. It never reveals or rushes the plot.</small>
+      <small>Using your levers, the phone notices good moments for phone moves: someone close who has gone quiet, outreach that is due, a rule that fits, an event idea, a quiet spot for a plot arc clue. It never reveals or rushes the plot.</small>
       <div class="phx-grid2">
         <label>Mode <select class="text_pole" data-dc="copilot.mode">${[['off', 'Off'], ['ask', 'Ask me (a note I can click)'], ['auto', 'Autopilot (runs the top idea)']].map(([v, l]) => `<option value="${v}" ${s.copilot.mode === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         <label>Check every N turns <input class="text_pole" type="number" min="1" max="50" data-dc="copilot.every" value="${esc(s.copilot.every)}"></label>
@@ -32,7 +34,7 @@ export function renderCopilotTab(host, api, ui = {}) {
         if (t.dataset.dc) { api.setDashboard(t.dataset.dc, t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value); }
     });
     host.addEventListener('click', async e => {
-        const i = e.target.closest('[data-di]'); if (i) { e.stopPropagation(); const idea = api.copilotIdeas().find(x => x.id === i.dataset.di); api.dismissIdea(i.dataset.di); draw(); await api.runIdea(idea, { manual: true }); draw(); return; }
+        const i = e.target.closest('[data-di]'); if (i) { e.stopPropagation(); const idea = lastIdeas.find(x => x.id === i.dataset.di) || api.copilotIdeas().find(x => x.id === i.dataset.di); api.dismissIdea(i.dataset.di); draw(); if (idea) await api.runIdea(idea, { manual: true }); draw(); return; }
         const d = e.target.closest('[data-dd]'); if (d) { e.stopPropagation(); api.dismissIdea(d.dataset.dd); draw(); return; }
         const x = e.target.closest('[data-dx]');
         if (x) {

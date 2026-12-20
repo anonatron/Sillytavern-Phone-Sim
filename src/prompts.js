@@ -336,8 +336,15 @@ CONFIRMED FACTS:
 {{facts}}
 
 Write the JSON now.`;
-export const QUEST_BRIEF_SYSTEM = `You help an author plan SUBTLE foreshadowing for a long-running story. Given a hidden premise, write 3-5 stages. Each stage has a "brief": a vague, oblique description of the kind of background detail that could hint at the premise WITHOUT revealing it (e.g. "ads for a security firm nobody has heard of", "the same anonymous handle liking old posts"). Briefs must never name the secret, the culprit or the twist. Escalate gently from faint to noticeable.
-Reply with ONLY JSON: { "stages": [ { "name": "", "brief": "", "obviousness": "faint|noticeable|pointed", "every": 6-12, "advance": "comma-separated story words that would mean the story itself has moved this thread forward" } ] }`;
+export const QUEST_BRIEF_SYSTEM = `You help an author plan SUBTLE foreshadowing for a long-running story. Given a hidden premise, write 3-5 planned beats (stages). Each beat has a "brief": a vague, oblique description of the kind of background detail that could hint at the premise WITHOUT revealing it (e.g. "ads for a security firm nobody has heard of", "the same anonymous handle liking old posts"). Briefs must never name the secret, the culprit or the twist. Escalate gently from faint to noticeable (and only use "climax" phase for an optional final beat that stays locked until the author unlocks it).
+Reply with ONLY JSON: { "stages": [ { "name": "", "brief": "", "kind": "both|phone|narrative", "phase": "seeding|breadcrumbing|active|climax", "obviousness": "faint|noticeable|pointed", "every": 6-12, "advance": "comma-separated story words that would mean the story itself has moved this thread forward" } ] }`;
+
+export const ARC_LOCK_LABEL_SYSTEM = `You write a short, strictly non-spoiler lock label (3 to 8 words) for a hidden plot arc so a story AI knows to keep the thread open and unresolved without ever learning the twist.
+Rules:
+- Name only the vague, already-public surface topic or question (e.g. "the missing harbor ledger", "who owns the east warehouse", "the quiet merger rumors").
+- NEVER name the culprit, secret identity, hidden motive, twist, answer, or outcome, and never copy revealing phrases from the premise.
+- No quotes, no trailing period, no explanation.
+Reply with ONLY JSON: { "label": "..." }`;
 
 export function fillTemplate(tpl, vars) {
     return String(tpl).replace(/\{\{(\w+)\}\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : ''));
@@ -486,7 +493,7 @@ export const WATCHER_SYSTEM = `You keep the cast records of an interactive story
 - person: a new named person who matters and is not on the sheet (value = name, bio = one line, npc = true unless they are central).
 - feel: how A's feelings toward B moved, as small changes: "trust", "warmth", "tension", each a number from -15 to 15 (leave out what did not move). Only for a real moment between them on screen.
 - know: A learned a fact or secret about B (value = the fact, with = ids of others who also know it).
-- thread: something unresolved between A and B opened (action "open": an unanswered confession, a debt, a promise, a fight not settled) or was resolved (action "close", value = which one).
+- thread: something unresolved between A and B (or 3+ people: pass "parties": [ids]) opened (action "open": an unanswered confession, a debt, a promise, a fight not settled; optional "knowers": [ids] if only some people know) or was resolved (action "close", value = which one).
 - met: A and B were together in this scene (place = where).
 - flag: a possible continuity slip worth a look, for example a character acting on something they never learned, or contradicting the sheet (a = who, value = what looks off). Never a style note.
 Rules:

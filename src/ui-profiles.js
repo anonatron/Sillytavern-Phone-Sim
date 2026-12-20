@@ -2,6 +2,7 @@
 import { esc } from './engine.js';
 import { estBadge } from './ui-budget.js';
 import { HINT_LEVELS, defaultMystery, ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks, hexColor, bubblesOf } from './profiles.js';
+import { effectiveMysteryHints, arcsForMystery, arcStatus } from './arcs.js';
 
 const ctx = () => SillyTavern.getContext();
 const chip = (attr, val, on, label) => `<label><input type="checkbox" ${attr}="${esc(val)}" ${on ? 'checked' : ''}>${label}</label>`;
@@ -62,9 +63,11 @@ export function profileSection(c, m, api) {
           <label>Hints <select class="text_pole" data-my="hints">${HINT_LEVELS.map(([k, l, d]) => `<option value="${k}" title="${esc(d)}" ${y.hints === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
           <label>Re-plan every N messages they send (0 = only when I ask) <input class="text_pole" type="number" min="0" max="100" data-my="developEvery" value="${esc(y.developEvery)}"></label>
           <label>How they write <input class="text_pole" data-my="voice" value="${esc(y.voice || '')}" placeholder="e.g. lowercase, no punctuation, never uses names"></label>
+          <label>Linked plot arc <select class="text_pole" data-my="arcId"><option value="">(none)</option>${quests.map(q => `<option value="${esc(q.id)}" ${(y.arcId || '') === q.id ? 'selected' : ''}>${esc(q.name || q.id)}</option>`).join('')}</select></label>
           <label class="checkbox_label"><input type="checkbox" data-my="hideFromMe" ${y.hideFromMe ? 'checked' : ''}> Keep it a mystery to me too</label>
           ${y.hideFromMe ? '' : revChk}
         </div>
+        ${(() => { const eff = effectiveMysteryHints(m, c); const synced = arcsForMystery(m, id).filter(q => q.syncMysteryPace && arcStatus(q) !== 'resolved'); return synced.length ? `<small class="phx-dim">Effective hint pace: <b>${esc(eff)}</b> (synced from ${esc(synced.map(q => q.name || q.id).join(', '))}${y.hints === 'none' ? '; muted because Hints is set to none' : ''}).</small>` : ''; })()}
         ${y.hideFromMe ? `<details class="phx-spoiler"><summary>Show spoilers</summary>${secret}</details>` : secret}
         <div class="phx-row"><button class="menu_button" data-act="mydevelop">✨ Develop now</button>${estBadge(api, 'mystery')}<button class="menu_button" data-act="mybrief">✨ Compile safe brief</button><small>${y.sent || 0} sent${y.log && y.log.length && !y.hideFromMe ? ' · last: ' + esc(y.log[y.log.length - 1].note || '') : ''}</small></div>
       </details>`; })() : ''}
@@ -74,7 +77,7 @@ export function profileSection(c, m, api) {
         <div class="phx-grid2"><label class="checkbox_label"><input type="checkbox" data-mem="on" ${mm.on ? 'checked' : ''}> Remember scenes for ${esc(c.name || id)}</label>
         <label>Token limit per run <input class="text_pole" type="number" min="100" max="3000" step="50" data-mem="tokens" value="${esc(mm.tokens)}"></label></div>
       </details>`; })() : ''}
-      ${kind === 'character' ? `<label class="checkbox_label"><input type="checkbox" data-offlife ${c.offLifeOff ? '' : 'checked'}> 🌒 Lives their own life when off-screen <small>(off-screen life, set in the Extensions drawer)</small></label>` : ''}
+      ${kind === 'character' ? `<label class="checkbox_label"><input type="checkbox" data-offlife ${c.offLifeOff ? '' : 'checked'}> 🌒 Include in off-screen life <small>(both live off-screen phone activity and daily off-screen summaries, set in the Extensions drawer)</small></label>` : ''}
       <details class="phx-sec" ${o.enabled ? 'open' : ''}><summary><b>📤 ${kind === 'character' ? 'Outreach' : 'Presence and outreach'}</b> <small>${o.enabled ? `on · ${o.schedule === 'every' ? (Number(o.every) === 1 ? 'every turn' : 'every ' + o.every + ' turns') : o.chance + '% per turn'} · ${esc(api.outreachStatus(id))}` : 'off'}</small></summary>
         <label class="checkbox_label"><input type="checkbox" data-o="enabled" ${o.enabled ? 'checked' : ''}> ${esc(c.name || id)} ${kind === 'character' ? 'reaches out on their own' : 'keeps posting, messaging and replying on their own'}</label>
         <small>When they are not in the current scene they act from their own life and only know what they have seen, heard or read in public news.</small>
@@ -97,7 +100,7 @@ export function profileSection(c, m, api) {
           <div class="phx-grid2">
             <label>Only when the scene mentions <small>(comma, /regex/)</small><input class="text_pole" data-o="requireKeywords" value="${esc(o.requireKeywords)}"></label>
             <label>Only while flag is set <input class="text_pole" data-o="requireFlag" value="${esc(o.requireFlag)}"></label>
-            <label>Only while quest is active <select class="text_pole" data-o="requireQuest"><option value="">(any)</option>${quests.map(q => `<option value="${esc(q.id)}" ${o.requireQuest === q.id ? 'selected' : ''}>${esc(q.name)}</option>`).join('')}</select></label>
+            <label>Only while plot arc is active <select class="text_pole" data-o="requireQuest"><option value="">(any)</option>${quests.map(q => `<option value="${esc(q.id)}" ${o.requireQuest === q.id ? 'selected' : ''}>${esc(q.name)}</option>`).join('')}</select></label>
             <label>Only after event fired <select class="text_pole" data-o="requireEvent"><option value="">(any)</option>${events.map(e => `<option value="${esc(e.id)}" ${o.requireEvent === e.id ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></label>
             <label>Ask first? <select class="text_pole" data-o="mode">${[['', 'Use the global setting'], ['surprise', 'No, send silently'], ['approve', 'Yes, ask before sending']].map(([k, l]) => `<option value="${k}" ${o.mode === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
           </div>
@@ -117,7 +120,17 @@ export function profileChange(t, c, M, api) {
     if (t.dataset.o !== undefined) { const k = t.dataset.o; o()[k] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; return ['enabled', 'target', 'schedule'].includes(k) ? 'redraw' : true; }
     if (t.dataset.och !== undefined) { const set = new Set(o().channels || []); t.checked ? set.add(t.dataset.och) : set.delete(t.dataset.och); c.outreach.channels = [...set]; return t.dataset.och === 'appupdate' ? 'redraw' : true; }
     if (t.dataset.mem !== undefined) { c.memories = Object.assign({ on: false, tokens: 400 }, c.memories || {}, { [t.dataset.mem]: t.type === 'checkbox' ? t.checked : Number(t.value) || 400 }); return t.dataset.mem === 'on' ? 'redraw' : true; }
-    if (t.dataset.my !== undefined) { const k = t.dataset.my; const y = c.mystery = Object.assign(defaultMystery(), c.mystery || {}); y[k] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; if (k === 'linkedTo' && !t.value) y.revealed = false; return ['linkedTo', 'decide', 'hideFromMe', 'revealed'].includes(k) ? 'redraw' : true; }
+    if (t.dataset.my !== undefined) {
+        const k = t.dataset.my; const y = c.mystery = Object.assign(defaultMystery(), c.mystery || {});
+        if (k === 'arcId') {
+            const prev = y.arcId || '';
+            if (prev && prev !== t.value) { const pq = (M.mem.quests || []).find(q => q && q.id === prev); if (pq && Array.isArray(pq.linkedMysteries)) pq.linkedMysteries = pq.linkedMysteries.filter(x => x !== c.id); }
+            if (t.value) { const nq = (M.mem.quests || []).find(q => q && q.id === t.value); if (nq) nq.linkedMysteries = [...new Set([...(nq.linkedMysteries || []), c.id])]; }
+        }
+        y[k] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;
+        if (k === 'linkedTo' && !t.value) y.revealed = false;
+        return ['linkedTo', 'decide', 'hideFromMe', 'revealed', 'arcId', 'hints'].includes(k) ? 'redraw' : true;
+    }
     if (t.dataset.ent !== undefined) { c.entity = Object.assign({}, c.entity || {}, { [t.dataset.ent]: t.value }); return t.dataset.ent === 'type' ? 'redraw' : true; }
     if (t.hasAttribute && t.hasAttribute('data-offlife')) { c.offLifeOff = !t.checked; return true; }
     if (t.dataset.onet !== undefined) { const set = new Set(o().nets || []); t.checked ? set.add(t.dataset.onet) : set.delete(t.dataset.onet); c.outreach.nets = [...set]; return true; }

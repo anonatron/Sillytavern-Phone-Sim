@@ -38,7 +38,7 @@ export const CALL_KIND_LIST = [
     K('suggest', 'Suggest / Generate', 900, 2200, 'standard', false, 20, 'Field assist, event/rule/automation ideas, and app theming.', { skipLeak: true }),
     K('scan', 'Detect cast', 2500, 4000, 'fast', false, 20, 'Scans recent story messages for characters.', { skipLeak: true }),
     K('world', 'World sheet pull', 2000, 3500, 'strong', false, 20, 'Extracts setting facts into the World sheet.', { skipLeak: true }),
-    K('quests', 'Quest stage drafts', 900, 1800, 'strong', false, 20, 'Drafts subtle foreshadowing stages from a hidden premise.', { skipLeak: true }),
+    K('quests', 'Plot arc beat drafts', 900, 1800, 'strong', false, 20, 'Drafts subtle foreshadowing beats from a hidden plot arc premise.', { skipLeak: true }),
     K('secret-brief', 'Secret brief compiler', 300, 900, 'strong', false, 20, 'Compiles a non-spoiling behavioral brief from a secret.', { skipLeak: true }),
     K('pictures', 'Picture prompts & naming', 900, 1800, 'fast', false, 25, 'Writes image prompts or matches filenames without vision.', { isPublic: true }),
     K('vision', 'Picture reading (vision)', 500, 1200, 'fast', false, 25, 'Inspects an image with a multimodal model.', { skipLeak: true, multiCallNote: '1 vision call per picture (up to 20 per batch).' }),
@@ -54,8 +54,8 @@ export const CALL_KIND_LIST = [
     K('memories', 'Character memories', 1000, 3000, 'standard', true, 50, 'Writes per-character lorebook memories from recent messages.'),
     K('mystery', 'Mystery planning', 900, 2500, 'strong', true, 55, 'Writer-level call planning a mystery profile and next clue.', { skipLeak: true }),
     K('cadence', 'App activity', 900, 3000, 'fast', true, 60, 'Routine network or group activity in an app every N turns.', { photoCall: true, batchable: true }),
-    K('offscreen-life', 'Off-screen life (phones)', 1500, 3500, 'standard', true, 65, 'Isolated phone activity for absent characters every N turns.', { settingsPath: 'offscreenLife.tokens', photoCall: true }),
-    K('offscreen', 'Off-screen day summary', 400, 1200, 'fast', true, 70, 'One short daily line per absent core character.', { photoCall: true }),
+    K('offscreen-life', 'Live off-screen phones', 1500, 3500, 'standard', true, 65, 'Every N turns: isolated texts, group chats, and posts for absent characters.', { settingsPath: 'offscreenLife.tokens', photoCall: true }),
+    K('offscreen', 'Daily off-screen summary', 400, 1200, 'fast', true, 70, 'Once per story day: 1 short summary line per absent core character (no phone screens).', { photoCall: true }),
     K('news', 'News feed', 1800, 2500, 'fast', true, 75, 'Shared public news articles.', { settingsPath: 'feeds.schedule.news.tokens', isPublic: true }),
     K('forum', 'Forum feed', 2600, 2500, 'fast', true, 75, 'Shared public forum threads and comments.', { settingsPath: 'feeds.schedule.forum.tokens', isPublic: true }),
     K('feed:social', 'Social feed', 1200, 2500, 'fast', true, 80, 'Shared public social media posts.', { settingsPath: 'feeds.schedule.social.tokens', isPublic: true }),
@@ -793,7 +793,7 @@ export function buildBudgetModel({
         const ol = s.offscreenLife || {};
         if (ol.enabled) {
             const op = Math.max(1, Number(ol.every) || 6);
-            add('offscreen-life', `Off-screen life (${ol.maxPeople || 2} away)`, op, 1, getKindCap(s, 'offscreen-life', 0, { m }), {
+            add('offscreen-life', `Live off-screen phones (${ol.maxPeople || 2} away)`, op, 1, getKindCap(s, 'offscreen-life', 0, { m }), {
                 feedOff: true, nextDueIn: dueFromLast(op, m && m.offLifeLast, turn, true), periodPath: 'offscreenLife.every', schedKind: 'last', last: m ? m.offLifeLast : null,
             });
         }
@@ -813,7 +813,7 @@ export function buildBudgetModel({
             });
         }
         if (offscreenOn && Number(offscreenMax) > 0) {
-            add('offscreen', 'Off-screen day summary', dayTurns, Math.round(Number(offscreenMax)), getKindCap(s, 'offscreen', 0, { m }), { nextDueIn: dayTurns, note: `once per story day (~${dayTurns} messages)` });
+            add('offscreen', 'Daily off-screen summary', dayTurns, Math.round(Number(offscreenMax)), getKindCap(s, 'offscreen', 0, { m }), { nextDueIn: dayTurns, note: `once per story day (~${dayTurns} messages), no phone screens` });
         }
         if (s.story && s.story.queueStyle === 'woven') {
             add('weave', 'Woven hand-off', 1, 1, getKindCap(s, 'weave', 0, { m }), { nextDueIn: 1, note: 'when the Story Queue changes' });

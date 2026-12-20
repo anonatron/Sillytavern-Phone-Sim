@@ -2,6 +2,7 @@
 import { esc } from './engine.js';
 import { FEELS, FEEL_BASE, feelOf, openThreads, webEdges, typeFamily } from './web.js';
 import { pin } from './watcher.js';
+import { threadParties, normalizeThread } from './arcs.js';
 
 const ctx = () => SillyTavern.getContext();
 const FAMILY_COLOR = { love: '#e0679b', family: '#e0a030', conflict: '#d9534f', work: '#4a90d9', friend: '#4caf7a', other: '#9a8fd0', none: '#888' };
@@ -99,10 +100,11 @@ export function renderWebTab(host, api, ui) {
         const op = t.closest('[data-wopen]'); if (op && ui.openProfile) { ui.openProfile(op.dataset.wopen); return; }
         const pe = t.closest('[data-wpair]'); if (pe) { st.pick = { edge: pe.dataset.wpair.split('|').sort().join('|') }; draw(); return; }
         const tc = t.closest('[data-wthr]'); if (tc) { const th = (m.threads || []).find(x => x.id === tc.dataset.wthr); if (th) { th.open = !th.open; if (!th.open) th.closed = (m.clock || {}).day || null; save(); draw(); } return; }
+        const tl = t.closest('[data-wthrlock]'); if (tl) { const th = (m.threads || []).find(x => x.id === tl.dataset.wthrlock); if (th) { th.locked = !th.locked; save(); draw(); } return; }
         const ta = t.closest('[data-wthradd]');
         if (ta) {
             const [a, b] = ta.dataset.wthradd.split('|'); const inp = host.querySelector('[data-wthrtext]'); const v = inp && inp.value.trim(); if (!v) return;
-            (m.threads = m.threads || []).push({ id: newId(), a, b, text: v.slice(0, 160), open: true, since: (m.clock || {}).day || null, by: 'you', userSet: true }); save(); draw(); return;
+            (m.threads = m.threads || []).push(normalizeThread({ id: newId(), a, b, text: v.slice(0, 160), open: true, since: (m.clock || {}).day || null, by: 'you', userSet: true })); save(); draw(); return;
         }
         const fc = t.closest('[data-wfeelclear]'); if (fc) { e.preventDefault(); const [a, b] = fc.dataset.wfeelclear.split('|'); const c = m.cast[a]; if (c && c.feel) { delete c.feel[b]; save(); draw(); } return; }
         const kd = t.closest('[data-wknowdel]'); if (kd) { e.preventDefault(); const [a, b, i] = kd.dataset.wknowdel.split('|'); const l = ((m.cast[a] || {}).knows || {})[b]; if (l) { l.splice(Number(i), 1); pin(m.cast[a], 'know:' + b); save(); draw(); } return; }
@@ -146,11 +148,17 @@ function dirBlock(m, a, b, nm) {
     </div>`;
 }
 function edgePanel(m, [a, b], nm) {
-    const all = (m.threads || []).filter(t => (t.a === a && t.b === b) || (t.a === b && t.b === a));
+    const all = (m.threads || []).filter(t => { if (!t) return false; const ps = threadParties(t); return ps.includes(a) && ps.includes(b); });
+    const fmtKn = t => {
+        const kn = Array.isArray(t.knowers) && t.knowers.length ? t.knowers : null;
+        if (!kn) return '';
+        const txt = kn.includes('__none__') ? 'known to nobody' : kn.includes('public') ? 'public' : 'known to ' + kn.map(nm).join(', ');
+        return ` <span class="phx-badge phx-badge-est">${esc(txt)}</span>`;
+    };
     return `<div class="phx-row"><b>${esc(nm(a))} ⇄ ${esc(nm(b))}</b><button class="menu_button phx-mini" data-wopen="${esc(a)}">Open ${esc(nm(a))}</button><button class="menu_button phx-mini" data-wopen="${esc(b)}">Open ${esc(nm(b))}</button></div>
       <div class="phx-grid2">${dirBlock(m, a, b, nm)}${dirBlock(m, b, a, nm)}</div>
-      <h4>Open threads <small>(unresolved things between them; the narrator keeps them alive until the story settles them)</small></h4>
-      ${all.map(t => `<div class="phx-web-thread ${t.open ? '' : 'is-closed'}"><span>${esc(t.text)} <small>${t.since ? 'since Day ' + esc(t.since) : ''}${!t.open && t.closed ? ', settled Day ' + esc(t.closed) : ''}</small></span><button class="menu_button phx-mini" data-wthr="${esc(t.id)}">${t.open ? '✓ Settled' : '↺ Reopen'}</button></div>`).join('') || '<small>None.</small>'}
+      <h4>Open threads <small>(unresolved things between them; manage 3+ parties &amp; knowers in 🧩 Plot Arcs → Threads &amp; Locks)</small></h4>
+      ${all.map(t => { const others = threadParties(t).filter(id => id !== a && id !== b).map(nm); return `<div class="phx-web-thread ${t.open ? '' : 'is-closed'}"><span>${t.locked ? '🔒 ' : ''}${esc(t.text)}${others.length ? ` <small>(also with ${esc(others.join(', '))})</small>` : ''}${fmtKn(t)} <small>${t.since ? 'since Day ' + esc(t.since) : ''}${!t.open && t.closed ? ', settled Day ' + esc(t.closed) : ''}</small></span><div class="phx-row"><button class="menu_button phx-mini" data-wthrlock="${esc(t.id)}" title="${t.locked ? 'Locked: click to unlock' : 'Lock to keep open (watcher asks before closing)'}">${t.locked ? '🔒' : '🔓'}</button><button class="menu_button phx-mini" data-wthr="${esc(t.id)}">${t.open ? '✓ Settled' : '↺ Reopen'}</button></div></div>`; }).join('') || '<small>None.</small>'}
       <div class="phx-row"><input class="text_pole" data-wthrtext placeholder="Add an open thread, e.g. “never talked about the night of the fire”"><button class="menu_button phx-mini" data-wthradd="${esc(a)}|${esc(b)}">＋</button></div>`;
 }
 function nodePanel(m, id, nm, edges) {

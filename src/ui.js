@@ -67,7 +67,7 @@ function settingsHtml(s) {
     <label class="checkbox_label" title="Off (recommended): prompts receive only compiled non-spoiler safe briefs, never raw secrets, mystery truths, or locked-thread premises."><input type="checkbox" data-s="web.rawSecrets" ${(s.web || {}).rawSecrets ? 'checked' : ''}> Send raw secrets &amp; mystery truths to prompts (higher leak risk)</label>
     <label class="checkbox_label" title="On: tells the AI the exact secret real name to avoid (helpful if a card or lorebook already writes it). Off: keeps the real name out of prompts."><input type="checkbox" data-s="names.tellReal" ${(s.names || {}).tellReal === true ? 'checked' : ''}> Tell AIs exact secret real names to avoid</label>
     <label class="checkbox_label"><input type="checkbox" data-s="names.leakToast" ${(s.names || {}).leakToast !== false ? 'checked' : ''}> Warn with a toast if a secret name or mystery identity slips</label>
-    <label>Locked plot lines <small>(this chat only; one per line. Use <code>label :: hidden premise</code> to keep the premise out of prompts.)</small><textarea class="text_pole" rows="3" data-ui="locked" placeholder="e.g. The anonymous letters :: sent by the harbourmaster"></textarea></label>
+    <label>Locked plot lines <small>(this chat only; one per line. Use <code>label :: hidden premise</code> to keep the premise out of prompts. For 1-click locks, arc promotion &amp; multi-party threads, open <b>Phones &amp; cast → 🧩 Plot Arcs → Threads &amp; Locks</b>.)</small><textarea class="text_pole" rows="3" data-ui="locked" placeholder="e.g. The anonymous letters :: sent by the harbourmaster"></textarea></label>
     <h4>Phone AI (separate call)</h4>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.enabled" ${s.ai.enabled ? 'checked' : ''}> Use the phone AI</label>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.auto" ${s.ai.auto ? 'checked' : ''}> Run it automatically on new &lt;phone&gt; tags</label>
@@ -199,17 +199,30 @@ function settingsHtml(s) {
     <div class="phx-row"><button class="menu_button phx-mini" data-ui="memrun" data-est-title="memories" title="${esc(estTitle(API, 'memories'))}">▶ Write memories now</button>${estBadge(API, 'memories', { liveKey: 'memories' })}<small data-memwho class="phx-dim"></small></div>
 
     <h4>🌒 Off-screen life</h4>
-    <small>Every N messages, characters who have been away from the scene for a while (and the networks they belong to) get on with their own lives: they text each other, post, reply in their group chats. They act from their own motivations and know only what they saw, were told, or read in public news, so nothing from the scene leaks to them. Untick someone on their profile to leave them out.</small>
-    <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.enabled" ${s.offscreenLife.enabled ? 'checked' : ''}> Let off-screen characters live their own lives ${rst('offscreenLife.enabled')}</label>
-    <div class="phx-grid2">
-      <label>Every N messages <input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.every"></label>
-      <label>People per run <input class="text_pole" type="number" min="1" max="6" data-s="offscreenLife.maxPeople"></label>
-      <label>Away at least (messages) <input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.minAbsent"></label>
-      <label>Max tokens <input class="text_pole" type="number" min="300" max="20000" step="100" data-s="offscreenLife.tokens"></label>
-      <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.networks"> Their networks join in (NPCs and entities around them)</label>
-      <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.images"> Allow a picture</label>
+    <small>Two separate systems keep absent core characters moving. Untick “Include in off-screen life” on a character's profile to leave them out of both.</small>
+    <div class="phx-arc-subbox">
+      <b>📱 Live off-screen phone activity</b>
+      <small>Every N messages, characters away from the scene (and optionally their networks) send isolated texts, group replies, and posts from their own motivations. They only know what they saw, were told, or read in public news.</small>
+      <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.enabled" ${s.offscreenLife.enabled ? 'checked' : ''}> Enable live off-screen phone activity ${rst('offscreenLife.enabled')}</label>
+      <div class="phx-grid2">
+        <label>Every N messages <input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.every"></label>
+        <label>People per run <input class="text_pole" type="number" min="1" max="6" data-s="offscreenLife.maxPeople"></label>
+        <label>Away at least (messages) <input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.minAbsent"></label>
+        <label>Max tokens <input class="text_pole" type="number" min="300" max="20000" step="100" data-s="offscreenLife.tokens"></label>
+        <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.networks"> Their networks join in (NPCs and entities around them)</label>
+        <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.images"> Allow a picture</label>
+      </div>
+      <div class="phx-row"><button class="menu_button phx-mini" data-ui="offrun" data-est-title="offscreen-life" title="${esc(estTitle(API, 'offscreen-life'))}">▶ Run live off-screen phones now</button>${estBadge(API, 'offscreen-life', { liveKey: 'offscreen-life' })}<small data-offwho class="phx-dim"></small></div>
     </div>
-    <div class="phx-row"><button class="menu_button phx-mini" data-ui="offrun" data-est-title="offscreen-life" title="${esc(estTitle(API, 'offscreen-life'))}">▶ Run off-screen life now</button>${estBadge(API, 'offscreen-life', { liveKey: 'offscreen-life' })}<small data-offwho class="phx-dim"></small></div>
+    ${(() => { const ns = API && API.npcSettings ? API.npcSettings() : Object.assign({ offscreen: 'auto', offscreenMax: 3 }, s.npcs || {}); return `<div class="phx-arc-subbox">
+      <b>📝 Daily off-screen summary</b>
+      <small>Once per story day, writes 1 short continuity line per absent core character (no phone screens or texts). Automatically skips anyone already covered that day by live off-screen phone activity.</small>
+      <div class="phx-grid2">
+        <label>Mode <select class="text_pole" data-s="npcs.offscreen">${opt('auto', ns.offscreen, 'Auto (with Immersive style)')}${opt('on', ns.offscreen, 'On')}${opt('off', ns.offscreen, 'Off')}</select></label>
+        <label>Max people per day <input class="text_pole" type="number" min="0" max="12" data-s="npcs.offscreenMax" value="${esc(ns.offscreenMax)}"></label>
+      </div>
+      <div class="phx-row"><button class="menu_button phx-mini" data-ui="offdayrun" data-est-title="offscreen" title="${esc(estTitle(API, 'offscreen'))}">▶ Run daily summary now</button>${estBadge(API, 'offscreen', { liveKey: 'offscreen' })}<small data-offdaywho class="phx-dim"></small></div>
+    </div>`; })()}
 
     <h4>🔌 Integrations</h4>
     <small>Status for this chat is in <b>Phones & cast → 🧭 Co-pilot</b>.</small>
@@ -331,7 +344,7 @@ function collapseSections(root) {
 function autosHtml(api) {
     let rows = []; try { rows = api.automationRows(); } catch (e) { return '<small>Open a chat to see its automations.</small>'; }
     if (!rows.length) return '<small>No automations in this chat yet. Open the editor to add one, start from a template, or ask the AI for ideas.</small>';
-    const kinds = { event: '📣 Event', rule: '⚡ Rule', cadence: '🔁 App activity', outreach: '📤 Outreach', offlife: '🌒 Living world' };
+    const kinds = { event: '📣 Event', rule: '⚡ Rule', cadence: '🔁 App activity', outreach: '📤 Outreach', offlife: '🌒 Live phones', offday: '📝 Daily summary' };
     return `<table class="phx-dash phx-autotab"><tr><th></th><th>Automation</th><th>Runs when</th><th>Now</th><th>Max tok</th></tr>${rows.map(r => `<tr class="${r.on ? '' : 'is-off'}"><td><input type="checkbox" data-auton="${esc(r.kind + '|' + r.id)}" ${r.on ? 'checked' : ''}></td>
       <td><a href="#" data-autoopen="${esc(r.kind + '|' + r.id)}">${esc(r.icon)} ${esc(r.name)}</a><br><small class="phx-dim">${esc(kinds[r.kind] || r.kind)}${r.runs ? ` · ran ${r.runs}×` : ''}</small></td>
       <td><small>${esc(r.when)}</small></td><td><small>${esc(r.on ? r.status : 'off')}</small></td><td><small>${esc(r.tokens)}</small></td></tr>`).join('')}</table>
@@ -359,11 +372,33 @@ export async function initSettingsUi(api) {
     });
     wrap.addEventListener('click', e => {
         const f = e.target.closest('[data-feedrun]'); if (f) { e.preventDefault(); api.runSharedFeed(f.dataset.feedrun, { manual: true }).then(() => API.redrawBudget && API.redrawBudget()); return; }
-        const ae = e.target.closest('[data-autoopen]'); if (ae) { e.preventDefault(); const [k, id] = ae.dataset.autoopen.split('|'); if (k === 'offlife') { const h = [...wrap.querySelectorAll('summary, h4')].find(x => /Off-screen life/.test(x.textContent)); if (h) { const d = h.closest('details'); if (d) d.open = true; h.scrollIntoView({ behavior: 'smooth' }); } return; } if (k === 'outreach') openManager(id); else openManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' }); return; }
+        const ae = e.target.closest('[data-autoopen]'); if (ae) { e.preventDefault(); const [k, id] = ae.dataset.autoopen.split('|'); if (k === 'offlife' || k === 'offday') { const h = [...wrap.querySelectorAll('summary, h4')].find(x => /Off-screen life/.test(x.textContent)); if (h) { const d = h.closest('details'); if (d) d.open = true; h.scrollIntoView({ behavior: 'smooth' }); } return; } if (k === 'outreach') openManager(id); else openManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' }); return; }
         if (e.target.closest('[data-ui="autoedit"]')) { openManager(null, { tab: 'events' }); }
         if (e.target.closest('#phx-autos [data-ui="autorefresh"]')) autosDraw();
         if (e.target.closest('[data-ui="memrun"]')) { e.preventDefault(); api.runMemories({ force: true, manual: true }).then(n => { const w = wrap.querySelector('[data-memwho]'); if (w) w.textContent = n ? `${n} memor${n === 1 ? 'y' : 'ies'} ${api.S().memories.approve ? 'waiting for approval' : 'written'}.` : 'Nothing new to remember (switch Memories on for someone in the scene first).'; API.redrawBudget && API.redrawBudget(); }); }
         if (e.target.closest('[data-ui="offrun"]')) { e.preventDefault(); api.runOffscreenLife({ force: true, manual: true }).then(n => { const w = wrap.querySelector('[data-offwho]'); if (w) w.textContent = n ? `Ran for ${n}.` : 'Nobody is off-screen long enough yet.'; API.redrawBudget && API.redrawBudget(); }); }
+        if (e.target.closest('[data-ui="offdayrun"]')) {
+            e.preventDefault();
+            const w = wrap.querySelector('[data-offdaywho]');
+            const m0 = api.state.memory && api.state.memory.mem;
+            const curDay = Number((m0 && m0.clock && m0.clock.day) || 1);
+            if (!m0) { if (w) w.textContent = 'Open a chat first.'; return; }
+            if (curDay <= 1) { if (w) w.textContent = 'Starts on Day 2 (summarizes the previous story day).'; return; }
+            const epoch = api.state.chatEpoch;
+            const st = {};
+            if (w) w.textContent = 'Running…';
+            api.offscreenDay(curDay, { manual: true, _status: st }).then(n => {
+                if (api.state.chatEpoch !== epoch) return;
+                if (w) {
+                    if (st.busy) w.textContent = 'Daily summary is already running.';
+                    else if (n) w.textContent = `Summarized Day ${curDay - 1} for ${n}${st.error ? ` (some failed: ${st.error})` : ''}.`;
+                    else if (st.budget) w.textContent = 'Blocked by token budget.';
+                    else if (st.error) w.textContent = `Failed: ${st.error}`;
+                    else w.textContent = `Nobody left to summarize for Day ${curDay - 1}.`;
+                }
+                API.redrawBudget && API.redrawBudget();
+            });
+        }
     });
     const showSrc = () => { wrap.querySelectorAll('.phx-src').forEach(el => { el.style.display = el.classList.contains('phx-src-' + s.ai.source) ? '' : 'none'; }); wrap.querySelectorAll('.phx-vsrc').forEach(el => { el.style.display = el.classList.contains('phx-vsrc-' + s.vision.source) ? '' : 'none'; }); const st = wrap.querySelector('.phx-vstat'); if (st) { const v = api.visionStatus(s); st.textContent = v.text; st.style.color = v.ok === true ? '#4ade80' : v.ok === false ? '#f87171' : ''; } };
     showSrc(); styleNote(wrap);
@@ -390,22 +425,7 @@ export async function initSettingsUi(api) {
         if (t.dataset.ui === 'locked') {
             const M = api.state.memory;
             if (M.mem) {
-                const prevByLabel = new Map();
-                for (const x of M.mem.lockedThreads || []) {
-                    if (x && typeof x === 'object') {
-                        const lbl = String(x.label || x.name || x.text || '').trim().toLowerCase();
-                        if (lbl) prevByLabel.set(lbl, x);
-                    }
-                }
-                M.mem.lockedThreads = t.value.split('\n').map(x => x.trim()).filter(Boolean).map(line => {
-                    const sep = line.indexOf('::');
-                    const lbl = (sep >= 0 ? line.slice(0, sep) : line).trim();
-                    const prev = prevByLabel.get(lbl.toLowerCase());
-                    if (!prev) return line;
-                    const next = Object.assign({}, prev, { label: lbl });
-                    if (sep >= 0) next.premise = line.slice(sep + 2).trim(); else delete next.premise;
-                    return next;
-                });
+                M.mem.lockedThreads = mergeLockedLines(M.mem.lockedThreads, t.value);
                 M.save(); api.updateInjection();
             }
             return;
@@ -470,13 +490,25 @@ export async function openManager(focusId, opts = {}) {
     const root = document.createElement('div'); root.className = 'phx-manager';
     let tab = opts.tab === 'rules' ? 'events' : opts.tab || 'cast', sel = focusId || Object.keys(M.mem.cast)[0] || null;
     let gsel = null, gdraft = null; let dragId = null; let kindFilter = '';
-    const plotUi = { focusEvent: opts.event, costSub: opts.costSub, openProfile: id => { tab = 'cast'; sel = id; draw(); }, openTab: (t, sub) => { tab = t; if (sub) plotUi.costSub = sub; draw(); } };
+    const plotUi = {
+        focusEvent: opts.event, costSub: opts.costSub, arcSub: opts.arcSub,
+        openProfile: id => { tab = 'cast'; sel = id; draw(); },
+        openTab: (t, sub) => {
+            tab = t;
+            if (sub) {
+                if (t === 'costs') plotUi.costSub = sub;
+                else if (t === 'events') plotUi.focusEvent = sub;
+                else if (t === 'quests') plotUi.arcSub = sub;
+            }
+            draw();
+        },
+    };
     const lib = () => api.library();
     const draw = () => {
         if (tab === 'groups' && gdraft && root.querySelector('[data-g]')) readDraft();
         const e = api.E(); const m = M.mem;
         const castIds = Object.keys(m.cast).sort((a, b) => (m.cast[a].name || a).localeCompare(m.cast[b].name || b));
-        const tabs = `<div class="phx-mtabs">${[['cast', '👤 Characters & phones'], ['web', '🔗 Web'], ['networks', '🕸 Networks'], ['groups', '👥 Group chats'], ['apps', '📲 Apps'], ['copilot', '🧭 Co-pilot'], ['costs', '💰 Cost Center'], ['world', '🌍 World'], ['events', '⚡ Automations'], ['quests', '🧩 Quests'], ['lore', '🗂 Lorebooks'], ['images', '🎨 Pictures'], ['memory', '🧠 Memory'], ['library', '📚 Library']].map(([k, l]) => `<button class="menu_button ${tab === k ? 'is-on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>`;
+        const tabs = `<div class="phx-mtabs">${[['cast', '👤 Characters & phones'], ['web', '🔗 Web'], ['networks', '🕸 Networks'], ['groups', '👥 Group chats'], ['apps', '📲 Apps'], ['copilot', '🧭 Co-pilot'], ['costs', '💰 Cost Center'], ['world', '🌍 World'], ['events', '⚡ Automations'], ['quests', '🧩 Plot Arcs'], ['lore', '🗂 Lorebooks'], ['images', '🎨 Pictures'], ['memory', '🧠 Memory'], ['library', '📚 Library']].map(([k, l]) => `<button class="menu_button ${tab === k ? 'is-on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>`;
         let body = '';
         if (tab === 'cast') {
             const c = sel && m.cast[sel]; const full = sel ? e.charById(sel) : null; const ph = sel ? M.phone(sel) : null;
@@ -757,7 +789,7 @@ export async function openManager(focusId, opts = {}) {
         if (!c) return;
         const snap = JSON.parse(JSON.stringify(c)); const pinNow = () => pinDiff(c, snap); // what you set by hand, the watcher asks about
         const pz = psychChange(t, c); if (pz) { c.locked = true; save(); api.updateInjection(); if (pz === 'redraw') draw(); return; }
-        const pc = profileChange(t, c, M, api); if (pc) { c.locked = true; pinNow(); save(); if (pc === 'redraw') draw(); return; }
+        const pc = profileChange(t, c, M, api); if (pc) { c.locked = true; pinNow(); save(); api.updateInjection(); if (pc === 'redraw') draw(); return; }
         const pe = await peopleChange(t, c, M, api); if (pe) { c.locked = true; pinNow(); save(); api.rebuildEngine(); api.refreshPopout(); if (pe === 'redraw') draw(); return; }
         if (t.dataset.sec === 'tellReal') { const st = api.S(); st.names = Object.assign({}, st.names, { tellReal: t.checked }); api.saveSettings(); syncSettingsUi(); api.updateInjection(); return; }
         if (t.dataset.sec) { const sc = c.secret = Object.assign({ names: [], knownBy: [] }, c.secret || {}); const k = t.dataset.sec;
@@ -782,6 +814,52 @@ export async function openManager(focusId, opts = {}) {
     syncSettingsUi();
 }
 
+export const formatLockedLine = x => (typeof x === 'string' ? x : (x && x.premise ? `${x.label || x.name || x.text || ''} :: ${x.premise}` : (x && (x.label || x.name || x.text)) || '')).trim();
+export function mergeLockedLines(prevList, rawText) {
+    const all = Array.isArray(prevList) ? prevList : [];
+    const unlocked = all.filter(x => x && typeof x === 'object' && x.locked === false);
+    const active = all.filter(x => !(x && typeof x === 'object' && x.locked === false));
+    const lines = String(rawText || '').split('\n').map(x => x.trim()).filter(Boolean);
+    const claimed = new Set();
+    const byLine = new Map();
+    active.forEach((x, idx) => {
+        const k = formatLockedLine(x);
+        if (!k) return;
+        if (!byLine.has(k)) byLine.set(k, []);
+        byLine.get(k).push(idx);
+    });
+    const out = new Array(lines.length).fill(null);
+    // Pass 1: preserve untouched lines verbatim (keeps `::` in labels, `brief`, and duplicates)
+    lines.forEach((line, i) => {
+        const q = byLine.get(line);
+        if (q && q.length) { const idx = q.shift(); claimed.add(idx); out[i] = active[idx]; }
+    });
+    const byLabel = new Map();
+    active.forEach((x, idx) => {
+        if (claimed.has(idx) || !x || typeof x !== 'object') return;
+        const lbl = String(x.label || x.name || x.text || '').trim().toLowerCase();
+        if (!lbl) return;
+        if (!byLabel.has(lbl)) byLabel.set(lbl, []);
+        byLabel.get(lbl).push(idx);
+    });
+    // Pass 2: match edited lines by label, or by same-index when line count is unchanged
+    lines.forEach((line, i) => {
+        if (out[i] != null) return;
+        const sep = line.indexOf('::');
+        const lbl = (sep >= 0 ? line.slice(0, sep) : line).trim();
+        let idx = null;
+        const q = byLabel.get(lbl.toLowerCase());
+        while (q && q.length) { const cand = q.shift(); if (!claimed.has(cand)) { idx = cand; break; } }
+        if (idx == null && lines.length === active.length && !claimed.has(i) && active[i] && typeof active[i] === 'object') idx = i;
+        if (idx == null) { out[i] = line; return; }
+        claimed.add(idx);
+        const next = Object.assign({}, active[idx], { label: lbl });
+        if (sep >= 0) next.premise = line.slice(sep + 2).trim(); else delete next.premise;
+        out[i] = next;
+    });
+    return [...out, ...unlocked];
+}
+
 /** Tier and recommended-settings note under the style dials, plus each dial's one-line meaning. */
 function styleNote(wrap) {
     if (!API) return; const i = API.styleInfo(); const el = wrap.querySelector('[data-styletier]'); if (!el) return;
@@ -789,7 +867,7 @@ function styleNote(wrap) {
     el.innerHTML = `<b>Cost tier: ${esc(i.tierLabel)}</b>` + (i.changes.length ? `<br><small>Recommended for this style: ${i.changes.map(c => `${esc(c.label)} ${esc(String(c.from))} → <b>${esc(String(c.to))}</b>`).join(' · ')}</small><div class="phx-row"><button class="menu_button" data-ui="stylerec">Use the recommended settings (${i.changes.length})</button></div>` : '<br><small>Your settings already match this style.</small>');
     const M = API.state.memory; const m = M && M.mem;
     const ta = wrap.querySelector('[data-ui="locked"]');
-    if (ta && document.activeElement !== ta) ta.value = ((m && m.lockedThreads) || []).map(x => typeof x === 'string' ? x : (x && x.premise ? `${x.label || x.name || x.text || ''} :: ${x.premise}` : (x && (x.label || x.name || x.text)) || '')).filter(Boolean).join('\n');
+    if (ta && document.activeElement !== ta) ta.value = ((m && m.lockedThreads) || []).filter(x => !(x && typeof x === 'object' && x.locked === false)).map(formatLockedLine).filter(Boolean).join('\n');
     const povSel = wrap.querySelector('[data-ui="activePov"]');
     if (povSel && document.activeElement !== povSel) {
         const cur = (m && m.currentPov) || '';
