@@ -21,10 +21,21 @@ export function renderAppsTab(host, api, ui) {
     const draw = () => {
         const list = api.appProfiles(); const sel = list.find(p => p.id === ui.appSel) || null; const owners = phoneOwners(m);
         const left = `<div class="phx-cast-list">
+          <div class="phx-cast-item ${ui.appSel === '__home' ? 'is-on' : ''}" data-asel="__home"><span class="phx-app-ic" style="background:#334155">🏠</span><span>Home screen: names & icons</span></div>
           ${list.map(p => `<div class="phx-cast-item ${sel && sel.id === p.id ? 'is-on' : ''}" data-asel="${esc(p.id)}"><span class="phx-app-ic" style="background:${esc(p.color)}">${esc(p.icon)}</span><span>${esc(p.label)}<small>${p.disabled ? '⏸ disabled' : `${installedFor(p, m).length}/${owners.length} phones`} · ${esc(p.kit ? 'kit: ' + p.kit : p.source === 'custom' ? 'custom' : p.kind || '')}</small></span></div>`).join('')}
           <button class="menu_button" data-aa="newform">＋ Create app</button></div>`;
         let right = '';
-        if (ui.appSel === '__new') {
+        if (ui.appSel === '__home') {
+            const ha = api.homeApps();
+            right = `<h3>🏠 Home screen: names & icons</h3>
+            <small>Rename the built-in apps and change their icons and colours so they fit this story's world. Saved for this chat. Blank = the default.</small>
+            <div class="phx-row" style="margin:8px 0"><input class="text_pole" data-hnote placeholder="Optional: a direction for the AI (e.g. 'gritty cyberpunk brands', 'Victorian')" style="flex:1"><button class="menu_button" data-aa="hometheme">✨ Theme with AI</button><button class="menu_button" data-aa="homereset">↺ Reset all</button></div>
+            <div class="phx-homeapps">${ha.map(a => `<div class="phx-row phx-homeapp" data-hid="${esc(a.id)}"><span class="phx-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</span>
+              <input class="text_pole" data-hf="label" value="${esc(a.label)}" placeholder="${esc(a.base.label)}" style="flex:2">
+              <input class="text_pole" data-hf="icon" value="${esc(a.icon)}" placeholder="${esc(a.base.icon)}" style="width:3.2em;text-align:center">
+              <input type="color" data-hf="color" value="${esc(/^#[0-9a-f]{6}$/i.test(a.color || '') ? a.color : '#64748b')}">
+              <small style="flex:1;opacity:.7">${esc(a.base.label)}</small></div>`).join('')}</div>`;
+        } else if (ui.appSel === '__new') {
             right = `<h3>＋ Create an app</h3>
             <label>What is it? <textarea class="text_pole" rows="3" data-an="request" placeholder="e.g. The club's member forum with event threads; a planner whose bookings become story events; a ramen delivery app; a rhythm game the class is obsessed with"></textarea></label>
             <label>Built as <select class="text_pole" data-an="kit"><option value="">✨ Custom app (the AI writes the HTML)</option>${KITS.map(([k, l, d]) => `<option value="${k}">${l}: ${esc(d)}</option>`).join('')}</select></label>
@@ -60,7 +71,10 @@ export function renderAppsTab(host, api, ui) {
     const dataSummary = p => { const d = p.data || {}; return p.kit === 'forum' ? `${(d.boards || []).length} boards, ${(d.boards || []).reduce((n, b) => n + b.threads.length, 0)} threads` : p.kit === 'shop' ? `${(d.catalog || []).length} items, ${(d.orders || []).length} orders` : p.kit === 'game' ? `${(d.scores || []).length} scores` : ''; };
     const cur = () => api.appProfiles().find(p => p.id === ui.appSel);
     host.addEventListener('change', e => {
-        e.stopPropagation(); const t = e.target; const p = cur(); if (!p) return;
+        e.stopPropagation(); const t = e.target;
+        if (t.dataset.hf) { const row = t.closest('[data-hid]'); const id = row.dataset.hid; const a = api.homeApps().find(x => x.id === id); const v = t.value.trim();
+            api.setAppSkin(id, { [t.dataset.hf]: v && v !== (a && a.base[t.dataset.hf]) ? v : '' }); draw(); return; }
+        const p = cur(); if (!p) return;
         if (t.dataset.ap) { api.saveAppProfile(p.id, { [t.dataset.ap]: t.type === 'checkbox' ? t.checked : t.value }); if (['disabled', 'label', 'icon', 'color'].includes(t.dataset.ap)) draw(); return; }
         if (t.dataset.ainst) { api.setAppInstalled(p.id, t.dataset.ainst, t.checked); draw(); return; }
         if (t.dataset.alv) { const lv = Object.assign({}, p.levers || {}, { [t.dataset.alv]: t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value }); api.saveAppProfile(p.id, { levers: lv }); }
@@ -69,6 +83,8 @@ export function renderAppsTab(host, api, ui) {
         const s1 = e.target.closest('[data-asel]'); if (s1) { e.stopPropagation(); ui.appSel = s1.dataset.asel; draw(); return; }
         const b = e.target.closest('[data-aa]'); if (!b) return; e.stopPropagation(); const a = b.dataset.aa; const p = cur();
         if (a === 'newform') { ui.appSel = '__new'; draw(); return; }
+        if (a === 'hometheme') { b.disabled = true; await api.themeAppsAI((host.querySelector('[data-hnote]') || {}).value || ''); draw(); return; }
+        if (a === 'homereset') { api.resetAppSkins(); draw(); return; }
         if (a === 'create') {
             const v = k => host.querySelector(`[data-an="${k}"]`).value.trim();
             const key = await api.createApp({ request: v('request'), kit: v('kit'), label: v('label'), installOn: [...host.querySelectorAll('[data-anon]:checked')].map(x => x.dataset.anon) });

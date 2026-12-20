@@ -214,8 +214,44 @@ export function buildStory() {
     const own = (mem && mem.groups) || []; const ownKeys = new Set(own.map(g => String(g.name).toLowerCase()));
     const groups = [...(lib.groups || []).filter(g => !ownKeys.has(String(g.name).toLowerCase())), ...own];
     const apps = (lib.apps || []).some(a => a.type === 'mail') ? lib.apps : [...(lib.apps || []), { id: 'mail', icon: '✉️', label: 'Mail', color: '#3b82f6', type: 'mail' }];
-    return Object.assign({}, lib, { look: Object.assign({ textSize: 1.15, frost: 0.55 }, S().phoneLook || {}), clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
+    return Object.assign({}, lib, { appSkins: appSkinsNow(), look: Object.assign({ textSize: 1.15, frost: 0.55 }, S().phoneLook || {}), clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
 }
+/* ------------------------------------------------------------------ v4.24 home screen: app names, icons and colours per story */
+const SYSTEM_HOME_APPS = [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }, { id: 'phxplot', label: 'Plot', icon: '🎬', color: '#b45309', type: 'plot' }, { id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#6b7280', type: 'settings' }];
+function appSkinsNow() {
+    const m = mem(); if (!m) return {}; const out = {};
+    for (const [k, p] of Object.entries(m.appProfiles || {})) if (p && !k.startsWith('x-') && (p.label || p.icon || p.color)) out[k] = clean({ label: p.label, icon: p.icon, color: p.color });
+    for (const [k, v] of Object.entries(m.appSkins || {})) out[k] = Object.assign(out[k] || {}, clean(v || {}));
+    return out;
+}
+/** Built-in apps as they show on the home screen: [{ id, type, label, icon, color, base:{label,icon,color} }]. */
+export function homeApps() {
+    const lib = library(); const apps0 = (lib.apps || []).some(a => a.type === 'mail') ? lib.apps : [...(lib.apps || []), { id: 'mail', icon: '✉️', label: 'Mail', color: '#3b82f6', type: 'mail' }];
+    const sk = appSkinsNow();
+    return [...apps0, ...SYSTEM_HOME_APPS.filter(x => !apps0.some(a => a.id === x.id))].map(a => Object.assign({ id: a.id, type: a.type, base: { label: a.label, icon: a.icon, color: a.color } }, { label: a.label, icon: a.icon, color: a.color }, sk[a.id] || {}));
+}
+export function setAppSkin(id, patch) {
+    const m = mem(); if (!m) return; m.appSkins = m.appSkins || {}; const cur = Object.assign({}, m.appSkins[id] || {}, patch);
+    for (const k of Object.keys(cur)) if (!cur[k]) delete cur[k];
+    if (Object.keys(cur).length) m.appSkins[id] = cur; else delete m.appSkins[id];
+    if (m.appProfiles && m.appProfiles[id]) for (const k of Object.keys(patch)) delete m.appProfiles[id][k]; // the home screen editor is the one place for names/icons
+    state.memory.save(); rebuildEngine(); refreshPopout();
+}
+export function resetAppSkins() { const m = mem(); if (!m) return; m.appSkins = {}; for (const p of Object.values(m.appProfiles || {})) if (p) { delete p.label; delete p.icon; delete p.color; } state.memory.save(); rebuildEngine(); refreshPopout(); }
+/** The phone AI renames and re-icons the built-in apps to fit the story's world. */
+export async function themeAppsAI(note = '') {
+    const s = S(); const list = homeApps();
+    const user = `WORLD:\n${worldFor('apps')}\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nAPPS (id | what it does | current name | icon):\n${list.map(a => `${a.id} | ${APP_PURPOSE[a.type] || a.type} | ${a.label} | ${a.icon}`).join('\n')}${note ? `\n\nTHE USER WANTS: ${note}` : ''}`;
+    const t = toastr.info('Theming the home screen…', 'Phone Sim', { timeOut: 0 });
+    try {
+        const j = parseJsonLoose(await callPhoneAI({ system: P.APP_THEME_SYSTEM, user }, s, { maxTokens: 1500, label: 'theme apps', kind: 'suggest', noPhotos: true }));
+        const m = mem(); m.appSkins = m.appSkins || {}; let n = 0;
+        for (const x of Array.isArray(j.apps) ? j.apps : []) { const a = list.find(y => y.id === x.id); if (!a) continue; const v = clean({ label: String(x.label || '').trim().slice(0, 16) || undefined, icon: String(x.icon || '').trim().slice(0, 4) || undefined, color: hexColor(x.color) || undefined }); if (Object.keys(v).length) { m.appSkins[a.id] = Object.assign({}, m.appSkins[a.id] || {}, v); n++; } }
+        state.memory.save(); rebuildEngine(); refreshPopout();
+        toastr.success(`${n} app${n === 1 ? '' : 's'} renamed for this story.`, 'Phone Sim'); return n;
+    } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: theme failed'); return 0; } finally { toastr.clear(t); }
+}
+const APP_PURPOSE = { chats: 'text messaging', contacts: 'address book', phone: 'calls and voicemail', news: 'news headlines', feed: 'news/feed', board: 'job or quest postings', social: 'social media feed', browser: 'web search', login: 'secure work portal', notes: 'notes', gallery: 'photo library', camera: 'camera', mail: 'email inbox', plot: "the author's story-direction tool (out of world)", settings: 'phone settings' };
 /* ---------- SillyTavern's own images as defaults: card/persona avatars and the chat background */
 const norm = t => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 function stAvatarFor(c, base, s) {
@@ -3048,7 +3084,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { runWatcher, watcherAction, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

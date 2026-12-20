@@ -1,3 +1,4 @@
+import { APPS_CSS } from './phone-apps-css.js';
 // Phone CSS (v3 look + real app styles). Injected into each phone iframe.
 const CSS = `:root{--tx:rgba(250,250,255,.96);--tx2:rgba(240,242,255,.86);--ln:rgba(255,255,255,.26)}
 button{font:inherit;color:inherit}
@@ -221,4 +222,4 @@ const LOOK = `
 .qt-appbar{font-size:calc(.85rem * var(--phx-fs,1.15))}.qt-appbar .qt-header-avatar-main{width:30px;height:30px}.qt-appbar-avas{display:flex;gap:3px}.qt-appbar-avas .qt-header-avatar-circle{width:24px;height:24px}
 .qt-hint{font-size:calc(.62rem * var(--phx-fs,1.15))}
 `;
-export const PHONE_CSS_FN = () => CSS + LOOK;
+export const PHONE_CSS_FN = () => CSS + LOOK + APPS_CSS;

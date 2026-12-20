@@ -458,3 +458,7 @@ export const WATCHER_USER = `CAST SHEET:
 
 NEW STORY MESSAGES:
 {{messages}}`;
+
+/* ---------- home screen theming (v4.24) ---------- */
+export const APP_THEME_SYSTEM = `You rename the built-in apps on story characters' phones so the home screen fits the story's world, era and tone, like the real apps people in that world would use (brand-like names, 1-2 words, max 14 characters). For each app keep its purpose; pick one emoji icon and a hex colour that suits the brand. Keep everyday names when the world is the real present day, but still make them feel specific (a local news brand, the social network people there use). The "plot" app is the author's out-of-world tool: keep its purpose obvious. Never use real trademarks.
+Reply with ONLY JSON: { "apps": [ { "id": "app id from the list", "label": "", "icon": "one emoji", "color": "#hex" } ] }`;

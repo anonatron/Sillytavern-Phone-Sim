@@ -115,6 +115,13 @@ export function iframeMain() {
   // ---- app tabs
   document.addEventListener('click', e => { const t = e.target.closest('[data-tab]'); if (!t) return; const bar = t.parentNode; $$('[data-tab]', bar).forEach(x => x.classList.toggle('is-on', x === t));
     const scr = t.closest('.qt-screen'); $$('[data-pane]', scr).forEach(p => p.classList.toggle('is-on', p.dataset.pane === t.dataset.tab)); });
+  // ---- filters: a [data-filter] box hides non-matching [data-fitem] rows on its screen; [data-ftag] chips filter by data-tag
+  document.addEventListener('input', e => { const f = e.target.closest && e.target.closest('[data-filter]'); if (!f) return; const scr = f.closest('.qt-screen') || document; const q = f.value.trim().toLowerCase();
+    $$('[data-fitem]', scr).forEach(r => { r.style.display = !q || r.textContent.toLowerCase().includes(q) ? '' : 'none'; });
+    $$('.qco-letter', scr).forEach(h => { h.style.display = q ? 'none' : ''; }); });
+  document.addEventListener('click', e => { const t = e.target.closest('[data-ftag]'); if (!t) return; const scr = t.closest('.qt-screen'); const tag = t.dataset.ftag;
+    $$('[data-ftag]', t.parentNode).forEach(x => x.classList.toggle('is-on', x === t));
+    $$('[data-fitem]', scr).forEach(r => { r.style.display = !tag || r.dataset.tag === tag ? '' : 'none'; }); });
   // ---- search boxes
   document.addEventListener('keydown', e => {
     const s = e.target.closest && e.target.closest('[data-search]');
