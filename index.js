@@ -61,7 +61,7 @@ const DEFAULTS = {
     watcher: { mode: 'auto', every: 5 },
     narrator: { inject: true, depth: 1, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5 },
     // phone AI
-    ai: { appTokens: 8000, enabled: true, auto: true, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
+    ai: { appTokens: 8000, tokensByKind: {}, enabled: true, auto: true, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
     imgBase: '',                  // blank = <ST>/user/images/
     paths: { ...DEFAULT_PATHS },
     actions: DEFAULT_ACTIONS,
@@ -102,6 +102,7 @@ export function undoLast() {
 const tokGuess = t => Math.ceil(String(t || '').length / 4);
 const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules', 'actions', 'appfill', 'calls']);
 async function callPhoneAI(p, s, o = {}) {
+    { const kind = o.kind || callKind(p.system); const cap = Number(((s && s.ai && s.ai.tokensByKind) || {})[kind]); if (cap > 0) o = Object.assign({}, o, { maxTokens: cap }); }
     if (!o.noUndo) snapshot(o.label || 'phone AI result');
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = photoSheet({ eventId: o.eventId, text: p.user }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
     const out = await callPhoneAIRaw(p, s, o);
@@ -1899,7 +1900,7 @@ function parseAppReply(text, { partial = false } = {}) {
     if (!out.complete && !partial) throw new Error('The app reply was cut off before the end. Raise “Max tokens for building apps” in the Phone Sim settings, or ask for a smaller change.');
     return out;
 }
-const APP_TOKENS = () => Math.max(1000, Number(S().ai.appTokens) || 8000);
+const APP_TOKENS = () => Math.max(1000, Number((S().ai.tokensByKind || {}).apps) || Number(S().ai.appTokens) || 8000);
 const appSys = sys => sys.split('{{appKB}}').join(String(Math.max(8, Math.round(APP_TOKENS() * 3 / 1000)))); // ~3 bytes of code per token
 export async function buildAppFor(id, request) {
     const s = S(); if (!mem() || !id) return;
@@ -2521,7 +2522,7 @@ function setPath(p, v) { const s = S(); const ks = p.split('.'); let o = s; whil
 export function contextDashboard() {
     const s = S(); const m = mem(); const by = (m && m.usage && m.usage.byKind) || {}; const inj = state.injection || {};
     const st = (k) => by[k] || { calls: 0, inTok: 0, outTok: 0 };
-    const row = (key, kind, label, when, toggle, budget, extra = {}) => Object.assign({ key, kind, label, when, toggle, on: toggle ? !!getPath(s, toggle) : true, budget: budget ? Object.assign({ value: getPath(s, budget.path) }, budget) : null, tokens: kind === 'inject' ? (inj[key] || 0) : 0 }, kind === 'call' ? { ran: st(key).calls, inTok: st(key).inTok, outTok: st(key).outTok } : {}, extra);
+    const row = (key, kind, label, when, toggle, budget, extra = {}) => Object.assign({ key, kind, label, when, toggle, on: toggle ? !!getPath(s, toggle) : true, budget: budget ? Object.assign({ value: getPath(s, budget.path) }, budget) : null, tokens: kind === 'inject' ? (inj[key] || 0) : 0 }, kind === 'call' ? { ran: st(key).calls, inTok: st(key).inTok, outTok: st(key).outTok, cap: ((s.ai.tokensByKind || {})[key]) || '' } : {}, extra);
     return [
         row('direction', 'inject', 'Narrator direction (how to write <phone> tags)', 'every narrator turn', 'narrator.inject', null),
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
@@ -2540,9 +2541,15 @@ export function contextDashboard() {
         row('weave', 'call', 'Woven hand-off (prose)', 'when the queue changes', null, null, { note: s.story.queueStyle === 'woven' ? 'on (queue style: woven)' : 'off (queue style: ' + s.story.queueStyle + ')' }),
         row('lore', 'call', 'Lorebook drafts', 'after events and quests', null, null, { note: `${Object.values(s.lore.sources || {}).filter(x => x.on).length} sources on` }),
         row('pictures', 'call', 'Pictures', 'when photos need images', 'images.enabled', null),
+        row('apps', 'call', 'Build and edit apps with AI', 'on request', null, null),
         row('appfill', 'call', 'App content fills', 'on request', null, null),
         row('profiles', 'call', 'AI fill + contact generator', 'on request', null, null),
         row('suggest', 'call', '✨ Suggest / ⚡ Generate', 'on request', null, null),
+        row('scan', 'call', 'Detect cast', 'on request', null, null),
+        row('world', 'call', 'World sheet pull', 'on request', null, null),
+        row('actions', 'call', 'Custom phone actions', 'on request', null, null),
+        row('quests', 'call', 'Quest drafts', 'on request', null, null),
+        row('other', 'call', 'Everything else (older chats, picture naming…)', 'when needed', null, null),
     ];
 }
 export const CONTEXT_PRESETS = {

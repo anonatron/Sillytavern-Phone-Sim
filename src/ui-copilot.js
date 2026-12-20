@@ -8,12 +8,13 @@ export function renderCopilotTab(host, api, ui) {
         const tr = r => `<tr class="${r.on ? '' : 'is-off'}"><td>${r.toggle ? `<input type="checkbox" data-dt="${esc(r.toggle)}" ${r.on ? 'checked' : ''}>` : '<span title="always on or set elsewhere">•</span>'}</td>
           <td><b>${esc(r.label)}</b><br><small>${esc(r.when)}${r.note ? ' · ' + esc(r.note) : ''}</small></td>
           <td>${r.budget ? `<input class="text_pole" type="number" min="${r.budget.min}" max="${r.budget.max}" step="${r.budget.step}" data-db="${esc(r.budget.path)}" value="${esc(r.budget.value)}" style="width:76px"> <small>${esc(r.budget.label)}</small>` : ''}</td>
+          ${r.kind === 'call' ? `<td><input class="text_pole" type="number" min="100" max="200000" step="100" data-dtok="${esc(r.key)}" value="${esc(r.cap)}" placeholder="default" title="Max reply tokens for this kind of call. Blank = the built-in default for it." style="width:86px"> <small>max tok</small></td>` : ''}
           <td>${r.kind === 'inject' ? `≈ ${k(r.tokens)} tok now` : `${r.ran} run${r.ran === 1 ? '' : 's'}${r.ran ? ` · ~${k(Math.round((r.inTok + r.outTok) / r.ran))} tok each` : ''}`}</td></tr>`;
         host.innerHTML = `<small>Everything the phone adds to your story and every AI call it makes, in one place. Switch things off, set budgets, or pick a preset. Counts are for this chat (reset them in 🧠 Memory).</small>
       <div class="phx-dash-top"><div><b>≈ ${k(est.inj)} tokens</b> added to every narrator turn · background calls: up to <b>${est.maxCalls}</b> per turn${est.perCall ? ` (~${k(est.perCall)} tok each)` : ''}${est.expand ? ` · each phone tag ~${k(est.expand)} tok` : ''}</div>
         <div class="phx-row">${Object.entries(api.CONTEXT_PRESETS).map(([key, p]) => `<button class="menu_button" data-dp="${key}" title="${esc(p.about)}">${esc(p.label)}</button>`).join('')}</div></div>
       <h4>Added to the narrator prompt</h4><table class="phx-dash">${rows.filter(r => r.kind === 'inject').map(tr).join('')}</table>
-      <h4>Phone AI calls</h4><table class="phx-dash">${rows.filter(r => r.kind === 'call').map(tr).join('')}</table>
+      <h4>Phone AI calls</h4><small>“max tok” caps the reply length of each kind of call. Leave it blank for the built-in default, or set it as high as your API allows.</small><table class="phx-dash">${rows.filter(r => r.kind === 'call').map(tr).join('')}</table>
       <h4>🔌 Integrations</h4>${(() => { const st = api.integrationStatus(); const t = st.des.tracker; return `<div class="phx-idea">🐰 <span style="flex:1">BunnyMo: ${st.bunnymo.found} profile${st.bunnymo.found === 1 ? '' : 's'} with tags.</span></div>
         <div class="phx-idea">🔭 <span style="flex:1">TunnelVision ${st.tunnel.installed ? 'found' : 'not found'}; lorebook keywords ${st.tunnel.skipping ? 'skipped' : 'written'}.</span></div>
         <div class="phx-idea">💀 <span style="flex:1">Doom's Enhancement Suite ${st.des.installed ? 'found' : 'not found'}${t ? `: ${esc([t.time, t.date, t.weather, t.temperature, t.location].filter(Boolean).join(' · '))}${st.des.present.length ? ' · present: ' + esc(st.des.present.join(', ')) : ''}` : '.'}</span></div>`; })()}
@@ -32,6 +33,7 @@ export function renderCopilotTab(host, api, ui) {
         e.stopPropagation(); const t = e.target;
         if (t.dataset.dt) { api.setDashboard(t.dataset.dt, t.checked); draw(); }
         if (t.dataset.db) { api.setDashboard(t.dataset.db, Number(t.value)); draw(); }
+        if (t.dataset.dtok) { const s = api.S(); s.ai.tokensByKind = s.ai.tokensByKind || {}; const v = Number(t.value); if (v > 0) s.ai.tokensByKind[t.dataset.dtok] = v; else delete s.ai.tokensByKind[t.dataset.dtok]; api.saveSettings(); }
         if (t.dataset.dc) { api.setDashboard(t.dataset.dc, t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value); }
     });
     host.addEventListener('click', async e => {

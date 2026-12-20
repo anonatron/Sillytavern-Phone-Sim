@@ -64,7 +64,7 @@ function settingsHtml(s) {
       <label>Expansion <select class="text_pole" data-s="ai.expansion">${opt('faithful', s.ai.expansion, 'Faithful (only the narrator\'s texts)')}${opt('light', s.ai.expansion, 'Light (small realistic touches)')}${opt('rich', s.ai.expansion, 'Rich (extra texts, calls, app content)')}</select></label>
       <label>Story messages sent <input class="text_pole" type="number" min="2" max="40" data-s="ai.contextMessages" value="${s.ai.contextMessages}"></label>
       <label>Max reply tokens <input class="text_pole" type="number" min="300" max="200000" step="100" data-s="ai.maxTokens" value="${s.ai.maxTokens}"></label>
-      <label title="Building or editing an app with AI. Bigger apps need more. Set it as high as your API allows.">Max tokens for building apps <input class="text_pole" type="number" min="1000" max="200000" step="1000" data-s="ai.appTokens" value="${s.ai.appTokens}"></label>
+      <label title="Building or editing an app with AI. Bigger apps need more. Set it as high as your API allows. Every other kind of call has its own limit in Phones & cast → 🧭 Co-pilot & context.">Max tokens for building apps <input class="text_pole" type="number" min="1000" max="200000" step="1000" data-s="ai.appTokens" value="${s.ai.appTokens}"></label>
       <label>Temperature (custom) <input class="text_pole" type="number" min="0" max="2" step="0.05" data-s="ai.temperature" value="${s.ai.temperature}"></label>
     </div>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.replies" ${s.ai.replies ? 'checked' : ''}> Contacts answer when you text from the phone</label>
