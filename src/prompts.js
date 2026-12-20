@@ -391,8 +391,18 @@ Technical rules: HTML body content, CSS and vanilla JS only, no external resourc
 ${APP_API}
 - Keep it under ~{{appKB}} KB total.
 
-Return only the sections you change, each one complete (a returned section replaces the old one whole; a section you leave out stays as it is). Always end with ===END===.
-${APP_FORMAT}`;
+Edit surgically, like a code diff: send only the lines that change, never the whole app. For each change, write a patch under the section it belongs to:
+===PATCH JS===
+<<<<<<< SEARCH
+(the exact current lines to replace, copied character for character, with enough lines to be unique)
+=======
+(the new lines)
+>>>>>>> REPLACE
+- Use as many SEARCH/REPLACE blocks as needed, in one ===PATCH HTML===, ===PATCH CSS=== or ===PATCH JS=== section each.
+- To add code, SEARCH a nearby line and REPLACE it with that line plus the new code.
+- Only when a section changes almost completely, send it whole as ===HTML===, ===CSS=== or ===JS=== instead.
+- Add ===META=== with the JSON fields only if the name, icon, colour or description change.
+- Nothing before the first section or after ===END===. Always end with ===END===.`;
 export const KIT_EDIT_SYSTEM = `You adjust a built-in phone app kit (forum, game or shop) for an interactive story. You can change its description, its story context and its levers (the kit's settings). Apply the requested change as far as these allow.
 Reply with ONLY JSON: { "label": "", "icon": "", "about": "", "context": "", "levers": { ... }, "note": "one line on anything the kit cannot do" }`;
 

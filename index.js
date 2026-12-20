@@ -1889,6 +1889,28 @@ export async function scanCast() {
     } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: scan failed'); } finally { toastr.clear(t); }
 }
 /** App code replies come as ===META=== / ===HTML=== / ===CSS=== / ===JS=== / ===END=== sections (older replies: JSON). */
+/** SEARCH/REPLACE blocks from a ===PATCH X=== section. */
+function parsePatches(t) {
+    const out = []; const re = /<{5,}\s*SEARCH[ \t]*\n([\s\S]*?)\n?={5,}[ \t]*\n([\s\S]*?)\n?>{5,}\s*REPLACE/g; let m;
+    while ((m = re.exec(String(t || '')))) out.push({ search: m[1], replace: m[2] });
+    return out;
+}
+/** Applies patches to code: exact match first, then a match that ignores indentation and trailing spaces. Returns { code, failed[] }. */
+function applyPatches(code, patches) {
+    let cur = String(code || ''); const failed = [];
+    for (const p of patches || []) {
+        if (!p.search.trim()) { cur = cur + (cur.endsWith('\n') ? '' : '\n') + p.replace; continue; }
+        const i = cur.indexOf(p.search);
+        if (i >= 0 && cur.indexOf(p.search, i + 1) < 0) { cur = cur.slice(0, i) + p.replace + cur.slice(i + p.search.length); continue; }
+        if (i >= 0) { cur = cur.slice(0, i) + p.replace + cur.slice(i + p.search.length); continue; } // several matches: first one
+        const lines = cur.split('\n'); const want = p.search.split('\n').map(l => l.trim()).filter((l, k, a) => l || (k > 0 && k < a.length - 1));
+        const norm = lines.map(l => l.trim()); let at = -1;
+        for (let k = 0; k + want.length <= norm.length && at < 0; k++) { let ok = true; for (let q = 0; q < want.length; q++) if (norm[k + q] !== want[q]) { ok = false; break; } if (ok) at = k; }
+        if (at < 0) { failed.push(p.search.split('\n').find(l => l.trim()) || p.search); continue; }
+        lines.splice(at, want.length, ...p.replace.split('\n')); cur = lines.join('\n');
+    }
+    return { code: cur, failed };
+}
 /** Does a code section look finished (balanced braces/tags, JS that parses)? */
 function sectionWhole(kind, code) {
     const t = String(code || '').trim(); if (!t) return false;
@@ -1900,15 +1922,16 @@ function sectionWhole(kind, code) {
 }
 function parseAppReply(text, { partial = false } = {}) {
     const raw = String(text || '');
-    const parts = {}; const re = /^[ \t]*===\s*(META|HTML|CSS|JS|END)\s*===[ \t]*$/gim; let mm; const marks = [];
-    while ((mm = re.exec(raw))) marks.push({ k: mm[1].toUpperCase(), at: mm.index, end: mm.index + mm[0].length });
+    const parts = {}; const re = /^[ \t]*===\s*(META|HTML|CSS|JS|END|PATCH\s+(?:HTML|CSS|JS))\s*===[ \t]*$/gim; let mm; const marks = [];
+    while ((mm = re.exec(raw))) marks.push({ k: mm[1].toUpperCase().replace(/\s+/g, '_'), at: mm.index, end: mm.index + mm[0].length });
     if (!marks.length) { const j = parseJsonLoose(raw); return Object.assign({ complete: true }, j); }
     marks.forEach((x, i) => { if (x.k !== 'END') parts[x.k] = raw.slice(x.end, i + 1 < marks.length ? marks[i + 1].at : raw.length).replace(/^\s*\n|\n\s*$/g, '').replace(/^```[a-z]*\n?|\n?```$/g, ''); });
     let meta = {}; if (parts.META) { try { meta = parseJsonLoose(parts.META); } catch (e) { /* keep going */ } }
     const out = Object.assign({}, meta, { complete: marks.some(x => x.k === 'END') });
     if (parts.HTML != null) out.html = parts.HTML; if (parts.CSS != null) out.css = parts.CSS; if (parts.JS != null) out.js = parts.JS;
+    for (const k of ['HTML', 'CSS', 'JS']) if (parts['PATCH_' + k] != null) (out.patches = out.patches || {})[k.toLowerCase()] = parsePatches(parts['PATCH_' + k]);
     // Some models finish the code but forget the ===END=== line: accept the reply when its last section is whole.
-    if (!out.complete) { const last = marks.filter(x => x.k !== 'END').pop(); if (last && last.k !== 'META' && sectionWhole(last.k, parts[last.k])) out.complete = true; }
+    if (!out.complete) { const last = marks.filter(x => x.k !== 'END').pop(); if (last && last.k.startsWith('PATCH_') && /^>{5,}\s*REPLACE\s*$/m.test(parts[last.k].trim().split('\n').pop())) out.complete = true; else if (last && last.k !== 'META' && sectionWhole(last.k, parts[last.k])) out.complete = true; }
     if (!out.complete && !partial) throw new Error(`The app reply stopped in the middle of its ${(marks.filter(x => x.k !== 'END').pop() || {}).k || 'code'} section after about ${tokGuess(raw)} tokens. If SillyTavern's console shows finish_reason "length", your API or model capped the reply below your limit (${APP_TOKENS()}); if it shows "stop", the model ended early, so ask for a smaller change or try again.`);
     return out;
 }
@@ -2500,8 +2523,12 @@ export async function editAppAI(id, change) {
         const cur = `===META===\n${JSON.stringify({ label: p.label, icon: p.icon, color: p.color, about: p.about })}\n===HTML===\n${base.html || ''}\n===CSS===\n${base.css || ''}\n===JS===\n${base.js || ''}\n===END===`;
         const user = `CURRENT APP:\n${cur}\n\nSAVED DATA (PHX.state on ${owner ? nameOf(owner) : 'a'} phone; keep it compatible):\n${JSON.stringify(saved || {}).slice(0, 3000)}\n\nOWNER: ${owner ? charSheetFor(owner) : '(several characters)'}\n\nSTORY RIGHT NOW:\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nCHANGE: ${change}\n\nWrite the changed sections now.`;
         const j = (await callAppAI({ system: appSys(P.APP_EDIT_SYSTEM), user }, s, { maxTokens: APP_TOKENS(), label: `edit ${p.label}` }));
-        if (j.html == null && j.js == null && j.css == null && !j.label) throw new Error('The AI returned no changes.');
-        const next = { html: j.html ?? base.html, css: j.css ?? base.css, js: j.js ?? base.js };
+        if (j.html == null && j.js == null && j.css == null && !j.patches && !j.label) throw new Error('The AI returned no changes.');
+        const next = { html: j.html ?? base.html, css: j.css ?? base.css, js: j.js ?? base.js }; const missed = [];
+        for (const [k, list] of Object.entries(j.patches || {})) { const r = applyPatches(next[k], list); next[k] = r.code; r.failed.forEach(f => missed.push(`${k.toUpperCase()}: ${f.trim().slice(0, 60)}`)); if (list.length > r.failed.length) j[k] = j[k] ?? ''; }
+        const total = Object.values(j.patches || {}).reduce((n, l) => n + l.length, 0);
+        if (total && missed.length === total && j.html == null && j.css == null && j.js == null) throw new Error(`None of the AI's changes could be placed (the code they pointed at was not found): ${missed.slice(0, 3).join(' · ')}. Try again.`);
+        if (missed.length) toastr.warning(`${missed.length} change${missed.length === 1 ? '' : 's'} could not be placed because the code it pointed at was not found: ${missed.slice(0, 3).join(' · ')}`, 'Phone Sim', { timeOut: 8000 });
         if (next.html === base.html && next.css === base.css && next.js === base.js && (p.html || p.js)) throw new Error('The AI sent back the same code, so nothing changed. Try describing the change in more detail.');
         saveAppProfile(id, Object.assign({ label: j.label || p.label, icon: j.icon || p.icon, color: j.color || p.color, about: j.about || p.about }, next, { edited: Date.now() }));
         const what = ['html', 'css', 'js'].filter(k => j[k] != null).map(k => k.toUpperCase()).join(', ');
