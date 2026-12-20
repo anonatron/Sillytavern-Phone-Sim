@@ -106,6 +106,17 @@ function settingsHtml(s) {
     </div>
     <label class="checkbox_label"><input type="checkbox" data-s="story.badge" ${s.story.badge ? 'checked' : ''}> Show the 📱 queue badge next to the Send button ${rst('story.badge')}</label>
 
+    <h4>🌤 Weather &amp; story date</h4>
+    <div class="phx-grid2">
+      <label class="checkbox_label"><input type="checkbox" data-s="weather.enabled"> Weather app on every phone</label>
+      <label class="checkbox_label"><input type="checkbox" data-s="weather.inject"> Tell the narrator today's weather and the next days</label>
+      <label>Update every <span class="phx-row"><input class="text_pole" type="number" min="1" max="50" data-s="weather.every" style="width:70px"> turns</span></label>
+      <label>Days ahead in the narrator note <input class="text_pole" type="number" min="0" max="6" data-s="weather.ahead"></label>
+      <label>Units <select class="text_pole" data-s="weather.units"><option value="F">°F</option><option value="C">°C</option></select></label>
+      <label>Climate <select class="text_pole" data-s="weather.climate"><option value="auto">Guess from the location</option><option value="temperate">Temperate</option><option value="coastal">Coastal / mild</option><option value="continental">Continental (cold winters)</option><option value="desert">Desert</option><option value="tropical">Tropical</option><option value="subarctic">Subarctic</option></select></label>
+      <label class="checkbox_label phx-span2"><input type="checkbox" data-s="weather.askStart"> Ask for the story's start date (MM-DD, 24 h time, weekday) when a chat has none</label>
+    </div>
+    <small>No AI call: today follows the DES tracker when it has weather, and the forecast shifts gradually with the season. Rain, storms, snow, sleet and hail never last two days in a row. Set the start date from the phone's Settings app (📅 Story start date).</small>
     <h4>Events</h4>
     <small>Create and edit events in <b>Phones & cast → 📣 Events</b>, or the 🎬 Plot app on the phone.</small>
     <label class="checkbox_label"><input type="checkbox" data-s="events.enabled" ${s.events.enabled ? 'checked' : ''}> Let events fire before my turns ${rst('events.enabled')}</label>
@@ -270,6 +281,7 @@ export async function initSettingsUi(api) {
             if (/^style\./.test(t.dataset.s)) styleNote(wrap);
             if (/^(narrator|enabled|story|style)/.test(t.dataset.s)) { api.updateInjection(); api.refreshQueueUi && api.refreshQueueUi(); }
             if (t.dataset.s === 'fx') { api.decorateAll(); api.refreshPopout(); }
+            if (/^weather\./.test(t.dataset.s)) { if (['weather.climate', 'weather.enabled'].includes(t.dataset.s)) { const m0 = api.state.memory.mem; if (m0 && m0.weather) { m0.weather.days = {}; m0.weather.climate = null; } } api.runWeather(true); api.rebuildEngine(); api.updateInjection(); api.refreshPopout(); }
             if (/^phoneLook\./.test(t.dataset.s)) { api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); }
             if (/^(phoneLinesVisible|liveReveal|autoWeather|autoHackFx|flavorChats|fillerMode|imgBase|inline|showChip|inlineLast|enabled|narrator.legacyTags)$/.test(t.dataset.s)) { api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); }
         }

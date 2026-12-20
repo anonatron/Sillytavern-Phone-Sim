@@ -677,6 +677,23 @@ export function createEngine(story, opts = {}) {
                 extra = ns.map((n, i) => detailScreen(`${A}-${i}`, n.title || 'Note', `<div style="padding:8px"><div class="qn-edit" ${ctx.interactive ? `contenteditable="true" data-note="${esc(A)}" data-idx="${i}" data-key="${hash32((n.title || '') + '|' + (n.body || ''))}" data-title="${esc(n.title || '')}"` : ''}>${esc(n.body || n.title || '')}</div></div>`)).join('');
                 return wrap(body, extra);
             }
+            case 'weather': { // v4.32: one shared forecast for every phone, built without an AI call
+                const W = story.weather || {}; const wk = W.week || []; const td = wk.find(d => d.today) || null;
+                const ICON = { sunny: '☀️', partly: '⛅', cloudy: '☁️', fog: '🌫️', windy: '🌬️', drizzle: '🌦️', rain: '🌧️', storm: '⛈️', snow: '🌨️', sleet: '🌨️', hail: '🧊', heat: '🥵', cold: '🥶' };
+                const LABEL = { sunny: 'Sunny', partly: 'Partly cloudy', cloudy: 'Cloudy', fog: 'Foggy', windy: 'Windy', drizzle: 'Drizzle', rain: 'Rain', storm: 'Thunderstorms', snow: 'Snow', sleet: 'Sleet', hail: 'Hail', heat: 'Hot', cold: 'Bitter cold' };
+                const T = f => f == null ? '–' : W.units === 'C' ? Math.round((f - 32) * 5 / 9) + '°' : Math.round(f) + '°';
+                if (!W.today || !td || !td.cond) { const body = `<div class="qw qw-none"><div class="qw-hero"><div class="qw-big">🗓️</div><div class="qw-cond">No story date yet</div><small>Set when the story starts to see the weather and the week ahead.</small>${ctx.interactive ? '<button class="qw-btn" data-act="setaction" data-a="setstart">Set the start date</button>' : ''}</div></div>`; return wrap(body); }
+                const dd = W.today.slice(5).replace('-', '/');
+                const body = `<div class="qw qw-${esc(td.cond)}"><div class="qw-fx"><i></i><i></i><i></i></div><div class="qw-hero">
+                    <div class="qw-place">${esc(W.location || 'Current location')}</div>
+                    <div class="qw-temp">${T(td.now != null ? td.now : td.hi)}</div>
+                    <div class="qw-cond">${ICON[td.cond] || ''} ${esc(LABEL[td.cond] || td.cond)}</div>
+                    <div class="qw-hilo">H ${T(td.hi)} · L ${T(td.lo)}</div>
+                    <div class="qw-date">${esc(td.day)} · ${esc(dd)}${W.time ? ' · ' + esc(W.time) : ''}</div></div>
+                  ${[['This week', wk], ['Next week', W.next || []]].filter(([, l]) => l.length && l.some(d => d.cond)).map(([title, list]) => `<div class="qw-week glass"><div class="qw-wtitle">${title}</div>${list.map(d => `<div class="qw-day${d.today ? ' is-today' : ''}${d.past ? ' is-past' : ''}"><b>${esc(d.today ? 'Today' : d.day.slice(0, 3))}</b><span class="qw-ic">${ICON[d.cond] || '·'}</span><small>${esc(LABEL[d.cond] || '')}</small><span class="qw-t"><b>${T(d.hi)}</b> ${T(d.lo)}</span></div>`).join('')}</div>`).join('')}
+                  ${W.climate ? `<div class="qw-foot">${esc(W.climate)} climate</div>` : ''}</div>`;
+                return wrap(body);
+            }
             case 'camera': { // the owner's own camera: the shutter asks the phone AI what they would photograph right now
                 const galleryId = (APPS.find(a => a.type === 'gallery') || { id: 'gallery' }).id;
                 const shots = ((extraFeeds && extraFeeds[A]) || []).filter(x => x && typeof x === 'object' && x.img).slice().reverse();
@@ -775,7 +792,7 @@ export function createEngine(story, opts = {}) {
 
     // ctx = { seed, prior:[lines], history:[chat summaries], live, interactive, extraFeeds:{appId:[items]}, customApps:[...] }
     /* v4.27 home screen: folders (Inbox, World, Utilities, Media) until the user arranges their own (story.homeLayout) */
-    const HOME_FOLDERS = [['Inbox', ['chats', 'contacts', 'phone', 'mail']], ['World', ['news', 'board', 'login', 'browser', 'forum']], ['Utilities', ['settings', 'plot', 'notes']], ['Media', ['social', 'gallery', 'camera']]];
+    const HOME_FOLDERS = [['Inbox', ['chats', 'contacts', 'phone', 'mail']], ['World', ['news', 'board', 'login', 'browser', 'forum', 'weather']], ['Utilities', ['settings', 'plot', 'notes']], ['Media', ['social', 'gallery', 'camera']]];
     function homeModel(allApps) {
         const ids = new Set(allApps.map(a => a.id)), used = new Set(), out = [];
         const L = Array.isArray(story.homeLayout) && story.homeLayout.length ? story.homeLayout : null;

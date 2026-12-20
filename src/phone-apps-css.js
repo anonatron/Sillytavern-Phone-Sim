@@ -181,4 +181,58 @@ export const APPS_CSS = `
 .qt-app .qt-app-ic{position:relative}
 .qt-app.is-merge .qt-app-ic{transform:scale(1.15);box-shadow:0 0 0 3px #fff,0 0 18px rgba(255,255,255,.6)}
 @keyframes qt-hold{to{clip-path:inset(0 0 0 0)}}
+
+/* v4.32 weather */
+.qx-weather{--qx-bg:#0b1220;--qx-fg:#fff}
+.qw{position:relative;min-height:100%;padding:14px 12px 18px;color:#fff;overflow:hidden;background:linear-gradient(180deg,#3b82c4,#69a9e0)}
+.qw-fx{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.qw-fx i{position:absolute;inset:-50%;display:block}
+.qw-hero{position:relative;text-align:center;padding:18px 0 14px;text-shadow:0 1px 6px rgba(0,0,0,.35)}
+.qw-place{font-size:calc(15px*var(--phx-fs,1));font-weight:600;opacity:.95}
+.qw-temp{font-size:calc(64px*var(--phx-fs,1));font-weight:200;line-height:1.05}
+.qw-cond{font-size:calc(16px*var(--phx-fs,1));font-weight:600}
+.qw-hilo,.qw-date{font-size:calc(13px*var(--phx-fs,1));opacity:.9;margin-top:2px}
+.qw-week{position:relative;margin-top:8px;border-radius:16px;padding:8px 10px;background:rgba(0,0,0,.22);backdrop-filter:blur(10px)}
+.qw-wtitle{font-size:11px;text-transform:uppercase;letter-spacing:.06em;opacity:.75;padding:2px 0 6px;border-bottom:1px solid rgba(255,255,255,.18)}
+.qw-day{display:grid;grid-template-columns:52px 30px 1fr auto;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.1);font-size:calc(13px*var(--phx-fs,1))}
+.qw-day:last-child{border-bottom:0}.qw-day small{opacity:.8}.qw-day.is-past{opacity:.5}.qw-day.is-today{font-weight:700}
+.qw-ic{font-size:18px;text-align:center}.qw-t{white-space:nowrap}.qw-t b{margin-right:4px}
+.qw-foot{position:relative;text-align:center;font-size:11px;opacity:.7;margin-top:8px}
+.qw-btn{margin-top:10px;border:0;border-radius:99px;padding:7px 14px;background:#fff;color:#0b4a7a;font-weight:700}
+.qw-none{background:linear-gradient(180deg,#334155,#64748b)}.qw-big{font-size:48px}
+.qw-sunny{background:linear-gradient(180deg,#1e88e5,#64b5f6 60%,#ffd54f)}
+.qw-sunny .qw-fx i:first-child{inset:auto;top:-60px;right:-60px;width:220px;height:220px;border-radius:50%;background:radial-gradient(circle,rgba(255,236,150,.95),rgba(255,200,60,.35) 45%,transparent 70%);animation:qw-pulse 6s ease-in-out infinite}
+.qw-heat{background:linear-gradient(180deg,#f57c00,#ffb74d 60%,#ffe082)}
+.qw-heat .qw-fx i:first-child{background:repeating-linear-gradient(180deg,transparent 0 18px,rgba(255,255,255,.08) 18px 20px);animation:qw-shimmer 3s linear infinite}
+.qw-partly{background:linear-gradient(180deg,#3d7cc0,#90b8e0)}
+.qw-cloudy,.qw-windy{background:linear-gradient(180deg,#5b6b7d,#98a6b5)}
+.qw-partly .qw-fx i,.qw-cloudy .qw-fx i{inset:auto;width:220px;height:70px;border-radius:50px;background:rgba(255,255,255,.35);filter:blur(6px);animation:qw-drift 26s linear infinite}
+.qw-partly .qw-fx i:nth-child(1),.qw-cloudy .qw-fx i:nth-child(1){top:40px;left:-240px}
+.qw-partly .qw-fx i:nth-child(2),.qw-cloudy .qw-fx i:nth-child(2){top:120px;left:-300px;animation-duration:34s;opacity:.7}
+.qw-partly .qw-fx i:nth-child(3),.qw-cloudy .qw-fx i:nth-child(3){top:200px;left:-260px;animation-duration:40s;opacity:.5}
+.qw-windy .qw-fx i{background:repeating-linear-gradient(170deg,transparent 0 40px,rgba(255,255,255,.18) 40px 42px,transparent 42px 90px);animation:qw-wind 1.6s linear infinite}
+.qw-fog{background:linear-gradient(180deg,#8f9aa6,#c3cbd3)}
+.qw-fog .qw-fx i{inset:auto;left:-50%;width:200%;height:60px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.45),transparent);filter:blur(10px);animation:qw-fogmove 14s ease-in-out infinite alternate}
+.qw-fog .qw-fx i:nth-child(1){top:60px}.qw-fog .qw-fx i:nth-child(2){top:170px;animation-duration:19s}.qw-fog .qw-fx i:nth-child(3){top:280px;animation-duration:23s}
+.qw-drizzle,.qw-rain{background:linear-gradient(180deg,#37474f,#607d8b)}
+.qw-storm{background:linear-gradient(180deg,#1c2331,#3a4556)}
+.qw-drizzle .qw-fx i:first-child,.qw-rain .qw-fx i:first-child,.qw-storm .qw-fx i:first-child{background:repeating-linear-gradient(105deg,transparent 0 9px,rgba(200,225,255,.45) 9px 10px,transparent 10px 22px);background-size:100% 120px;animation:qw-rain .45s linear infinite}
+.qw-drizzle .qw-fx i:first-child{opacity:.45;animation-duration:.8s}
+.qw-storm .qw-fx i:nth-child(2){background:#fff;opacity:0;animation:qw-flash 7s infinite}
+.qw-snow,.qw-cold{background:linear-gradient(180deg,#6f8fb0,#c9d9ea)}
+.qw-snow .qw-fx i,.qw-sleet .qw-fx i,.qw-hail .qw-fx i{background-image:radial-gradient(circle,rgba(255,255,255,.95) 0 2px,transparent 3px),radial-gradient(circle,rgba(255,255,255,.7) 0 1.5px,transparent 2.5px);background-size:46px 46px,29px 29px;background-position:0 0,13px 21px;animation:qw-snow 9s linear infinite}
+.qw-snow .qw-fx i:nth-child(2){animation-duration:14s;opacity:.6}
+.qw-sleet{background:linear-gradient(180deg,#4b5d70,#8ea2b5)}
+.qw-sleet .qw-fx i:nth-child(2){background:repeating-linear-gradient(100deg,transparent 0 12px,rgba(220,235,255,.4) 12px 13px,transparent 13px 26px);animation:qw-rain .6s linear infinite}
+.qw-hail{background:linear-gradient(180deg,#3e4b5a,#7c8b9b)}
+.qw-hail .qw-fx i{background-size:34px 34px,22px 22px;animation-duration:2.2s}
+.qw-cold .qw-fx i:first-child{background:radial-gradient(ellipse at top,rgba(255,255,255,.45),transparent 60%)}
+@keyframes qw-pulse{50%{transform:scale(1.08);opacity:.85}}
+@keyframes qw-drift{to{transform:translateX(780px)}}
+@keyframes qw-rain{to{background-position:0 120px}}
+@keyframes qw-snow{to{transform:translateY(46px)}}
+@keyframes qw-flash{0%,91%,95%,100%{opacity:0}92%,94%{opacity:.55}93%{opacity:.1}}
+@keyframes qw-fogmove{to{transform:translateX(25%)}}
+@keyframes qw-wind{to{transform:translateX(90px)}}
+@keyframes qw-shimmer{to{transform:translateY(20px)}}
 `;

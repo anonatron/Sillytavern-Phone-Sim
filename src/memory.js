@@ -392,6 +392,7 @@ export class PhoneMemory {
     tick({ day, time, date, dateText } = {}) {
         if (!this.mem) return;
         const c = this.mem.clock; const toMin = t => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ''); return m ? +m[1] * 60 + +m[2] : null; };
+        const day0 = c.day;
         if (date) c.date = date;
         if (dateText !== undefined) c.dateText = dateText ? String(dateText).slice(0, 60) : null;
         if (Number.isFinite(day) && day > 0 && (c.day == null || day >= c.day)) { if (day > (c.day || 0)) c.time = null; c.day = day; }
@@ -401,6 +402,8 @@ export class PhoneMemory {
             else if (!c.time || dayGiven || toMin(time) >= toMin(c.time)) c.time = time;
         }
         if (c.day == null) c.day = 1;
+        // v4.32: a known calendar date moves with the story day when nothing else set it
+        if (!date && c.date && day0 != null && c.day > day0) { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(c.date); if (m) { const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] + (c.day - day0))); c.date = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`; c.dateText = null; } }
         c.updated = Date.now();
     }
     phone(id) {

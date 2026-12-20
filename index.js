@@ -34,6 +34,7 @@ import { newRule, ruleHolds, markRule, scopeIds, ruleSummary, PHOTO_WHERE } from
 import { KITS, KIT_LEVERS, kitDefaults, kitCode } from './src/appkits.js';
 import { defaultIntegrationSettings, parseBunnyBlocks, tagsFor, skipKeywords, tunnelVisionInstalled, desInstalled, desTracker, DES_EVENT } from './src/integrations.js';
 import * as NAMES from './src/names.js';
+import * as WX from './src/weather.js';
 import { defaultLoreSettings, effectiveDefaults, bookName, defaultsText, toEntry, gateEntries } from './src/lore.js';
 
 const MODULE = 'phone_sim';
@@ -85,6 +86,7 @@ const DEFAULTS = {
     images: defaultImageSettings(), // picture generation, OFF by default
     usage: { inPrice: 0, outPrice: 0, imagePrice: 0 }, // $ per 1M tokens / per picture, for the usage meter (0 = don't show cost)
     npcs: { enabled: true, narrator: 'auto', narratorMax: 1, phoneMax: 3, privacy: 'auto', offscreen: 'auto', offscreenMax: 3, promoteAfter: 5 }, // v4.29 NPCs and scene privacy
+    weather: { enabled: true, every: 1, units: 'F', climate: 'auto', inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
     names: { tellReal: true }, // v4.30 secret names: tell the AIs which real name never to use
     canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {} }, // v4.28 canon and conflicts
     feeds: { newsDaily: true, forumDaily: false }, // v4.27: a new edition of the shared News (and Forum) each story day
@@ -232,13 +234,14 @@ export function buildStory() {
     const own = (mem && mem.groups) || []; const ownKeys = new Set(own.map(g => String(g.name).toLowerCase()));
     const groups = [...(lib.groups || []).filter(g => !ownKeys.has(String(g.name).toLowerCase())), ...own];
     const apps = withBuiltinApps(lib.apps);
-    return Object.assign({}, lib, { renamedIds: (mem && mem.renamedIds) || {}, networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, appSkins: appSkinsNow(), look: Object.assign({ textSize: 1.15, frost: 0.55 }, S().phoneLook || {}), clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
+    return Object.assign({}, lib, { weather: weatherModel(), renamedIds: (mem && mem.renamedIds) || {}, networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, appSkins: appSkinsNow(), look: Object.assign({ textSize: 1.15, frost: 0.55 }, S().phoneLook || {}), clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
 }
 /** Library apps plus the built-ins every phone has (Mail, and from v4.27 the Forum). */
 function withBuiltinApps(apps) {
     const out = [...(apps || [])];
     if (!out.some(a => a.type === 'mail')) out.push({ id: 'mail', icon: '✉️', label: 'Mail', color: '#3b82f6', type: 'mail' });
     if (!out.some(a => a.type === 'forum' || a.id === 'forum')) out.push({ id: 'forum', icon: '🗨️', label: 'Forum', color: '#ff4500', type: 'forum' });
+    if (S().weather && S().weather.enabled !== false && !out.some(a => a.type === 'weather')) out.push({ id: 'weather', icon: '🌤️', label: 'Weather', color: '#0ea5e9', type: 'weather' });
     return out;
 }
 /** App ids whose content is one shared feed for every phone (News-type apps and the forum). */
@@ -687,6 +690,60 @@ function phoneOf(id) {
     for (const [k, items] of Object.entries(pub)) feeds[k] = [...(feeds[k] || []), ...items.filter(near)].slice(k === 'forum' ? -120 : -40);
     return Object.assign({}, ph, { feeds });
 }
+/* ------------------------------------------------------------------ v4.32 weather */
+function storyDate() { const m = mem(); return (m && m.clock && /^\d{4}-\d{2}-\d{2}$/.test(m.clock.date || '')) ? m.clock.date : ''; }
+function weatherClimate() {
+    const s = S(); const m = mem(); const w = (m && m.weather) || {};
+    if (s.weather.climate && s.weather.climate !== 'auto') return s.weather.climate;
+    if (w.climate) return w.climate;
+    const g = WX.guessClimate([(state.des && state.des.location) || '', JSON.stringify((m && m.world) || {}).slice(0, 2000)].join(' ')); return g || 'temperate';
+}
+/** Recompute today's weather and the forecast (no AI call). force = ignore the every-N-turns setting. */
+export function runWeather(force = false) {
+    const s = S(); const m = mem(); if (!m || !s.weather || s.weather.enabled === false) return false;
+    const today = storyDate(); if (!today) return false;
+    const w = m.weather = m.weather || {};
+    const every = Math.max(1, Number(s.weather.every) || 1); const turn = m.turn || 0;
+    if (!force && w.lastTurn != null && w.today === today && turn - w.lastTurn < every) return false;
+    if (!w.climate) w.climate = weatherClimate();
+    WX.updateWeather(w, today, { des: s.integrations.des.enabled && s.integrations.des.weather ? state.des : null, climate: s.weather.climate && s.weather.climate !== 'auto' ? s.weather.climate : w.climate, seed: (state.store && state.store.chatId) || '' });
+    w.lastTurn = turn; state.memory.save(); return true;
+}
+function weatherModel() {
+    const m = mem(); const s = S(); const today = storyDate();
+    if (!m || !s.weather || s.weather.enabled === false) return null;
+    const w = m.weather || {};
+    return { today, units: s.weather.units || 'F', climate: (WX.CLIMATES[w.climate] || {}).label || '', location: (state.des && state.des.location) || '', week: today ? WX.weekView(w, today) : [], next: today ? WX.weekView(w, today, 1) : [], time: (m.clock || {}).time || '' };
+}
+function weatherInjection() { const s = S(); const m = mem(); const today = storyDate(); if (!m || !s.weather || s.weather.enabled === false || s.weather.inject === false || !today || !m.weather) return ''; return WX.weatherNote(m.weather, today, s.weather.units || 'F', Number(s.weather.ahead) || 3); }
+/** Set the story's start date: mmdd 'MM-DD', time 'HH:MM', weekday, optional year. */
+export function setStoryStart({ mmdd, time, weekday, year } = {}) {
+    const m = mem(); if (!m) return false;
+    const mm = /^(\d{1,2})-(\d{1,2})$/.exec(String(mmdd || '').trim()); if (!mm) throw new Error('Use MM-DD, for example 03-14.');
+    const y = Number(year) || WX.yearFor(`${mm[1]}-${mm[2]}`, weekday);
+    const date = `${y}-${String(mm[1]).padStart(2, '0')}-${String(mm[2]).padStart(2, '0')}`;
+    m.clock = m.clock || {}; m.clock.date = date; m.clock.dateText = null; if (!m.clock.day) m.clock.day = 1;
+    if (/^\d{1,2}:\d{2}$/.test(String(time || '').trim())) m.clock.time = String(time).trim().padStart(5, '0');
+    m.startSet = true; if (m.weather) { m.weather.days = {}; m.weather.lastTurn = null; }
+    state.memory.save(); runWeather(true); rebuildEngine(); updateInjection(); refreshPopout();
+    return date;
+}
+/** Ask once per chat for the start date (new chats, or chats without a date). */
+async function askStoryStart(force = false) {
+    const m = mem(); const s = S(); if (!m) return;
+    if (!force && (storyDate() || m.startSet || m.startAsked || !s.weather || s.weather.askStart === false)) return;
+    m.startAsked = true; state.memory.save();
+    const box = document.createElement('div');
+    const wd = WX.WEEKDAYS.map(d => `<option value="${d}">${d}</option>`).join('');
+    box.innerHTML = `<h3>📅 When does this story start?</h3><p>Phone Sim uses this for the phone clock, date and day-of-week triggers, and the weather forecast. You can change it later in the phone's Settings app.</p>
+      <div class="phx-grid2"><label>Date (MM-DD) <input class="text_pole" data-sd="mmdd" placeholder="03-14"></label><label>Time (24 h, HH:MM) <input class="text_pole" data-sd="time" placeholder="08:30"></label>
+      <label>Day of the week <select class="text_pole" data-sd="weekday">${wd}</select></label><label>Year <small>(optional)</small><input class="text_pole" data-sd="year" placeholder="picked to match the weekday"></label></div>`;
+    const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Set start', cancelButton: 'Not now' });
+    if (!ok) return;
+    const v = k => (box.querySelector(`[data-sd="${k}"]`) || {}).value || '';
+    try { const d = setStoryStart({ mmdd: v('mmdd'), time: v('time'), weekday: v('weekday'), year: v('year') }); toastr.success(`Story starts ${WX.weekdayOf(d)}, ${d}${v('time') ? ' at ' + v('time') : ''}.`, 'Phone Sim'); }
+    catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); m.startAsked = false; state.memory.save(); }
+}
 /* v4.31 notifications: ph.seen[appId] = how many items the app had when this phone last opened it; ph.seen['c:'+ckey] = chat lines read.
    The first time a phone is seen, everything already there counts as read, so only new content shows a badge. */
 function phoneTotals(pov) {
@@ -853,6 +910,8 @@ export function updateInjection() {
     parts.push = (...xs) => { xs.forEach(x => tagged.push({ key: state._injKey || 'other', tokens: tokGuess(x) })); return push0(...xs); };
     state._injKey = 'canon';
     { const cb = mem() ? canonInjection() : ''; if (cb) parts.push(cb); }
+    state._injKey = 'weather';
+    { const wn = mem() ? weatherInjection() : ''; if (wn) parts.push(wn); }
     state._injKey = 'names';
     { const nn = mem() ? NAMES.namesNote(mem(), nameOf, { tellReal: (S().names || {}).tellReal !== false }) : ''; if (nn) parts.push(nn); }
     state._injKey = 'direction';
@@ -929,7 +988,7 @@ async function onBeforeGenerate(type, _opts, dryRun) {
     // a swipe/regenerate re-sends what the replaced reply was told, so continuity survives rerolls
     state.forceHandoff = (type === 'swipe' || type === 'regenerate') && mem().lastHandoff ? mem().lastHandoff.ids : null;
     scene({ adopt: true });
-    if (!type || type === 'normal') { mem().turn = (mem().turn || 0) + 1; syncDES(); if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {}); try { await runEvents(); } catch (e) { console.error('[Phone Sim] events', e); } try { await runOutreach(); } catch (e) { console.error('[Phone Sim] outreach', e); } try { await runRules(); } catch (e) { console.error('[Phone Sim] rules', e); } try { await runCadence(); } catch (e) { console.error('[Phone Sim] app activity', e); } try { await runCopilot(); } catch (e) { console.error('[Phone Sim] co-pilot', e); } }
+    if (!type || type === 'normal') { mem().turn = (mem().turn || 0) + 1; syncDES(); try { runWeather(); } catch (e) { console.warn('[Phone Sim] weather', e); } if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {}); try { await runEvents(); } catch (e) { console.error('[Phone Sim] events', e); } try { await runOutreach(); } catch (e) { console.error('[Phone Sim] outreach', e); } try { await runRules(); } catch (e) { console.error('[Phone Sim] rules', e); } try { await runCadence(); } catch (e) { console.error('[Phone Sim] app activity', e); } try { await runCopilot(); } catch (e) { console.error('[Phone Sim] co-pilot', e); } }
     await weaveHandoff();
     updateInjection();
     state.inflight = state.handoff.ids.slice();
@@ -1949,6 +2008,7 @@ function settingsModel(pov) {
             { key: 'char.bgDay', label: 'Wallpaper', sub: 'image path or URL (blank = default)', type: 'text', value: c.bgDay || '' },
             { key: 'char.texting', label: 'How I text', type: 'text', value: c.texting || '', placeholder: 'lowercase, lots of 💀' },
             { key: 'char.area', label: 'Where I live', sub: 'local news from other areas is hidden', type: 'text', value: c.area || '', placeholder: 'city or region (optional)' },
+            { key: 'setstart', label: '📅 Story start date' + (storyDate() ? ' (' + storyDate() + ')' : ''), type: 'action' },
             { key: 'homereset', label: '🏠 Reset home screen folders', type: 'action' },
             { key: 'buildapp', label: '✨ Build an app for this phone', type: 'action' },
             { key: 'refreshapps', label: '🔄 Refresh app content', type: 'action' },
@@ -2006,6 +2066,7 @@ async function phoneSettingAction(a) {
     const pov = state.pop.pov; const name = nameOf(pov); const c = ctx();
     if (a === 'buildapp') { const req = await c.callGenericPopup(`What app should ${name}'s phone get? (blank = the AI decides)`, c.POPUP_TYPE.INPUT, ''); if (req !== false && req != null) buildAppFor(pov, String(req)); return; }
     if (a === 'refreshapps') return refreshAppContent(pov);
+    if (a === 'setstart') return askStoryStart(true);
     if (a === 'homereset') { const m = mem(); if (m) { delete m.homeLayout; state.memory.save(); rebuildEngine(); state.pop.screen = 'apps'; renderPopout(); } return; }
     if (a === 'manage') return openManager(pov);
     if (a === 'extsettings') { try { document.querySelector('#extensions-settings-button .drawer-toggle')?.click(); setTimeout(() => document.getElementById('phx-settings-root')?.scrollIntoView(), 400); } catch (e) { /* ignore */ } return; }
@@ -2384,8 +2445,10 @@ async function onChatChanged() {
     state.pop = { pov: null, ckey: null, key: null };
     state.sceneCache = null; state.inflight = null; state.forceHandoff = null; state.woven = { sig: '', text: '' };
     syncDES();
+    try { if (mem() && !(mem().weather && mem().weather.today === storyDate())) runWeather(true); } catch (e) { console.warn('[Phone Sim] weather', e); }
     rebuildEngine();
     if (mem()) syncRecords();
+    if (mem()) setTimeout(() => askStoryStart().catch(() => {}), 1500);
     updateInjection();
     setTimeout(decorateAll, 50);
     if (mem() && S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach) attachBunnyTags().catch(() => {});
@@ -3218,6 +3281,7 @@ export function contextDashboard() {
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
         row('style', 'inject', 'Narrative style guidance (+ locked plot lines, hidden notes, POV)', 'every narrator turn', 'style.inject', null),
         row('web', 'inject', 'Relationship dynamics of the characters present (feelings, open threads, what they know; POV beliefs with deep styles)', 'every narrator turn', 'web.hint', { path: 'web.hintTokens', label: 'max tokens', min: 40, max: 1000, step: 10 }),
+        row('weather', 'inject', 'Weather note: today and the next days, so the weather stays consistent', 'every turn, when the story date is set', 'weather.inject', { path: 'weather.ahead', label: 'days ahead', min: 0, max: 6, step: 1 }),
         row('names', 'inject', 'Secret names: use only the known name; the real name is never written', 'every turn, when someone has a secret name', null),
         row('canon', 'inject', 'Canon block: current facts for the people in the scene (wins over older notes)', 'every narrator turn, when on', 'canon.block', { path: 'canon.tokens', label: 'max tokens', min: 50, max: 1000, step: 10 }),
         row('npcs', 'inject', 'NPC presence hint (who may be around, public scenes only)', 'once per turn, when one fits', null, { path: 'npcs.narratorMax', label: 'max per reply', min: 1, max: 3, step: 1 }),
@@ -3396,7 +3460,8 @@ function syncDES() {
     if (s.integrations.des.clock && !t.time && t.date) { try { state.memory.tick({ dateText: String(t.date).trim() }); } catch (e) { /* ignore */ } }
     if (s.integrations.des.clock && t.time) {
         const upd = { time: t.time, dateText: t.date ? String(t.date).trim() : null }; const d = t.date && !isNaN(Date.parse(t.date)) ? new Date(Date.parse(t.date)) : null;
-        if (d) upd.date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        const yr = !/\d{4}/.test(String(t.date || '')) && /^\d{4}/.test((m.clock || {}).date || '') ? +m.clock.date.slice(0, 4) : null; // DES dates often have no year: keep the story's
+        if (d) upd.date = `${yr || d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
         try { state.memory.tick(upd); } catch (e) { /* ignore */ }
     }
     state.sceneCache = null;
@@ -3820,7 +3885,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {
