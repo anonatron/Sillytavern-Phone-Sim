@@ -7,7 +7,20 @@ export const KINDS = [
     ['entity', '🏢 Entity', 'A business, guild, agency, brand, bot or group account. No phone screen, but it can text, email, post and send newsletters.'],
 ];
 export const NETWORK_TYPES = ['family', 'friends', 'guild', 'team', 'school', 'company', 'agency', 'club', 'fandom', 'neighbourhood', 'online', 'other'];
-export const CHANNELS = [['text', '💬 Texts'], ['group', '👥 Group chats'], ['email', '✉️ Email'], ['newsletter', '📨 Newsletter'], ['social', '📸 Social posts'], ['call', '📞 Calls'], ['alert', '🔔 App alerts']];
+export const CHANNELS = [['text', '💬 Texts'], ['group', '👥 Group chats'], ['email', '✉️ Email'], ['newsletter', '📨 Newsletter'], ['social', '📸 Social posts'], ['call', '📞 Calls'], ['alert', '🔔 App alerts'], ['forum', '🗨️ Forum posts'], ['news', '📰 News articles'], ['appupdate', '📲 App updates']];
+/** v4.37: what an entity is, with the channels and voice that suit it. */
+export const ENTITY_TYPES = [
+    ['admin', '🛡️ Admin / system', ['alert', 'email'], 'Official notices, warnings, account or policy messages. Formal, terse, no personality.'],
+    ['news', '📰 News outlet', ['news', 'social'], 'Reports on the world: headlines, articles, breaking updates. Neutral press voice.'],
+    ['forum', '🗨️ Forum / community', ['forum', 'social'], 'Threads, rumours, hot takes and replies from a community board.'],
+    ['app', '📲 App / developer', ['appupdate', 'alert'], 'Updates its app: new content, changelogs, push notifications.'],
+    ['service', '🔧 Service', ['text', 'email', 'alert'], 'Reminders, confirmations, deliveries, appointments.'],
+    ['business', '🏪 Business / brand', ['social', 'newsletter', 'email'], 'Offers, announcements, promotions.'],
+    ['org', '🏛️ Organisation / guild', ['group', 'email', 'newsletter'], 'Briefings, assignments, internal memos to members.'],
+    ['bot', '🤖 Bot / automated', ['text', 'alert'], 'Automated messages with a fixed format.'],
+    ['other', '✳️ Other', ['text'], ''],
+];
+export const PUBLIC_CHANNELS = new Set(['social', 'forum', 'news', 'appupdate']);
 export const TARGET_MODES = [['networks', 'Members of its networks'], ['pov', 'The POV character'], ['scene', 'Whoever is in the scene'], ['picked', 'People I pick']];
 
 export const kindOf = c => (c && KINDS.some(k => k[0] === c.kind) ? c.kind : 'character');
@@ -18,6 +31,7 @@ export function defaultOutreach() {
         enabled: false, chance: 20, cooldownTurns: 4, perDay: 2, quietFrom: '23:00', quietTo: '07:00',
         channels: ['text'], target: 'networks', nets: [], picked: [], prompt: '',
         requireKeywords: '', requireFlag: '', requireQuest: '', requireEvent: '', mode: '',
+        schedule: 'chance', every: 6, images: false, tokens: 0, app: '',
         state: { lastTurn: null, day: null, today: 0, runs: 0 },
     };
 }
@@ -82,7 +96,8 @@ export function outreachDue(c, env, matchKeywords) {
     const day = env.clock && env.clock.day != null ? env.clock.day : 'real-' + new Date().toDateString();
     if (st.day !== day) { st.day = day; st.today = 0; }
     if (Number(o.perDay) > 0 && st.today >= Number(o.perDay)) return { due: false, why: 'daily limit reached' };
-    if (st.lastTurn != null && env.turn - st.lastTurn < (Number(o.cooldownTurns) || 0)) return { due: false, why: 'cooling down' };
+    if (o.schedule === 'every') { const n = Math.max(1, Number(o.every) || 6); if (st.lastTurn != null && env.turn - st.lastTurn < n) return { due: false, why: `next in ${n - (env.turn - st.lastTurn)} turn${n - (env.turn - st.lastTurn) === 1 ? '' : 's'}` }; }
+    else if (st.lastTurn != null && env.turn - st.lastTurn < (Number(o.cooldownTurns) || 0)) return { due: false, why: 'cooling down' };
     if (inQuiet(o, env.clock)) return { due: false, why: 'quiet hours' };
     if (o.requireKeywords && !matchKeywords(o.requireKeywords, env.text, 'any')) return { due: false, why: 'keywords not in the scene' };
     if (o.requireFlag && !env.flags.has(o.requireFlag)) return { due: false, why: `flag "${o.requireFlag}" not set` };

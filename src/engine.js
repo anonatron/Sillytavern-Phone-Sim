@@ -1008,7 +1008,7 @@ export function createEngine(story, opts = {}) {
             const bits = [`${c.id}`, `name: ${c.name}`, `handle: ${c.handle}`];
             if (c.aliases && c.aliases.length) bits.push('aka ' + c.aliases.join('/'));
             if (c.kind === 'entity') bits.push('ENTITY (business/organisation account: no phone of its own, writes as the organisation)');
-            else if (c.kind === 'npc') bits.push('minor NPC (no phone content of their own; may text a main character only about something that involves them both)');
+            else if (c.kind === 'npc') bits.push(c.outreach && c.outreach.enabled ? `minor NPC with an online presence (posts, replies and messages through: ${(c.outreach.channels || ['text']).join(', ')})` : 'minor NPC (no phone content of their own; may text a main character only about something that involves them both)');
             if (c.hasPhone === false && c.kind !== 'entity') bits.push('no phone');
             const nets = Object.entries(c.networks || {}).map(([k, v]) => k + (v && v.role ? ` (${v.role})` : '')); if (nets.length) bits.push('networks: ' + nets.join(', '));
             if (c.activity) { const a = c.activity, l = v => (v >= 80 ? 'very active' : v >= 55 ? 'active' : v >= 30 ? 'occasional' : v > 0 ? 'rare' : 'never'); bits.push(`activity – groups: ${l(a.groups)}, social: ${l(a.social)}, reactions: ${l(a.reacts)}`); }

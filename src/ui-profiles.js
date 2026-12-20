@@ -1,6 +1,6 @@
 // Phones manager, v4.9: profile kind, networks, activity, outreach, AI fill, the contact generator and the Networks tab.
 import { esc } from './engine.js';
-import { KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks, hexColor, bubblesOf } from './profiles.js';
+import { ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks, hexColor, bubblesOf } from './profiles.js';
 
 const ctx = () => SillyTavern.getContext();
 const chip = (attr, val, on, label) => `<label><input type="checkbox" ${attr}="${esc(val)}" ${on ? 'checked' : ''}>${label}</label>`;
@@ -33,15 +33,31 @@ export function profileSection(c, m, api) {
         <div class="phx-grid2">${slider('groups', 'Joins group chats')}${slider('social', 'Posts and comments on social')}${slider('reacts', 'Reacts to texts and posts')}</div>
         <small>Used as hints for the phone AI. Rules with exact conditions come in the Rules tab.</small>
       </details>
-      <details class="phx-sec" ${o.enabled ? 'open' : ''}><summary><b>📤 Outreach</b> <small>${o.enabled ? `on · ${o.chance}% per turn · ${esc(api.outreachStatus(id))}` : 'off'}</small></summary>
-        <label class="checkbox_label"><input type="checkbox" data-o="enabled" ${o.enabled ? 'checked' : ''}> ${esc(c.name || id)} reaches out on their own</label>
+      ${kind === 'entity' ? (() => { const en = c.entity || {}; const et = ENTITY_TYPES.find(t => t[0] === en.type); return `<details class="phx-sec" open><summary><b>🏢 Entity type</b> <small>${et ? esc(et[1]) : 'not set'}</small></summary>
+        <small>What this account is. The type sets its voice and the channels it uses, so admin notices, news outlets, forums and app developers each behave like themselves.</small>
         <div class="phx-grid2">
-          <label>Chance per turn (%) <input class="text_pole" type="number" min="0" max="100" data-o="chance" value="${esc(o.chance)}"></label>
+          <label>Type <select class="text_pole" data-ent="type"><option value="">(choose)</option>${ENTITY_TYPES.map(([k, l]) => `<option value="${k}" ${en.type === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label>Audience <input class="text_pole" data-ent="reach" value="${esc(en.reach || '')}" placeholder="e.g. all registered members, the whole city"></label>
+          <label>Voice <input class="text_pole" data-ent="style" value="${esc(en.style || '')}" placeholder="${esc(et ? et[3] : 'e.g. formal and terse')}"></label>
+          <label>Covers <input class="text_pole" data-ent="topics" value="${esc(en.topics || '')}" placeholder="e.g. rankings, incidents, policy changes"></label>
+        </div>
+        ${et ? `<div class="phx-row"><button class="menu_button" data-act="enttype">Use ${esc(et[1])} channels (${esc(et[2].join(', '))})</button></div>` : ''}
+      </details>`; })() : ''}
+      ${kind === 'character' ? `<label class="checkbox_label"><input type="checkbox" data-offlife ${c.offLifeOff ? '' : 'checked'}> 🌒 Lives their own life when off-screen <small>(off-screen life, set in the Extensions drawer)</small></label>` : ''}
+      <details class="phx-sec" ${o.enabled ? 'open' : ''}><summary><b>📤 ${kind === 'character' ? 'Outreach' : 'Presence and outreach'}</b> <small>${o.enabled ? `on · ${o.schedule === 'every' ? 'every ' + o.every + ' turns' : o.chance + '% per turn'} · ${esc(api.outreachStatus(id))}` : 'off'}</small></summary>
+        <label class="checkbox_label"><input type="checkbox" data-o="enabled" ${o.enabled ? 'checked' : ''}> ${esc(c.name || id)} ${kind === 'character' ? 'reaches out on their own' : 'keeps posting, messaging and replying on their own'}</label>
+        <small>When they are not in the current scene they act from their own life and only know what they have seen, heard or read in public news.</small>
+        <div class="phx-grid2">
+          <label>Schedule <select class="text_pole" data-o="schedule"><option value="chance" ${o.schedule !== 'every' ? 'selected' : ''}>A chance each turn</option><option value="every" ${o.schedule === 'every' ? 'selected' : ''}>Every N turns</option></select></label>
+          ${o.schedule === 'every' ? `<label>Every (turns) <input class="text_pole" type="number" min="1" max="200" data-o="every" value="${esc(o.every)}"></label>` : `<label>Chance per turn (%) <input class="text_pole" type="number" min="0" max="100" data-o="chance" value="${esc(o.chance)}"></label>`}
+          <label class="checkbox_label"><input type="checkbox" data-o="images" ${o.images ? 'checked' : ''}> Include a picture</label>
+          <label>Tokens per send (0 = default) <input class="text_pole" type="number" min="0" max="6000" step="100" data-o="tokens" value="${esc(o.tokens || 0)}"></label>
           <label>At most per story day (0 = no limit) <input class="text_pole" type="number" min="0" max="20" data-o="perDay" value="${esc(o.perDay)}"></label>
-          <label>Wait at least (turns) <input class="text_pole" type="number" min="0" max="100" data-o="cooldownTurns" value="${esc(o.cooldownTurns)}"></label>
+          ${o.schedule === 'every' ? '' : `<label>Wait at least (turns) <input class="text_pole" type="number" min="0" max="100" data-o="cooldownTurns" value="${esc(o.cooldownTurns)}"></label>`}
           <label>Quiet hours <span class="phx-row"><input class="text_pole" data-o="quietFrom" value="${esc(o.quietFrom)}" style="width:70px"> to <input class="text_pole" data-o="quietTo" value="${esc(o.quietTo)}" style="width:70px"></span></label>
         </div>
         <label>Channels <span class="phx-chips">${CHANNELS.map(([k, l]) => chip('data-och', k, (o.channels || []).includes(k), l)).join('')}</span></label>
+        ${(o.channels || []).includes('appupdate') ? `<label>Which app <select class="text_pole" data-o="app"><option value="">(its own, AI picks)</option>${((api.library && api.library().apps) || []).map(a => `<option value="${esc(a.id)}" ${o.app === a.id ? 'selected' : ''}>${esc(a.icon || '')} ${esc(a.label || a.id)}</option>`).join('')}</select></label>` : ''}
         <label>Sends to <select class="text_pole" data-o="target">${TARGET_MODES.map(([k, l]) => `<option value="${k}" ${o.target === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         ${o.target === 'networks' ? `<label>Which networks <small>(none ticked = all of theirs)</small><span class="phx-chips">${Object.keys(c.networks || {}).map(n => chip('data-onet', n, (o.nets || []).includes(n), esc((nets.find(x => x.id === n) || {}).name || n))).join('') || '<small>Join a network first.</small>'}</span></label>` : ''}
         ${o.target === 'picked' ? `<label>People <span class="phx-chips">${others.map(x => chip('data-opick', x.id, (o.picked || []).includes(x.id), esc(x.name || x.id))).join('') || '<small>No one with a phone yet.</small>'}</span></label>` : ''}
@@ -67,8 +83,10 @@ export function profileChange(t, c, M, api) {
     if (t.dataset.netrole !== undefined) { M.join(c.id, t.dataset.netrole, t.value.trim()); return true; }
     if (t.dataset.actlvl !== undefined) { c.activity = Object.assign(defaultActivity(), c.activity || {}, { [t.dataset.actlvl]: Number(t.value) }); const v = t.closest('label').querySelector('[data-actval]'); if (v) v.textContent = t.value + '%'; return true; }
     const o = () => (c.outreach = Object.assign(defaultOutreach(), c.outreach || {}));
-    if (t.dataset.o !== undefined) { const k = t.dataset.o; o()[k] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; return ['enabled', 'target'].includes(k) ? 'redraw' : true; }
-    if (t.dataset.och !== undefined) { const set = new Set(o().channels || []); t.checked ? set.add(t.dataset.och) : set.delete(t.dataset.och); c.outreach.channels = [...set]; return true; }
+    if (t.dataset.o !== undefined) { const k = t.dataset.o; o()[k] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; return ['enabled', 'target', 'schedule'].includes(k) ? 'redraw' : true; }
+    if (t.dataset.och !== undefined) { const set = new Set(o().channels || []); t.checked ? set.add(t.dataset.och) : set.delete(t.dataset.och); c.outreach.channels = [...set]; return t.dataset.och === 'appupdate' ? 'redraw' : true; }
+    if (t.dataset.ent !== undefined) { c.entity = Object.assign({}, c.entity || {}, { [t.dataset.ent]: t.value }); return t.dataset.ent === 'type' ? 'redraw' : true; }
+    if (t.hasAttribute && t.hasAttribute('data-offlife')) { c.offLifeOff = !t.checked; return true; }
     if (t.dataset.onet !== undefined) { const set = new Set(o().nets || []); t.checked ? set.add(t.dataset.onet) : set.delete(t.dataset.onet); c.outreach.nets = [...set]; return true; }
     if (t.dataset.opick !== undefined) { const set = new Set(o().picked || []); t.checked ? set.add(t.dataset.opick) : set.delete(t.dataset.opick); c.outreach.picked = [...set]; return true; }
     if (t.dataset.f === 'kind') { c.kind = t.value; if (t.value === 'entity') c.hasPhone = false; return 'redraw'; }
@@ -77,6 +95,7 @@ export function profileChange(t, c, M, api) {
 
 /** click actions for the blocks above. Returns true when handled. */
 export async function profileClick(a, root, sel, M, api, redraw) {
+    if (a === 'enttype') { const c = M.mem.cast[sel]; const et = c && ENTITY_TYPES.find(t => t[0] === (c.entity || {}).type); if (!et) return true; c.outreach = Object.assign(defaultOutreach(), c.outreach || {}, { channels: [...et[2]] }); M.save(); redraw(); return true; }
     if (a === 'addnet') {
         const name = root.querySelector('[data-newnet]').value.trim(); if (!name) return true;
         const n = M.setNetwork({ name, type: root.querySelector('[data-newnettype]').value }); if (n && sel) M.join(sel, n.id, '');

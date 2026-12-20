@@ -175,6 +175,19 @@ function settingsHtml(s) {
       <label>Max tokens <input class="text_pole" type="number" min="200" max="200000" step="100" data-s="feeds.schedule.${k}.tokens"></label>
       <label>Focus <small>(optional)</small><input class="text_pole" data-s="feeds.schedule.${k}.focus" placeholder="e.g. the upcoming festival"></label></div></div>`).join('')}
 
+    <h4>🌒 Off-screen life</h4>
+    <small>Every N messages, characters who have been away from the scene for a while (and the networks they belong to) get on with their own lives: they text each other, post, reply in their group chats. They act from their own motivations and know only what they saw, were told, or read in public news, so nothing from the scene leaks to them. Untick someone on their profile to leave them out.</small>
+    <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.enabled" ${s.offscreenLife.enabled ? 'checked' : ''}> Let off-screen characters live their own lives ${rst('offscreenLife.enabled')}</label>
+    <div class="phx-grid2">
+      <label>Every N messages <input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.every"></label>
+      <label>People per run <input class="text_pole" type="number" min="1" max="6" data-s="offscreenLife.maxPeople"></label>
+      <label>Away at least (messages) <input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.minAbsent"></label>
+      <label>Max tokens <input class="text_pole" type="number" min="300" max="20000" step="100" data-s="offscreenLife.tokens"></label>
+      <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.networks"> Their networks join in (NPCs and entities around them)</label>
+      <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.images"> Allow a picture</label>
+    </div>
+    <div class="phx-row"><button class="menu_button phx-mini" data-ui="offrun">▶ Run off-screen life now</button><small data-offwho class="phx-dim"></small></div>
+
     <h4>🔌 Integrations</h4>
     <small>Status for this chat is in <b>Phones & cast → 🧭 Co-pilot & context</b>.</small>
     <label class="checkbox_label"><input type="checkbox" data-s="integrations.bunnymo.enabled" ${s.integrations.bunnymo.enabled ? 'checked' : ''}> 🐰 BunnyMo / CarrotKernel: read &lt;BunnymoTags&gt; from the chat and active lorebooks ${rst('integrations.bunnymo.enabled')}</label>
@@ -303,7 +316,7 @@ function collapseSections(root) {
 function autosHtml(api) {
     let rows = []; try { rows = api.automationRows(); } catch (e) { return '<small>Open a chat to see its automations.</small>'; }
     if (!rows.length) return '<small>No automations in this chat yet. Open the editor to add one, start from a template, or ask the AI for ideas.</small>';
-    const kinds = { event: '📣 Event', rule: '⚡ Rule', cadence: '🔁 App activity', outreach: '📤 Outreach' };
+    const kinds = { event: '📣 Event', rule: '⚡ Rule', cadence: '🔁 App activity', outreach: '📤 Outreach', offlife: '🌒 Living world' };
     return `<table class="phx-dash phx-autotab"><tr><th></th><th>Automation</th><th>Runs when</th><th>Now</th><th>Max tok</th></tr>${rows.map(r => `<tr class="${r.on ? '' : 'is-off'}"><td><input type="checkbox" data-auton="${esc(r.kind + '|' + r.id)}" ${r.on ? 'checked' : ''}></td>
       <td><a href="#" data-autoopen="${esc(r.kind + '|' + r.id)}">${esc(r.icon)} ${esc(r.name)}</a><br><small class="phx-dim">${esc(kinds[r.kind] || r.kind)}${r.runs ? ` · ran ${r.runs}×` : ''}</small></td>
       <td><small>${esc(r.when)}</small></td><td><small>${esc(r.on ? r.status : 'off')}</small></td><td><small>${esc(r.tokens)}</small></td></tr>`).join('')}</table>
@@ -324,14 +337,15 @@ export async function initSettingsUi(api) {
     API.redrawAutos = autosDraw; autosDraw();
     wrap.addEventListener('change', e => {
         const t = e.target;
-        if (t.dataset.auton) { api.setAutomationOn(t.dataset.auton, t.checked); autosDraw(); return; }
+        if (t.dataset.auton) { api.setAutomationOn(t.dataset.auton, t.checked); autosDraw(); syncSettingsUi(); return; }
         if (/^feeds\.schedule\./.test(t.dataset.s || '')) setTimeout(() => { const sc = s.feeds.schedule; s.feeds.newsDaily = sc.news.mode === 'day'; s.feeds.forumDaily = sc.forum.mode === 'day'; api.saveSettings(); api.rebuildEngine(); api.refreshPopout(); }, 0);
     });
     wrap.addEventListener('click', e => {
         const f = e.target.closest('[data-feedrun]'); if (f) { e.preventDefault(); api.runSharedFeed(f.dataset.feedrun, {}).then(() => API.redrawBudget && API.redrawBudget()); return; }
-        const ae = e.target.closest('[data-autoopen]'); if (ae) { e.preventDefault(); const [k, id] = ae.dataset.autoopen.split('|'); if (k === 'outreach') openManager(id); else openManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' }); return; }
+        const ae = e.target.closest('[data-autoopen]'); if (ae) { e.preventDefault(); const [k, id] = ae.dataset.autoopen.split('|'); if (k === 'offlife') { const h = [...wrap.querySelectorAll('h4')].find(x => /Off-screen life/.test(x.textContent)); if (h) h.scrollIntoView({ behavior: 'smooth' }); return; } if (k === 'outreach') openManager(id); else openManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' }); return; }
         if (e.target.closest('[data-ui="autoedit"]')) { openManager(null, { tab: 'events' }); }
         if (e.target.closest('#phx-autos [data-ui="autorefresh"]')) autosDraw();
+        if (e.target.closest('[data-ui="offrun"]')) { e.preventDefault(); api.runOffscreenLife({ force: true }).then(n => { const w = wrap.querySelector('[data-offwho]'); if (w) w.textContent = n ? `Ran for ${n}.` : 'Nobody is off-screen long enough yet.'; API.redrawBudget && API.redrawBudget(); }); }
     });
     const showSrc = () => { wrap.querySelectorAll('.phx-src').forEach(el => { el.style.display = el.classList.contains('phx-src-' + s.ai.source) ? '' : 'none'; }); wrap.querySelectorAll('.phx-vsrc').forEach(el => { el.style.display = el.classList.contains('phx-vsrc-' + s.vision.source) ? '' : 'none'; }); const st = wrap.querySelector('.phx-vstat'); if (st) { const v = api.visionStatus(s); st.textContent = v.text; st.style.color = v.ok === true ? '#4ade80' : v.ok === false ? '#f87171' : ''; } };
     showSrc(); styleNote(wrap);
