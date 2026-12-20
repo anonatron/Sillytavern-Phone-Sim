@@ -492,3 +492,7 @@ export const CONFLICT_SYSTEM = `You check an interactive story's notes for contr
 - "fix": for a conflict, ONE short sentence stating the current fact in the TEXT's own style, usable as a lorebook override line (e.g. "Since Day 14, Alex and Sam are no longer together.").
 - "rewrite": for a conflict in a lorebook TEXT, the full TEXT rewritten with only the outdated part changed (keep everything else word for word).
 Reply with ONLY JSON: { "results": [ { "id": "p0", "conflict": false, "past": false, "why": "", "fix": "", "rewrite": "" } ] }`;
+
+/* v4.29: off-screen life for absent core characters (Immersive) */
+export const OFFSCREEN_SYSTEM = `A core character of an interactive story was not in any scene during the day that just ended. Write what they plausibly did, in ONE or two plain sentences of fact (not prose): errands, work, people they saw, a small change in their situation. It must fit their profile, what they know and public events; it must not resolve plot threads, reveal secrets, or involve characters they have no reason to see. Keep it mundane unless their situation clearly calls for more.
+Reply with ONLY JSON: { "text": "" }`;

@@ -241,3 +241,4 @@
 .phx-canon-rank .phx-mini-btns { display: inline-flex; gap: 2px; margin-left: 6px; }
 .phx-conflict { border-left: 3px solid #f5a524; padding-left: 8px; }
 .phx-canon .phx-wctl label, .phx-canon [data-cbook] label { display: inline-flex; align-items: center; gap: 4px; }
+.phx-npcs .phx-wctl label { display: inline-flex; align-items: center; gap: 4px; }

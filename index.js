@@ -22,6 +22,7 @@ import * as P from './src/prompts.js';
 import * as W from './src/watcher.js';
 import * as WEB from './src/web.js';
 import * as CANON from './src/canon.js';
+import * as NPC from './src/npcs.js';
 import { initSettingsUi, openManager, syncSettingsUi } from './src/ui.js';
 import { rankScene, selectHandoff, compactHandoff, knowersText } from './src/story.js';
 import { normalizeSheet, worldBlock, mergePulled } from './src/world.js';
@@ -81,6 +82,7 @@ const DEFAULTS = {
     lore: defaultLoreSettings(),
     images: defaultImageSettings(), // picture generation, OFF by default
     usage: { inPrice: 0, outPrice: 0, imagePrice: 0 }, // $ per 1M tokens / per picture, for the usage meter (0 = don't show cost)
+    npcs: { enabled: true, narrator: 'auto', narratorMax: 1, phoneMax: 3, privacy: 'auto', offscreen: 'auto', offscreenMax: 3, promoteAfter: 5 }, // v4.29 NPCs and scene privacy
     canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {} }, // v4.28 canon and conflicts
     feeds: { newsDaily: true, forumDaily: false }, // v4.27: a new edition of the shared News (and Forum) each story day
     phoneLook: { textSize: 1.15, frost: 0.55 }, // phone text size (×) and how frosted/dark message bubbles are (0-0.9)
@@ -112,6 +114,7 @@ const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules',
 async function callPhoneAI(p, s, o = {}) {
     { const kind = o.kind || callKind(p.system); const cap = Number(((s && s.ai && s.ai.tokensByKind) || {})[kind]); if (cap > 0) o = Object.assign({}, o, { maxTokens: cap }); }
     if (!o.noUndo) snapshot(o.label || 'phone AI result');
+    if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = npcSheet(o.pov); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] npc list', e); } }
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = photoSheet({ eventId: o.eventId, text: p.user }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
     let out = await callPhoneAIRaw(p, s, o);
     // JSON calls: a reply with no JSON at all (prose, or a reasoning model that spent the budget thinking) gets one stricter retry with more room
@@ -708,6 +711,7 @@ function sceneSheet() {
 function mindSheet(id) {
     const m = mem(); if (!m || !id) return '(nothing yet)';
     const facts = ((m.minds[id] || {}).facts || []).slice(-8).map(f => '- ' + f.text);
+    ((m.cast[id] || {}).offscreen || []).slice(-3).forEach(o => facts.push(`- (Day ${o.day}, off-screen) ${o.text}`));
     return facts.join('\n') || '(nothing beyond their chats)';
 }
 
@@ -834,6 +838,10 @@ export function updateInjection() {
             const st = styleOf(s);
             if ((s.web || {}).beliefs !== false && psychologyOn(st) && mem().currentPov && mem().cast[mem().currentPov]) { const bh = WEB.beliefsHint(mem(), mem().currentPov, nameOf, st.narrator); if (bh) parts.push(bh); }
         }
+        state._injKey = 'npcs';
+        { const nh = npcNarratorHint(); if (nh) parts.push(nh); }
+        state._injKey = 'offscreen';
+        { const oh = offscreenHint(); if (oh) parts.push(oh); }
         state._injKey = 'groupbeat';
         if (gb) parts.push(gb.text);
         state._injKey = 'quests';
@@ -884,6 +892,7 @@ function onReplyDone() {
     const ids = state.inflight; state.inflight = null; state.forceHandoff = null;
     if (ids.length) { state.memory.markSent(ids); mem().lastHandoff = { ids, at: Date.now() }; state.memory.save(); }
     (state.hintQuests || []).forEach(id => { const q = mem().quests.find(x => x.id === id); if (q) q.lastHintStage = q.stage; }); state.hintQuests = [];
+    markOffscreenShown();
     if (state.groupBeat) { const gbs = mem().groupBeat; const su = threadSummaries().find(x => x.ckey === state.groupBeat); gbs.lastTurn = mem().turn || 0; gbs.lastKey = state.groupBeat; if (su) gbs.seen[su.ckey] = hash32(su.lines.slice(-3).map(l => l.sid + l.text).join('|')); state.memory.save(); }
     updateInjection(); refreshQueueUi();
 }
@@ -1845,6 +1854,7 @@ function settingsModel(pov) {
             { key: 'story.queueBudget', label: 'Items per turn', type: 'number', value: s.story.queueBudget, min: 1, max: 30 },
             { key: 'story.countMinor', label: 'Likes & searches always count', type: 'toggle', value: !!s.story.countMinor },
             { key: 'clock', label: 'Story clock', type: 'info', value: clockText() },
+            Object.assign({ key: 'npcs.privacy', label: '🔒 This scene is', sub: (() => { try { const r = sceneRating(); return `now: ${r.rating} (${r.why})`; } catch (e) { return ''; } })(), type: 'select' }, sel(s.npcs.privacy, [['auto', 'Rated automatically'], ['private', 'Private (no outsiders)'], ['semi', 'Semi-public'], ['public', 'Public']])),
             { key: 'feeds.newsDaily', label: '📰 New edition of the News each story day', type: 'toggle', value: !!s.feeds.newsDaily },
             { key: 'feeds.forumDaily', label: '🗨️ New Forum threads each story day', type: 'toggle', value: !!s.feeds.forumDaily },
         ] },
@@ -2288,6 +2298,7 @@ function onReceived(mesId) {
     onReplyDone();
     readStyleFrom(mesId, msg);
     feedsTick();
+    npcSeenTick(msg.mes);
     watcherTick(mesId);
     (mem().quests || []).forEach(q => { if (q.enabled && checkAdvance(q, msg.mes, matchKeywords)) { state.memory.save(); toastr.info(`Quest "${q.name}" moved to stage ${q.stage + 1}.`, 'Phone Sim', { timeOut: 2500 }); } });
     const tags = extractBlocks(msg.mes).filter(b => b.kind === 'tag');
@@ -2303,6 +2314,7 @@ function feedsTick() {
     if (m.clock.day <= m.feedsDay) return; m.feedsDay = m.clock.day;
     if (s.feeds.newsDaily && appEnabled(sharedAppId('news'))) refreshNews({ quiet: true });
     if (s.feeds.forumDaily && appEnabled(sharedAppId('forum'))) refreshForum(null, { quiet: true });
+    if (offscreenOn()) offscreenDay(m.clock.day);
 }
 /* ------------------------------------------------------------------ v4.23 continuity watcher */
 const watchText = t => stripStyleMarks(String(t || '')).replace(/<(style|script)[\s\S]*?<\/\1>/gi, '').replace(/<[^>]+>/g, '').replace(/\n{3,}/g, '\n\n').trim().slice(0, 2500);
@@ -2363,6 +2375,74 @@ export function watcherAction(act, id, edit) {
     return ok;
 }
 
+/* ------------------------------------------------------------------ v4.29 NPCs, scene privacy, off-screen life */
+const npcS = () => NPC.npcSettings(S());
+function lastStoryText() { const ch = ctx().chat || []; for (let i = ch.length - 1; i >= 0; i--) if (ch[i] && !ch[i].is_user && !ch[i].is_system) return watchText(ch[i].mes); return ''; }
+/** Private, semi-public or public: the switch wins, then the DES location, then the latest story reply. Unknown counts as private. */
+export function sceneRating() { const r = NPC.rateScene({ override: npcS().privacy, desLocation: (state.des && state.des.location) || '', text: lastStoryText() }); return Object.assign(r, { effective: r.rating === 'unknown' ? 'private' : r.rating }); }
+function npcEnv(pov) {
+    const m = mem(); const r = scene();
+    const news = ((m.publicFeeds || {})[sharedAppId('news')] || []).slice(-8).map(x => (x && (x.title + ' ' + (x.body || ''))) || '').join(' ');
+    return { cast: m.cast, present: r.top || [], pov: pov || m.currentPov || defaultPov(), place: (state.des && state.des.location) || sceneRating().place || '', recentText: storyContext(4), eventText: publicEventsSheet(6) + ' ' + news, used: m.npcUsed || {}, turn: m.turn || 0 };
+}
+export function npcPicks(pov) { const m = mem(); if (!m || !npcS().enabled) return []; return NPC.scoreNpcs(npcEnv(pov)); }
+const npcLine = (id, short) => { const c = mem().cast[id] || {}; const nm = nameOf(id); if (short) return nm; return [nm, c.role || (c.bio ? String(c.bio).slice(0, 60) : ''), c.places ? 'often at ' + String(c.places).split(',')[0].trim() : ''].filter(Boolean).join(', '); };
+/** Added to content-writing phone AI calls: the few NPCs who fit right now (feeds, group chats, news), instead of random ones. */
+function npcSheet(pov) {
+    const ns = npcS(); if (!ns.enabled || !mem()) return '';
+    const top = npcPicks(pov).slice(0, Math.max(0, Number(ns.phoneMax) || 3)); if (!top.length) return '';
+    return `\n\nNPCS WHO FIT THIS MOMENT (optional flavour on phones: feed posts, comments, group chat members, people quoted in news. They only text people they know):\n${top.map(x => `${x.id} | ${npcLine(x.id)} | ${x.why.join(', ')}`).join('\n')}`;
+}
+function npcNarratorOn() { const ns = npcS(); if (!ns.enabled || ns.narrator === 'off') return false; if (ns.narrator === 'on') return true; const st = styleOf(S()); return st.world !== 'concentrated' && st.plot !== 'roleplay' && st.plot !== 'nonprose'; }
+const loreNames = () => (state.activeLore || []).map(e => String(e.content || '') + ' ' + String(e.comment || '')).join(' ').toLowerCase();
+/** At most N lines (default 1): who may be around in a public scene. Chosen once per turn. */
+function npcNarratorHint() {
+    const m = mem(); if (!m || !npcNarratorOn()) return '';
+    const turn = m.turn || 0; if (state.npcHint && state.npcHint.turn === turn && state.npcHint.chat === m.chatId) return state.npcHint.text;
+    const r = sceneRating(); const picks = NPC.narratorPicks(npcPicks(), r.effective, Math.max(1, Number(npcS().narratorMax) || 1));
+    const ln = loreNames();
+    const text = picks.length ? `[Optional background, ignore freely (no dialogue or plot from them): may be around — ${picks.map(x => npcLine(x.id, ln.includes(nameOf(x.id).toLowerCase()))).join('; ')}.]` : '';
+    if (picks.length) { m.npcUsed = m.npcUsed || {}; picks.forEach(x => { m.npcUsed[x.id] = turn; }); state.memory.save(); }
+    state.npcHint = { turn, chat: m.chatId, text, ids: picks.map(x => x.id), rating: r };
+    return text;
+}
+/* off-screen life: Immersive (or switched on) gives absent core characters one short line per story day */
+function offscreenOn() { const o = npcS().offscreen; return o === 'on' || (o !== 'off' && styleOf(S()).world === 'immersive'); }
+async function offscreenDay(day) {
+    const m = mem(); const s = S(); if (!m || !s.ai.enabled || state.offscreenBusy) return 0; state.offscreenBusy = true;
+    try {
+        const present = new Set(scene().top || []); const pov = defaultPov();
+        const ids = Object.entries(m.cast).filter(([id, c]) => c && !c.pending && (c.kind || 'character') === 'character' && c.hasPhone !== false && !present.has(id) && id !== pov && !((c.offscreen || []).some(o => o.day === day - 1))).map(([id]) => id).slice(0, Math.max(0, Number(npcS().offscreenMax) || 3));
+        let n = 0;
+        for (const id of ids) {
+            const user = `CHARACTER:\n${charSheetFor(id)}\n\nWHAT THEY KNOW:\n${mindSheet(id)}\n\nWORLD:\n${worldFor('texts')}\n\nPUBLIC EVENTS:\n${publicEventsSheet(4)}\n\nDAY THAT JUST ENDED: ${day - 1}\n\nWrite the JSON now.`;
+            try { const j = parseJsonLoose(await callPhoneAI({ system: P.OFFSCREEN_SYSTEM, user }, s, { maxTokens: 400, label: `off-screen: ${nameOf(id)}`, kind: 'watcher', noUndo: true, noPhotos: true })); const t = String(j.text || '').trim(); if (t) { const c = m.cast[id]; c.offscreen = [...(c.offscreen || []), { day: day - 1, text: t.slice(0, 300), at: Date.now() }].slice(-10); n++; } } catch (e) { console.warn('[Phone Sim] off-screen', e); }
+        }
+        if (n) { state.memory.save(); updateInjection(); }
+        return n;
+    } finally { state.offscreenBusy = false; }
+}
+/** When an absent character comes back into the scene, the narrator sees what they did while away (once). */
+function offscreenHint() {
+    const m = mem(); if (!m) return ''; const lines = [];
+    for (const id of scene().top || []) { const c = m.cast[id]; const list = (c && c.offscreen) || []; const fresh = list.filter(o => !o.shown); if (!fresh.length) continue; lines.push(`${nameOf(id)}: ${fresh.slice(-2).map(o => `(Day ${o.day}) ${o.text}`).join(' ')}`); }
+    return lines.length ? `[While apart (only that character knows the details unless they share them):\n${lines.join('\n')}]` : '';
+}
+function markOffscreenShown() { const m = mem(); if (!m) return; let ch = false; for (const id of scene().top || []) for (const o of ((m.cast[id] || {}).offscreen || [])) if (!o.shown) { o.shown = true; ch = true; } if (ch) state.memory.save(); }
+/* promote: an NPC who keeps coming back in the story is suggested as a full character */
+function npcSeenTick(text) {
+    const m = mem(); if (!m || !text) return; const ids = mentionedIds(watchText(text)).filter(id => (m.cast[id] || {}).kind === 'npc'); if (!ids.length) return;
+    m.npcSeen = m.npcSeen || {}; ids.forEach(id => { m.npcSeen[id] = (m.npcSeen[id] || 0) + 1; }); state.memory.save();
+}
+export function promoteSuggestions() { const m = mem(); if (!m) return []; const after = Number(npcS().promoteAfter) || 5; const no = new Set(m.npcPromoteNo || []); return Object.entries(m.npcSeen || {}).filter(([id, n]) => n >= after && !no.has(id) && (m.cast[id] || {}).kind === 'npc').map(([id, n]) => ({ id, n, name: nameOf(id) })); }
+export function npcAction(act, id) {
+    const m = mem(); if (!m) return false;
+    if (act === 'promote' && m.cast[id]) { m.cast[id].kind = 'character'; m.cast[id].locked = true; }
+    else if (act === 'nopromote') { m.npcPromoteNo = [...new Set([...(m.npcPromoteNo || []), id])]; }
+    else return false;
+    state.npcHint = null; state.memory.save(); rebuildEngine(); updateInjection(); return true;
+}
+export function npcStatus() { const m = mem(); if (!m) return null; const r = sceneRating(); const picks = npcPicks().slice(0, 6); return { rating: r, narratorOn: npcNarratorOn(), offscreenOn: offscreenOn(), hint: (state.npcHint && state.npcHint.text) || '', picks: picks.map(x => Object.assign({ name: nameOf(x.id), role: (m.cast[x.id] || {}).role || '' }, x)), roster: Object.values(m.cast).filter(c => c && c.kind === 'npc').length, promote: promoteSuggestions() }; }
 /* ------------------------------------------------------------------ v4.28 canon and conflicts */
 const loreText = e => String((e && e.content) || '');
 /** Texts that might hold older versions of a fact: lorebook entries active this turn (or the chat's books), the card, the DES tracker. */
@@ -3030,6 +3110,8 @@ export function contextDashboard() {
         row('style', 'inject', 'Narrative style guidance (+ locked plot lines, hidden notes, POV)', 'every narrator turn', 'style.inject', null),
         row('web', 'inject', 'Relationship dynamics of the characters present (feelings, open threads, what they know; POV beliefs with deep styles)', 'every narrator turn', 'web.hint', { path: 'web.hintTokens', label: 'max tokens', min: 40, max: 1000, step: 10 }),
         row('canon', 'inject', 'Canon block: current facts for the people in the scene (wins over older notes)', 'every narrator turn, when on', 'canon.block', { path: 'canon.tokens', label: 'max tokens', min: 50, max: 1000, step: 10 }),
+        row('npcs', 'inject', 'NPC presence hint (who may be around, public scenes only)', 'once per turn, when one fits', null, { path: 'npcs.narratorMax', label: 'max per reply', min: 1, max: 3, step: 1 }),
+        row('offscreen', 'inject', 'Off-screen life of characters returning to the scene', 'when they come back', null, null),
         row('groupbeat', 'inject', 'Group chat beat (recent lines of a group chat someone present is in)', 'every N story replies, when one fits', 'narrator.groupBeat', { path: 'narrator.groupBeatEvery', label: 'every N replies', min: 1, max: 50, step: 1 }),
         row('handoff', 'inject', 'Story Queue hand-off (what happened on phones)', 'when the queue has items', 'story.queue', { path: 'story.queueBudget', label: 'items', min: 0, max: 30, step: 1 }),
         row('quests', 'inject', 'Quest texture hints (reader-only)', 'when a quest stage allows it', null, null),
@@ -3605,7 +3687,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {
