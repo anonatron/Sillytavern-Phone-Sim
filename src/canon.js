@@ -103,22 +103,26 @@ export function canonBlock(m, ids, nameOf, cap = 250, w = null, describe = null,
     const canSee = opt && typeof opt.canSee === 'function' ? opt.canSee : null;
     const ks = opt && opt.knowers ? (opt.knowers instanceof Set ? opt.knowers : new Set(opt.knowers)) : null;
     const okKnowers = k => {
-        if (!Array.isArray(k) || !k.length) return true;
+        if (!Array.isArray(k) || !k.length) return canSee ? canSee([]) : true;
         if (k.includes('__none__')) return false;
         if (canSee) return canSee(k);
         if (ks) return k.includes('public') || k.some(id => ks.has(id));
         if (pov) return k.includes('public') || k.includes(pov);
         return true;
     };
+    const secretNets = new Set((m.networks || []).filter(n => n && (n.secret || n.vibe === 'secret')).map(n => n.id));
     // what the story just changed comes first (it is the most likely to disagree with older notes)
     for (const e of ((w && w.log) || []).slice().reverse()) {
         if (e.how !== 'auto' && e.how !== 'you') continue;
         if (!set.has(e.a) || (e.b && !set.has(e.b))) continue;
+        if (cast[e.a] && cast[e.a].kind === 'mystery' && e.a !== pov) continue;
         if (!['rel', 'detail', 'network', 'num', 'thread'].includes(e.kind) || !stillTrue(m, e)) continue;
         if (!okKnowers(e.knowers)) continue;
         if (pov) {
-            if ((e.kind === 'rel' || e.kind === 'num' || e.kind === 'thread') && e.a !== pov && e.b !== pov) continue;
+            if ((e.kind === 'rel' || e.kind === 'num') && e.a !== pov) continue;
+            if (e.kind === 'thread' && e.a !== pov && e.b !== pov) continue;
             if (e.kind === 'detail' && e.a !== pov && ['bio', 'texting', 'kind'].includes(e.field)) continue;
+            if (e.kind === 'network' && e.a !== pov && secretNets.has(e.net || e.b || e.field || e.value)) continue;
         }
         const t = describe ? describe(e) : ''; if (t && !lines.includes(t)) lines.push(t);
         if (lines.length >= 8) break;

@@ -166,13 +166,13 @@ export function bubblesOf(c) { return c && c.colors && c.colors.leftBorder ? { o
 
 /* ---------- people & contacts (v4.18) ---------- */
 export const REL_TYPES = ['close', 'friend', 'family', 'parent', 'child', 'partner', 'crush', 'ex', 'work', 'classmate', 'neighbour', 'rival', 'teacher', 'student', 'mentor', 'mentee', 'boss', 'employee', 'enemy', 'acquaintance'];
-export const REL_REVERSE = { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' };
+export const REL_REVERSE = Object.assign(Object.create(null), { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' });
 /** One-sided relationship labels that must not be automatically mirrored onto the other person's profile. */
 export const REL_ONE_WAY = new Set(['crush', 'enemy', 'stalker', 'admirer', 'idol', 'suspect', 'nemesis', 'threat']);
 export function mirrorRel(type) {
     const t = String(type || '').trim().toLowerCase();
     if (!t) return '';
-    if (REL_REVERSE[t]) return REL_REVERSE[t];
+    if (Object.hasOwn(REL_REVERSE, t)) return REL_REVERSE[t];
     if (REL_ONE_WAY.has(t)) return '';
     return t;
 }

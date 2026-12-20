@@ -154,13 +154,18 @@ test('epistemic.js: directives, knowledgeLedger (.with), detectSecretLeaks', () 
             carol: { id: 'carol', name: 'Carol' },
         },
         minds: { alice: { facts: [{ text: 'got a text', mesId: 2 }] } },
-        loreMap: { 'bk::1': { knowers: ['carol', '__none__'], source: 'memories', charId: 'carol' } },
+        loreMap: {
+            'bk::1': { knowers: ['carol', '__none__'], source: 'memories', charId: 'carol' },
+            'bk::2': { knowers: ['carol'], rolledBack: true, source: 'memories', charId: 'carol' },
+            'bk::3': { knowers: ['bob'], source: 'memories', charId: 'bob' },
+        },
     }, id => id.toUpperCase());
     assert.equal(ledger.byChar.bob.knows.length, 1);
     assert.equal(ledger.byChar.bob.knows[0].text, 'left town');
     assert.equal(ledger.byChar.bob.secretNames.length, 1);
     assert.equal(ledger.byChar.alice.facts.length, 1);
-    assert.equal(ledger.byChar.carol.lore.length, 1);
+    assert.equal(ledger.byChar.carol.lore.length, 0);
+    assert.equal(ledger.byChar.bob.lore.length, 1);
 
     const cast = {
         alice: { id: 'alice', name: 'Nyx', handle: 'nyx', secret: { names: ['Elena Vance'], knownBy: ['bob'], knowersMayUse: true } },
@@ -175,6 +180,8 @@ test('epistemic.js: directives, knowledgeLedger (.with), detectSecretLeaks', () 
     assert.equal(EPI.detectSecretLeaks('Sam is The Crow.', cast).some(x => x.kind === 'mystery-link'), true);
     assert.equal(EPI.detectSecretLeaks('Sam is the crown bearer.', cast).length, 0);
     assert.equal(EPI.detectSecretLeaks('Sam is unknown to the guards.', cast).length, 0);
+    assert.equal(EPI.detectSecretLeaks('Samantha is The Crow.', cast).length, 0);
+    assert.equal(EPI.detectSecretLeaks('Balsam is The Crow.', cast).length, 0);
 });
 
 test('names.js, world.js, style.js, story.js, web.js, canon.js', () => {
@@ -222,6 +229,11 @@ test('names.js, world.js, style.js, story.js, web.js, canon.js', () => {
     ], ['alice'], 5, { canSee: k => k.includes('alice'), present: ['alice'], holdOffScene: true });
     assert.deepEqual(ho.chosen.map(x => x.id).sort(), ['q1', 'q3']);
     assert.deepEqual(ho.deferred.map(x => x.id), ['q2']);
+    const hoImp = STORY.selectHandoff([
+        { id: 'q1', status: 'new', checked: true, knowers: ['alice'], chars: ['alice'], text: 'for alice' },
+        { id: 'q3', status: 'retract', checked: true, knowers: ['bob'], chars: ['bob'], text: 'undo bob' },
+    ], ['alice'], 5, { canSee: k => k.includes('alice'), isImpersonate: true, present: ['alice'] });
+    assert.deepEqual(hoImp.chosen.map(x => x.id), ['q1']);
 
     const wm = {
         cast: {
@@ -238,14 +250,25 @@ test('names.js, world.js, style.js, story.js, web.js, canon.js', () => {
     assert.ok(!dh.includes('target'));
 
     const cb = CANON.canonBlock(
-        { cast: { ...wm.cast, crow: { id: 'crow', name: 'Crow', kind: 'mystery', rel: { alice: 'watcher' } } } },
+        {
+            cast: { ...wm.cast, bob: { ...wm.cast.bob, networks: { cabal: {} } }, crow: { id: 'crow', name: 'Crow', kind: 'mystery', rel: { alice: 'watcher' } } },
+            networks: [{ id: 'cabal', name: 'Cabal', secret: true }],
+        },
         ['alice', 'bob', 'crow'],
         id => id,
         400,
-        { log: [{ kind: 'know', a: 'bob', b: 'alice', value: 'secret-bob-fact' }, { kind: 'know', a: 'alice', b: 'bob', value: 'alice-fact' }] },
-        e => e.value,
+        { log: [
+            { how: 'auto', kind: 'know', a: 'bob', b: 'alice', value: 'secret-bob-fact', knowers: ['alice'] },
+            { how: 'auto', kind: 'rel', a: 'bob', b: 'alice', value: 'target', knowers: ['alice'] },
+            { how: 'auto', kind: 'rel', a: 'alice', b: 'bob', value: 'partner', knowers: ['alice'] },
+            { how: 'auto', kind: 'network', a: 'bob', net: 'cabal', value: 'join', knowers: ['alice'] },
+        ] },
+        e => `${e.kind}:${e.value}`,
         { pov: 'alice', canSee: k => k.includes('alice') },
     );
+    assert.ok(cb.includes('rel:partner'));
+    assert.ok(!cb.includes('rel:target'));
+    assert.ok(!cb.includes('network:join'));
     assert.ok(!cb.includes('secret-bob-fact'));
     assert.ok(!cb.includes('watcher'));
 });
@@ -329,6 +352,31 @@ test('index.js: pictureGate & pictureVisible fail-closed', () => {
     assert.equal(IDX.pictureVisible('secretpic', 'bob'), true);
     assert.equal(IDX.pictureVisible('http://127.0.0.1:8000/user/images/PhoneSim_chat/alice__event__twist.png', 'alice'), false);
     assert.equal(IDX.pictureVisible('PhoneSim_chat/alice__photo__cat.png', 'alice'), true);
+
+    // audience never-show vs viewer holder, plus isPublic never-show
+    const sp = { id: 'secretpic', key: 'PhoneSim/secretpic.png', kind: 'photo', owner: 'bob', share: 'public' };
+    assert.equal(IDX.pictureGate(sp, ['bob'], 'ai', { audience: ['bob', 'alice'] }).ok, false);
+    assert.equal(IDX.pictureGate(sp, ['bob'], 'ai', { audience: ['bob', 'carol'] }).ok, true);
+    assert.equal(IDX.pictureGate(sp, ['bob'], 'ai', { isPublic: true }).ok, false);
+    assert.equal(IDX.pictureGate({ id: 'p4', kind: 'photo', owner: 'alice', share: 'private' }, ['bob'], 'ai', { audience: ['bob', 'alice'] }).ok, false);
+
+    // pictureVisible: redirect, %25 (no double-decode), notIn, legacy _events, foreign PhoneSim_chat_*
+    IDX.state.media.chatId = 'mine-1';
+    IDX.state.media.chatKey = 'ck1';
+    IDX.state.media.store.redirects = { '/user/images/PhoneSim_library/old.png': '/user/images/PhoneSim_library/new.png' };
+    IDX.state.media.store.items['/user/images/PhoneSim_library/new.png'] = { hidden: true };
+    IDX.state.media.store.items['/user/images/PhoneSim_library/100%25.png'] = { hidden: true };
+    IDX.state.media.store.items['/user/images/PhoneSim_library/off.png'] = { notIn: ['ck1'] };
+    assert.equal(IDX.pictureVisible('/user/images/PhoneSim_library/old.png', 'bob'), false);
+    assert.equal(IDX.pictureVisible('/user/images/PhoneSim_library/100%25.png', 'bob'), false);
+    assert.equal(IDX.pictureVisible('/user/images/PhoneSim_library/off.png', 'bob'), false);
+    assert.equal(IDX.pictureVisible('/user/images/PhoneSim_alice_events/pic.png', 'alice'), false);
+    assert.equal(IDX.pictureVisible('/user/images/PhoneSim_chat_other-2/pic.png', 'alice'), false);
+    assert.equal(IDX.pictureVisible('/user/images/PhoneSim_chat_mine-1/pic.png', 'alice'), true);
+    IDX.state.media.store.redirects = {};
+    IDX.state.media.store.items = {};
+    IDX.state.media.chatId = '';
+    IDX.state.media.chatKey = '';
 });
 
 test('index.js: flushBatch partitions public/private/disjoint & defers onDone', async () => {
@@ -450,6 +498,31 @@ test('index.js: tiered injection, impersonate suppression, onWorldInfoLoaded, me
     IDX.onReplyDone();
     assert.equal(IDX.state.genMode, 'normal');
 
+    // dryRun impersonate does not stick genMode; quiet resets it
+    await IDX.onBeforeGenerate('impersonate', {}, true);
+    assert.equal(IDX.state.genMode, 'normal');
+    await IDX.onBeforeGenerate('impersonate', {}, false);
+    assert.equal(IDX.state.genMode, 'impersonate');
+    await IDX.onBeforeGenerate('quiet', {}, false);
+    assert.equal(IDX.state.genMode, 'normal');
+
+    // dynamicsHint & canonBlock fail closed on impersonate/strictPov when persona/POV is unknown
+    m.cast.alice.rel = { bob: 'secretpartner' };
+    m.cast.bob.rel = { alice: 'secrettarget' };
+    s.canon = Object.assign({}, s.canon, { block: true });
+    stCtx.name1 = 'NobodyInCast';
+    m.currentPov = '';
+    s.style.strictPov = true;
+    await IDX.onBeforeGenerate('impersonate', {}, true);
+    assert.ok(!prompts.get('phone_sim_world').text.includes('secretpartner'));
+    assert.ok(!prompts.get('phone_sim_world').text.includes('secrettarget'));
+    IDX.updateInjection({ mode: 'normal' });
+    assert.ok(!prompts.get('phone_sim_world').text.includes('secretpartner'));
+    assert.ok(!prompts.get('phone_sim_world').text.includes('secrettarget'));
+    stCtx.name1 = 'Alice';
+    m.currentPov = 'alice';
+    s.style.strictPov = false;
+
     s.enabled = false;
     IDX.updateInjection();
     assert.equal(prompts.get('phone_sim_static').text, '');
@@ -458,10 +531,12 @@ test('index.js: tiered injection, impersonate suppression, onWorldInfoLoaded, me
     s.enabled = true;
 
     // onWorldInfoLoaded: branch chatId, memories gated to activePov, multi-owner bookOwners
+    m.ancestorChatIds = ['parent-chat'];
     m.loreMap = {
         'memBook::1': { knowers: ['alice'], source: 'memories', charId: 'alice', chatId: 'chat-p1' },
         'memBook::2': { knowers: ['bob'], source: 'memories', charId: 'bob', chatId: 'chat-p1' },
         'memBook::3': { knowers: ['alice'], source: 'memories', charId: 'alice', chatId: 'other-branch' },
+        'memBook::4': { knowers: ['alice'], source: 'memories', charId: 'alice', chatId: 'parent-chat' },
         'charBook::10': { knowers: ['alice'], source: 'characters', charId: 'alice' },
         'charBook::11': { knowers: ['bob'], source: 'characters', charId: 'bob' },
     };
@@ -470,12 +545,13 @@ test('index.js: tiered injection, impersonate suppression, onWorldInfoLoaded, me
             { world: 'memBook', uid: 1, content: 'a-mem' },
             { world: 'memBook', uid: 2, content: 'b-mem' },
             { world: 'memBook', uid: 3, content: 'branch-mem' },
+            { world: 'memBook', uid: 4, content: 'parent-mem' },
             { world: 'charBook', uid: 99, content: 'manual-shared-book' },
         ],
         characterLore: [], chatLore: [], personaLore: [],
     };
     await IDX.onWorldInfoLoaded(lists);
-    assert.deepEqual(lists.globalLore.map(e => e.uid), [1, 99]); // alice's mem + manual entry kept (not overwritten by bob!)
+    assert.deepEqual(lists.globalLore.map(e => e.uid), [1, 4, 99]); // alice's mem + inherited parent + manual entry kept
 
     // mergedThread strips Bob's private DRAFT/ALERT when viewed by Alice
     const mt = IDX.mergedThread('alice', 'D:alice+bob');
@@ -489,28 +565,42 @@ test('index.js: watcherRollback, lastHandoff clear, undoEvent minds/flags, compi
     const m = resetSt();
     const s = IDX.S();
     s.watcher.mode = 'off';
-    const bookData = { entries: { 5: { uid: 5, disable: false }, 6: { uid: 6, disable: false } } };
+    const bookData = { entries: { 5: { uid: 5, disable: false }, 6: { uid: 6, disable: false }, 7: { uid: 7, disable: false } } };
     stCtx.loadWorldInfo = async () => bookData;
     let saved = 0;
     IDX.state.memory.save = () => { saved++; };
 
     m.watcher = { pending: [], log: [], lastMes: 1, since: 0, rejected: [], flags: [{ id: 'f1', mesId: 2, value: 'slip' }, { id: 'f0', mesId: null, value: 'keep-null' }] };
-    m.memoryInbox = [{ id: 'mi1', mesId: 1 }, { id: 'mi2', mesId: 2 }];
+    m.memoryInbox = [{ id: 'mi1', mesId: 1 }, { id: 'mi2', mesId: 2, fromMesId: 1 }];
     m.memoryLog = [{ who: 'alice', mesId: 1 }, { who: 'alice', mesId: 3 }];
     m.loreMap = {
         'mb::5': { knowers: ['alice'], source: 'memories', mesId: 2, chatId: 'chat-p1' },
         'mb::6': { knowers: ['alice'], source: 'memories', mesId: 2, chatId: 'other-chat' },
+        'mb::7': { knowers: ['public'], source: 'canon', ref: 'c3', mesId: 2, chatId: 'chat-p1' },
     };
     m.memCursor = 4;
+    m.memDone = { from: 1, end: 4, ids: ['alice'] };
     const q = QUESTS.newQuest({ name: 'Q', stages: [{ name: 'S0', brief: 'b0' }, { name: 'S1', brief: 'b1' }] });
     q.stage = 1; q.lastHintStage = 1; q.lastSeedTurn = 5;
     q.journal = [{ turn: 2, mesId: 1, text: 'old' }, { turn: 5, mesId: 2, text: 'new' }];
     q.stageHistory = [{ from: 0, to: 1, mesId: 2, at: 1 }];
     m.quests = [q];
-    m.conflicts = [{ id: 'c1', mesId: 1 }, { id: 'c2', mesId: 2 }];
+    m.conflicts = [{ id: 'c1', mesId: 1 }, { id: 'c2', mesId: 2 }, { id: 'c3', mesId: 2, status: 'fixed', loreKey: 'mb::7' }, { id: 'c4', mesId: 2, status: 'fixed' }];
+    m.queue = [{ id: 'q-live', status: 'new', text: 'live text' }];
     IDX.state.memory.learn('alice', 'fact-old', 'src1', 1);
     IDX.state.memory.learn('alice', 'fact-new', 'src2', 2);
+    IDX.state.memory.learn('alice', 'fact-live-q', 'q-live', 2);
 
+    // Non-tail mid-chat edit must not wipe later memories/quests or overwrite manual unlocked POV
+    stCtx.chat = [{ mes: 'm0' }, { mes: '<pov>alice</pov> m1' }, { mes: 'm2' }, { mes: 'm3' }, { mes: 'm4' }];
+    m.currentPov = 'bob'; m.povFromMesId = null; m.povLocked = false;
+    IDX.watcherRollback(2, 'edit');
+    assert.equal(m.memoryInbox.length, 2);
+    assert.equal(q.stage, 1);
+    assert.equal(m.currentPov, 'bob');
+
+    // Tail delete rolls back from mesId 2 and rewinds memCursor to fromMesId (1)
+    stCtx.chat = stCtx.chat.slice(0, 2);
     IDX.watcherRollback(2, 'delete');
     await new Promise(r => setTimeout(r, 10));
     assert.ok(saved > 0);
@@ -518,21 +608,36 @@ test('index.js: watcherRollback, lastHandoff clear, undoEvent minds/flags, compi
     assert.deepEqual(m.memoryInbox.map(x => x.id), ['mi1']);
     assert.equal(m.memoryLog.length, 1);
     assert.deepEqual(m.loreMap['mb::5'].knowers, ['__none__']);
+    assert.deepEqual(m.loreMap['mb::5'].prevKnowers, ['alice']);
+    assert.equal(m.loreMap['mb::5'].rolledBack, true);
+    assert.deepEqual(m.loreMap['mb::7'].knowers, ['__none__']);
     assert.equal(bookData.entries[5].disable, true);
     assert.equal(bookData.entries[6].disable, false); // other branch untouched
-    assert.equal(m.memCursor, 2);
+    assert.equal(bookData.entries[7].disable, true); // canon override disabled
+    assert.equal(m.memCursor, 1);
+    assert.equal(m.memDone, null);
+    assert.equal(m.currentPov, 'bob');
     assert.equal(q.journal.length, 1);
     assert.equal(q.lastSeedTurn, 2);
     assert.equal(q.stage, 0);
     assert.equal(q.lastHintStage, 0);
-    assert.deepEqual(m.conflicts.map(x => x.id), ['c1']);
-    assert.deepEqual(m.minds.alice.facts.map(f => f.text), ['fact-old']);
+    assert.deepEqual(m.conflicts.map(x => x.id), ['c1', 'c4']);
+    assert.deepEqual(m.minds.alice.facts.map(f => f.text), ['fact-old', 'fact-live-q']);
 
-    // lastHandoff cleared on empty reply
+    // lastHandoff cleared on empty reply, preserved on continue; markOffscreenShown marks 0..lastIdx
+    m.lastHandoff = { ids: ['keep'], at: 1 };
+    IDX.state.inflight = [];
+    IDX.state.inflightType = 'continue';
+    IDX.onReplyDone();
+    assert.deepEqual(m.lastHandoff.ids, ['keep']);
+
+    m.cast.alice.offscreen = [{ day: 1, text: 'o1' }, { day: 2, text: 'o2' }, { day: 3, text: 'o3' }, { day: 4, text: 'o4' }];
     m.lastHandoff = { ids: ['old'], at: 1 };
     IDX.state.inflight = [];
+    IDX.state.inflightOffscreen = [{ id: 'alice', day: 2, text: 'o2' }, { id: 'alice', day: 3, text: 'o3' }];
     IDX.onReplyDone();
     assert.equal(m.lastHandoff, null);
+    assert.deepEqual(m.cast.alice.offscreen.map(o => !!o.shown), [true, true, true, false]);
 
     // undoEvent removes learned minds & newly added flags (preserving pre-existing)
     m.flags = ['preexisting'];
@@ -551,9 +656,18 @@ test('index.js: watcherRollback, lastHandoff clear, undoEvent minds/flags, compi
     const brief = await IDX.compileSecretBrief('alice');
     assert.equal(brief, 'Checks pockets nervously near locked doors.');
     assert.equal(m.cast.alice.persona.secretBrief, brief);
+    m.cast.alice.secret = { names: ['Elena Vance'], knownBy: [] };
+    stCtx.generateRaw = async () => JSON.stringify({ brief: 'Hides that she is Elena Vance.' });
+    assert.equal(await IDX.compileSecretBrief('alice'), '');
+    assert.equal(m.cast.alice.persona.secretBrief, brief);
 
     // ui-profiles: hideFromMe wraps linkedTo in phx-spoiler and hides "linked (secret)"; memories visible when hasPhone=false
     m.cast.crow = { id: 'crow', name: 'The Crow', kind: 'mystery', hasPhone: false, mystery: { linkedTo: 'bob', hideFromMe: true } };
+    const toastsBefore = toasts.length;
+    stCtx.generateRaw = async () => JSON.stringify({ brief: 'Acts just like Bob around clocks.' });
+    assert.equal(await IDX.compileSecretBrief('crow', { target: 'mystery' }), '');
+    assert.equal(m.cast.crow.mystery.brief, undefined);
+    assert.ok(toasts.length > toastsBefore && !JSON.stringify(toasts.slice(toastsBefore)).includes('Bob'));
     const pHtml = UIP.profileSection(m.cast.crow, m, IDX.api);
     assert.ok(!pHtml.includes('linked (secret)'));
     const spoilerIdx = pHtml.indexOf('class="phx-spoiler"');

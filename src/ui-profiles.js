@@ -165,7 +165,7 @@ export async function openFillPopup(id, api, opt = {}) {
 }
 async function reviewFill(id, res, api) {
     const c = api.state.memory.mem.cast[id];
-    const keys = Object.keys(res.fields || {});
+    const keys = Object.keys(res.fields || {}).filter(k => res.fields[k] != null);
     if (!keys.length) { toastr.info('The AI had nothing to add.', 'Phone Sim'); return; }
     const box = document.createElement('div'); box.className = 'phx-fill';
     box.innerHTML = `<h3>Keep which values?</h3>${res.why ? `<small>${esc(res.why)}</small>` : ''}

@@ -71,7 +71,7 @@ function secretPeople(m, ids) {
  * Rule for the narrator (and the phone AI). It names the secret so the model knows which name to avoid: a lorebook or
  * the card may still use it. tellReal=false leaves the real name out and only says to use the known name.
  */
-export function namesNote(m, nameOf, { ids = null, tellReal = true, phone = false } = {}) {
+export function namesNote(m, nameOf, { ids = null, tellReal = true, phone = false, showKnowers = true } = {}) {
     const ppl = secretPeople(m, ids); if (!ppl.length) return '';
     const lines = ppl.map(({ c, sec }) => {
         const known = c.name || nameOf(c.id);
@@ -79,7 +79,7 @@ export function namesNote(m, nameOf, { ids = null, tellReal = true, phone = fals
         let t = `${known} is known to everyone only as "${known}". Always call them "${known}" in ${phone ? 'texts, posts, contacts and app content' : 'narration, dialogue and thoughts'}.`;
         if (tellReal) t += ` Their real name (${sec.names.join(' / ')}) is a secret: never write it, hint at it, or let it slip, even if notes or lore use it.`;
         else t += ' Their real name is a secret: never invent or hint at one.';
-        t += who.length ? ` Only ${who.join(', ')} know${who.length === 1 ? 's' : ''} it${sec.knowersMayUse ? ' and may use it, only when alone with them' : ', and they still never say it'}.` : ' Nobody in the story knows it yet.';
+        if (showKnowers) t += who.length ? ` Only ${who.join(', ')} know${who.length === 1 ? 's' : ''} it${sec.knowersMayUse ? ' and may use it, only when alone with them' : ', and they still never say it'}.` : ' Nobody in the story knows it yet.';
         return t;
     });
     return `[Names (secret identities): ${lines.join(' ')} Do not reveal or confirm a secret identity unless the user's own message does.]`;

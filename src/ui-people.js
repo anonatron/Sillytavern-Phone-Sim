@@ -85,7 +85,7 @@ export async function peopleChange(t, c, M, api) {
     const pp = t.dataset.pp; if (!pp) return false;
     const rowEl = t.closest('[data-prow]');
     if (rowEl && rowEl.dataset.grp) {
-        const pg = pendingGrp[c.id];
+        const pg = pendingGrp[c.id]; if (!pg) return 'redraw';
         if (pp === 'id') {
             if (String(t.value).startsWith('grp:')) pg.id = t.value;
             else if (t.value === '__new') {

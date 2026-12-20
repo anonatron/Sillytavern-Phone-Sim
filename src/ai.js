@@ -45,7 +45,7 @@ export async function callPhoneAI(p, s, o = {}) {
             stream: false, messages, model: s.ai.customModel, chat_completion_source: 'custom', custom_url: s.ai.customUrl.replace(/\/+$/, ''),
             max_tokens: maxTokens, temperature: Number(s.ai.temperature ?? 0.9),
         };
-        if (s.ai.customKey) payload.custom_include_headers = `Authorization: "Bearer ${String(s.ai.customKey).replace(/["\r\n]/g, '')}"`;
+        if (s.ai.customKey) payload.custom_include_headers = `Authorization: "Bearer ${String(s.ai.customKey).replace(/["\\\r\n]/g, '')}"`;
         raw = await c.ChatCompletionService.processRequest(payload, {}, !o.rawFinish, o.signal || null);
     } else {
         const api = c.mainApi || '';
@@ -53,7 +53,7 @@ export async function callPhoneAI(p, s, o = {}) {
         const hint = 'Your main connection is a story-writing text model (NovelAI-style), which caps replies at a few hundred tokens and does not follow JSON or code instructions well. In Phone Sim settings, set “Phone AI source” to a Connection profile or custom endpoint that uses a chat/instruct model.';
         if (storyApi && !warnedStoryApi) { warnedStoryApi = true; try { toastr.warning(hint, 'Phone Sim', { timeOut: 15000 }); } catch (e) { /* no toastr */ } }
         try { raw = await c.generateRaw({ prompt: p.user, systemPrompt: p.system, responseLength: maxTokens, trimNames: false, ...(o.signal ? { signal: o.signal } : {}) }); }
-        catch (err) { if (storyApi) throw new Error(`${err.message || err}. ${hint}`); throw err; }
+        catch (err) { if (storyApi && !(err && (err.name === 'AbortError' || err.chatChanged))) throw new Error(`${err.message || err}. ${hint}`); throw err; }
     }
     lastFinish = finishOf(raw);
     if (o.rawFinish) console.log(`[Phone Sim] ${source} reply: finish_reason=${lastFinish || '?'}, max_tokens sent=${maxTokens}`);
@@ -118,7 +118,7 @@ export async function callVisionAI(prompt, b64, s) {
         const url = v.customUrl || (s.ai.source === 'custom' ? s.ai.customUrl : ''); const model = v.customModel || (s.ai.source === 'custom' ? s.ai.customModel : ''); const key = v.customKey || (s.ai.source === 'custom' ? s.ai.customKey : '');
         if (!url || !model) throw new Error('Set the picture-reading endpoint URL and model in Phone Sim settings.');
         const payload = { stream: false, messages: [{ role: 'user', content: parts }], model, chat_completion_source: 'custom', custom_url: url.replace(/\/+$/, ''), max_tokens: 500, temperature: 0.2 };
-        if (key) payload.custom_include_headers = `Authorization: "Bearer ${String(key).replace(/["\r\n]/g, '')}"`;
+        if (key) payload.custom_include_headers = `Authorization: "Bearer ${String(key).replace(/["\\\r\n]/g, '')}"`;
         raw = await c.ChatCompletionService.processRequest(payload, {}, true, null);
     }
     const text = toText(raw).trim(); if (!text) throw new Error('The picture reader returned nothing.');

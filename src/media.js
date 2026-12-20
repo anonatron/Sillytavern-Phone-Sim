@@ -20,7 +20,7 @@ export const SHAREABLE = new Set(['photo', 'selfie', 'post', 'news', 'meme', 're
 // Naming schema: TYPE__[event-][situation-]character-short_description.ext   e.g. SOCIAL__night-rooftop-alex-happy_dance.gif
 // (any order of event / situation words before the character works; the character is found by name, nickname or id)
 export const SCHEMA_TYPES = Object.assign(Object.create(null), { social: 'photo', photo: 'photo', pic: 'photo', selfie: 'selfie', post: 'post', meme: 'meme', gif: 'reaction', emoji: 'reaction', sticker: 'reaction', reaction: 'reaction', scene: 'scene', place: 'scene', news: 'news', profile: 'profile', avatar: 'profile', pfp: 'profile', wallpaper: 'wallpaper', overlay: 'overlay' });
-const CHAT_ONLY_ITEM_KEYS = ['released', 'holders', 'notIn'];
+const CHAT_ONLY_ITEM_KEYS = ['released', 'holders'];
 export const KIND_TYPE = { photo: 'SOCIAL', selfie: 'SELFIE', post: 'POST', meme: 'MEME', reaction: 'GIF', scene: 'SCENE', news: 'NEWS', profile: 'PROFILE', wallpaper: 'WALLPAPER', overlay: 'OVERLAY', expression: 'GIF' };
 const wordsOf = v => (Array.isArray(v) ? v.join(' ') : String(v || '')).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 /** The schema file name (no extension) for a picture's fields. */
@@ -137,7 +137,7 @@ export class MediaLibrary {
     constructor() {
         this.items = []; this.byId = new Map(); this.byKey = new Map();
         this.store = { v: 2, items: {}, tidied: {}, files: {}, redirects: {}, dismissed: {}, registry: {} }; this.storeLoaded = false; this.loadedFor = null;
-        this.suggestions = []; this.scannedAt = 0; this.loading = null; this.loadingFor = null; this._scanGen = 0; this._loadPromise = null; this._loadFor = null; this._loadGen = 0; this._saveChain = Promise.resolve(); this.onChange = null; this.chatKey = ''; this.chatId = ''; this.legacyKey = '';
+        this.suggestions = []; this.scannedAt = 0; this.loading = null; this.loadingFor = null; this._scanGen = 0; this._loadPromise = null; this._loadFor = null; this._loadGen = 0; this._saveChain = Promise.resolve(); this._legacyLibChatState = {}; this.onChange = null; this.chatKey = ''; this.chatId = ''; this.legacyKey = '';
     }
     /** Read this chat's picture index and the library's (first time in a chat: carry over the old global corrections). */
     async loadStore() {
@@ -147,6 +147,8 @@ export class MediaLibrary {
         const gen = ++this._loadGen; const legacyKey = this.legacyKey;
         this._loadFor = id;
         const p = (async () => {
+            await this._saveChain.catch(() => {});
+            if (gen !== this._loadGen || (this.chatId || '') !== id) return null;
             const lib = (await readJson(LIB_INDEX)) || {};
             let chat = id ? await readJson(indexFile(id)) : null; let seeded = false;
             if (id && !chat) {
@@ -155,20 +157,31 @@ export class MediaLibrary {
                 chat = { v: 2, items: Object.assign({}, old.items || {}), tidied: Object.assign({}, old.tidied || {}), dismissed: dis ? { [id]: dis } : {} }; seeded = !!(Object.keys(chat.items).length || dis);
             }
             chat = chat || {};
-            const mergedItems = {};
+            const mergedItems = {}, legacyLib = {};
             for (const [k, v] of Object.entries(lib.items || {})) {
-                const clean = Object.assign({}, v);
-                // Keep per-chat release/holder state isolated from the shared library file.
-                for (const ck of CHAT_ONLY_ITEM_KEYS) delete clean[ck];
+                const clean = Object.assign({}, v), leg = {};
+                // Preserve pre-upgrade shared release/holder keys as defaults without leaking new per-chat writes.
+                for (const ck of CHAT_ONLY_ITEM_KEYS) {
+                    if (Object.prototype.hasOwnProperty.call(clean, ck)) leg[ck] = JSON.parse(JSON.stringify(clean[ck]));
+                }
+                if (Object.keys(leg).length) legacyLib[k] = leg;
                 mergedItems[k] = clean;
             }
-            for (const [k, v] of Object.entries(chat.items || {})) mergedItems[k] = Object.assign({}, mergedItems[k] || {}, v);
+            for (const [k, v] of Object.entries(chat.items || {})) {
+                const prev = mergedItems[k] || {};
+                const merged = Object.assign({}, prev, v);
+                if (Array.isArray(prev.notIn) || Array.isArray(v && v.notIn)) {
+                    merged.notIn = [...new Set([...(Array.isArray(prev.notIn) ? prev.notIn : []), ...(Array.isArray(v && v.notIn) ? v.notIn : [])])];
+                }
+                mergedItems[k] = merged;
+            }
             const next = {
                 v: 2, items: mergedItems, files: Object.assign({}, lib.files || {}, chat.files || {}),
                 tidied: Object.assign({}, chat.tidied || {}), dismissed: chat.dismissed || {}, redirects: Object.assign({}, lib.redirects || {}, chat.redirects || {}),
                 registry: lib.registry || {}, log: chat.log || [],
             };
             if (gen === this._loadGen && (this.chatId || '') === id) {
+                this._legacyLibChatState = legacyLib;
                 this.store = next; this.storeLoaded = true; this.loadedFor = id;
                 if (seeded) await this.saveStore();
             }
@@ -179,8 +192,10 @@ export class MediaLibrary {
     }
     /** Write both indexes: library entries to the library file (without per-chat release/holder state), everything else to this chat's file. */
     saveStore() {
+        if (!this.storeLoaded || this.loadedFor == null) return this._saveChain;
         const st = JSON.parse(JSON.stringify(this.store || {}));
-        const chatId = this.loadedFor != null ? this.loadedFor : (this.chatId || '');
+        const legacy = JSON.parse(JSON.stringify(this._legacyLibChatState || {}));
+        const chatId = this.loadedFor;
         const inLib = k => { const f = (splitKey(k) || {}).folder; return f === LIB_FOLDER || f === INBOX_FOLDER; };
         const part = (obj, lib, by = k => k) => Object.fromEntries(Object.entries(obj || {}).filter(([k, v]) => inLib(by(k, v)) === lib));
         const libItems = {}, chatItems = {};
@@ -188,6 +203,7 @@ export class MediaLibrary {
             if (!inLib(k)) { chatItems[k] = v; continue; }
             const lv = Object.assign({}, v), cv = {};
             for (const ck of CHAT_ONLY_ITEM_KEYS) if (Object.prototype.hasOwnProperty.call(lv, ck)) { cv[ck] = lv[ck]; delete lv[ck]; }
+            if (Object.prototype.hasOwnProperty.call(legacy, k)) Object.assign(lv, legacy[k]);
             if (Object.keys(lv).length) libItems[k] = lv;
             if (chatId && Object.keys(cv).length) chatItems[k] = cv;
         }
@@ -199,10 +215,11 @@ export class MediaLibrary {
         });
         return this._saveChain;
     }
-    /** Where a key's file is, for the closed circuit: 'chat' (this chat), 'library', 'other' (another chat), 'legacy', 'outside'. */
+    /** Where a key's file is, for the closed circuit: 'chat' (this chat), 'library', 'inbox', 'other' (another chat), 'legacy', 'outside'. */
     circuitOf(k) {
         const p = splitKey(k); if (!p) return 'outside';
-        if (p.folder === LIB_FOLDER || p.folder === INBOX_FOLDER) return 'library';
+        if (p.folder === LIB_FOLDER) return 'library';
+        if (p.folder === INBOX_FOLDER) return 'inbox';
         if (p.folder.startsWith(CHAT_PREFIX)) return this.chatId && p.folder === chatFolder(this.chatId) ? 'chat' : 'other';
         return /^PhoneSim_/.test(p.folder) ? 'legacy' : 'outside';
     }
@@ -210,14 +227,19 @@ export class MediaLibrary {
     dismissedNames() { const d = (this.store.dismissed || {})[this.chatKey || '_']; return Array.isArray(d) ? d : []; }
     filterSuggestions() { const off = new Set(this.dismissedNames().map(n => n.toLowerCase())); this.suggestions = (this.allSuggestions || this.suggestions || []).filter(x => !off.has(String(x.name).toLowerCase())); }
     async dismissSuggestions(names, restore = false) {
-        await this.loadStore(); const k = this.chatKey || '_'; const d = this.store.dismissed || (this.store.dismissed = {});
+        const id = this.chatId || '';
+        await this.loadStore();
+        if (!this.storeLoaded || this.loadedFor !== id || (this.chatId || '') !== id) return;
+        const k = this.chatKey || '_'; const d = this.store.dismissed || (this.store.dismissed = {});
         const set = new Set(restore ? [] : this.dismissedNames()); (names || []).forEach(n => n && set.add(String(n)));
         if (set.size) d[k] = [...set]; else delete d[k];
         await this.saveStore(); this.filterSuggestions();
     }
     /** Change what the library thinks about one picture (owner, kind, desc, tags, share, eventId, chat, hidden). */
     async setOverride(key, patch) {
+        const id = this.chatId || '';
         await this.loadStore();
+        if (!this.storeLoaded || this.loadedFor !== id || (this.chatId || '') !== id) return;
         const cur = this.store.items[key] || {};
         this.store.items[key] = Object.assign(cur, patch, { at: Date.now() });
         await this.saveStore();
@@ -298,7 +320,7 @@ export class MediaLibrary {
             if (ov[it.key] && ov[it.key].redirect) continue;
             if (this.store.redirects && this.store.redirects[it.key] && r.src === 'phonesim') continue; // moved by Reorganize; the old copy is on its way out
             // v4.26 folders: the owner is the first level of the file name
-            const nf = r.src === 'phonesim' && isNewFolder(r.folder) ? (() => { if (r.folder === INBOX_FOLDER) return { owner: '', ui: false, rest: r.file, scope: 'story', role: 'saved' }; if (r.folder !== LIB_FOLDER && r.folder !== chatFolder(this.chatId)) return null; const lv = String(r.file).split('__'); return { owner: tagOwner(lv[0].toLowerCase()), ui: lv[0].toLowerCase() === '_ui', rest: lv.slice(1).join('__') || r.file, scope: r.folder === LIB_FOLDER ? 'story' : 'chat', role: 'saved' }; })() : undefined;
+            const nf = r.src === 'phonesim' && isNewFolder(r.folder) ? (() => { if (r.folder === INBOX_FOLDER) return { owner: '', ui: false, rest: r.file, scope: 'chat', role: 'saved' }; if (r.folder !== LIB_FOLDER && r.folder !== chatFolder(this.chatId)) return null; const lv = String(r.file).split('__'); return { owner: tagOwner(lv[0].toLowerCase()), ui: lv[0].toLowerCase() === '_ui', rest: lv.slice(1).join('__') || r.file, scope: r.folder === LIB_FOLDER ? 'story' : 'chat', role: 'saved' }; })() : undefined;
             if (nf === null) continue;
             const fileRest = nf ? nf.rest : r.file;
             const sch = (r.src === 'phonesim' || r.src === 'folder') ? parseSchema(fileRest, index, this.eventIds) : null;
@@ -351,7 +373,7 @@ export class MediaLibrary {
             Object.assign(it, {
                 owner, kind: kind || 'photo', tags, id, eventId, alt, scope, why, situation, role,
                 desc: o.desc || (ownerName ? ownerName + ': ' : '') + ((it.descWords && it.descWords.length ? it.descWords : words.filter(w => !situation.includes(w))).join(' ') || (KIND_WORD[kind] || 'picture')) ,
-                share: o.share || defaultShare(kind, [...tags, ...tokens(r.folder)]),
+                share: o.share || defaultShare(kind, [...tags, ...(r.src === 'folder' ? tokens(r.folder) : [])]),
                 status: owner ? 'matched' : (r.src === 'folder' || r.src === 'phonesim') ? 'inbox' : 'other', manual: !!(o.owner != null || o.kind || o.desc), hidden: !!o.hidden || kind === 'ignore' || (o.notIn || []).includes(this.chatKey) || (!!this.legacyKey && (o.notIn || []).includes(this.legacyKey)), notHere: (o.notIn || []).includes(this.chatKey) || (!!this.legacyKey && (o.notIn || []).includes(this.legacyKey)),
                 tidiedTo: tidied[it.key] || '',
                 holders: Array.isArray(o.holders) ? o.holders : [], released: !!o.released, notBefore: o.notBefore || null, keepOriginal: !!o.keepOriginal,

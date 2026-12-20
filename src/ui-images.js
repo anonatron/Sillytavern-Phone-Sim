@@ -35,7 +35,7 @@ export function renderImagesTab(host, api, ui) {
             <div class="phx-row"><select class="text_pole" data-mf="share" title="Who may see it">${SHARE_LEVELS.map(([k, l]) => opt(k, it.share, l.split(' (')[0])).join('')}</select>
               <select class="text_pole" data-mf="eventId" title="Belongs to an event (hidden until it fires)">${opt('', it.eventId, 'no event')}${evs.map(e => opt(e.id, it.eventId, '📣 ' + e.name)).join('')}</select></div>
             <input class="text_pole" data-mf="situation" value="${esc((it.situation || []).join(', '))}" placeholder="when / where: night, school, rain" title="Situation: place, time, condition (helps the AI pick it for the right moment)">
-            ${it.src === 'phonesim' && it.circuit !== 'legacy' ? `<select class="text_pole" data-mwhere title="Where the file lives: this chat's own folder, or the library every chat reads. Moving never makes a second copy.">${opt('chat', it.circuit, '📁 This chat only')}${opt('library', it.circuit, '📚 Library (every chat)')}</select>` : ''}
+            ${it.src === 'phonesim' && it.circuit !== 'legacy' ? `<select class="text_pole" data-mwhere title="Where the file lives: this chat's own folder, or the library every chat reads. Moving never makes a second copy.">${it.circuit === 'inbox' ? '<option value="inbox" selected disabled>📥 Inbox (unsorted)</option>' : ''}${opt('chat', it.circuit, '📁 This chat only')}${opt('library', it.circuit, '📚 Library (every chat)')}</select>` : ''}
             <label class="phx-inline" title="Never shown or offered before this story day">Not before day <input class="text_pole" type="number" min="1" style="width:5em" data-mf="notBefore" value="${esc(it.notBefore || '')}"></label>
             ${(() => { const a = api.pictureAccess(it.key); if (!a) return ''; return `<small class="${a.ok ? '' : 'phx-warn'}" title="The same check the phones use">👁 ${a.ok ? (a.roll.length ? 'In the Photos app of ' + esc(a.roll.join(', ')) : 'In nobody\'s Photos app yet') + (a.ai ? ' · the phone AI may use it' : '') : 'Shown nowhere right now: ' + esc(a.why)}</small>`; })()}
             <div class="phx-schema">${it.needsDesc ? '<small class="phx-warn">Needs a description before it can be named</small>' : `<code title="File name by the naming schema">${esc(it.schemaName)}</code>`}${it.named ? ' ✓' : it.needsDesc ? `<button class="menu_button phx-mini" data-mi="ainame" title="Describe it (reads the picture if Images in AI calls is on)">✨</button>` : `<button class="menu_button phx-mini" data-mi="rename" title="Save a copy under this name in the phone folders">Rename</button><button class="menu_button phx-mini" data-mi="ainame" title="Let the phone AI describe and name it">✨</button>`}</div>
@@ -280,7 +280,8 @@ export function renderImagesTab(host, api, ui) {
         if (t.dataset.pick) { ui.picked = ui.picked || new Set(); t.checked ? ui.picked.add(t.dataset.pick) : ui.picked.delete(t.dataset.pick); return draw(); }
         if (t.dataset.bulk === 'owner' && t.value) {
             const keys = [...(ui.picked || [])]; if (!keys.length) { toastr.info('Tick some pictures first.', 'Phone Sim'); return draw(); }
-            await lib.loadStore(); for (const k of keys) lib.store.items[k] = Object.assign(lib.store.items[k] || {}, { owner: t.value, at: Date.now() });
+            const id = lib.chatId || ''; await lib.loadStore(); if (!lib.storeLoaded || lib.loadedFor !== id || (lib.chatId || '') !== id) return;
+            for (const k of keys) lib.store.items[k] = Object.assign(lib.store.items[k] || {}, { owner: t.value, at: Date.now() });
             await lib.saveStore(); lib.rebuild(); ui.picked.clear();
             toastr.success(`${keys.length} picture${keys.length === 1 ? '' : 's'} given to ${nameOf(t.value)}.`, 'Phone Sim'); return after();
         }
@@ -352,7 +353,7 @@ export function renderImagesTab(host, api, ui) {
                 try { rows = await api.aiNameMedia(keys); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); }
                 busy = ''; draw(); if (rows.length) await reviewNames(rows, api, lib, m); else toastr.info('Nothing to name.', 'Phone Sim'); return after();
             }
-            if (a === 'reset' && cardEl) { await lib.loadStore(); delete lib.store.items[cardEl.dataset.key]; await lib.saveStore(); lib.rebuild(); return after(); }
+            if (a === 'reset' && cardEl) { const id = lib.chatId || ''; await lib.loadStore(); if (!lib.storeLoaded || lib.loadedFor !== id || (lib.chatId || '') !== id) return; delete lib.store.items[cardEl.dataset.key]; await lib.saveStore(); lib.rebuild(); return after(); }
             if (a === 'rename' && cardEl) { busy = 'Renaming…'; draw(); try { await api.applySchemaNames([cardEl.dataset.key]); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } busy = ''; return after(); }
             if (a === 'ainame' && cardEl) { busy = api.S().vision.enabled ? 'Looking at the picture…' : 'Reading the file name…'; draw(); let rows = []; try { rows = await api.aiNameMedia([cardEl.dataset.key]); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } busy = ''; draw(); if (rows.length) await reviewNames(rows, api, lib, m); return after(); }
             if (a === 'ainameall') {

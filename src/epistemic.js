@@ -40,7 +40,7 @@ export function stripHiddenText(text, { stripPhone = false, phoneMode = 'keep', 
             if (!cleanBody) return '';
             return `[phone (${povRaw || 'unknown'}): ${cleanBody}]`;
         });
-        if (pubOnly) out = out.replace(LEGACY_PHONE_RE, ' ');
+        if (allowed != null) out = out.replace(LEGACY_PHONE_RE, ' ');
     }
     return out;
 }
@@ -111,10 +111,10 @@ export function epistemicView({ style = {}, activePov = '', present = [], mode =
     const knowers = new Set(isImpersonate ? (activePov ? [activePov] : []) : (isLimited && activePov ? [activePov] : (strictPov ? [] : presentList)));
     const allowNarrator = !isImpersonate && !(strictPov && isLimited && !isUnreliable);
     const canSee = list => {
-        if (!Array.isArray(list) || !list.length) return !isImpersonate;
+        if (!Array.isArray(list) || !list.length) return !isImpersonate && !strictPov;
         if (list.includes('__none__')) return false;
         if (list.includes('public')) return true;
-        if (list.includes('narrator')) return allowNarrator;
+        if (allowNarrator && list.includes('narrator')) return true;
         if (!isLimited) return !presentList.length || list.some(id => knowers.has(id));
         if (activePov) return list.includes(activePov);
         if (isImpersonate || strictPov) return false;
@@ -266,7 +266,7 @@ export function knowledgeLedger(mem, nameOf = id => id) {
         for (const bl of Array.isArray(c.beliefs) ? c.beliefs : []) {
             const text = typeof bl === 'string' ? bl : (bl && bl.text) || '';
             if (!text) continue;
-            const row = { source: 'belief', holder: id, about: '', text: String(text), sharedWith: [], wrong: !!(bl && bl.wrong), mesId: (bl && bl.mesId) ?? null, ref: null };
+            const row = { source: 'belief', holder: id, about: (bl && bl.about) || '', text: String(text), sharedWith: [], wrong: !!(bl && bl.wrong), mesId: (bl && bl.mesId) ?? null, ref: null };
             if (b) b.beliefs.push(row);
             entries.push(row);
         }
@@ -280,7 +280,7 @@ export function knowledgeLedger(mem, nameOf = id => id) {
         }
     }
     for (const [key, info] of Object.entries(mem.loreMap || {})) {
-        if (!info || !Array.isArray(info.knowers)) continue;
+        if (!info || !Array.isArray(info.knowers) || info.knowers.includes('__none__') || info.rolledBack) continue;
         for (const kid of info.knowers) {
             if (kid === 'public' || kid === 'narrator' || kid === '__none__') continue;
             const kb = ensure(kid); if (!kb) continue;
@@ -315,10 +315,11 @@ export function detectSecretLeaks(text, cast, { audience = [], isPublic = false,
             const mName = String(c.name || '').trim();
             const lName = String((linked && linked.name) || c.mystery.linkedTo || '').trim();
             if (mName.length >= 3 && lName.length >= 3 && mName.toLowerCase() !== lName.toLowerCase()) {
-                const a = escRe(mName), b = escRe(lName);
+                const lb = '(?<![\\p{L}\\p{N}])', rb = '(?![\\p{L}\\p{N}])';
+                const a = `${lb}${escRe(mName)}${rb}`, b = `${lb}${escRe(lName)}${rb}`;
                 const genericM = /^(unknown|anonymous|stranger|someone|mystery)$/i.test(mName);
-                const bare = genericM ? '' : `|${b}\\s+is\\s+${a}\\b`;
-                const pairRe = new RegExp(`(?:${a}\\s*(?:\\(\\s*(?:really\\s+|actually\\s+)?${b}\\s*\\)|(?:is|was)\\s+(?:really|actually|secretly)\\s+${b}|=\\s*${b})|${b}\\s*(?:is|was)\\s+(?:really|actually|secretly|the one behind)\\s+${a}${bare})`, 'i');
+                const bare = genericM ? '' : `|${b}\\s+is\\s+${a}`;
+                const pairRe = new RegExp(`(?:${a}(?:\\s*\\(\\s*(?:really\\s+|actually\\s+)?${b}\\s*\\)|\\s+(?:is|was)\\s+(?:really|actually|secretly)\\s+${b}|\\s*=\\s*${b})|${b}\\s+(?:is|was)\\s+(?:really|actually|secretly|the one behind)\\s+${a}${bare})`, 'iu');
                 const hit = pairRe.exec(clean);
                 if (hit) leaks.push({ kind: 'mystery-link', charId: c.id, name: mName, match: hit[0], isPublic: !!isPublic, audience: aud });
             }

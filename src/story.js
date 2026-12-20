@@ -91,12 +91,10 @@ export function selectHandoff(items, rankedIds, budget, opt = {}) {
     const ks = opt.knowers ? (opt.knowers instanceof Set ? opt.knowers : new Set(opt.knowers)) : null;
     const ps = opt.present ? (opt.present instanceof Set ? opt.present : new Set(opt.present)) : new Set(rankedIds || []);
     const eligible = pick.filter(q => {
-        if (q.status === 'retract') return true;
+        if (q.status === 'retract') return !opt.isImpersonate;
         const qk = Array.isArray(q.knowers) ? q.knowers : [];
-        if (qk.length) {
-            if (typeof opt.canSee === 'function' && !opt.canSee(qk)) return false;
-            if (ks && !qk.includes('public') && !qk.some(id => ks.has(id))) return false;
-        }
+        if (typeof opt.canSee === 'function' && !opt.canSee(qk)) return false;
+        if (qk.length && ks && !qk.includes('public') && !qk.some(id => ks.has(id))) return false;
         if (opt.holdOffScene && q.kind !== 'manual' && ps.size && !qk.includes('public')) {
             const qc = Array.isArray(q.chars) ? q.chars : [];
             if (qc.length && !qc.some(id => ps.has(id))) return false;
@@ -111,7 +109,7 @@ export function selectHandoff(items, rankedIds, budget, opt = {}) {
     rest.forEach(q => { const k = lead(q); if (!buckets.has(k)) buckets.set(k, []); buckets.get(k).push(q); });
     const order = [...buckets.keys()].sort((a, b) => a - b);
     order.forEach(k => buckets.get(k).sort((a, b) => b.at - a.at));
-    const cap = Math.max(0, Number.isFinite(Number(budget)) ? Number(budget) : 0);
+    const cap = Math.max(0, Number.isFinite(Number(budget)) ? Math.floor(Number(budget)) : 0);
     if (cap <= 0) return { chosen: [], deferred: pick };
     const chosen = [...manual.slice(-cap)];
     let more = true;

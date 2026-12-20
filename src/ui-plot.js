@@ -17,7 +17,8 @@ export function renderWorldTab(host, api, ui) {
     const active = new Set([ctx().chatMetadata && ctx().chatMetadata.world_info, (() => { try { const c = ctx(); return c.characters[c.characterId].data.extensions.world; } catch (e) { return null; } })()].filter(Boolean));
     if (!src.lore.length && active.size && !src._init) { src.lore = [...active]; src._init = true; }
     const draw = () => {
-        host.innerHTML = `<small>The world sheet makes every phone generation fit your setting. Pull it with AI from the sources you pick, then edit, hide or lock each section. <b>Hidden</b> facts are true but unknown to the characters: the AI uses them for consistency and never shows them on screen.</small>
+        const rawSec = !!(api.S().web || {}).rawSecrets;
+        host.innerHTML = `<small>The world sheet makes every phone generation fit your setting. Pull it with AI from the sources you pick, then edit, hide or lock each section. <b>Hidden</b> sections send only their <b>safe brief</b> unless “Send raw secrets” is on (<b>Off-limits</b> is always hidden and omitted from public calls).</small>
       <details class="phx-wsrc" ${sheet.updated ? '' : 'open'}><summary><b>Sources for "Pull world details"</b></summary>
         <div class="phx-chipsrow">${[['description', 'Card description'], ['personality', 'Personality'], ['scenario', 'Scenario'], ['persona', 'Your persona'], ['notes', "Creator's notes"], ['authorsNote', "Author's note"], ['phoneMemory', 'Phone memory']].map(([k, l]) => `<label class="checkbox_label"><input type="checkbox" data-wsrc="${k}" ${src[k] ? 'checked' : ''}>${l}</label>`).join('')}</div>
         <label>Story messages to read <input class="text_pole" type="number" min="0" max="200" data-wsrc="messages" value="${esc(src.messages)}" style="width:80px"></label>
@@ -26,9 +27,10 @@ export function renderWorldTab(host, api, ui) {
       <div class="phx-row"><button class="menu_button" data-w="pull">🌍 Pull world details</button><button class="menu_button" data-w="refresh">➕ Refresh (only add new facts)</button></div>
       ${preview ? `<div class="phx-wprev"><b>Preview</b> <small>tick what to keep</small>${WORLD_SECTIONS.filter(([k]) => preview[k]).map(([k, l]) => `<label class="checkbox_label"><input type="checkbox" data-wkeep="${k}" ${sheet.sections[k].locked ? 'disabled' : 'checked'}><span><b>${esc(l)}</b>${sheet.sections[k].locked ? ' <small>(locked)</small>' : ''}<br><small>${esc(Array.isArray(preview[k]) ? preview[k].join('; ') : preview[k])}</small></span></label>`).join('')}
         <div class="phx-row"><button class="menu_button" data-w="accept">✔ Accept ticked</button><button class="menu_button" data-w="discard">✕ Discard</button></div></div>` : ''}
-      ${WORLD_SECTIONS.map(([k, l]) => { const sec = sheet.sections[k]; return `<div class="phx-wsec ${sec.hidden ? 'is-hidden' : ''}">
-        <div class="phx-row"><b>${esc(l)}</b><label class="checkbox_label"><input type="checkbox" data-wsec="${k}" data-wf="hidden" ${sec.hidden ? 'checked' : ''}>hidden</label><label class="checkbox_label"><input type="checkbox" data-wsec="${k}" data-wf="locked" ${sec.locked ? 'checked' : ''}>🔒 lock</label></div>
+      ${WORLD_SECTIONS.map(([k, l]) => { const sec = sheet.sections[k]; const isOff = k === 'offlimits'; const isHid = isOff || !!sec.hidden; return `<div class="phx-wsec ${isHid ? 'is-hidden' : ''}">
+        <div class="phx-row"><b>${esc(l)}</b><label class="checkbox_label"><input type="checkbox" data-wsec="${k}" data-wf="hidden" ${isHid ? 'checked' : ''} ${isOff ? 'disabled title="Always hidden"' : ''}>hidden</label><label class="checkbox_label"><input type="checkbox" data-wsec="${k}" data-wf="locked" ${sec.locked ? 'checked' : ''}>🔒 lock</label></div>
         <textarea class="text_pole" rows="2" data-wsec="${k}" data-wf="text" placeholder="(empty)">${esc(sec.text)}</textarea>
+        ${isHid ? `<label><small>Safe brief (non-spoiler, sent when “Send raw secrets” is off)</small><textarea class="text_pole" rows="2" data-wsec="${k}" data-wf="brief" placeholder="Non-spoiler cue or boundary (no secret details)">${esc(sec.brief || '')}</textarea></label>${sec.text && !sec.brief && !rawSec ? '<small class="phx-warn">Currently withheld until you add a safe brief or enable “Send raw secrets”.</small>' : ''}` : ''}
         <div class="phx-uses"><small>Used by:</small>${WORLD_USES.map(([u, ul]) => `<label><input type="checkbox" data-wsec="${k}" data-wuse="${u}" ${sec.uses.includes(u) ? 'checked' : ''}>${esc(ul)}</label>`).join('')}</div></div>`; }).join('')}`;
     };
     host.onclick = async e => {
@@ -46,7 +48,9 @@ export function renderWorldTab(host, api, ui) {
             const sec = sheet.sections[t.dataset.wsec];
             if (t.dataset.wuse) sec.uses = t.checked ? [...new Set([...sec.uses, t.dataset.wuse])] : sec.uses.filter(x => x !== t.dataset.wuse);
             else if (t.dataset.wf === 'text') { sec.text = t.value; if (e.type === 'change') sec.locked = sec.locked || false; }
-            else { sec[t.dataset.wf] = t.checked; t.closest('.phx-wsec').classList.toggle('is-hidden', !!sec.hidden); }
+            else if (t.dataset.wf === 'brief') { sec.brief = t.value; }
+            else if (t.dataset.wf === 'hidden' && t.dataset.wsec === 'offlimits') { sec.hidden = true; t.checked = true; }
+            else { sec[t.dataset.wf] = t.checked; if (t.dataset.wf === 'hidden' && e.type === 'change') { sheet.updated = Date.now(); M.save(); draw(); return; } t.closest('.phx-wsec').classList.toggle('is-hidden', !!sec.hidden); }
             sheet.updated = Date.now(); M.save();
         }
     };

@@ -5,7 +5,7 @@
  */
 import { mirrorRel } from './profiles.js';
 import { FEELS, applyFeel, openThreads } from './web.js';
-import { isSecretName } from './names.js';
+import { isSecretName, containsSecretName } from './names.js';
 
 export const DETAIL_FIELDS = ['bio', 'texting', 'look', 'aliases', 'kind', 'emoji'];
 const KINDS = ['rel', 'num', 'nick', 'detail', 'network', 'person', 'feel', 'know', 'thread', 'met', 'belief', 'flag'];
@@ -79,7 +79,7 @@ export function normalizeChanges(list, M, mesRange) {
             const b = M.resolveId(String(r.b || '')); if (!b || b === a || !M.mem.cast[b]) continue; ch.b = b;
             if (r.kind === 'rel') { ch.value = clip(r.type || r.value, 30).toLowerCase(); if (!ch.value) continue; if (r.typeBA) ch.typeBA = clip(r.typeBA, 30).toLowerCase(); const x = ch.a; ch.a = ch.b; ch.b = x; } // v4.36: stored on the side whose life it is: ch.a.rel[ch.b] = what ch.b is to ch.a
             if (r.kind === 'num') ch.value = !/^(no|false|0|off|lost|deleted)$/i.test(String(r.value ?? r.number ?? 'yes'));
-            if (r.kind === 'nick') { ch.value = clip(r.value || r.nick, 40); if (!ch.value || isSecretName(M.mem.cast[b], ch.value)) continue; }
+            if (r.kind === 'nick') { ch.value = clip(r.value || r.nick, 40); if (!ch.value || isSecretName(M.mem.cast[b], ch.value) || containsSecretName(M.mem.cast[b], ch.value)) continue; }
         } else if (r.kind === 'detail') {
             if (!DETAIL_FIELDS.includes(r.field)) continue; ch.field = r.field;
             ch.value = r.field === 'kind' ? String(r.value || '').toLowerCase() : clip(r.value, r.field === 'emoji' ? 8 : 600);
@@ -112,7 +112,7 @@ function isSame(M, ch) {
     if (ch.kind === 'met') { const ls = (c.lastSeen || {})[ch.b]; const day = (M.mem.clock || {}).day || null; return !!(ls && ls.day === day && low(ls.place) === low(ch.value)); }
     if (ch.kind === 'belief') return (c.beliefs || []).some(b => low(b.text) === low(ch.value));
     const cur = current(M, ch);
-    if (ch.kind === 'detail' && ch.field === 'aliases' && isSecretName(((M && M.mem && M.mem.cast) || {})[ch.a], ch.value)) return true; // a secret real name is never added as a visible name
+    if (ch.kind === 'detail' && ch.field === 'aliases') { const ca = ((M && M.mem && M.mem.cast) || {})[ch.a]; if (isSecretName(ca, ch.value) || containsSecretName(ca, ch.value)) return true; } // a secret real name is never added as a visible name
     if (ch.kind === 'detail' && ch.field === 'aliases') return (cur || []).some(x => String(x).toLowerCase() === String(ch.value).toLowerCase());
     if (ch.kind === 'num') return cur != null && !!cur === ch.value;
     return cur != null && String(cur).toLowerCase() === String(ch.value).toLowerCase();
@@ -183,10 +183,10 @@ function findOpenThread(m, a, b, text) {
 export function applyChange(M, ch, meta = {}) {
     const before = []; const c = M.mem.cast[ch.a];
     if (ch.kind === 'person') {
-        const existed = !!M.resolveId(ch.value);
+        const had = new Set(Object.keys(M.mem.cast || {}));
         const p = M.upsertChar({ name: ch.value, kind: ch.npc ? 'npc' : 'character', bio: ch.bio || '' }, meta.user ? 'user' : 'ai');
         if (!p) return null; ch.a = p.id;
-        return logEntry(M, ch, [{ field: 'person', key: p.id, created: !existed }], meta);
+        return logEntry(M, ch, [{ field: 'person', key: p.id, created: !had.has(p.id) }], meta);
     }
     if (!c) return null;
     if (ch.kind === 'rel') {
@@ -231,7 +231,7 @@ export function undoEntry(M, id, byUser = true) {
     const w = watchState(M.mem); const i = w.log.findIndex(x => x.id === id); if (i < 0) return false;
     const e = w.log[i];
     for (const b of [...(e.before || [])].reverse()) {
-        if (b.field === 'person') { if (b.created && b.key && M.mem.cast[b.key]) delete M.mem.cast[b.key]; continue; }
+        if (b.field === 'person') { if (b.created && b.key && M.mem.cast[b.key] && (byUser || !M.mem.cast[b.key].locked)) { if (typeof M.deleteChar === 'function') M.deleteChar(b.key, false); else delete M.mem.cast[b.key]; } continue; }
         if (b.field === 'thread') { M.mem.threads = (M.mem.threads || []).filter(t => t.id !== b.key); continue; }
         if (b.field === 'threadstate') { const t = (M.mem.threads || []).find(x => x.id === b.key); if (t) { t.open = true; delete t.closed; } continue; }
         const c = M.mem.cast[b.id]; if (!c) continue;

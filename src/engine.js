@@ -153,7 +153,8 @@ export function createEngine(story, opts = {}) {
     CHARACTERS.forEach(c => {
         const sn = secNames(c); const rev = !!(c.secret && c.secret.revealed);
         const hidden = rev ? new Set() : new Set(sn.map(norm));
-        [c.id, c.name, c.handle, ...(c.aliases || [])].forEach(a => addAlias(a, c, !hidden.has(norm(a))));
+        addAlias(c.id, c, true); // canonical id always resolves so pre-rekey saves display c.name/handle instead of raw id
+        [c.name, c.handle, ...(c.aliases || [])].forEach(a => addAlias(a, c, !hidden.has(norm(a))));
         sn.forEach(a => addAlias(a, c, rev)); // unrevealed secret names resolve internally only, never on public surfaces
     });
     CHARACTERS.forEach(c => String(c.name || '').split(/\s+/).forEach(w => { if (w.length >= 4) addAlias(w, c, true); }));
@@ -656,7 +657,7 @@ export function createEngine(story, opts = {}) {
                 const people = socialPeople(owner); const pIdx = new Map(people.map((c, i) => [c.id, i]));
                 const profGo = id => id === owner.id ? `${A}-me` : pIdx.has(id) ? `${A}-u-${pIdx.get(id)}` : '';
                 const likesOf = (p, i) => p.likes != null ? Number(p.likes) || 0 : 12 + Math.floor(seeded((p.text || '') + i)() * 4000);
-                const postHtml = (p, i) => { const c = getCharPublic(p.by); const likes = likesOf(p, i); const coms = (p.comments || []).map(x => asObj(x, ['by', 'text'])); const go = profGo(c.id);
+                const postHtml = (p, i) => { const c = getCharPublic(p.by); const likes = likesOf(p, i); const coms = (p.comments || []).map(x => asObj(x, ['by', 'text'])); const go = c.virtual ? '' : profGo(c.id);
                     return `<div class="qs-post"><div class="qs-head"${go ? ` data-go="${esc(go)}"` : ''}>${ava(c, 'qt-li-ava')}<div class="qs-who"><b>${esc(c.handle)}</b><small>${esc(p.time || (p.day ? 'Day ' + p.day : AGO[(i + 1) % AGO.length]))}</small></div><span class="qs-dots">···</span></div>
             <div class="qs-media${p.img ? '' : ' is-text'}" style="position:relative;${imgStyle(p.img, (p.text || '') + i, p.by)}" data-act="dbl">${p.img ? '' : `<span>${esc(applyEmoji(p.text || '', rnd))}</span>`}<div class="qs-heart">❤️</div></div>
             <div class="qs-acts"><span data-act="like" data-n="${likes}">♡</span><span data-act="comments">💬</span><span data-act="share" data-text="${esc(p.text || '')}">↗</span><span class="qs-save">🔖</span></div>
@@ -1039,8 +1040,11 @@ export function createEngine(story, opts = {}) {
             const soc = detectSocial(l); if (soc && soc.type === 'IMAGE') return isNeverFor(soc.trigger, cfg.id) ? '' : `<div class="ms-embed">${innerSocial(soc.trigger, cfg.id)}</div>`;
             return l.trim() ? `<div class="ms-line">${esc(applyEmoji(l))}</div>` : '';
         };
-        const secs = fields.map(f => `<section class="ms-sec"><div class="ms-sec-h">${esc(f.tag)}</div>${f.lines.map(lineHtml).join('')}</section>`).join('');
-        const cfgAva = avatarUrl(cfg, cfg.id); CUR_VIEWER = prevViewer;
+        let secs = '', cfgAva = '';
+        try {
+            secs = fields.map(f => `<section class="ms-sec"><div class="ms-sec-h">${esc(f.tag)}</div>${f.lines.map(lineHtml).join('')}</section>`).join('');
+            cfgAva = avatarUrl(cfg, cfg.id);
+        } finally { CUR_VIEWER = prevViewer; }
         const ac = INTERNAL_MOODS[mood];
         return `<style>.ms-frame{color:#eee;width:min(520px,100%);margin:6px auto 10px;border-radius:22px;border:1px solid rgba(${ac},.55);overflow:hidden;background:linear-gradient(180deg,rgba(18,18,22,.78),rgba(18,18,22,.94));box-shadow:0 18px 60px rgba(0,0,0,.55),0 0 0 1px rgba(${ac},.18) inset}
 .ms-header{display:flex;gap:12px;padding:14px 14px 10px;border-bottom:1px solid rgba(255,255,255,.1)}.ms-avatar{width:42px;height:42px;border-radius:14px;overflow:hidden;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);position:relative;flex:0 0 auto}.ms-avatar img{width:100%;height:100%;object-fit:cover;display:block;position:relative}.ms-avatar b{position:absolute;inset:0;display:grid;place-items:center;color:rgba(255,255,255,.8)}

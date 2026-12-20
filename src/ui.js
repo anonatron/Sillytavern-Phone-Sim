@@ -1,6 +1,6 @@
 // Settings drawer + the Phones manager (cast, portraits, wallpapers, colors, relationships, apps, memory, library).
 import { esc, slug, GROUP_VIBES } from './engine.js';
-import { emptyMemory } from './memory.js';
+import { emptyMemory, sanitizeJsonObject } from './memory.js';
 import { DEFAULT_NARRATOR_DIRECTION } from './prompts.js';
 import { renderWorldTab, renderEventsTab } from './ui-plot.js';
 import { renderQuestsTab, renderLoreTab } from './ui-lore.js';
@@ -104,10 +104,10 @@ function settingsHtml(s) {
     <label class="checkbox_label"><input type="checkbox" data-s="narrator.legacyTags" ${s.narrator.legacyTags ? 'checked' : ''}> Also render v3 <code>[[PHONE:…]]</code> / <code>[[INTERNAL:…]]</code> code blocks</label>
     <label class="checkbox_label" title="Splits stable rules, world/dynamics, and immediate phone updates across three depths so deeper prompts stay cache-friendly and less intrusive."><input type="checkbox" data-s="narrator.tiered" ${s.narrator.tiered !== false ? 'checked' : ''}> Tiered injection depths (static / world / immediate)</label>
     <div class="phx-grid2">
-      <label>Immediate depth <input class="text_pole" type="number" min="0" max="20" data-s="narrator.depth" value="${s.narrator.depth}"></label>
-      <label>Recap lines <input class="text_pole" type="number" min="0" max="40" data-s="narrator.recapLines" value="${s.narrator.recapLines}"></label>
-      <label>World / dynamics depth <input class="text_pole" type="number" min="0" max="30" data-s="narrator.worldDepth" value="${s.narrator.worldDepth ?? 4}"></label>
-      <label>Static rules depth <input class="text_pole" type="number" min="0" max="40" data-s="narrator.staticDepth" value="${s.narrator.staticDepth ?? 6}"></label>
+      <label>Immediate depth <input class="text_pole" type="number" min="0" max="20" data-s="narrator.depth" value="${esc(s.narrator.depth)}"></label>
+      <label>Recap lines <input class="text_pole" type="number" min="0" max="40" data-s="narrator.recapLines" value="${esc(s.narrator.recapLines)}"></label>
+      <label>World / dynamics depth <input class="text_pole" type="number" min="0" max="30" data-s="narrator.worldDepth" value="${esc(s.narrator.worldDepth ?? 4)}"></label>
+      <label>Static rules depth <input class="text_pole" type="number" min="0" max="40" data-s="narrator.staticDepth" value="${esc(s.narrator.staticDepth ?? 6)}"></label>
     </div>
     <label class="checkbox_label" title="Every N story replies, the narrator sees the latest lines of a group chat that someone in the scene belongs to, so they can check it, reply or react on screen"><input type="checkbox" data-s="narrator.groupBeat" ${s.narrator.groupBeat ? 'checked' : ''}> Group chat beats in the scene</label>
     <div class="phx-grid2">
@@ -122,9 +122,11 @@ function settingsHtml(s) {
     <label class="checkbox_label"><input type="checkbox" data-s="story.countTexts" ${s.story.countTexts ? 'checked' : ''}> Texts and calls I make count as story ${rst('story.countTexts')}</label>
     <label class="checkbox_label"><input type="checkbox" data-s="story.countMinor" ${s.story.countMinor ? 'checked' : ''}> Likes, shares, searches always count (otherwise only with 🎭 Act as character) ${rst('story.countMinor')}</label>
     <label class="checkbox_label"><input type="checkbox" data-s="story.queue" ${s.story.queue ? 'checked' : ''}> Hand phone activity to the narrator (Story Queue) ${rst('story.queue')}</label>
+    <label class="checkbox_label"><input type="checkbox" data-s="story.holdOffScene" ${s.story.holdOffScene ? 'checked' : ''}> Hold off-scene queue items until a participant is present ${rst('story.holdOffScene')}</label>
+    <label class="checkbox_label"><input type="checkbox" data-s="story.desStrict" ${s.story.desStrict ? 'checked' : ''}> Strict DES presence (only DES-listed + pinned + POV count as present) ${rst('story.desStrict')}</label>
     <div class="phx-grid2">
       <label>Hand-off style ${rst('story.queueStyle')}<select class="text_pole" data-s="story.queueStyle">${opt('compact', s.story.queueStyle, 'Compact notes (no extra call)')}${opt('woven', s.story.queueStyle, 'Woven prose (one small phone AI call)')}</select></label>
-      <label>Hand-off budget (items per turn) ${rst('story.queueBudget')}<input class="text_pole" type="number" min="1" max="30" data-s="story.queueBudget" value="${s.story.queueBudget}"></label>
+      <label>Hand-off budget (items per turn) ${rst('story.queueBudget')}<input class="text_pole" type="number" min="0" max="30" data-s="story.queueBudget" value="${esc(s.story.queueBudget)}"></label>
       <label>Scene window (messages read) ${rst('story.sceneWindow')}<input class="text_pole" type="number" min="1" max="30" data-s="story.sceneWindow" value="${s.story.sceneWindow}"></label>
       <label>Characters ranked into context ${rst('story.sceneTopK')}<input class="text_pole" type="number" min="1" max="15" data-s="story.sceneTopK" value="${s.story.sceneTopK}"></label>
       <label>Recap covers ${rst('story.recapScope')}<select class="text_pole" data-s="story.recapScope">${opt('scene', s.story.recapScope, 'Chats of characters in the scene')}${opt('all', s.story.recapScope, 'All recent chats')}</select></label>
@@ -395,7 +397,29 @@ export async function initSettingsUi(api) {
         if (t.dataset.path) { s.paths[t.dataset.path] = t.value; api.saveSettings(); api.rebuildEngine(); }
         if (t.dataset.ui === 'activePov') { const M = api.state.memory; if (M.mem) { M.mem.currentPov = t.value; M.mem.povFromMesId = null; M.save(); api.updateInjection(); } return; }
         if (t.dataset.ui === 'povLocked') { const M = api.state.memory; if (M.mem) { M.mem.povLocked = !!t.checked; M.save(); api.updateInjection(); } return; }
-        if (t.dataset.ui === 'locked') { const M = api.state.memory; if (M.mem) { M.mem.lockedThreads = t.value.split('\n').map(x => x.trim()).filter(Boolean); M.save(); api.updateInjection(); } return; }
+        if (t.dataset.ui === 'locked') {
+            const M = api.state.memory;
+            if (M.mem) {
+                const prevByLabel = new Map();
+                for (const x of M.mem.lockedThreads || []) {
+                    if (x && typeof x === 'object') {
+                        const lbl = String(x.label || x.name || x.text || '').trim().toLowerCase();
+                        if (lbl) prevByLabel.set(lbl, x);
+                    }
+                }
+                M.mem.lockedThreads = t.value.split('\n').map(x => x.trim()).filter(Boolean).map(line => {
+                    const sep = line.indexOf('::');
+                    const lbl = (sep >= 0 ? line.slice(0, sep) : line).trim();
+                    const prev = prevByLabel.get(lbl.toLowerCase());
+                    if (!prev) return line;
+                    const next = Object.assign({}, prev, { label: lbl });
+                    if (sep >= 0) next.premise = line.slice(sep + 2).trim(); else delete next.premise;
+                    return next;
+                });
+                M.save(); api.updateInjection();
+            }
+            return;
+        }
         if (t.dataset.ui === 'actions') {
             s.actions = t.value.split('\n').map(l => l.split('|')).filter(p => p.length >= 2 && p[0].trim()).map(p => ({ label: p[0].trim(), prompt: p.slice(1).join('|').trim() }));
             api.saveSettings(); api.refreshPopout();
@@ -689,15 +713,15 @@ export async function openManager(focusId, opts = {}) {
             const v = M.setGroup(gdraft, gdraft._old); gsel = v.name; gdraft = null; save(); draw(); toastr.success('Group saved.', 'Phone Sim'); return;
         }
         if (a === 'gdel' && gdraft) { if (await ctx().callGenericPopup(`Delete the group "${esc(gdraft._old)}" from this chat? Its messages stay in the story.`, ctx().POPUP_TYPE.CONFIRM)) { M.removeGroup(gdraft._old); gsel = null; gdraft = null; save(); draw(); } return; }
-        if (a === 'add') { const n = root.querySelector('[data-new]').value.trim(); if (!n) return; const id = slug(n); if (!id) { toastr.warning('Include at least one letter or number in the name.', 'Phone Sim'); return; } const c = M.upsertChar({ id, name: n, handle: n, hasPhone: true }, 'user'); if (!c) return; c.locked = true; sel = c.id; save(); draw(); }
+        if (a === 'add') { const n = root.querySelector('[data-new]').value.trim(); if (!n) return; const id = slug(n); if (!id) { toastr.warning('Include at least one letter or number in the name.', 'Phone Sim'); return; } const c = M.upsertChar({ id, name: n, handle: n, hasPhone: true }, 'user'); if (!c) return; c.locked = true; sel = c.id; save(); syncSettingsUi(); draw(); }
         if (a === 'scan') { await api.scanCast(); draw(); }
         if (a === 'buildapp') { await api.buildAppFor(sel, root.querySelector('[data-appreq]').value); draw(); }
         if (a === 'refreshapps') await api.refreshAppContent(sel);
         if (a === 'openphone') api.openPopout({ pov: sel });
-        if (a === 'remove') { delete M.mem.cast[sel]; sel = Object.keys(M.mem.cast)[0] || null; save(); draw(); }
-        if (a === 'export') { const copy = JSON.parse(JSON.stringify(M.mem)); const stripKeys = o => { if (!o || typeof o !== 'object') return; for (const k of Object.keys(o)) { if (k === 'customKey' || k === 'apiKey') delete o[k]; else stripKeys(o[k]); } }; stripKeys(copy.settingsOverride); const blob = new Blob([JSON.stringify(copy, null, 1)], { type: 'application/json' }); const u = URL.createObjectURL(blob); const l = document.createElement('a'); l.href = u; l.download = M.file; l.click(); setTimeout(() => URL.revokeObjectURL(u), 2000); }
+        if (a === 'remove') { delete M.mem.cast[sel]; sel = Object.keys(M.mem.cast)[0] || null; save(); syncSettingsUi(); draw(); }
+        if (a === 'export') { const copy = JSON.parse(JSON.stringify(M.mem)); const stripKeys = o => { if (!o || typeof o !== 'object') return; for (const k of Object.keys(o)) { if (k === 'customKey' || k === 'apiKey' || k === 'customUrl') delete o[k]; else stripKeys(o[k]); } }; stripKeys(copy.settingsOverride); const blob = new Blob([JSON.stringify(copy, null, 1)], { type: 'application/json' }); const u = URL.createObjectURL(blob); const l = document.createElement('a'); l.href = u; l.download = M.file; l.click(); setTimeout(() => URL.revokeObjectURL(u), 2000); }
         if (a === 'prune') { const keep = new Set(api.validRecords().map(r => r.key)); const drop = Object.keys(M.mem.blocks || {}).filter(k => !keep.has(k)); if (!drop.length) { toastr.info('No old screens to drop.', 'Phone Sim'); return; } if (!(await ctx().callGenericPopup(`Drop ${drop.length} phone screen${drop.length === 1 ? '' : 's'} from deleted or swiped-away messages? This cannot be undone.`, ctx().POPUP_TYPE.CONFIRM))) return; drop.forEach(k => delete M.mem.blocks[k]); save(); draw(); toastr.info(`${drop.length} old screens dropped.`, 'Phone Sim'); }
-        if (a === 'wipe') { const ok = await ctx().callGenericPopup('Wipe all phone memory for this chat? Texts, characters, apps, events, rules, quests and notes in it are deleted. Your chat messages stay.', ctx().POPUP_TYPE.CONFIRM); if (ok) { const fresh = emptyMemory(M.mem.chatId); Object.keys(M.mem).forEach(k => delete M.mem[k]); Object.assign(M.mem, fresh); sel = null; save(); api.updateInjection(); draw(); } }
+        if (a === 'wipe') { const ok = await ctx().callGenericPopup('Wipe all phone memory for this chat? Texts, characters, apps, events, rules, quests and notes in it are deleted. Your chat messages stay.', ctx().POPUP_TYPE.CONFIRM); if (ok) { const fresh = emptyMemory(M.mem.chatId); Object.keys(M.mem).forEach(k => delete M.mem[k]); Object.assign(M.mem, fresh); api.state.sceneCache = null; if (api.state.pop) api.state.pop.pov = ''; sel = null; save(); syncSettingsUi(); api.updateInjection(); draw(); } }
         if (a === 'savelib') { try { api.S().customLibrary = JSON.parse(root.querySelector('[data-libjson]').value); api.S().library = 'custom'; api.saveSettings(); save(); draw(); toastr.success('Custom library saved.', 'Phone Sim'); } catch (err) { toastr.error('That JSON has an error: ' + err.message); } }
         if (a === 'exportlib') { const j = api.library(); const b = new Blob([JSON.stringify(j, null, 1)], { type: 'application/json' }); const u = URL.createObjectURL(b); const l = document.createElement('a'); l.href = u; l.download = `phonesim-library-${(j.id || 'custom')}.json`; l.click(); setTimeout(() => URL.revokeObjectURL(u), 2000); return; }
         if (a === 'castToLib') {
@@ -711,7 +735,7 @@ export async function openManager(focusId, opts = {}) {
         const t = e.target;
         if (t.closest('[data-plot-host]')) return; const c = sel && M.mem.cast[sel];
         if (t.dataset.addlib !== undefined && t.value) { const x = (api.library().characters || []).find(k => k.id === t.value); if (x) { M.upsertChar(Object.assign({}, x, { hasPhone: true }), 'library'); sel = x.id; save(); draw(); } return; }
-        if (t.dataset.import !== undefined) { try { const j = JSON.parse(await t.files[0].text()); const stripKeys = o => { if (!o || typeof o !== 'object') return; for (const k of Object.keys(o)) { if (k === 'customKey' || k === 'apiKey') delete o[k]; else stripKeys(o[k]); } }; stripKeys(j && j.settingsOverride); const id = M.mem.chatId; Object.assign(M.mem, j); M.mem.chatId = id; save(); api.updateInjection(); draw(); toastr.success('Memory imported.', 'Phone Sim'); } catch (err) { toastr.error(String(err.message || err)); } return; }
+        if (t.dataset.import !== undefined) { try { const j = JSON.parse(await t.files[0].text()); if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('Expected a JSON object.'); sanitizeJsonObject(j); const stripKeys = o => { if (!o || typeof o !== 'object') return; for (const k of Object.keys(o)) { if (k === 'customKey' || k === 'apiKey' || k === 'customUrl') delete o[k]; else stripKeys(o[k]); } }; stripKeys(j.settingsOverride); const id = M.mem.chatId; const prevId = j.chatId; Object.assign(M.mem, j); M.mem.chatId = id; if (prevId && prevId !== id) M.mem.ancestorChatIds = [...new Set([...(Array.isArray(M.mem.ancestorChatIds) ? M.mem.ancestorChatIds : []), prevId])]; api.state.sceneCache = null; save(); syncSettingsUi(); api.updateInjection(); draw(); toastr.success('Memory imported.', 'Phone Sim'); } catch (err) { toastr.error(String(err.message || err)); } return; }
         if (t.dataset.libfile !== undefined && t.files && t.files[0]) { t.files[0].text().then(txt => { try { const j = JSON.parse(txt); if (!Array.isArray(j.characters)) throw new Error('no characters list'); api.S().customLibrary = j; api.S().library = 'custom'; api.saveSettings(); save(); draw(); toastr.success(`Imported “${j.name || 'library'}” as your custom library.`, 'Phone Sim'); } catch (err) { toastr.error('Not a Phone Sim library file: ' + err.message); } }); return; }
         if (t.dataset.lib !== undefined) { api.S().library = t.value; api.saveSettings(); save(); draw(); return; }
         if (t.dataset.notes !== undefined) { M.mem.notes = t.value.split('\n').map(x => x.trim()).filter(Boolean); save(); api.updateInjection(); return; }
@@ -750,6 +774,7 @@ export async function openManager(focusId, opts = {}) {
     draw();
     await ctx().callGenericPopup(root, ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: 'Done' });
     mo.disconnect();
+    syncSettingsUi();
 }
 
 /** Tier and recommended-settings note under the style dials, plus each dial's one-line meaning. */
@@ -759,7 +784,7 @@ function styleNote(wrap) {
     el.innerHTML = `<b>Cost tier: ${esc(i.tierLabel)}</b>` + (i.changes.length ? `<br><small>Recommended for this style: ${i.changes.map(c => `${esc(c.label)} ${esc(String(c.from))} → <b>${esc(String(c.to))}</b>`).join(' · ')}</small><div class="phx-row"><button class="menu_button" data-ui="stylerec">Use the recommended settings (${i.changes.length})</button></div>` : '<br><small>Your settings already match this style.</small>');
     const M = API.state.memory; const m = M && M.mem;
     const ta = wrap.querySelector('[data-ui="locked"]');
-    if (ta && document.activeElement !== ta) ta.value = ((m && m.lockedThreads) || []).map(x => typeof x === 'string' ? x : (x && x.premise ? `${x.label || ''} :: ${x.premise}` : (x && (x.label || x.name || x.text)) || '')).filter(Boolean).join('\n');
+    if (ta && document.activeElement !== ta) ta.value = ((m && m.lockedThreads) || []).map(x => typeof x === 'string' ? x : (x && x.premise ? `${x.label || x.name || x.text || ''} :: ${x.premise}` : (x && (x.label || x.name || x.text)) || '')).filter(Boolean).join('\n');
     const povSel = wrap.querySelector('[data-ui="activePov"]');
     if (povSel && document.activeElement !== povSel) {
         const cur = (m && m.currentPov) || '';

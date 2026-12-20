@@ -110,9 +110,13 @@ test('canon.js: words, isMemoryEntry, excerptSpan, canonBlock direction', () => 
 test('profiles.js: mirrorRel, read-only outreachDue, outreachTargets excludes linkedTo', () => {
     assert.equal(PROF.mirrorRel('mentor'), 'mentee');
     assert.equal(PROF.mirrorRel('friend'), 'friend');
-    const c = { id: 'm1', kind: 'mystery', mystery: { linkedTo: 'sam' }, outreach: Object.assign(PROF.defaultOutreach(), { enabled: true, schedule: 'every', every: 2, day: 1, today: 2, target: 'scene' }) };
+    assert.equal(PROF.mirrorRel('constructor'), 'constructor');
+    const c = { id: 'm1', kind: 'mystery', mystery: { linkedTo: 'sam' }, outreach: Object.assign(PROF.defaultOutreach(), { enabled: true, schedule: 'every', every: 2, perDay: 2, state: { day: 1, today: 2, lastTurn: 1, runs: 2 }, target: 'scene' }) };
     const before = JSON.stringify(c.outreach);
-    PROF.outreachDue(c, { turn: 5, day: 2, clock: { day: 2, time: '12:00' }, text: '', scene: ['sam', 'maya'] }, () => false);
+    const dueNext = PROF.outreachDue(c, { turn: 5, day: 2, clock: { day: 2, time: '12:00' }, text: '', scene: ['sam', 'maya'] }, () => false);
+    assert.equal(dueNext.due, true);
+    const dueSame = PROF.outreachDue(c, { turn: 5, day: 1, clock: { day: 1, time: '12:00' }, text: '', scene: ['sam', 'maya'] }, () => false);
+    assert.equal(dueSame.due, false);
     assert.equal(JSON.stringify(c.outreach), before);
     const cast = { m1: c, sam: { id: 'sam', hasPhone: true }, maya: { id: 'maya', hasPhone: true } };
     const tg = PROF.outreachTargets(c, cast, { pov: 'maya', scene: ['sam', 'maya'] });
@@ -146,11 +150,18 @@ test('watcher.js: changeKey, rejected healing, mystery ask, user thread close as
     assert.ok(M.mem.cast.zoe);
     W.undoEntry(M, entry.id);
     assert.equal(M.mem.cast.zoe, undefined);
+
+    const dupEntry = W.applyChange(M, { kind: 'person', a: 'alicedup', value: 'AliceDup', mesId: 2 });
+    assert.ok(M.mem.cast.alicedup);
+    assert.equal(M.mergeChar('a', 'alicedup'), true);
+    W.undoEntry(M, dupEntry.id);
+    assert.ok(M.mem.cast.a);
 });
 
 test('web.js & lore.js: typeFamily, dynamicsHint budget, gateEntries narrator', () => {
     assert.notEqual(WEB.typeFamily('business partner'), 'love');
-    assert.notEqual(WEB.typeFamily('ex-coworker'), 'love');
+    assert.equal(WEB.typeFamily('ex-coworker'), 'work');
+    assert.equal(WEB.typeFamily('ex-roommate'), 'friend');
     assert.equal(WEB.typeFamily('mentee'), WEB.typeFamily('mentor'));
 
     const m = MEM.emptyMemory('c1');
@@ -195,7 +206,7 @@ test('weather.js, integrations.js, images.js, story.js', () => {
 
     const slots = IMG.findSlots({
         threads: [{ owner: { id: 'a' }, messages: [
-            { kind: 'social', social: { type: 'IMAGE', trigger: 'toString' } },
+            { kind: 'social', social: { type: 'IMAGE', trigger: 'constructor' } },
             { kind: 'social', social: { type: 'IMAGE', trigger: 'already-here' } },
         ] }],
         feeds: { a: { gallery: [{ img: 'gal-pic' }] } },
@@ -204,7 +215,7 @@ test('weather.js, integrations.js, images.js, story.js', () => {
         exists: k => k === 'already-here',
     });
     const ids = slots.map(s => s.id);
-    assert.ok(ids.includes('tostring'));
+    assert.ok(ids.includes('constructor'));
     assert.ok(ids.includes('gal-pic'));
     assert.ok(!ids.includes('already-here'));
     assert.ok(!/[|"\r\n]/.test(IMG.slashSafe('cat | /echo "hi"\nbye')));
@@ -231,14 +242,51 @@ test('vault.js: sha256Bytes matches node:crypto, safePath, isSafeChatId, rejects
     await assert.rejects(() => V.uploadBlob(new Blob(['<svg/>'], { type: 'image/svg+xml' }), V.LIB_FOLDER, 'x', 'svg'));
 });
 
-test('media.js: null-proto SCHEMA_TYPES, parseSchema requires __ & scrubs hidden secret names', () => {
+test('media.js: null-proto SCHEMA_TYPES, parseSchema requires __ & scrubs hidden secret names, store isolation', async () => {
     assert.equal(Object.getPrototypeOf(MEDIA.SCHEMA_TYPES), null);
     assert.equal(MEDIA.SCHEMA_TYPES.constructor, undefined);
     const idx = MEDIA.nameIndex([{ id: 'maya', name: 'Maya', aliases: [], nicks: [], hidden: ['Vesper'] }]);
-    assert.equal(MEDIA.parseSchema('photo-beach.png', idx), null);
+    assert.equal(MEDIA.parseSchema('photo_beach.png', idx), null);
     const parsed = MEDIA.parseSchema('PHOTO__vesper-rooftop.png', idx);
     assert.ok(parsed);
     assert.ok(!String(parsed.id || '').toLowerCase().includes('vesper'));
+
+    resetSt();
+    const disk = new Map();
+    const legacyKey = V.keyOf(V.LIB_FOLDER, 'shared__legacy.png');
+    const freshKey = V.keyOf(V.LIB_FOLDER, 'shared__fresh.png');
+    disk.set(V.LIB_INDEX, { v: 2, items: { [legacyKey]: { desc: 'old', released: true, holders: [{ id: 'maya' }], notIn: ['chat-x'] }, [freshKey]: { desc: 'new' } } });
+    let writes = 0;
+    setFetch(async (url, init) => {
+        if (String(url) === '/api/files/upload') {
+            writes++;
+            const body = JSON.parse(init.body);
+            disk.set(body.name, JSON.parse(Buffer.from(body.data, 'base64').toString('utf8')));
+            return { ok: true, status: 200 };
+        }
+        const mm = /\/user\/files\/([^?]+)/.exec(String(url));
+        const name = mm ? decodeURIComponent(mm[1]) : '';
+        if (!disk.has(name)) return { ok: false, status: 404 };
+        const val = disk.get(name);
+        return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(val)) };
+    });
+    const lib = new MEDIA.MediaLibrary();
+    lib.chatId = 'chat-a';
+    assert.equal(lib.circuitOf(V.keyOf(V.INBOX_FOLDER, 'drop.png')), 'inbox');
+    await lib.saveStore();
+    assert.equal(writes, 0, 'saveStore must be a no-op before loadStore completes');
+    await lib.loadStore();
+    assert.equal(lib.store.items[legacyKey].released, true);
+    assert.deepEqual(lib.store.items[legacyKey].notIn, ['chat-x']);
+    lib.store.items[freshKey].released = true;
+    lib.store.items[freshKey].notIn = ['chat-a'];
+    await lib.saveStore();
+    const savedLib = disk.get(V.LIB_INDEX);
+    assert.equal(savedLib.items[legacyKey].released, true);
+    assert.deepEqual(savedLib.items[legacyKey].notIn, ['chat-x']);
+    assert.equal(savedLib.items[freshKey].released, undefined);
+    assert.deepEqual(savedLib.items[freshKey].notIn, ['chat-a']);
+    assert.equal(disk.get(V.indexFile('chat-a')).items[freshKey].released, true);
 });
 
 test('memory.js: 404 vs 500/bad JSON, rekeyChar (common words & backlog), mergeChar, deleteChar, resetChar, setRelationship, unlearnFrom', async () => {
@@ -251,7 +299,7 @@ test('memory.js: 404 vs 500/bad JSON, rekeyChar (common words & backlog), mergeC
 
     setFetch(async () => ({ ok: true, status: 200, text: async () => '{bad json', json: async () => { throw new SyntaxError('bad'); } }));
     const M = new MEM.PhoneMemory();
-    stCtx.chatMetadata = { phonesim_file: 'phonesim-bad.json' };
+    stCtx.chatMetadata = { phonesim: { file: 'phonesim-bad.json' } };
     await M.open();
     assert.ok(M.loadError);
     assert.equal(M.mem, null);
@@ -265,6 +313,10 @@ test('memory.js: 404 vs 500/bad JSON, rekeyChar (common words & backlog), mergeC
         pairs: { 'may+sam': { daysAgo: 2, at: 10, lines: [{ by: 'may', text: 'I may be late', t: '09:00' }] } },
         groups: { CREW: { daysAgo: 3, at: 10, lines: [{ by: 'may', text: 'hi', t: '10:00' }] } },
     };
+    M.mem.npcPromoteNo = ['may', 'sam'];
+    M.mem.acts = [{ who: 'may', to: ['may', 'sam'], pov: 'may' }];
+    M.mem.events = [{ id: 'ev1', conditions: { chars: ['may', 'sam'] }, triggers: [{ type: 'weatherChange', to: 'may' }, { type: 'phone', to: 'may' }] }];
+    M.mem.rules = [{ id: 'r1', then: { sendTo: ['may', 'sam'] } }];
     const nid = M.rekeyChar('may', 'clara');
     assert.equal(nid, 'clara');
     assert.equal(M.mem.cast.clara.bio, 'It may rain in May.');
@@ -273,6 +325,17 @@ test('memory.js: 404 vs 500/bad JSON, rekeyChar (common words & backlog), mergeC
     assert.equal(M.mem.backlog.pairs['clara+sam'].lines[0].by, 'clara');
     assert.equal(M.mem.backlog.pairs['clara+sam'].lines[0].text, 'I may be late');
     assert.equal(M.mem.backlog.groups.CREW.lines[0].by, 'clara');
+    assert.deepEqual(M.mem.npcPromoteNo, ['clara', 'sam']);
+    assert.deepEqual(M.mem.acts[0].to, ['clara', 'sam']);
+    assert.deepEqual(M.mem.events[0].conditions.chars, ['clara', 'sam']);
+    assert.equal(M.mem.events[0].triggers[0].to, 'may');
+    assert.equal(M.mem.events[0].triggers[1].to, 'clara');
+    assert.deepEqual(M.mem.rules[0].then.sendTo, ['clara', 'sam']);
+    const cleaned = MEM.sanitizeJsonObject(JSON.parse('{"__proto__":{"x":1},"constructor":2,"ok":{"prototype":3,"v":4}}'));
+    assert.equal(Object.hasOwn(cleaned, '__proto__'), false);
+    assert.equal(Object.hasOwn(cleaned, 'constructor'), false);
+    assert.equal(Object.hasOwn(cleaned.ok, 'prototype'), false);
+    assert.equal(cleaned.ok.v, 4);
 
     // setRelationship: mirrorRel, string "false" number, secret-name nick blocked
     M.setRelationship({ a: 'sam', b: 'clara', type: 'mentor', number: 'false', nickAforB: 'May' });
@@ -284,9 +347,13 @@ test('memory.js: 404 vs 500/bad JSON, rekeyChar (common words & backlog), mergeC
     // mergeChar
     M.mem.cast.clara2 = { id: 'clara2', name: 'Clara Two', rel: {} };
     M.mem.backlog.pairs['clara2+sam'] = { daysAgo: 1, at: 20, lines: [{ by: 'clara2', text: 'newer', t: '11:00' }] };
+    M.mem.backlog.pairs['clara+clara2'] = { daysAgo: 1, at: 5, lines: [] };
     assert.equal(M.mergeChar('clara', 'clara2'), true);
     assert.equal(M.mem.cast.clara2, undefined);
     assert.equal(M.mem.backlog.pairs['clara+sam'].lines[0].by, 'clara');
+    assert.equal(M.mem.backlog.pairs['clara'], undefined);
+    assert.equal(M.mem.backlog.pairs['clara+clara'], undefined);
+    assert.equal(M.mem.backlog.pairs['clara+clara2'], undefined);
 
     // resetChar clears event/rule/u:*
     M.mem.blocks = {
@@ -310,6 +377,7 @@ test('memory.js: 404 vs 500/bad JSON, rekeyChar (common words & backlog), mergeC
     assert.deepEqual(M.mem.loreMap['B::1'].knowers, ['__none__']);
     assert.equal(M.mem.backlog.pairs['clara+sam'], undefined);
     assert.ok(M.mem.backlog.pairs);
+    assert.deepEqual(M.mem.npcPromoteNo, ['sam']);
 });
 
 test('engine.js, appkits.js, phone-runtime.js: XSS escaping, CSP, and relay guards', () => {
@@ -327,6 +395,9 @@ test('engine.js, appkits.js, phone-runtime.js: XSS escaping, CSP, and relay guar
     assert.ok(html.includes('Content-Security-Policy'));
     assert.ok(html.includes('data-appid='));
     assert.ok(!html.includes('javascript:alert(1)'));
+    assert.ok(!html.includes('</style><script>1</script>'));
+    assert.ok(!html.includes('&lt;/style&gt;&lt;script&gt;1'));
+    assert.ok(!html.includes('bad;x'));
 
     const shop = KITS.kitCode('shop', { currency: '<img src=x>', delivery: '</script><script>alert(1)</script>' });
     assert.ok(!shop.js.includes('</script><script>'));
@@ -335,7 +406,7 @@ test('engine.js, appkits.js, phone-runtime.js: XSS escaping, CSP, and relay guar
     const rtSrc = RT.iframeMain.toString();
     assert.ok(rtSrc.includes('data-allow-imgs') || rtSrc.includes('allowImgs'));
     assert.ok(rtSrc.includes('proxy'));
-    assert.ok(rtSrc.includes('image/svg'));
+    assert.ok(rtSrc.includes('image\\/(?!svg)'));
     assert.ok(rtSrc.includes('ev.source === parent') || rtSrc.includes('ev.source !== parent'));
 });
 
@@ -359,13 +430,24 @@ test('index.js: S() migration order, viewOf Proxy & secret blocking, validRecord
     // Secret keys stay out of settingsOverride even in chat scope
     IDX.state.settingsScope = 'chat';
     s.ai.customKey = 'global-secret';
+    s.ai.customUrl = 'https://safe.example/v1';
     s.ai.maxTokens = 2222;
     assert.equal(IDX.rawSettings().ai.customKey, 'global-secret');
+    assert.equal(IDX.rawSettings().ai.customUrl, 'https://safe.example/v1');
     assert.equal(m.settingsOverride.ai.customKey, undefined);
+    assert.equal(m.settingsOverride.ai.customUrl, undefined);
     assert.equal(m.settingsOverride.ai.maxTokens, 2222);
-    // Even if a malicious save has customKey in settingsOverride, viewOf ignores it
+    // Even if a malicious save has customKey/customUrl in settingsOverride, viewOf ignores them
     m.settingsOverride.ai.customKey = 'evil-override';
+    m.settingsOverride.ai.customUrl = 'https://evil.example/v1';
     assert.equal(s.ai.customKey, 'global-secret');
+    assert.equal(s.ai.customUrl, 'https://safe.example/v1');
+    // Self-assigning a nested Proxy object preserves chat overrides
+    s.ai.tokensByKind = s.ai.tokensByKind || {};
+    s.ai.tokensByKind.replies = 777;
+    s.ai.tokensByKind = s.ai.tokensByKind || {};
+    assert.equal(s.ai.tokensByKind.replies, 777);
+    assert.equal(m.settingsOverride.ai.tokensByKind.replies, 777);
     // Prototype pollution rejected
     IDX.ovSet(['__proto__', 'polluted'], true);
     assert.equal(({}).polluted, undefined);

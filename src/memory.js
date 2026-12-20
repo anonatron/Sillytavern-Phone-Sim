@@ -2,7 +2,20 @@
 // It keeps every phone screen ever generated, each detected character's phone (profile, apps, app content, app state),
 // group chats, continuity notes and the phone actions the narrator has not heard about yet.
 import { hash32, slug, liftPhoto } from './engine.js';
-import { secretOwner, isSecretName, scrubAliases, revealedNames } from './names.js';
+import { secretOwner, isSecretName, containsSecretName, scrubAliases, revealedNames } from './names.js';
+const hasSecretName = (c, v) => isSecretName(c, v) || !!containsSecretName(c, v);
+const UNSAFE_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+/** Recursively strip prototype-pollution own keys from parsed JSON objects in place. */
+export function sanitizeJsonObject(o, seen = new WeakSet()) {
+    if (!o || typeof o !== 'object' || seen.has(o)) return o;
+    seen.add(o);
+    if (Array.isArray(o)) { for (const v of o) sanitizeJsonObject(v, seen); return o; }
+    for (const k of Object.keys(o)) {
+        if (UNSAFE_JSON_KEYS.has(k)) delete o[k];
+        else sanitizeJsonObject(o[k], seen);
+    }
+    return o;
+}
 const feedKey = it => { const o = it && typeof it === 'object' ? it : { title: it }; const t = String(o.title || o.text || o.q || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); return t ? (o.community ? slug(o.community) + '|' : '') + t.slice(0, 80) : ''; };
 import { normalizeProfile, REL_REVERSE, mirrorRel, kindOf } from './profiles.js';
 import { newRule } from './rules.js';
@@ -143,7 +156,8 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
     };
     const swTrig = t => {
         if (!t || typeof t !== 'object') return;
-        for (const f of ['a', 'b', 'who', 'to', 'char']) if (typeof t[f] === 'string') t[f] = sw(t[f]);
+        for (const f of ['a', 'b', 'who', 'char']) if (typeof t[f] === 'string') t[f] = sw(t[f]);
+        if (t.type === 'phone' && typeof t.to === 'string') t.to = sw(t.to);
         if (t.type === 'fired' && typeof t.id === 'string') t.id = swEventId(t.id);
         for (const f of ['ids', 'present', 'absent']) if (Array.isArray(t[f])) t[f] = swArr(t[f]);
     };
@@ -206,7 +220,7 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
             swMap(m.backlog.pairs, swPair, mergeEntry);
             for (const [pk, entry] of Object.entries(m.backlog.pairs)) {
                 const parts = pk.split('+');
-                if (parts.length === 2 && parts[0] === parts[1]) { delete m.backlog.pairs[pk]; continue; }
+                if (parts.length !== 2 || parts[0] === parts[1]) { delete m.backlog.pairs[pk]; continue; }
                 swLines(entry);
             }
         }
@@ -237,10 +251,10 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         if (!ev) return;
         if (Array.isArray(ev.targets)) ev.targets = swArr(ev.targets);
         if (Array.isArray(ev.knowIds)) ev.knowIds = swArr(ev.knowIds);
-        if (ev.conditions) { if (Array.isArray(ev.conditions.present)) ev.conditions.present = swArr(ev.conditions.present); if (Array.isArray(ev.conditions.absent)) ev.conditions.absent = swArr(ev.conditions.absent); }
+        if (ev.conditions) { if (Array.isArray(ev.conditions.present)) ev.conditions.present = swArr(ev.conditions.present); if (Array.isArray(ev.conditions.absent)) ev.conditions.absent = swArr(ev.conditions.absent); if (Array.isArray(ev.conditions.chars)) ev.conditions.chars = swArr(ev.conditions.chars); }
         (ev.triggers || []).forEach(swTrig);
     });
-    (m.eventLog || []).forEach(el => { if (!el) return; if (el.eventId) el.eventId = swEventId(el.eventId); if (Array.isArray(el.knowers)) el.knowers = swArr(el.knowers); });
+    (m.eventLog || []).forEach(el => { if (!el) return; if (el.eventId) el.eventId = swEventId(el.eventId); if (Array.isArray(el.eventIds)) el.eventIds = el.eventIds.map(swEventId); if (Array.isArray(el.flags)) el.flags = [...new Set(el.flags.map(swEventId))]; if (Array.isArray(el.knowers)) el.knowers = swArr(el.knowers); });
     if (Array.isArray(m.flags)) m.flags = [...new Set(m.flags.map(swEventId))];
     (m.rules || []).forEach(r => {
         if (!r) return;
@@ -248,13 +262,13 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         if (r.when) { if (Array.isArray(r.when.present)) r.when.present = swArr(r.when.present); if (Array.isArray(r.when.absent)) r.when.absent = swArr(r.when.absent); }
         if (r.then) {
             for (const f of ['from', 'sender', 'to']) if (typeof r.then[f] === 'string') r.then[f] = sw(r.then[f]);
-            for (const f of ['whoIds', 'toIds', 'never', 'to']) if (Array.isArray(r.then[f])) r.then[f] = swArr(r.then[f]);
+            for (const f of ['whoIds', 'toIds', 'never', 'to', 'sendTo']) if (Array.isArray(r.then[f])) r.then[f] = swArr(r.then[f]);
         }
         (r.triggers || []).forEach(swTrig);
     });
     (m.appCadence || []).forEach(cd => { if (cd && Array.isArray(cd.triggers)) cd.triggers.forEach(swTrig); });
     (m.quests || []).forEach(q => { if (!q) return; if (Array.isArray(q.targets)) q.targets = swArr(q.targets); (q.stages || []).forEach(st => (st && st.triggers || []).forEach(swTrig)); });
-    const swLore = v => { if (!v || typeof v !== 'object') return; if (v.charId) v.charId = sw(v.charId); if (Array.isArray(v.knowers)) v.knowers = swArr(v.knowers); if (typeof v.ref === 'string' && v.ref === 'char:' + oldId) v.ref = 'char:' + newId; };
+    const swLore = v => { if (!v || typeof v !== 'object') return; if (v.charId) v.charId = sw(v.charId); if (Array.isArray(v.knowers)) v.knowers = swArr(v.knowers); if (Array.isArray(v.prevKnowers)) v.prevKnowers = swArr(v.prevKnowers); if (typeof v.ref === 'string' && v.ref === 'char:' + oldId) v.ref = 'char:' + newId; };
     (m.loreInbox || []).forEach(swLore);
     Object.values(m.loreMap || {}).forEach(swLore);
     (m.memoryInbox || []).forEach(x => { if (x && x.who) x.who = sw(x.who); });
@@ -266,7 +280,10 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
     for (const ap of Object.values(m.appProfiles || {})) {
         if (!ap || typeof ap !== 'object') continue;
         if (Array.isArray(ap.installedOn)) ap.installedOn = swArr(ap.installedOn);
-        if (ap.levers && Array.isArray(ap.levers.activeIds)) ap.levers.activeIds = swArr(ap.levers.activeIds);
+        if (ap.levers) {
+            if (Array.isArray(ap.levers.activeIds)) ap.levers.activeIds = swArr(ap.levers.activeIds);
+            else if (typeof ap.levers.activeIds === 'string') ap.levers.activeIds = [...new Set(ap.levers.activeIds.split(',').map(x => x.trim()).filter(Boolean).map(sw))].join(', ');
+        }
         if (ap.data) {
             (ap.data.scores || []).forEach(s => { if (s && s.by) s.by = sw(s.by); });
             (ap.data.orders || []).forEach(o => { if (o && o.by) o.by = sw(o.by); });
@@ -280,13 +297,14 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
             if (e.a) e.a = sw(e.a); if (e.b) e.b = sw(e.b);
             if (Array.isArray(e.with)) e.with = swArr(e.with);
             if (e.key) e.key = swWatchKey(e.key);
-            (e.before || []).forEach(b => { if (!b) return; if (b.id) b.id = sw(b.id); if (['rel', 'num', 'nick', 'feel', 'knows', 'lastSeen', 'person'].includes(b.field) && b.key) b.key = sw(b.key); });
+            (e.before || []).forEach(b => { if (!b) return; if (b.id) b.id = sw(b.id); if (merge && b.field === 'person' && b.key === oldId) b.created = false; if (['rel', 'num', 'nick', 'feel', 'knows', 'lastSeen', 'person'].includes(b.field) && b.key) b.key = sw(b.key); });
         };
         (m.watcher.log || []).forEach(swW); (m.watcher.pending || []).forEach(swW); (m.watcher.flags || []).forEach(swW);
         if (Array.isArray(m.watcher.rejected)) m.watcher.rejected = [...new Set(m.watcher.rejected.map(swWatchKey))];
     }
     (m.conflicts || []).forEach(x => { if (!x) return; if (x.a) x.a = sw(x.a); if (x.b) x.b = sw(x.b); if (x.key) x.key = swConflictKey(x.key); });
-    for (const f of ['sceneSeen', 'npcSeen', 'npcUsed', 'npcPromoteNo']) swMap(m[f]);
+    for (const f of ['sceneSeen', 'npcSeen', 'npcUsed']) swMap(m[f]);
+    if (Array.isArray(m.npcPromoteNo)) m.npcPromoteNo = swArr(m.npcPromoteNo);
     if (m.trigPrev && typeof m.trigPrev === 'object') {
         for (const f of ['rel', 'feel', 'knows', 'nets']) {
             if (!m.trigPrev[f]) continue;
@@ -294,7 +312,9 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
             if (f !== 'nets') for (const sub of Object.values(m.trigPrev[f])) swMap(sub);
         }
     }
-    (m.acts || []).forEach(a => { if (!a) return; if (a.who) a.who = sw(a.who); if (a.to) a.to = sw(a.to); if (a.pov) a.pov = sw(a.pov); });
+    (m.acts || []).forEach(a => { if (!a) return; if (a.who) a.who = sw(a.who); if (Array.isArray(a.to)) a.to = swArr(a.to); else if (a.to) a.to = sw(a.to); if (a.pov) a.pov = sw(a.pov); });
+    (m.activityLog || []).forEach(x => { if (!x) return; if (x.holder) x.holder = sw(x.holder); if (x.roll && x.roll.owner) x.roll.owner = sw(x.roll.owner); });
+    if (Array.isArray(m.lastOffscreenShown)) m.lastOffscreenShown.forEach(x => { if (x && x.id) x.id = sw(x.id); });
     if (Array.isArray(m.notDupes)) m.notDupes = [...new Set(m.notDupes.map(swPair))].filter(k => k.includes('+'));
     if (Array.isArray(m.blocked)) m.blocked = swArr(m.blocked);
     if (m.groupBeat) { if (m.groupBeat.lastKey) m.groupBeat.lastKey = swCkey(m.groupBeat.lastKey); swMap(m.groupBeat.seen, swCkey); }
@@ -308,10 +328,11 @@ export class PhoneMemory {
         const epoch = ++this._openEpoch;
         const c = ctx();
         const chatId = c.getCurrentChatId ? c.getCurrentChatId() : c.chatId;
-        await this.flush();
+        const flushing = this.flush();
+        this.mem = null; this.file = null; this.loadError = null; this.chatId = chatId || null;
+        await flushing;
         if (epoch !== this._openEpoch) return null;
-        this.chatId = chatId || null; this.loadError = null;
-        if (!chatId) { this.mem = null; this.file = null; return null; }
+        if (!chatId) return null;
         const meta = c.chatMetadata || {};
         const pointer = meta.phonesim || {};
         const file = fileNameFor(chatId);
@@ -322,8 +343,15 @@ export class PhoneMemory {
             if (!mem && pointer.file && pointer.file !== file) { // branch or rename: start from the parent's memory
                 const parent = await loadMemoryFile(pointer.file);
                 if (epoch !== this._openEpoch) return null;
-                if (parent) { mem = parent; mem.forkedFrom = pointer.file; mem.chatId = chatId; }
+                if (parent != null) {
+                    if (typeof parent !== 'object' || Array.isArray(parent)) throw new MemoryLoadError(`Invalid JSON root in ${pointer.file}`);
+                    const prevId = parent.chatId;
+                    mem = parent; mem.forkedFrom = pointer.file;
+                    mem.ancestorChatIds = [...new Set([...(Array.isArray(parent.ancestorChatIds) ? parent.ancestorChatIds : []), ...(prevId && prevId !== chatId ? [prevId] : [])])];
+                    mem.chatId = chatId;
+                }
             }
+            if (mem != null && (typeof mem !== 'object' || Array.isArray(mem))) throw new MemoryLoadError(`Invalid JSON root in ${file}`);
         } catch (err) {
             if (epoch !== this._openEpoch) return null;
             this.loadError = err; this.mem = null; this.file = null;
@@ -332,6 +360,7 @@ export class PhoneMemory {
             return null;
         }
         if (!mem) mem = emptyMemory(chatId);
+        else sanitizeJsonObject(mem);
         const relV0 = (mem && mem.relV) || 0;
         mem = Object.assign(emptyMemory(chatId), mem);
         if (Array.isArray(mem.pending) && mem.pending.length) { // v1 -> v2
@@ -346,9 +375,9 @@ export class PhoneMemory {
         for (const ph of Object.values(mem.phones || {})) for (const l of Object.values((ph && ph.feeds) || {})) (l || []).forEach(liftPhoto);
         for (const l of Object.values(mem.publicFeeds || {})) (l || []).forEach(liftPhoto);
         // v4.20: c.rel[other] now means "what c is TO other" (it used to mean "what other is to c"): flip the one-way types
-        if (relV0 < 2) { for (const c of Object.values(mem.cast || {})) for (const [o, t] of Object.entries(c.rel || {})) if (REL_REVERSE[t]) c.rel[o] = REL_REVERSE[t]; mem.relV = 2; }
+        if (relV0 < 2) { for (const c of Object.values(mem.cast || {})) for (const [o, t] of Object.entries(c.rel || {})) if (Object.hasOwn(REL_REVERSE, t)) c.rel[o] = REL_REVERSE[t]; mem.relV = 2; }
         // v4.36: c.rel[other] means "what other is TO c" (c's own view: the People in c's life list). Flip the one-way types back.
-        if ((mem.relV || 0) < 3) { for (const c of Object.values(mem.cast || {})) { for (const [o, t] of Object.entries(c.rel || {})) if (REL_REVERSE[t]) c.rel[o] = REL_REVERSE[t]; for (const v of Object.values(c.netRel || {})) if (v && REL_REVERSE[v.type]) v.type = REL_REVERSE[v.type]; } mem.relV = 3; }
+        if ((mem.relV || 0) < 3) { for (const c of Object.values(mem.cast || {})) { for (const [o, t] of Object.entries(c.rel || {})) if (Object.hasOwn(REL_REVERSE, t)) c.rel[o] = REL_REVERSE[t]; for (const v of Object.values(c.netRel || {})) if (v && Object.hasOwn(REL_REVERSE, v.type)) v.type = REL_REVERSE[v.type]; } mem.relV = 3; }
         mem.clock = Object.assign({ day: null, time: null, date: null, updated: null }, mem.clock || {});
         Object.values(mem.cast || {}).forEach(normalizeProfile);
         mem.rules = (mem.rules || []).map(r => newRule(r));
@@ -486,7 +515,7 @@ export class PhoneMemory {
         }
         const userOwned = cur.locked; // the user edited it by hand: AI only fills blanks
         // a secret real name never renames anyone and never becomes a visible other name
-        if (existed && (isSecretName(cur, p.name) || isSecretName(cur, p.handle) || (Array.isArray(p.aliases) && p.aliases.some(a => isSecretName(cur, a))))) { p = Object.assign({}, p); if (isSecretName(cur, p.name)) delete p.name; if (isSecretName(cur, p.handle)) delete p.handle; if (Array.isArray(p.aliases)) p.aliases = p.aliases.filter(a => !isSecretName(cur, a)); }
+        if (existed && (hasSecretName(cur, p.name) || hasSecretName(cur, p.handle) || (Array.isArray(p.aliases) && p.aliases.some(a => hasSecretName(cur, a))))) { p = Object.assign({}, p); if (hasSecretName(cur, p.name)) delete p.name; if (hasSecretName(cur, p.handle)) delete p.handle; if (Array.isArray(p.aliases)) p.aliases = p.aliases.filter(a => !hasSecretName(cur, a)); }
         // a known person mentioned under another name keeps their name; the new one becomes another name for them
         if (existed && p.name && slug(p.name) !== slug(cur.name || id) && !(cur.aliases || []).some(x => slug(x) === slug(p.name)) || (existed && p.name && cur.name && slug(p.name) !== slug(cur.name))) { cur.aliases = [...new Set([...(cur.aliases || []), String(p.name)])].slice(0, 12); p = Object.assign({}, p); delete p.name; if (p.handle && cur.handle) delete p.handle; }
         for (const k of ['name', 'handle', 'texting', 'bio', 'emoji', 'work', 'avatar', 'bgDay', 'bgNight', 'avatarId', 'colors', 'overlays', 'look']) {
@@ -519,8 +548,8 @@ export class PhoneMemory {
             const back = r.typeBA || mirrorRel(r.type);
             if (back && (!a.rel[b.id] || !a.locked)) a.rel[b.id] = back;
         } // r.type = what A is to B, stored on B's side
-        if (r.nickAforB && !isSecretName(b, r.nickAforB) && (!a.nick[b.id] || !a.locked)) a.nick[b.id] = r.nickAforB;
-        if (r.nickBforA && !isSecretName(a, r.nickBforA) && (!b.nick[a.id] || !b.locked)) b.nick[a.id] = r.nickBforA;
+        if (r.nickAforB && !hasSecretName(b, r.nickAforB) && (!a.nick[b.id] || !a.locked)) a.nick[b.id] = r.nickAforB;
+        if (r.nickBforA && !hasSecretName(a, r.nickBforA) && (!b.nick[a.id] || !b.locked)) b.nick[a.id] = r.nickBforA;
         if (r.number != null) {
             const hasNum = typeof r.number === 'string' ? !/^(no|false|0|off|)$/i.test(r.number.trim()) : !!r.number;
             a.num = a.num || {}; b.num = b.num || {};
@@ -648,7 +677,8 @@ export class PhoneMemory {
             if (m.backlog.pairs && typeof m.backlog.pairs === 'object') for (const k of Object.keys(m.backlog.pairs)) if (k.split('+').includes(id)) delete m.backlog.pairs[k];
             for (const k of Object.keys(m.backlog)) if (k.includes('+') && k.split('+').includes(id)) delete m.backlog[k];
         }
-        for (const f of ['sceneSeen', 'npcSeen', 'npcUsed', 'npcPromoteNo']) if (m[f]) delete m[f][id];
+        for (const f of ['sceneSeen', 'npcSeen', 'npcUsed']) if (m[f]) delete m[f][id];
+        if (Array.isArray(m.npcPromoteNo)) m.npcPromoteNo = m.npcPromoteNo.filter(x => x !== id);
         if (m.currentPov === id) m.currentPov = '';
         Object.values(m.cast).forEach(c => {
             for (const f of ['rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory']) if (c[f]) delete c[f][id];
@@ -766,11 +796,12 @@ export class PhoneMemory {
         }
         return n;
     }
-    unlearnFromMes(mesId) {
+    unlearnFromMes(mesId, keepFrom = null) {
         if (!this.mem || mesId == null) return 0; let n = 0;
+        const keep = keepFrom instanceof Set ? keepFrom : (Array.isArray(keepFrom) ? new Set(keepFrom) : null);
         for (const md of Object.values(this.mem.minds || {})) {
             if (!md || !Array.isArray(md.facts)) continue;
-            const before = md.facts.length; md.facts = md.facts.filter(f => !(f && f.mesId != null && f.mesId >= mesId)); n += before - md.facts.length;
+            const before = md.facts.length; md.facts = md.facts.filter(f => !(f && f.mesId != null && f.mesId >= mesId && !(keep && f.from && keep.has(f.from)))); n += before - md.facts.length;
         }
         return n;
     }

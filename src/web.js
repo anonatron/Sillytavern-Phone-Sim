@@ -110,8 +110,8 @@ export function typeFamily(t) {
     const x = String(t || '').toLowerCase();
     if (!x) return 'none';
     if (/\b(business|work|law|lab|crime|research|training)\s+partner\b|partner at/.test(x)) return 'work';
-    if (/rival|enemy|nemesis|foe|ex-(?!partner|spouse|wife|husband|boyfriend|girlfriend|lover|fianc)|stalker|threat/.test(x)) return 'conflict';
-    if (/partner|spouse|wife|husband|lover|girlfriend|boyfriend|crush|date|\bex\b|fianc|romance/.test(x)) return 'love';
+    if (/rival|enemy|nemesis|foe|\bex-(?:friend|ally|bestie|bff)s?\b|stalker|threat/.test(x)) return 'conflict';
+    if (/partner|spouse|wife|husband|lover|girlfriend|boyfriend|crush|date|\bex\b(?!-)|fianc|romance/.test(x)) return 'love';
     if (/mother|father|parent|sister|brother|sibling|cousin|aunt|uncle|son|daughter|family|grand/.test(x)) return 'family';
     if (/boss|colleague|coworker|co-worker|employee|employer|client|mentor|mentee|student|teacher|team|work|agent|handler|manager|teammate/.test(x)) return 'work';
     if (/friend|best|bff|buddy|roommate|neighbo/.test(x)) return 'friend';
