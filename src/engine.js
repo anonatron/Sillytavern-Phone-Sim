@@ -1008,8 +1008,10 @@ export function createEngine(story, opts = {}) {
             const bits = [`${c.id}`, `name: ${c.name}`, `handle: ${c.handle}`];
             if (c.aliases && c.aliases.length) bits.push('aka ' + c.aliases.join('/'));
             if (c.kind === 'entity') bits.push('ENTITY (business/organisation account: no phone of its own, writes as the organisation)');
+            else if (c.kind === 'mystery') bits.push(c.mystery && c.mystery.revealed && c.mystery.linkedTo ? `anonymous account now known to be ${c.mystery.linkedTo}` : 'MYSTERY sender (nobody in the story knows who this is; never name, confirm or reveal their identity)');
             else if (c.kind === 'npc') bits.push(c.outreach && c.outreach.enabled ? `minor NPC with an online presence (posts, replies and messages through: ${(c.outreach.channels || ['text']).join(', ')})` : 'minor NPC (no phone content of their own; may text a main character only about something that involves them both)');
-            if (c.hasPhone === false && c.kind !== 'entity') bits.push('no phone');
+            if (c.hasPhone === false && c.kind !== 'entity' && c.kind !== 'mystery') bits.push('no phone');
+            const alt = CHARACTERS.find(x => x.kind === 'mystery' && x.mystery && x.mystery.revealed && x.mystery.linkedTo === c.id); if (alt) bits.push(`is also the anonymous "${alt.name}" (revealed)`);
             const nets = Object.entries(c.networks || {}).map(([k, v]) => k + (v && v.role ? ` (${v.role})` : '')); if (nets.length) bits.push('networks: ' + nets.join(', '));
             if (c.activity) { const a = c.activity, l = v => (v >= 80 ? 'very active' : v >= 55 ? 'active' : v >= 30 ? 'occasional' : v > 0 ? 'rare' : 'never'); bits.push(`activity – groups: ${l(a.groups)}, social: ${l(a.social)}, reactions: ${l(a.reacts)}`); }
             if (c.tags) bits.push('traits (BunnyMo tags): ' + String(c.tags).slice(0, 400));

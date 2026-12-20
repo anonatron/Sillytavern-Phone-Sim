@@ -1,6 +1,6 @@
 // Phones manager, v4.9: profile kind, networks, activity, outreach, AI fill, the contact generator and the Networks tab.
 import { esc } from './engine.js';
-import { ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks, hexColor, bubblesOf } from './profiles.js';
+import { HINT_LEVELS, defaultMystery, ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks, hexColor, bubblesOf } from './profiles.js';
 
 const ctx = () => SillyTavern.getContext();
 const chip = (attr, val, on, label) => `<label><input type="checkbox" ${attr}="${esc(val)}" ${on ? 'checked' : ''}>${label}</label>`;
@@ -43,8 +43,29 @@ export function profileSection(c, m, api) {
         </div>
         ${et ? `<div class="phx-row"><button class="menu_button" data-act="enttype">Use ${esc(et[1])} channels (${esc(et[2].join(', '))})</button></div>` : ''}
       </details>`; })() : ''}
+      ${kind === 'mystery' ? (() => { const y = Object.assign(defaultMystery(), c.mystery || {}); const ppl = Object.values(m.cast).filter(x => x.id !== id && ['character', 'npc'].includes(kindOf(x))); const lk = y.linkedTo && m.cast[y.linkedTo];
+        const ta = (k, label, ph, rows = 2) => `<label>${label} <textarea class="text_pole" rows="${rows}" data-my="${k}" placeholder="${esc(ph)}">${esc(y[k] || '')}</textarea></label>`;
+        const secret = `${ta('truth', 'Who they really are', lk ? 'Linked: ' + (lk.name || lk.id) : 'Blank = undecided. The AI keeps it open, or develops it over time if you let it.')}
+          ${y.candidates && y.candidates.length ? `<small>AI is weighing: ${y.candidates.map(x => esc((m.cast[x.id] || {}).name || x.id) + (x.why ? ' (' + esc(x.why) + ')' : '')).join(' · ')}</small>` : ''}
+          <div class="phx-grid2">${ta('motive', 'What they want', 'e.g. to warn someone without being traced')}${ta('endgame', 'Where it is heading', 'e.g. a reveal at the gala')}${ta('knows', 'What they know that they shouldn\'t', '')}${ta('nextHint', 'Next clue to weave in', 'Filled by the AI; used once, then moved to the clue list')}</div>
+          ${ta('clues', 'Clues given so far', 'Added automatically as clues are used', 2)}`;
+        return `<details class="phx-sec" open><summary><b>🎭 Mystery</b> <small>${y.revealed && lk ? 'revealed: ' + esc(lk.name || lk.id) : lk ? 'linked (secret)' : y.decide === 'ai' ? 'identity develops over time' : 'you decide'}</small></summary>
+        <small>An anonymous sender or hidden agent. Their messages stay in their own thread and voice. The phone AI gets the truth as hidden guidance only, and lets slip at most the hints you allow; nobody in the story learns it until you tick Revealed.</small>
+        <div class="phx-grid2">
+          <label>Alter ego of <select class="text_pole" data-my="linkedTo"><option value="">(not known yet)</option>${ppl.map(x => `<option value="${esc(x.id)}" ${y.linkedTo === x.id ? 'selected' : ''}>${esc(x.name || x.id)}</option>`).join('')}</select></label>
+          <label>Who decides the identity <select class="text_pole" data-my="decide"><option value="ai" ${y.decide !== 'me' ? 'selected' : ''}>The AI develops it over time</option><option value="me" ${y.decide === 'me' ? 'selected' : ''}>I write it</option></select></label>
+          <label>Hints <select class="text_pole" data-my="hints">${HINT_LEVELS.map(([k, l, d]) => `<option value="${k}" title="${esc(d)}" ${y.hints === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label>Re-plan every N messages they send (0 = only when I ask) <input class="text_pole" type="number" min="0" max="100" data-my="developEvery" value="${esc(y.developEvery)}"></label>
+          <label>How they write <input class="text_pole" data-my="voice" value="${esc(y.voice || '')}" placeholder="e.g. lowercase, no punctuation, never uses names"></label>
+          <label class="checkbox_label"><input type="checkbox" data-my="hideFromMe" ${y.hideFromMe ? 'checked' : ''}> Keep it a mystery to me too</label>
+          <label class="checkbox_label"><input type="checkbox" data-my="revealed" ${y.revealed ? 'checked' : ''} ${y.linkedTo ? '' : 'disabled'}> Identity revealed in the story</label>
+        </div>
+        ${y.hideFromMe ? `<details><summary>Show spoilers</summary>${secret}</details>` : secret}
+        <div class="phx-row"><button class="menu_button" data-act="mydevelop">✨ Develop now</button><small>${y.sent || 0} sent${y.log && y.log.length && !y.hideFromMe ? ' · last: ' + esc(y.log[y.log.length - 1].note || '') : ''}</small></div>
+      </details>`; })() : ''}
+      ${(() => { const alt = Object.values(m.cast).filter(x => kindOf(x) === 'mystery' && x.mystery && x.mystery.linkedTo === id && !x.mystery.hideFromMe); return alt.length ? `<small>🎭 Secretly also: ${alt.map(x => esc(x.name || x.id) + (x.mystery.revealed ? ' (revealed)' : ' (hidden from the story)')).join(', ')}</small>` : ''; })()}
       ${kind === 'character' ? `<label class="checkbox_label"><input type="checkbox" data-offlife ${c.offLifeOff ? '' : 'checked'}> 🌒 Lives their own life when off-screen <small>(off-screen life, set in the Extensions drawer)</small></label>` : ''}
-      <details class="phx-sec" ${o.enabled ? 'open' : ''}><summary><b>📤 ${kind === 'character' ? 'Outreach' : 'Presence and outreach'}</b> <small>${o.enabled ? `on · ${o.schedule === 'every' ? 'every ' + o.every + ' turns' : o.chance + '% per turn'} · ${esc(api.outreachStatus(id))}` : 'off'}</small></summary>
+      <details class="phx-sec" ${o.enabled ? 'open' : ''}><summary><b>📤 ${kind === 'character' ? 'Outreach' : 'Presence and outreach'}</b> <small>${o.enabled ? `on · ${o.schedule === 'every' ? (Number(o.every) === 1 ? 'every turn' : 'every ' + o.every + ' turns') : o.chance + '% per turn'} · ${esc(api.outreachStatus(id))}` : 'off'}</small></summary>
         <label class="checkbox_label"><input type="checkbox" data-o="enabled" ${o.enabled ? 'checked' : ''}> ${esc(c.name || id)} ${kind === 'character' ? 'reaches out on their own' : 'keeps posting, messaging and replying on their own'}</label>
         <small>When they are not in the current scene they act from their own life and only know what they have seen, heard or read in public news.</small>
         <div class="phx-grid2">
@@ -85,17 +106,19 @@ export function profileChange(t, c, M, api) {
     const o = () => (c.outreach = Object.assign(defaultOutreach(), c.outreach || {}));
     if (t.dataset.o !== undefined) { const k = t.dataset.o; o()[k] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; return ['enabled', 'target', 'schedule'].includes(k) ? 'redraw' : true; }
     if (t.dataset.och !== undefined) { const set = new Set(o().channels || []); t.checked ? set.add(t.dataset.och) : set.delete(t.dataset.och); c.outreach.channels = [...set]; return t.dataset.och === 'appupdate' ? 'redraw' : true; }
+    if (t.dataset.my !== undefined) { const k = t.dataset.my; const y = c.mystery = Object.assign(defaultMystery(), c.mystery || {}); y[k] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; if (k === 'linkedTo' && !t.value) y.revealed = false; return ['linkedTo', 'decide', 'hideFromMe', 'revealed'].includes(k) ? 'redraw' : true; }
     if (t.dataset.ent !== undefined) { c.entity = Object.assign({}, c.entity || {}, { [t.dataset.ent]: t.value }); return t.dataset.ent === 'type' ? 'redraw' : true; }
     if (t.hasAttribute && t.hasAttribute('data-offlife')) { c.offLifeOff = !t.checked; return true; }
     if (t.dataset.onet !== undefined) { const set = new Set(o().nets || []); t.checked ? set.add(t.dataset.onet) : set.delete(t.dataset.onet); c.outreach.nets = [...set]; return true; }
     if (t.dataset.opick !== undefined) { const set = new Set(o().picked || []); t.checked ? set.add(t.dataset.opick) : set.delete(t.dataset.opick); c.outreach.picked = [...set]; return true; }
-    if (t.dataset.f === 'kind') { c.kind = t.value; if (t.value === 'entity') c.hasPhone = false; return 'redraw'; }
+    if (t.dataset.f === 'kind') { c.kind = t.value; if (t.value === 'entity' || t.value === 'mystery') c.hasPhone = false; if (t.value === 'mystery') { c.mystery = Object.assign(defaultMystery(), c.mystery || {}); if (!c.outreach) c.outreach = Object.assign(defaultOutreach(), { target: 'pov' }); } return 'redraw'; }
     return false;
 }
 
 /** click actions for the blocks above. Returns true when handled. */
 export async function profileClick(a, root, sel, M, api, redraw) {
     if (a === 'enttype') { const c = M.mem.cast[sel]; const et = c && ENTITY_TYPES.find(t => t[0] === (c.entity || {}).type); if (!et) return true; c.outreach = Object.assign(defaultOutreach(), c.outreach || {}, { channels: [...et[2]] }); M.save(); redraw(); return true; }
+    if (a === 'mydevelop' && sel) { await api.developMystery(sel); redraw(); return true; }
     if (a === 'addnet') {
         const name = root.querySelector('[data-newnet]').value.trim(); if (!name) return true;
         const n = M.setNetwork({ name, type: root.querySelector('[data-newnettype]').value }); if (n && sel) M.join(sel, n.id, '');

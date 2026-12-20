@@ -5,7 +5,19 @@ export const KINDS = [
     ['character', '👤 Character', 'A main or recurring person with their own phone.'],
     ['npc', '🧍 NPC', 'A minor person. May have a phone; usually just texts, posts or comments.'],
     ['entity', '🏢 Entity', 'A business, guild, agency, brand, bot or group account. No phone screen, but it can text, email, post and send newsletters.'],
+    ['mystery', '🎭 Mystery', 'An unknown sender or hidden agent. Who they really are can be decided by you or develop over time, and they can be linked as an alter ego to another profile once known.'],
 ];
+/** v4.38: how much a mystery sender lets slip. */
+export const HINT_LEVELS = [
+    ['none', 'No hints', 'Nothing points to who they are.'],
+    ['faint', 'Faint', 'Very rarely, one tiny detail that only makes sense in hindsight.'],
+    ['subtle', 'Subtle', 'Now and then one small indirect detail (a habit, a word choice, timing, something they should not know) that fits the truth but never gives it away.'],
+    ['noticeable', 'Noticeable', 'Regular small clues a careful reader could connect, still never a direct reveal.'],
+    ['closing', 'Closing in', 'Clues are strong enough that a reveal could come soon; they may slip once, but never confirm it.'],
+];
+export function defaultMystery() {
+    return { linkedTo: '', revealed: false, decide: 'ai', truth: '', motive: '', endgame: '', knows: '', voice: '', hints: 'subtle', clues: '', hideFromMe: false, developEvery: 8, sent: 0, log: [] };
+}
 export const NETWORK_TYPES = ['family', 'friends', 'guild', 'team', 'school', 'company', 'agency', 'club', 'fandom', 'neighbourhood', 'online', 'other'];
 export const CHANNELS = [['text', '💬 Texts'], ['group', '👥 Group chats'], ['email', '✉️ Email'], ['newsletter', '📨 Newsletter'], ['social', '📸 Social posts'], ['call', '📞 Calls'], ['alert', '🔔 App alerts'], ['forum', '🗨️ Forum posts'], ['news', '📰 News articles'], ['appupdate', '📲 App updates']];
 /** v4.37: what an entity is, with the channels and voice that suit it. */
@@ -24,7 +36,7 @@ export const PUBLIC_CHANNELS = new Set(['social', 'forum', 'news', 'appupdate'])
 export const TARGET_MODES = [['networks', 'Members of its networks'], ['pov', 'The POV character'], ['scene', 'Whoever is in the scene'], ['picked', 'People I pick']];
 
 export const kindOf = c => (c && KINDS.some(k => k[0] === c.kind) ? c.kind : 'character');
-export const kindIcon = c => ({ character: '👤', npc: '🧍', entity: '🏢' })[kindOf(c)];
+export const kindIcon = c => ({ character: '👤', npc: '🧍', entity: '🏢', mystery: '🎭' })[kindOf(c)];
 
 export function defaultOutreach() {
     return {
@@ -44,6 +56,7 @@ export function normalizeProfile(c) {
     if (!c.networks || typeof c.networks !== 'object' || Array.isArray(c.networks)) c.networks = {};
     if (c.outreach) { c.outreach = Object.assign(defaultOutreach(), c.outreach); c.outreach.state = Object.assign(defaultOutreach().state, c.outreach.state || {}); }
     if (c.activity) c.activity = Object.assign(defaultActivity(), c.activity);
+    if (c.kind === 'mystery') c.mystery = Object.assign(defaultMystery(), c.mystery || {});
     return c;
 }
 
@@ -120,7 +133,7 @@ export function outreachTargets(c, cast, { pov, scene }) {
         ids = Object.values(cast).filter(x => x.id !== c.id && nets.some(n => x.networks && x.networks[n])).map(x => x.id);
     }
     // only people who have a phone can receive anything
-    return [...new Set(ids)].filter(id => id && id !== c.id && cast[id] && cast[id].hasPhone !== false && kindOf(cast[id]) !== 'entity');
+    return [...new Set(ids)].filter(id => id && id !== c.id && cast[id] && cast[id].hasPhone !== false && !['entity', 'mystery'].includes(kindOf(cast[id])));
 }
 
 /** Short activity hint for the cast sheet. */

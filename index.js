@@ -29,7 +29,7 @@ import { normalizeSheet, worldBlock, mergePulled } from './src/world.js';
 import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeywords, dateMatches, EVENT_PLACES, triggersHold, triggerSnapshot, triggerText, TRIGGER_TYPES, newTrigger } from './src/events.js';
 import { newQuest, pickSeed, seedBlock, recordSeed, checkAdvance } from './src/quests.js';
 import { defaultImageSettings, findSlots, templatePrompt, underCaps, slashSafe, customEndpoint, fileSafe, idToWords } from './src/images.js';
-import { KINDS, FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf, ENTITY_TYPES, PUBLIC_CHANNELS } from './src/profiles.js';
+import { KINDS, FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf, ENTITY_TYPES, PUBLIC_CHANNELS, defaultMystery } from './src/profiles.js';
 import { newRule, ruleHolds, markRule, scopeIds, ruleSummary, PHOTO_WHERE } from './src/rules.js';
 import { KITS, KIT_LEVERS, kitDefaults, kitCode } from './src/appkits.js';
 import { defaultIntegrationSettings, parseBunnyBlocks, tagsFor, skipKeywords, tunnelVisionInstalled, desInstalled, desTracker, DES_EVENT } from './src/integrations.js';
@@ -123,7 +123,7 @@ export function undoLast() {
 const tokGuess = t => Math.ceil(String(t || '').length / 4);
 const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules', 'actions', 'appfill', 'calls', 'combined', 'cadence', 'offscreen', 'presence']);
 /* v4.33 Budget center: every call is logged; background calls wait for the next turn when a message's total would pass the ceiling. */
-export const BACKGROUND_KINDS = new Set(['presence', 'feed:social', 'feed:calendar', 'feed:jobs', 'combined', 'events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'canon', 'weave', 'lore', 'other']);
+export const BACKGROUND_KINDS = new Set(['mystery', 'presence', 'feed:social', 'feed:calendar', 'feed:jobs', 'combined', 'events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'canon', 'weave', 'lore', 'other']);
 class BudgetWait extends Error { constructor(msg) { super(msg); this.budget = true; } }
 function turnSpend() { const m = mem(); const t = (m && m.turn) || 0; if (!state.spend || state.spend.turn !== t) state.spend = { turn: t, tokens: 0, calls: 0, waited: 0 }; return state.spend; }
 function budgetGate(kind, estimate, label) {
@@ -510,6 +510,11 @@ function psycheSheet(text, extraIds = [], only = false) {
     try { ids = only ? [...(extraIds || [])] : [...activeIds(text, extraIds || [])]; } catch (e) { return ''; }
     const rows = ids.map(id => m.cast[id]).filter(c => c && c.persona && (c.persona.inner || c.persona.secrets || c.persona.outer)).slice(0, 8)
         .map(c => `- ${c.name || c.id}${c.persona.outer ? ` | comes across as: ${c.persona.outer}` : ''}${c.persona.inner ? ` | inside: ${c.persona.inner}` : ''}${c.persona.secrets ? ` | SECRET (never state or hint at directly; only let it steer their choices): ${c.persona.secrets}` : ''}`);
+    const hl = { none: 'give no hints at all', faint: 'very rarely one tiny detail that only makes sense in hindsight', subtle: 'now and then ONE small indirect detail (a habit, a word choice, timing, something they should not know) that fits the truth but never gives it away', noticeable: 'regular small clues a careful reader could connect, never a direct reveal', closing: 'strong clues; they may slip once, but never confirm it' };
+    ids.map(id => m.cast[id]).filter(c => c && c.kind === 'mystery' && c.mystery && !c.mystery.revealed).slice(0, 3).forEach(c => {
+        const y = c.mystery; const who = y.linkedTo && m.cast[y.linkedTo] ? `${nameOf(y.linkedTo)} (${y.linkedTo})` : y.truth || 'not decided yet: keep it open, so that several people could plausibly fit';
+        rows.push(`- ${c.name || c.id} (anonymous) | TRUE IDENTITY (never name, confirm or reveal it): ${who}${y.motive ? ` | wants: ${y.motive}` : ''}${y.endgame ? ` | heading towards: ${y.endgame}` : ''}${y.knows ? ` | knows: ${y.knows}` : ''}${y.voice ? ` | writes like: ${y.voice}` : ''} | hints: ${hl[y.hints] || hl.subtle}${y.nextHint ? ` | next clue to weave in: ${y.nextHint}` : ''}${y.clues ? ` | clues already given (stay consistent, don't repeat): ${y.clues.slice(-400)}` : ''}${y.linkedTo && ids.includes(y.linkedTo) ? ` | ${nameOf(y.linkedTo)} and ${c.name || c.id} are written as two separate people: separate threads, separate voices; ${nameOf(y.linkedTo)} never refers to what ${c.name || c.id} said or did` : ''}`);
+    });
     return rows.length ? `\n\nHIDDEN CHARACTER GUIDANCE (private to you, the writer. It shapes how each person acts and what they choose to say or avoid. Nobody else knows it, nobody mentions it, and nothing on screen reveals or hints at it directly):\n${rows.join('\n')}` : '';
 }
 function activeIds(extraText, extraIds = []) {
@@ -996,7 +1001,7 @@ export function updateInjection() {
             if ((s.web || {}).beliefs !== false && psychologyOn(st) && mem().currentPov && mem().cast[mem().currentPov]) { const bh = WEB.beliefsHint(mem(), mem().currentPov, nameOf, st.narrator); if (bh) parts.push(bh); }
         }
         state._injKey = 'secrets';
-        if ((s.web || {}).secrets !== false) { const r = scene(); const rows = (r.top || []).map(id => mem().cast[id]).filter(c => c && c.persona && c.persona.secrets).slice(0, 4).map(c => `${c.name || c.id}: ${c.persona.secrets}`); if (rows.length) parts.push(`[Hidden guidance for the characters in this scene. Never state, reveal or hint at these directly, and no other character knows them; let them steer only what each person chooses to do, say or avoid: ${rows.join(' | ')}]`); }
+        if ((s.web || {}).secrets !== false) { const r = scene(); const rows = (r.top || []).map(id => mem().cast[id]).filter(c => c && c.persona && c.persona.secrets).slice(0, 4).map(c => `${c.name || c.id}: ${c.persona.secrets}`); Object.values(mem().cast).filter(c => c.kind === 'mystery' && c.mystery && !c.mystery.revealed && c.mystery.linkedTo && (r.top || []).includes(c.mystery.linkedTo) && c.mystery.hints !== 'none').slice(0, 2).forEach(c => rows.push(`${nameOf(c.mystery.linkedTo)} is secretly the anonymous "${c.name || c.id}". Write them fully as themselves; at most one faint, deniable detail may echo it, never a reveal`)); if (rows.length) parts.push(`[Hidden guidance for the characters in this scene. Never state, reveal or hint at these directly, and no other character knows them; let them steer only what each person chooses to do, say or avoid: ${rows.join(' | ')}]`); }
         state._injKey = 'npcs';
         { const nh = npcNarratorHint(); if (nh) parts.push(nh); }
         state._injKey = 'offscreen';
@@ -3044,14 +3049,42 @@ export async function sendOutreach(id, { env, prompt } = {}) {
         id: 'outreach:' + id, outreachFrom: id, channels, name: `${c.name || id} reaches out`, type: 'social', reach: publicOnly ? 'public' : 'private', targets: offScene ? [id, ...targets] : targets,
         outputs: [...new Set(channels.map(ch => CHANNEL_OUTPUTS[ch]))], apps: app ? [app] : [], tokens: Number(o.tokens) || Number(s.outreach.tokens) || 900, state: {}, conditions: {}, timing: {},
         media: o.images ? { generate: true, where: channels.includes('news') ? 'news' : channels.includes('forum') ? 'forum' : channels.includes('social') ? 'social' : 'ai', prompt: '' } : undefined,
-        isolated: offScene, knowIds: offScene ? [id] : undefined, presence: offScene,
+        isolated: offScene, knowIds: offScene ? [id, ...(kind === 'mystery' && c.mystery && c.mystery.linkedTo ? [c.mystery.linkedTo] : [])] : undefined, presence: offScene,
         prompt: `${P.fillTemplate(base, { from: c.name || id })}\nSENDER: ${id} (${kind}${kind === 'entity' ? ', writes as the organisation' : ''}). CHANNEL: ${chText}.${entText} ${targets.length ? `RECIPIENTS (one message per recipient's phone, or one group message): ${targets.join(', ')}.` : 'PUBLIC: no private recipients; it appears in the public feed.'}${offScene ? ' The sender is NOT in the current scene: they act from their own life, plans and motivations, and know only what is listed for them.' : ''} Keep it routine-sized: one beat, not a storyline.`,
     };
     const mode = o.mode || s.outreach.mode;
     if (mode === 'approve') { const ans = await approveEvent(ev, env); if (ans.action !== 'allow') { o.state.lastTurn = env.turn; return false; } ev.prompt = ans.prompt; }
     const ok = await fireEvent(ev, { prompt: ev.prompt, env, quiet: mode === 'surprise' });
     if (ok) markOutreach(c, env);
+    if (ok && kind === 'mystery') { const y = c.mystery = Object.assign(defaultMystery(), c.mystery || {}); y.sent = (y.sent || 0) + 1; if (y.nextHint) { y.clues = ((y.clues ? y.clues + '; ' : '') + y.nextHint).slice(-1200); y.nextHint = ''; } state.memory.save(); if (y.decide === 'ai' && Number(y.developEvery) > 0 && y.sent % Number(y.developEvery) === 0) developMystery(id, { quiet: true }).catch(() => {}); }
     return ok;
+}
+/** v4.38: plan who a mystery really is, what they want and the next clue. Writer-level call: sees the story, never shown to characters. */
+export async function developMystery(id, { quiet = false } = {}) {
+    const s = S(); const m = mem(); const c = m && m.cast[id]; if (!c) return null;
+    const y = c.mystery = Object.assign(defaultMystery(), c.mystery || {});
+    const cands = Object.values(m.cast).filter(x => x.id !== id && ['character', 'npc'].includes(x.kind || 'character') && !x.pending).slice(0, 40).map(x => `- ${x.id}: ${x.name || x.id}${x.bio ? ' – ' + String(x.bio).slice(0, 160) : ''}`).join('\n');
+    const user = `MYSTERY PROFILE: ${c.name || id} (${id})${c.bio ? '\nAbout: ' + c.bio : ''}
+FIXED IDENTITY: ${y.linkedTo ? nameOf(y.linkedTo) + ' (' + y.linkedTo + ') – keep it' : y.decide === 'me' && y.truth ? y.truth + ' – keep it' : 'not fixed'}
+CURRENT PLAN: truth: ${y.truth || '(none)'} | motive: ${y.motive || '(none)'} | end game: ${y.endgame || '(none)'} | knows: ${y.knows || '(none)'}
+CLUES GIVEN SO FAR: ${y.clues || '(none)'}
+MESSAGES SENT: ${y.sent || 0}
+
+WORLD:\n${worldFor('events')}\n\nCAST (possible identities):\n${cands || '(none)'}\n\nPUBLIC EVENTS:\n${publicEventsSheet(6)}\n\nSTORY SO FAR:\n${storyContext(Number(s.ai.contextMessages) || 12)}`;
+    const t = quiet ? null : toastr.info(`Developing ${c.name || id}…`, '🎭 Phone Sim', { timeOut: 0 });
+    try {
+        const j = parseJsonLoose(await callPhoneAI({ system: P.MYSTERY_DEVELOP_SYSTEM, user }, s, { maxTokens: 900, label: 'mystery: ' + (c.name || id), kind: 'mystery' }));
+        if (!j) return null;
+        const fixed = !!y.linkedTo || (y.decide === 'me' && y.truth);
+        if (!fixed && j.truth) y.truth = String(j.truth);
+        if (!fixed && j.leaning && m.cast[slug(j.leaning)]) y.leaning = slug(j.leaning);
+        ['motive', 'endgame', 'knows', 'nextHint'].forEach(k => { if (j[k] && (y.decide === 'ai' || !y[k] || k === 'nextHint')) y[k] = String(j[k]); });
+        y.candidates = (j.candidates || []).slice(0, 5).map(x => ({ id: String(x.id || ''), why: String(x.why || '') }));
+        y.log = [...(y.log || []), { turn: m.turn || 0, note: String(j.note || ''), at: Date.now() }].slice(-20);
+        state.memory.save();
+        if (!quiet) toastr.success(y.hideFromMe ? 'Updated (kept hidden from you).' : String(j.note || 'Updated.'), '🎭 ' + (c.name || id));
+        return y;
+    } finally { if (t) toastr.clear(t); }
 }
 export function outreachStatus(id) { const m = mem(); const c = m && m.cast[id]; if (!c || !c.outreach) return 'off'; const d = outreachDue(c, outreachEnv(), matchKeywords); return d.due ? (c.outreach.schedule === 'every' ? 'due this turn' : `due (rolls ${c.outreach.chance}% each turn)`) : d.why; }
 
@@ -4200,7 +4233,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

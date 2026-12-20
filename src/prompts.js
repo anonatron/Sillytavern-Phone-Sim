@@ -398,7 +398,12 @@ export const OUTREACH_DEFAULT = {
     entity: '{{from}} sends routine, in-character outreach that fits its purpose and the current story: updates, reminders, offers, announcements or notices.',
     npc: '{{from}} reaches out in a small, believable way that fits who they are: a question, a favour, gossip, a reply to something earlier.',
     character: '{{from}} reaches out on their own initiative, in a way that fits their relationships and what is happening now.',
+    mystery: '{{from}} sends an anonymous message: purposeful, a little unsettling or intriguing, consistent with their hidden motive. They never say who they are.',
 };
+
+export const MYSTERY_DEVELOP_SYSTEM = `You are a story planner for an interactive story. One profile is a MYSTERY: an anonymous sender or hidden agent whose real identity may not be decided yet. Your job is to keep the mystery narratively interesting and coherent over time.
+Given the story so far, the cast and what the mystery has done, decide (or refine) who they most interestingly are and what they want. Prefer an identity that is surprising yet fair: consistent with everything they have done, with clues that make sense in hindsight. If an identity is already fixed, keep it and only develop motive, end game and the next clue.
+Return ONLY JSON: {"candidates":[{"id":"cast id or new","why":"one line"}],"leaning":"cast id, or a short description if it is someone not in the cast","truth":"one or two sentences on who they really are","motive":"what they want","endgame":"where this is heading","knows":"what they know that they should not","nextHint":"one small indirect clue to weave in next, never a giveaway","note":"one line on what changed"}`;
 
 export const SUGGEST_RULES_SYSTEM = `You suggest IF/THEN rules for an interactive story's phone simulation. A rule says when, how and how often profiles (characters, NPCs, entities), networks or apps show up in shared phone spaces, or when non-character content appears. Suggest 3-6 rules that fit the story's people, networks, places and rhythms. Prefer small, believable, recurring texture over plot. Never use rules to reveal secrets.
 Reply with ONLY JSON:
