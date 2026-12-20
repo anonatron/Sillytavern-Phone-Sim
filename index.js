@@ -18,6 +18,7 @@ import { PhoneMemory } from './src/memory.js';
 import { STYLE_DEFAULTS, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, TIER_LABEL, SETTING_LABEL } from './src/style.js';
 import { callPhoneAI as callPhoneAIRaw, parseJsonLoose, callVisionAI, visionStatus, testVision } from './src/ai.js';
 import * as P from './src/prompts.js';
+import * as W from './src/watcher.js';
 import { initSettingsUi, openManager, syncSettingsUi } from './src/ui.js';
 import { rankScene, selectHandoff, compactHandoff, knowersText } from './src/story.js';
 import { normalizeSheet, worldBlock, mergePulled } from './src/world.js';
@@ -115,7 +116,7 @@ async function callPhoneAI(p, s, o = {}) {
     }
     return out;
 }
-const CALL_KINDS = () => new Map([[P.EXPAND_SYSTEM, 'expand'], [P.REPLY_SYSTEM, 'replies'], [P.CALL_SYSTEM, 'calls'], [P.SEARCH_SYSTEM, 'search'], [P.SCAN_SYSTEM, 'scan'], [P.APP_SYSTEM, 'apps'], [P.APP_EDIT_SYSTEM, 'apps'], [P.KIT_EDIT_SYSTEM, 'apps'], [P.APP_CONTENT_SYSTEM, 'appfill'], [P.KIT_FILL_SYSTEM, 'appfill'], [P.KIT_PROFILE_SYSTEM, 'apps'], [P.ACTION_SYSTEM, 'actions'], [P.WEAVE_SYSTEM, 'weave'], [P.WORLD_SYSTEM, 'world'], [P.SUGGEST_EVENTS_SYSTEM, 'suggest'], [P.SUGGEST_RULES_SYSTEM, 'suggest'], [P.LORE_SYSTEM, 'lore'], [P.QUEST_BRIEF_SYSTEM, 'quests'], [P.IMAGE_SYSTEM, 'pictures'], [P.PROFILE_FILL_SYSTEM, 'profiles'], [P.CONTACTS_SYSTEM, 'profiles'], [P.ASSIST_SYSTEM, 'suggest'], [P.COPILOT_SYSTEM, 'copilot']]);
+const CALL_KINDS = () => new Map([[P.EXPAND_SYSTEM, 'expand'], [P.REPLY_SYSTEM, 'replies'], [P.CALL_SYSTEM, 'calls'], [P.SEARCH_SYSTEM, 'search'], [P.SCAN_SYSTEM, 'scan'], [P.APP_SYSTEM, 'apps'], [P.APP_EDIT_SYSTEM, 'apps'], [P.KIT_EDIT_SYSTEM, 'apps'], [P.APP_CONTENT_SYSTEM, 'appfill'], [P.KIT_FILL_SYSTEM, 'appfill'], [P.KIT_PROFILE_SYSTEM, 'apps'], [P.ACTION_SYSTEM, 'actions'], [P.WEAVE_SYSTEM, 'weave'], [P.WORLD_SYSTEM, 'world'], [P.SUGGEST_EVENTS_SYSTEM, 'suggest'], [P.SUGGEST_RULES_SYSTEM, 'suggest'], [P.LORE_SYSTEM, 'lore'], [P.QUEST_BRIEF_SYSTEM, 'quests'], [P.IMAGE_SYSTEM, 'pictures'], [P.PROFILE_FILL_SYSTEM, 'profiles'], [P.CONTACTS_SYSTEM, 'profiles'], [P.ASSIST_SYSTEM, 'suggest'], [P.COPILOT_SYSTEM, 'copilot'], [P.WATCHER_SYSTEM, 'watcher']]);
 let _ck = null; function callKind(sys) { _ck = _ck || [...CALL_KINDS()].map(([k, v]) => [String(k).split('{{')[0].slice(0, 80), v]); const t = String(sys || ''); const hit = _ck.find(([k]) => k && t.startsWith(k)); return hit ? hit[1] : 'other'; }
 export function usageText() {
     const m = mem(); const u = (m && m.usage) || { calls: 0, inTok: 0, outTok: 0, images: 0 }; const pr = S().usage || {};
@@ -1981,11 +1982,66 @@ function onReceived(mesId) {
     if (!msg || msg.is_user || !s.enabled || !mem()) return;
     onReplyDone();
     readStyleFrom(mesId, msg);
+    watcherTick(mesId);
     (mem().quests || []).forEach(q => { if (q.enabled && checkAdvance(q, msg.mes, matchKeywords)) { state.memory.save(); toastr.info(`Quest "${q.name}" moved to stage ${q.stage + 1}.`, 'Phone Sim', { timeOut: 2500 }); } });
     const tags = extractBlocks(msg.mes).filter(b => b.kind === 'tag');
     if (!tags.length) { syncRecords(); refreshPopout(); return; }
     if (s.ai.enabled && s.ai.auto) generateForMessage(mesId);
     else { syncRecords(); decorateMessage(mesId); if (s.autoPopout) { const r = mem().blocks[mesKey(msg, tags[tags.length - 1].idx)]; if (r) openPopout({ key: r.key }); } }
+}
+
+/* ------------------------------------------------------------------ v4.23 continuity watcher */
+const watchText = t => stripStyleMarks(String(t || '')).replace(/<(style|script)[\s\S]*?<\/\1>/gi, '').replace(/<[^>]+>/g, '').replace(/\n{3,}/g, '\n\n').trim().slice(0, 2500);
+function watcherTick(mesId) {
+    const s = S(), m = mem(); if (!m || !s.ai.enabled) return;
+    const ws = s.watcher || {}; if ((ws.mode || 'auto') === 'off') return;
+    const w = W.watchState(m); w.since++;
+    if (w.since >= Math.max(1, Number(ws.every) || 5)) runWatcher({ upTo: mesId, quiet: true }); else state.memory.save();
+}
+/** Reads the story since the last check and updates relationships/profiles. Returns { applied, asked } or null. */
+export async function runWatcher({ upTo, quiet = false } = {}) {
+    const s = S(), m = mem(); if (!m || state.watching) return null;
+    const chat = ctx().chat || []; const w = W.watchState(m);
+    const hi = Math.min(upTo == null ? chat.length - 1 : Number(upTo), chat.length - 1);
+    const lo = Math.max(w.lastMes + 1, hi - 11, 0);
+    const msgs = []; for (let i = lo; i <= hi; i++) { const x = chat[i]; if (!x || x.is_system) continue; const t = watchText(x.mes); if (t) msgs.push(`[#${i}] ${x.name || (x.is_user ? 'User' : 'Narrator')}: ${t}`); }
+    if (!msgs.length) { if (!quiet) toastr.info('No new story messages to check.', 'Phone Sim'); return null; }
+    state.watching = true;
+    const t0 = quiet ? null : toastr.info('Checking the story for relationship and profile changes…', 'Phone Sim', { timeOut: 0 });
+    try {
+        const text = msgs.join('\n\n');
+        const out = await callPhoneAI({ system: P.WATCHER_SYSTEM, user: P.fillTemplate(P.WATCHER_USER, { cast: relevantCastSheet(text), messages: text }) }, s, { kind: 'watcher', noUndo: true, noPhotos: true, label: 'continuity watcher' });
+        const j = parseJsonLoose(out);
+        const res = W.intake(state.memory, W.normalizeChanges(j.changes, state.memory, [lo, hi]), (s.watcher || {}).mode || 'auto');
+        w.lastMes = hi; w.since = 0; w.lastRun = Date.now();
+        state.memory.save();
+        if (res.applied.length) { rebuildEngine(); refreshPopout(); }
+        if (res.applied.length || res.asked.length) toastr.info(`📝 Story updates: ${res.applied.length ? `${res.applied.length} applied` : ''}${res.applied.length && res.asked.length ? ', ' : ''}${res.asked.length ? `${res.asked.length} to review` : ''}. See Characters & phones.`, 'Phone Sim', { timeOut: 4000 });
+        else if (!quiet) toastr.info('No relationship or profile changes found.', 'Phone Sim');
+        syncSettingsUi();
+        return res;
+    } catch (err) { console.warn('[Phone Sim] watcher', err); if (!quiet) toastr.error(String(err.message || err), 'Phone Sim: continuity check failed'); return null; }
+    finally { state.watching = false; if (t0) toastr.clear(t0); }
+}
+/** A message was swiped, edited or deleted: undo the watcher's automatic changes from it on. */
+function watcherRollback(mesId, why) {
+    const m = mem(); if (!m || !m.watcher || !Number.isFinite(mesId)) return;
+    const w = W.watchState(m); const hadPending = w.pending.length; const was = w.lastMes;
+    const n = W.rollbackFrom(state.memory, mesId);
+    if (!n && hadPending === w.pending.length && was === w.lastMes) return;
+    state.memory.save(); if (n) { rebuildEngine(); refreshPopout(); toastr.info(`Undid ${n} story update${n === 1 ? '' : 's'} from the ${why === 'delete' ? 'deleted' : why === 'edit' ? 'edited' : 'swiped'} message.`, 'Phone Sim', { timeOut: 3000 }); }
+    const s = S(); if ((s.watcher || {}).mode === 'off' || !s.ai.enabled) return;
+    if (why === 'edit') runWatcher({ quiet: true }); // re-read the edited text now
+    else if (why === 'swipe') w.since = 1e6;           // re-read the new swipe when it arrives
+}
+export function watcherAction(act, id, edit) {
+    const M = state.memory; let ok = false;
+    if (act === 'accept') ok = !!W.acceptPending(M, id, edit);
+    if (act === 'dismiss') ok = W.dismissPending(M, id);
+    if (act === 'undo') ok = W.undoEntry(M, id);
+    if (act === 'dismissall') { W.watchState(M.mem).pending = []; ok = true; }
+    if (ok) { M.save(); rebuildEngine(); refreshPopout(); }
+    return ok;
 }
 
 /* ------------------------------------------------------------------ chip clicks in chat */
@@ -2535,6 +2591,7 @@ export function contextDashboard() {
         row('events', 'call', 'Events', 'before your turns, when due', 'events.enabled', { path: 'events.perTurn', label: 'per turn', min: 1, max: 5, step: 1 }),
         row('outreach', 'call', 'Outreach (profiles reaching out)', 'before your turns, by each profile\'s chance', 'outreach.enabled', { path: 'outreach.perTurn', label: 'per turn', min: 1, max: 5, step: 1 }),
         row('rules', 'call', 'IF/THEN rules', 'before your turns, when conditions hold', 'rules.enabled', { path: 'rules.perTurn', label: 'per turn', min: 1, max: 5, step: 1 }),
+        row('watcher', 'call', 'Continuity watcher (relationships and profiles from the story)', `every ${(s.watcher || {}).every || 5} story replies (${(s.watcher || {}).mode || 'auto'})`, null, { path: 'watcher.every', label: 'every N replies', min: 1, max: 50, step: 1 }),
         row('copilot', 'call', 'Co-pilot ideas from AI', `every ${s.copilot.every} turns when on`, 'copilot.ai', null),
         row('weave', 'call', 'Woven hand-off (prose)', 'when the queue changes', null, null, { note: s.story.queueStyle === 'woven' ? 'on (queue style: woven)' : 'off (queue style: ' + s.story.queueStyle + ')' }),
         row('lore', 'call', 'Lorebook drafts', 'after events and quests', null, null, { note: `${Object.values(s.lore.sources || {}).filter(x => x.on).length} sources on` }),
@@ -2924,7 +2981,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { runWatcher, watcherAction, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {
@@ -2943,11 +3000,12 @@ jQuery(async () => {
     c.eventSource.on(et.MESSAGE_RECEIVED, onReceived);
     for (const ev of [et.MESSAGE_EDITED, et.MESSAGE_UPDATED, et.MESSAGE_SWIPED]) if (ev) c.eventSource.on(ev, id => setTimeout(() => {
         syncRecords(); onRendered(id); refreshPopout();
+        if (ev !== et.MESSAGE_UPDATED) watcherRollback(Number(id), ev === et.MESSAGE_EDITED ? 'edit' : 'swipe');
         // an edited newest reply with a <phone> tag gets a fresh phone AI pass
         const s = S(), n = Number(id), msg = ctx().chat[n];
         if (ev === et.MESSAGE_EDITED && s.ai.enabled && s.ai.auto && msg && !msg.is_user && isNewestAssistant(n) && extractBlocks(msg.mes).some(b => b.kind === 'tag')) generateForMessage(n, { quiet: true });
     }, 30));
-    if (et.MESSAGE_DELETED) c.eventSource.on(et.MESSAGE_DELETED, () => setTimeout(() => { decorateAll(); refreshPopout(); }, 50));
+    if (et.MESSAGE_DELETED) c.eventSource.on(et.MESSAGE_DELETED, () => setTimeout(() => { watcherRollback(ctx().chat.length, 'delete'); decorateAll(); refreshPopout(); }, 50));
     if (et.MORE_MESSAGES_LOADED) c.eventSource.on(et.MORE_MESSAGES_LOADED, () => setTimeout(decorateAll, 50));
     if (et.GENERATION_AFTER_COMMANDS) c.eventSource.on(et.GENERATION_AFTER_COMMANDS, onBeforeGenerate);
     if (et.WORLDINFO_ENTRIES_LOADED) c.eventSource.on(et.WORLDINFO_ENTRIES_LOADED, onWorldInfoLoaded);

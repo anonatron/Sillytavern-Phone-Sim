@@ -38,6 +38,8 @@
 
 **Narrative style.** Four dials describe how your story is told: perspective (1st, rotating deep 1st, 2nd, 3rd or turn-based group), plot (epic, novel, roleplay or non-prose), narrator (omniscient, limited or unreliable) and world (immersive, concentrated or whimsical). The narrator gets a short guide built from them, and one click applies settings that fit (light, balanced or max). Rotating POV sections are marked for the reader, an unreliable narrator can keep hidden notes that are never shown, and you can lock plot lines so they stay open until you say so.
 
+**Continuity watcher.** Every few story replies, the phone AI reads what happened and keeps relationships, phone numbers, saved names, profile details and network memberships in step. Changes the story states or shows are applied with undo, while implied changes and anything you set by hand wait in a Story updates list for your OK. Each profile keeps a relationship history with the line that caused each change, and swiping, editing or deleting a message undoes what it caused.
+
 **One place for characters.** Each character has a profile: who they are, how they text, relationships, networks (family, friends, company), outreach and apps. You can fill any field with AI or write it yourself. New characters found in the story wait for your OK.
 
 ![A character profile in the Characters & phones tab](docs/characters.png)

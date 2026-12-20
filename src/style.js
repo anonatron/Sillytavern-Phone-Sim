@@ -109,7 +109,7 @@ export function styleRecommended(st) {
 export const SETTING_LABEL = {
     'narrator.recapLines': 'Recap lines', 'narrator.groupBeatEvery': 'Group chat beat every N replies', 'narrator.groupBeat': 'Group chat beats', 'narrator.inject': 'Teach the narrator the phone tag', 'narrator.recap': 'Recent texts recap',
     'story.queueBudget': 'Story Queue items per turn', 'ai.contextMessages': 'Story messages sent to the phone AI', 'ai.maxTokens': 'Phone AI max tokens', 'ai.expansion': 'Expansion',
-    'events.perTurn': 'Events per turn', 'outreach.perTurn': 'Outreach per turn', 'rules.perTurn': 'Rules per turn', 'watcher.every': 'Continuity watcher every N replies (from 4.23)',
+    'events.perTurn': 'Events per turn', 'outreach.perTurn': 'Outreach per turn', 'rules.perTurn': 'Rules per turn', 'watcher.every': 'Continuity watcher every N replies',
 };
 
 /** Hide markers and hidden notes from what the reader sees. */

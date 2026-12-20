@@ -13,6 +13,8 @@ import { renderCopilotTab } from './ui-copilot.js';
 import { enhanceAssist } from './ui-assist.js';
 import { IMAGE_USES, IMAGE_BACKENDS, IMAGE_APPROVAL } from './images.js';
 import { STYLE_DIALS } from './style.js';
+import { watcherPanel, watcherClick, watcherChange, relHistorySection } from './ui-watcher.js';
+import { pinDiff } from './watcher.js';
 
 const ctx = () => SillyTavern.getContext();
 let API = null;
@@ -332,7 +334,7 @@ export async function openManager(focusId, opts = {}) {
         if (tab === 'cast') {
             const c = sel && m.cast[sel]; const full = sel ? e.charById(sel) : null; const ph = sel ? M.phone(sel) : null;
             const libOnly = (lib().characters || []).filter(x => !m.cast[x.id] && !e.SYSTEM_IDS.has(x.id));
-            body = `<div class="phx-cast">
+            body = `${watcherPanel(M, api)}<div class="phx-cast">
         <div class="phx-cast-list">${duplicatesNote(M, api)}
           ${(() => { const pend = api.pendingCast(); return pend.length ? `<div class="phx-note">🆕 ${pend.length} new character${pend.length === 1 ? '' : 's'} found: ${esc(pend.slice(0, 4).map(c => c.name || c.id).join(', '))}${pend.length > 4 ? '…' : ''}<div class="phx-row"><button class="menu_button phx-mini" data-act="keepnew">✓ Keep all</button><button class="menu_button phx-mini" data-tab="images">Review</button></div></div>` : ''; })()}
           <select class="text_pole" data-kindfilter>${[['', 'Everyone'], ['character', '👤 Characters'], ['npc', '🧍 NPCs'], ['entity', '🏢 Entities']].map(([k, l]) => `<option value="${k}" ${kindFilter === k ? 'selected' : ''}>${l} (${k ? castIds.filter(id => kindOf(m.cast[id]) === k).length : castIds.length})</option>`).join('')}</select>
@@ -374,6 +376,7 @@ export async function openManager(focusId, opts = {}) {
           <div class="phx-grid2">
           </div>
           ${peopleSection(Object.assign({ id: sel }, c, { name: c.name || full.name }), m, api)}
+          ${relHistorySection(Object.assign({ id: sel }, c, { name: c.name || full.name }), M, api)}
           <div>
           </div>
           <label>Always-on screen effects <span class="phx-chips">${[...FX, ...Object.keys(lib().overlayFiles || {})].filter((v, i, a) => a.indexOf(v) === i).map(f => `<label><input type="checkbox" data-fx="${f}" ${(c.overlays || []).includes(f) ? 'checked' : ''}>${f}</label>`).join('')}</span></label>
@@ -481,8 +484,9 @@ export async function openManager(focusId, opts = {}) {
         if (t.closest('[data-plot-host]')) return;
         const tb = t.closest('[data-tab]'); if (tb) { tab = tb.dataset.tab; draw(); return; }
         const si = t.closest('[data-sel]'); if (si) { sel = si.dataset.sel; draw(); return; }
+        if (await watcherClick(t, M, api)) { draw(); return; }
         const dup = await duplicatesClick(t, M, api); if (dup) { if (dup.sel) sel = dup.sel; save(); draw(); return; }
-        if (sel && M.mem.cast[sel]) { const pk = await peopleClick(t, M.mem.cast[sel], M, api); if (pk) { M.mem.cast[sel].locked = true; save(); if (pk === 'redraw') draw(); return; } }
+        if (sel && M.mem.cast[sel]) { const pc0 = M.mem.cast[sel]; const snap0 = JSON.parse(JSON.stringify(pc0)); const pk = await peopleClick(t, pc0, M, api); if (pk) { pc0.locked = true; pinDiff(pc0, snap0); save(); if (pk === 'redraw') draw(); return; } }
         const up = t.closest('[data-up]');
         if (up) {
             const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*';
@@ -571,15 +575,17 @@ export async function openManager(focusId, opts = {}) {
         }
         if (t.dataset.g !== undefined || t.dataset.madd !== undefined || t.dataset.blockrejoin !== undefined) return;
         if (t.dataset.kindfilter !== undefined) { kindFilter = t.value; draw(); return; }
+        if (watcherChange(t, api)) { draw(); return; }
         if (t.dataset.inst !== undefined && sel) { api.setAppInstalled(t.dataset.inst, sel, t.checked); draw(); return; }
         if (!c) return;
-        const pc = profileChange(t, c, M, api); if (pc) { c.locked = true; save(); if (pc === 'redraw') draw(); return; }
-        const pe = await peopleChange(t, c, M, api); if (pe) { c.locked = true; save(); api.rebuildEngine(); api.refreshPopout(); if (pe === 'redraw') draw(); return; }
+        const snap = JSON.parse(JSON.stringify(c)); const pinNow = () => pinDiff(c, snap); // what you set by hand, the watcher asks about
+        const pc = profileChange(t, c, M, api); if (pc) { c.locked = true; pinNow(); save(); if (pc === 'redraw') draw(); return; }
+        const pe = await peopleChange(t, c, M, api); if (pe) { c.locked = true; pinNow(); save(); api.rebuildEngine(); api.refreshPopout(); if (pe === 'redraw') draw(); return; }
         if (t.dataset.f) { const f = t.dataset.f; c[f] = t.type === 'checkbox' ? t.checked : f === 'aliases' ? t.value.split(',').map(x => x.trim()).filter(Boolean) : t.value; }
         if (t.dataset.kv) c[t.dataset.kv] = textToKv(t.value);
         if (t.dataset.col) { const l = root.querySelector('[data-col="l"]').value, r = root.querySelector('[data-col="r"]').value; c.colors = paletteFrom(l, r); }
         if (t.dataset.fx) c.overlays = [...root.querySelectorAll('[data-fx]:checked')].map(x => x.dataset.fx);
-        c.locked = true; save();
+        c.locked = true; pinNow(); save();
         if (['name', 'avatar', 'hasPhone', 'handle'].includes(t.dataset.f)) draw();
     });
     let aiT = null; const mo = new MutationObserver(() => { clearTimeout(aiT); aiT = setTimeout(() => enhanceAssist(root, api), 60); });

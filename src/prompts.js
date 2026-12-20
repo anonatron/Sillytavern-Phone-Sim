@@ -425,3 +425,25 @@ Reply with ONLY JSON: { "dms": { "<contact id>": [ { "from": "me|them", "text": 
 export const VISION_NAME_SYSTEM = `You are looking at one picture from a story's phone simulation. Say what it actually shows so it can be filed and named. Match people only to the CAST when the picture clearly shows them (use their LOOK notes); otherwise leave owner "" (or "shared" for memes, reaction GIFs, places and news pictures that belong to nobody). Never guess from the file name alone.
 Kinds: photo (a picture someone would send), selfie, post (social media post), news, meme, reaction (reaction GIF, emoji, sticker), scene (a place), profile (head-and-shoulders contact photo), wallpaper, overlay, ignore.
 Reply with ONLY JSON: { "owner": "cast id, shared or ''", "kind": "", "desc": "1-4 plain words for what is in it, e.g. peace sign selfie", "situation": ["0-3 words: place / time / weather / mood seen in it"], "share": "private|friends|public", "tags": ["a few words"] }`;
+
+/* ---------- continuity watcher (v4.23) ---------- */
+export const WATCHER_SYSTEM = `You keep the cast records of an interactive story in step with what the story establishes. Compare the NEW STORY MESSAGES with the CAST SHEET and list only what the new messages change about people:
+- rel: what A now is TO B (one or two words, e.g. "friend", "ex", "rival", "mentor"; if A is B's teacher, type is "teacher"). Add typeBA only when B's side is not the plain reverse.
+- num: A got (value "yes") or lost (value "no") B's phone number.
+- nick: what A saved B as in their phone, or a new pet name A uses for B.
+- detail: a profile fact that changed for A. field is one of bio (who they are: job, role, situation), texting (how they text), look (appearance), aliases (a new name), kind (character, npc or entity), emoji. For bio, texting and look give the whole updated text, keeping what is still true.
+- network: A joined or left a network from the NETWORKS list (net = its id, value "join" or "leave").
+- person: a new named person who matters and is not on the sheet (value = name, bio = one line, npc = true unless they are central).
+Rules:
+- Facts only from the new messages. A belief, suspicion, lie, rumour, dream or plan is not a change. An unreliable narrator's opinion is not a fact.
+- Relationships move slowly: one kind moment does not make strangers friends, one fight does not make enemies.
+- Leave out anything the sheet already says, and anything about the future.
+- certainty: "stated" (said outright), "shown" (clearly happens on screen, e.g. they swap numbers), or "implied" (a fair reading, not certain).
+- mes: the [#number] of the message that shows it. quote: the shortest exact words that prove it (under 25 words).
+Reply with JSON only: {"changes":[{"kind":"rel","a":"id","b":"id","type":"friend","certainty":"shown","mes":12,"quote":"...","why":"few words"}]}
+If nothing changed: {"changes":[]}`;
+export const WATCHER_USER = `CAST SHEET:
+{{cast}}
+
+NEW STORY MESSAGES:
+{{messages}}`;
