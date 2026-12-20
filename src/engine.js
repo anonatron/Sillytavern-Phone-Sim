@@ -90,6 +90,7 @@ const pick = (arr, rnd) => arr[Math.floor((rnd ? rnd() : Math.random()) * arr.le
 const shuffled = (arr, rnd) => arr.map(v => [rnd(), v]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
 export const sanitizeRawText = raw => String(raw || '').replace(/<font[^>]*>/gi, '').replace(/<\/font>/gi, '').replace(/<br\s*\/?>/gi, '\n').trim();
 export const HEADER_RE = /\[\[\s*PHONE\s*:([^\]]+)\]\]|\[phone:([^\]]+)\]/i;
+export const IMG_BLOCKED = '__PHX_BLOCKED__';
 const fill = (tpl, id, owner) => String(tpl).replace(/\{id\}/g, id).replace(/\{owner\}/g, owner || 'shared');
 const DEFAULT_PALETTE = { leftBg: 'rgba(49,187,255,.4)', leftBorder: '#7ce7ff', leftText: '#fafdff', rightBg: 'rgba(240,112,210,.4)', rightBorder: '#ff9ff5', rightText: '#fff5ff' };
 
@@ -104,14 +105,27 @@ export function createEngine(story, opts = {}) {
     const imgUrl = p0 => { const p = p0 ? String(REDIRECT(p0)).trim() : ''; if (!p || /^(?:javascript|vbscript):/i.test(p)) return ''; if (/^data:/i.test(p)) return /^data:image\//i.test(p) ? p : ''; return /^(https?:|blob:|\/(?!\/))/i.test(p) ? p : BASE + p; };
     // generated pictures (Phase 5): photo id (lowercase) -> image path/url; wins over the Social_Images folder
     const IMAGES = Object.assign(Object.create(null), opts.images || {});
-    // a photo: generated picture > PhoneSim_<owner>/photo__<id> > PhoneSim_shared/photo__<id>
-    const photoUrls = (id, owner) => { const k = String(id || '').trim().toLowerCase(); const g = IMAGES[k]; if (g) return [imgUrl(g)]; if (/[/.]/.test(k)) return [imgUrl(id)]; const st = FIND(owner || 'shared', ['photo', k], toks()); if (st) return [st]; return [...new Set([owner ? imgUrl(fill(PATH.social, k, owner)) : null, imgUrl(fill(PATH.socialShared || PATH.social, k, 'shared'))].filter(Boolean))]; };
-    const photoUrl = (id, owner) => photoUrls(id, owner)[0];
-    const ST_AVATAR = opts.stAvatar || (() => '');
+    const NEVER_MAP = Object.assign(Object.create(null), story.photoNever || {});
+    const isNeverFor = (id, viewer) => { if (!viewer || !id) return false; const nv = NEVER_MAP[String(id).trim().toLowerCase()]; return Array.isArray(nv) && nv.includes(viewer); };
+    const CAN_SEE = opts.canSee || (() => true);
     // image store lookup (per-chat folder > story folder > shared), with the conditions active while rendering
     const FIND = opts.find || (() => '');
-    let CUR_TOKENS = [], CUR_APP = '', CUR_SKIN = '';
+    let CUR_TOKENS = [], CUR_APP = '', CUR_SKIN = '', CUR_VIEWER = null;
     const toks = () => CUR_APP ? [...CUR_TOKENS, ...CUR_APP.split(' ')] : CUR_TOKENS;
+    // a photo: generated picture > PhoneSim_<owner>/photo__<id> > PhoneSim_shared/photo__<id> (fail-closed on IMG_BLOCKED)
+    const photoUrls = (id, owner, viewer = CUR_VIEWER) => {
+        const k = String(id || '').trim().toLowerCase(); if (!k || isNeverFor(k, viewer)) return [];
+        const g = IMAGES[k];
+        if (g) { if (!CAN_SEE(g, viewer) || !CAN_SEE(k, viewer)) return []; const u = imgUrl(g); return u ? [u] : []; }
+        if (/[/.]/.test(k)) { if (!CAN_SEE(id, viewer)) return []; const u = imgUrl(id); return u ? [u] : []; }
+        const st = FIND(owner || 'shared', ['photo', k], toks(), viewer);
+        if (st === IMG_BLOCKED) return [];
+        if (st) return [st];
+        const fbs = [owner ? fill(PATH.social, k, owner) : null, fill(PATH.socialShared || PATH.social, k, 'shared')].filter(p => p && CAN_SEE(p, viewer)).map(imgUrl).filter(Boolean);
+        return [...new Set(fbs)];
+    };
+    const photoUrl = (id, owner, viewer = CUR_VIEWER) => photoUrls(id, owner, viewer)[0] || '';
+    const ST_AVATAR = opts.stAvatar || (() => '');
     const ST_BG = opts.stBackground || '';
     const TAG_ALIASES_ALL = Object.assign(Object.create(null), TAG_ALIASES, story.tagAliases || {}); // a library can add its own, e.g. { FEATHER: 'MYFX' }
     const TXTT = Object.assign({ typingMs: 180000, messageMs: 180000, interMs: 30000 }, story.txtt || {});
@@ -132,15 +146,28 @@ export function createEngine(story, opts = {}) {
 
     /* ---------------- C – character lookup + chat resolver ---------------- */
     const CHARACTERS = (story.characters || []).map(c => Object.assign({ aliases: [], rel: {}, nick: {}, overlays: [] }, JSON.parse(JSON.stringify(c))));
-    const CHAR_BY_KEY = Object.create(null), ALIAS = Object.create(null);
+    const CHAR_BY_KEY = Object.create(null), ALIAS = Object.create(null), PUB_ALIAS = Object.create(null);
+    const secNames = c => { const s = c && c.secret; if (!s) return []; return (Array.isArray(s.names) ? s.names : String(s.names || '').split(',')).map(x => String(x).trim()).filter(Boolean); };
     CHARACTERS.forEach(c => { c.id = slug(c.id) || slug(c.name); if (!c.name) c.name = c.id.charAt(0).toUpperCase() + c.id.slice(1); if (!c.handle) c.handle = c.name; c.key = c.id.toUpperCase(); c.palette = Object.assign({}, DEFAULT_PALETTE, c.colors || {}); CHAR_BY_KEY[c.key] = c; });
-    const addAlias = (a, c) => { const n = norm(a); if (n && !ALIAS[n]) ALIAS[n] = c.key; };
-    CHARACTERS.forEach(c => [c.id, c.name, c.handle, ...(c.aliases || []), ...((c.secret && Array.isArray(c.secret.names)) ? c.secret.names : [])].forEach(a => addAlias(a, c))); // secret names resolve but are never listed
-    CHARACTERS.forEach(c => String(c.name || '').split(/\s+/).forEach(w => { if (w.length >= 4) addAlias(w, c); }));
-    Object.entries(Object.assign({}, story.mergedIds || {}, story.renamedIds || {})).forEach(([o, n]) => { const c = CHARACTERS.find(x => x.id === n); if (c) addAlias(o, c); }); // old/merged ids (v4.30.1): only old records use them, real names win
+    const addAlias = (a, c, pub = false) => { const n = norm(a); if (!n) return; if (!ALIAS[n]) ALIAS[n] = c.key; if (pub && !PUB_ALIAS[n]) PUB_ALIAS[n] = c.key; };
+    CHARACTERS.forEach(c => {
+        const sn = secNames(c); const rev = !!(c.secret && c.secret.revealed);
+        const hidden = rev ? new Set() : new Set(sn.map(norm));
+        [c.id, c.name, c.handle, ...(c.aliases || [])].forEach(a => addAlias(a, c, !hidden.has(norm(a))));
+        sn.forEach(a => addAlias(a, c, rev)); // unrevealed secret names resolve internally only, never on public surfaces
+    });
+    CHARACTERS.forEach(c => String(c.name || '').split(/\s+/).forEach(w => { if (w.length >= 4) addAlias(w, c, true); }));
+    Object.entries(Object.assign({}, story.mergedIds || {}, story.renamedIds || {})).forEach(([o, n]) => { const c = CHARACTERS.find(x => x.id === n); if (c) { const hidden = !(c.secret && c.secret.revealed) && secNames(c).some(x => norm(x) === norm(o)); addAlias(o, c, !hidden); } }); // old/merged ids (v4.30.1): only old records use them, real names win
     const DEFAULT_CHAR = { key: 'DEFAULT', id: 'unknown', name: 'Chat', handle: 'Chat', aliases: [], rel: {}, nick: {}, overlays: [], palette: DEFAULT_PALETTE };
 
     function getCharKnown(raw) { const k = ALIAS[norm(raw)]; return k ? CHAR_BY_KEY[k] : null; }
+    function getCharPublicKnown(raw) { const k = PUB_ALIAS[norm(raw)]; return k ? CHAR_BY_KEY[k] : null; }
+    function getCharPublic(raw) {
+        const known = getCharPublicKnown(raw); if (known) return known;
+        const display = String(raw || '').trim(); if (!display) return DEFAULT_CHAR;
+        const id = slug(display) || 'unknown';
+        return { key: 'VP_' + id.toUpperCase(), id, name: display, handle: display, aliases: [], rel: {}, nick: {}, overlays: [], palette: DEFAULT_PALETTE, virtual: true };
+    }
     function getChar(raw) { // known character, or an on-the-fly one so new names never break a thread
         const known = getCharKnown(raw); if (known) return known;
         const display = String(raw || '').trim(); if (!display) return DEFAULT_CHAR;
@@ -152,15 +179,23 @@ export function createEngine(story, opts = {}) {
     }
     const charById = id => CHAR_BY_KEY[String(id).toUpperCase()] || getChar(id);
     // portrait: set in Phones & cast > the SillyTavern card/persona avatar (when the phone folder has none) > PhoneSim_<id>/profile__avatar
-    const avatarUrl = c => (c && c.avatar) ? imgUrl(c.avatar) : ((c && c.id && FIND(c.id, ['profile', 'avatar'], toks())) || ST_AVATAR(c) || imgUrl(fill(PATH.avatar, (c && (c.avatarId || c.id)) || 'unknown')));
-    function bgUrls(c) {
+    const avatarUrl = (c, viewer = CUR_VIEWER) => {
+        if (c && c.avatar) return CAN_SEE(c.avatar, viewer) ? imgUrl(c.avatar) : '';
+        if (c && c.id) { const st = FIND(c.id, ['profile', 'avatar'], toks(), viewer); if (st === IMG_BLOCKED) return ''; if (st) return st; }
+        const sa = ST_AVATAR(c); if (sa) return sa;
+        const fp = fill(PATH.avatar, (c && (c.avatarId || c.id)) || 'unknown');
+        return CAN_SEE(fp, viewer) ? imgUrl(fp) : '';
+    };
+    function bgUrls(c, viewer = CUR_VIEWER) {
         const id = (c && (c.avatarId || c.id)) || 'unknown';
         // wallpaper layers: set/phone-folder wallpaper over the current SillyTavern chat background
         const bgTail = cssUrl(ST_BG);
-        const fd = c && c.id && !c.bgDay ? FIND(c.id, ['profile', 'wallpaper-day'], toks()) : '';
-        const fn = c && c.id && !c.bgNight && !c.bgDay ? (FIND(c.id, ['profile', 'wallpaper-night'], toks()) || fd) : '';
-        const day = fd || imgUrl((c && c.bgDay) || fill(PATH.bgDay, id));
-        const night = fn || imgUrl((c && (c.bgNight || c.bgDay)) || fill(PATH.bgNight, id));
+        const fd = c && c.id && !c.bgDay ? FIND(c.id, ['profile', 'wallpaper-day'], toks(), viewer) : '';
+        const fnRaw = c && c.id && !c.bgNight && !c.bgDay ? FIND(c.id, ['profile', 'wallpaper-night'], toks(), viewer) : '';
+        const fn = fnRaw || fd;
+        const pick = p => (p && CAN_SEE(p, viewer)) ? imgUrl(p) : '';
+        const day = fd === IMG_BLOCKED ? '' : (fd || pick((c && c.bgDay) || fill(PATH.bgDay, id)));
+        const night = fn === IMG_BLOCKED ? '' : (fn || pick((c && (c.bgNight || c.bgDay)) || fill(PATH.bgNight, id)));
         const toCss = u => [cssUrl(u), bgTail].filter(Boolean).map(x => `url('${x}')`).join(',') || 'none';
         return { day, night, dayCss: toCss(day), nightCss: toCss(night) };
     }
@@ -220,7 +255,7 @@ export function createEngine(story, opts = {}) {
         });
     }
     function reactionEmoji(k) { const t = String(k || '').trim(); return REACTIONS[t.toLowerCase()] || (/^[a-z0-9_-]+$/i.test(t) ? emojiForTrigger(t) || '👍' : t); }
-    const memePath = id => { const k = String(id).toUpperCase(); const mid = MEME_ALIASES[k] || String(id).toLowerCase(); return FIND('shared', ['meme', mid], toks()) || imgUrl(fill(PATH.meme, mid)); };
+    const memePath = id => { const k = String(id).toUpperCase(); const mid = MEME_ALIASES[k] || String(id).toLowerCase(); const st = FIND('shared', ['meme', mid], toks(), CUR_VIEWER); if (st === IMG_BLOCKED) return ''; return st || imgUrl(fill(PATH.meme, mid)); };
 
     /* ---------------- D – parser ---------------- */
     const MECH_RE = /^\[MECH-([A-Z0-9_]+)(?::\s*"([^"]*)")?\]$/i;
@@ -445,7 +480,8 @@ export function createEngine(story, opts = {}) {
     }
 
     function renderTxtt(ownerKey, blk, messages) {
-        const typingSrc = FIND('_ui', ['typing'], []) || FIND('shared', ['ui', 'typing'], []) || imgUrl(PATH.typing);
+        const findUi = (o, n) => { const r = FIND(o, n, [], CUR_VIEWER); return r === IMG_BLOCKED ? '' : r; };
+        const typingSrc = findUi('_ui', ['typing']) || findUi('shared', ['ui', 'typing']) || imgUrl(PATH.typing);
         let initial = CHAR_BY_KEY[blk.initialSpeakerKey] || DEFAULT_CHAR; const first = messages[blk.messageIndexes[0]]; if (first) initial = first.cfg;
         const side = initial.key === ownerKey ? 'right' : 'left';
         const parts = blk.messageIndexes.map((idx, rel) => { const msg = messages[idx]; if (!msg) return '';
@@ -512,8 +548,8 @@ export function createEngine(story, opts = {}) {
     function buildContacts(th, chats) {
         const owner = th.owner, ids = uniq([...[...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})].filter(id => hasNum(owner, id)), ...th.chat.members, ...chats.filter(c => c.cid).map(c => c.cid)])
             .filter(id => id !== owner.id && !SYSTEM_IDS.has(id));
-        return ids.map(id => charById(id)).sort((a, b) => dmTitle(owner, a).localeCompare(dmTitle(owner, b)))
-            .map(c => { const r = ((owner.rel || {})[c.id]) || REL_FLIP[(c.rel || {})[owner.id]] || (c.rel || {})[owner.id] || ''; return { c, name: dmTitle(owner, c), rel: REL_LABEL[r] || r, chatIdx: chats.findIndex(x => x.cid === c.id) }; });
+        return ids.map(id => charById(id)).filter(c => c.kind !== 'mystery' || hasNum(owner, c.id)).sort((a, b) => dmTitle(owner, a).localeCompare(dmTitle(owner, b)))
+            .map(c => { const r = ((owner.rel || {})[c.id]) || ''; return { c, name: dmTitle(owner, c), rel: REL_LABEL[r] || r, chatIdx: chats.findIndex(x => x.cid === c.id) }; });
     }
 
     function feedItems(app, th, rnd, extraFeeds) {
@@ -525,7 +561,11 @@ export function createEngine(story, opts = {}) {
     //   parent.postMessage({ phxApp: 'save', state: {...} }, '*')   and read it back from window.PHX.state
     function customAppDoc(app, owner, state, extraAllow = []) {
         const sched = (story.appSchedule || []).filter(x => x.appId === app.id && x.owner === owner.id);
-        const boot = { owner: { id: owner.id, name: owner.name, handle: owner.handle }, app: { id: app.id, label: app.label }, state: state || {}, data: app.data || {}, levers: app.levers || {}, names: Object.fromEntries(CHARACTERS.map(c => [c.id, c.name])), clock: story.clock || {}, cast: CHARACTERS.filter(c => !SYSTEM_IDS.has(c.id)).map(c => ({ id: c.id, name: c.name, handle: c.handle || '', aliases: c.aliases || [], savedAs: (owner.nick || {})[c.id] || '', kind: c.kind || '', emoji: c.emoji || '', avatar: absUrl(avatarUrl(c)) })), scheduled: sched };
+        const visChars = CHARACTERS.filter(c => c.kind !== 'mystery' || c.id === owner.id);
+        const appData = (app.data && typeof app.data === 'object' && Array.isArray(app.data.orders))
+            ? Object.assign({}, app.data, { orders: app.data.orders.filter(o => o && (o.by === owner.id || o.owner === owner.id || o.who === owner.id)) })
+            : (app.data || {});
+        const boot = { owner: { id: owner.id, name: owner.name, handle: owner.handle }, app: { id: app.id, label: app.label }, state: state || {}, data: appData, levers: app.levers || {}, names: Object.fromEntries(visChars.map(c => [c.id, c.name])), clock: story.clock || {}, cast: visChars.filter(c => !SYSTEM_IDS.has(c.id)).map(c => ({ id: c.id, name: c.name, handle: c.handle || '', aliases: c.aliases || [], savedAs: (owner.nick || {})[c.id] || '', kind: c.kind || '', emoji: c.emoji || '', avatar: absUrl(avatarUrl(c, owner.id)) })), scheduled: sched };
         boot.owner.avatar = absUrl(avatarUrl(owner)); boot.origin = (typeof location !== 'undefined' && location.origin) || '';
         const allowImgs = uniq([boot.owner.avatar, ...boot.cast.map(c => c.avatar), ...(extraAllow || []).map(absUrl)].filter(u => /^https?:/i.test(u)));
         const helper = `window.PHX=${jsJson(boot)};(function(){var cache={},wait={};function abs(u){try{return new URL(u,document.baseURI).href}catch(e){return ''}}function ours(u){try{return new URL(u,document.baseURI).origin===PHX.origin}catch(e){return false}}function fix(img){var s=img.getAttribute('src');if(!s||/^(data:|blob:)/i.test(s)||!ours(s))return;var u=abs(s);if(cache[u]){img.src=cache[u];return}img.removeAttribute('src');(wait[u]=wait[u]||[]).push(img);if(wait[u].length===1){parent.postMessage({phxImg:u},'*')}}window.addEventListener('message',function(ev){if(ev.source!==parent)return;var d=ev.data||{};if(d.phxImgUrl&&wait[d.phxImgUrl]){var l=wait[d.phxImgUrl];delete wait[d.phxImgUrl];if(d.data)cache[d.phxImgUrl]=d.data;l.forEach(function(im){im.src=d.data||'data:,'})}});new MutationObserver(function(ms){ms.forEach(function(m){if(m.type==='attributes'){if(m.target.tagName==='IMG')fix(m.target)}else m.addedNodes.forEach(function(nd){if(nd.nodeType!==1)return;if(nd.tagName==='IMG')fix(nd);if(nd.querySelectorAll)nd.querySelectorAll('img').forEach(fix)})})}).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['src']});})();PHX.person=function(x){if(x&&typeof x==='object')x=x.id||x.name;var n=function(v){return String(v==null?'':v).toLowerCase().replace(/[^a-z0-9]+/g,'')};var k=n(x);if(!k)return null;var keys=function(c){return [c.id,c.name,c.handle,c.savedAs].concat(c.aliases||[])};return PHX.cast.find(function(c){return keys(c).some(function(v){return n(v)===k})})||PHX.cast.find(function(c){return keys(c).some(function(v){return String(v||'').toLowerCase().split(/[^a-z0-9]+/).some(function(w){return w.length>2&&w===k})})})||null};PHX.avatar=function(x){var p=PHX.person(x);return p?p.avatar:''};PHX.save=function(st){PHX.state=st;parent.postMessage({phxApp:'save',appId:PHX.app.id,state:st},'*')};PHX.act=function(text){parent.postMessage({phxApp:'act',appId:PHX.app.id,text:String(text)},'*')};PHX.send=function(kind,data){parent.postMessage({phxApp:String(kind),appId:PHX.app.id,data:JSON.parse(JSON.stringify(data||{}))},'*')};PHX.schedule=function(it){it=JSON.parse(JSON.stringify(it||{}));if(!it.id)it.id='s'+Date.now().toString(36);PHX.send('schedule',it);return it.id};PHX.unschedule=function(id){PHX.send('unschedule',{id:String(id)})};`;
@@ -535,8 +575,11 @@ export function createEngine(story, opts = {}) {
         return { doc, allowImgs };
     }
     const asObj = (it, keys) => {
-        if (it && typeof it === 'object' && !Array.isArray(it)) return liftPhoto(it);
-        const arr = Array.isArray(it) ? it : [it]; const o = {}; keys.forEach((k, i) => { if (arr[i] != null) o[k] = arr[i]; }); return o;
+        let o;
+        if (it && typeof it === 'object' && !Array.isArray(it)) o = liftPhoto(it);
+        else { const arr = Array.isArray(it) ? it : [it]; o = {}; keys.forEach((k, i) => { if (arr[i] != null) o[k] = arr[i]; }); }
+        if (o && o.img && isNeverFor(o.img, CUR_VIEWER)) { o = Object.assign({}, o); delete o.img; }
+        return o;
     };
     const hueOf = s => parseInt(hash32(s).slice(0, 4), 16) % 360;
     const grad = s => { const h = hueOf(s); return `background-image:linear-gradient(135deg,hsl(${h},70%,45%),hsl(${(h + 50) % 360},70%,30%))`; };
@@ -571,8 +614,8 @@ export function createEngine(story, opts = {}) {
     /** Social: everyone in the owner's networks, plus everyone whose number they have. */
     function socialPeople(owner) {
         const netIds = Object.keys(owner.networks || {});
-        const nets = CHARACTERS.filter(c => c.id !== owner.id && !SYSTEM_IDS.has(c.id) && !INTRUDER_IDS.has(c.id) && c.networks && netIds.some(n => c.networks[n]));
-        const nums = uniq([...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})]).filter(id => id !== owner.id && hasNum(owner, id) && !SYSTEM_IDS.has(id)).map(id => CHAR_BY_KEY[String(id).toUpperCase()]).filter(Boolean);
+        const nets = CHARACTERS.filter(c => c.id !== owner.id && c.kind !== 'mystery' && !SYSTEM_IDS.has(c.id) && !INTRUDER_IDS.has(c.id) && c.networks && netIds.some(n => c.networks[n]));
+        const nums = uniq([...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})]).filter(id => id !== owner.id && hasNum(owner, id) && !SYSTEM_IDS.has(id)).map(id => CHAR_BY_KEY[String(id).toUpperCase()]).filter(c => c && c.kind !== 'mystery');
         const seen = new Set(); return [...nums, ...nets].filter(c => !seen.has(c.id) && seen.add(c.id));
     }
     function renderApp(app, th, rnd, socials, extraFeeds, ctx) {
@@ -613,18 +656,18 @@ export function createEngine(story, opts = {}) {
                 const people = socialPeople(owner); const pIdx = new Map(people.map((c, i) => [c.id, i]));
                 const profGo = id => id === owner.id ? `${A}-me` : pIdx.has(id) ? `${A}-u-${pIdx.get(id)}` : '';
                 const likesOf = (p, i) => p.likes != null ? Number(p.likes) || 0 : 12 + Math.floor(seeded((p.text || '') + i)() * 4000);
-                const postHtml = (p, i) => { const c = getChar(p.by); const likes = likesOf(p, i); const coms = (p.comments || []).map(x => asObj(x, ['by', 'text'])); const go = profGo(c.id);
+                const postHtml = (p, i) => { const c = getCharPublic(p.by); const likes = likesOf(p, i); const coms = (p.comments || []).map(x => asObj(x, ['by', 'text'])); const go = profGo(c.id);
                     return `<div class="qs-post"><div class="qs-head"${go ? ` data-go="${esc(go)}"` : ''}>${ava(c, 'qt-li-ava')}<div class="qs-who"><b>${esc(c.handle)}</b><small>${esc(p.time || (p.day ? 'Day ' + p.day : AGO[(i + 1) % AGO.length]))}</small></div><span class="qs-dots">···</span></div>
             <div class="qs-media${p.img ? '' : ' is-text'}" style="position:relative;${imgStyle(p.img, (p.text || '') + i, p.by)}" data-act="dbl">${p.img ? '' : `<span>${esc(applyEmoji(p.text || '', rnd))}</span>`}<div class="qs-heart">❤️</div></div>
             <div class="qs-acts"><span data-act="like" data-n="${likes}">♡</span><span data-act="comments">💬</span><span data-act="share" data-text="${esc(p.text || '')}">↗</span><span class="qs-save">🔖</span></div>
             <div class="qs-likes" data-likes>${likes.toLocaleString()} likes</div>${p.img ? `<div class="qs-cap"><b>${esc(c.handle)}</b> ${esc(applyEmoji(p.text || '', rnd))}</div>` : ''}
-            ${coms.length ? `<div class="qs-more" data-act="comments">View all ${coms.length} comments</div><div class="qs-comments">${coms.map(x => `<div><b>${esc(getChar(x.by).handle)}</b> ${esc(applyEmoji(x.text || '', rnd))}</div>`).join('')}</div>` : ''}</div>`; };
+            ${coms.length ? `<div class="qs-more" data-act="comments">View all ${coms.length} comments</div><div class="qs-comments">${coms.map(x => `<div><b>${esc(getCharPublic(x.by).handle)}</b> ${esc(applyEmoji(x.text || '', rnd))}</div>`).join('')}</div>` : ''}</div>`; };
                 const tile = (p, i) => `<div class="qs-tile${p.img ? '' : ' is-text'}" style="${imgStyle(p.img, (p.text || '') + i, p.by)}" ${p.img ? `data-act="view" data-src="${esc(photoUrl(p.img, p.by))}" data-cap="${esc(p.text || '')}"` : ''}>${p.img ? '' : `<span>${esc(String(p.text || '').slice(0, 60))}</span>`}</div>`;
                 const profile = (c, id) => { const mine = all.filter(p => p.by === c.id).reverse(); const r = seeded(c.id + 'fol'); const fol = c.id === owner.id ? 80 + Math.floor(r() * 900) : 40 + Math.floor(r() * 20000);
                     const rel = c.id === owner.id ? '' : (REL_LABEL[(owner.rel || {})[c.id]] || (owner.rel || {})[c.id] || (c.networks ? Object.keys(c.networks).filter(n => (owner.networks || {})[n]).map(n => ((story.networks || []).find(x => x.id === n) || {}).name || n).join(', ') : ''));
                     return `<div class="qt-screen qx qx-social" data-screen="${esc(id)}" style="${accent}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(c.handle)}</b></div><div class="qt-pane" style="padding:0"><div class="qa">
               <div class="qs-prof"><div class="qs-prof-top">${ava(c, 'qs-prof-ava')}<div class="qs-stats"><div><b>${mine.length}</b><small>posts</small></div><div><b>${fol.toLocaleString()}</b><small>followers</small></div><div><b>${(20 + Math.floor(r() * 700)).toLocaleString()}</b><small>following</small></div></div></div>
-              <div class="qs-prof-name">${esc(c.name)}</div>${rel ? `<div class="qs-prof-rel">${esc(rel)}</div>` : ''}${c.bio ? `<div class="qs-prof-bio">${esc(c.bio)}</div>` : ''}
+              <div class="qs-prof-name">${esc(c.name)}</div>${rel ? `<div class="qs-prof-rel">${esc(rel)}</div>` : ''}${(c.id === owner.id ? (c.publicBio || c.bio) : c.publicBio) ? `<div class="qs-prof-bio">${esc(c.id === owner.id ? (c.publicBio || c.bio) : c.publicBio)}</div>` : ''}
               ${c.id !== owner.id && ctx.interactive ? `<div class="qs-prof-btns"><button class="qs-btn is-on" data-act="like" data-n="0">Follow</button><button class="qs-btn" data-act="newchat" data-cid="${esc(c.id)}">Message</button></div>` : ''}</div>
               <div class="qs-grid">${mine.map(tile).join('') || '<div class="qt-hint" style="grid-column:1/-1">No posts yet.</div>'}</div></div></div></div>`; };
                 const body = `<div class="qa"><div class="qs-top"><span class="qs-brand">${esc(app.label)}</span><span class="qs-top-ic">♡ ✉</span></div>
@@ -642,7 +685,7 @@ export function createEngine(story, opts = {}) {
                 const posts = raw.slice().reverse();
                 const boards = [...(story.forumBoards || [])]; posts.forEach(p => { if (p.community && !boards.some(b => b.name.toLowerCase() === String(p.community).toLowerCase())) boards.push({ name: String(p.community) }); });
                 const st = (ctx.appState || {})[A] || {}; const favs = new Set(forumFavsFor(owner, boards, st));
-                const who = x => { const c = x && getCharKnown(x); return c ? c.handle : (x || 'anon'); };
+                const who = x => { const c = x && getCharPublicKnown(x); return c ? c.handle : (x || 'anon'); };
                 const votes = (p, i) => p.votes != null ? Number(p.votes) || 0 : 1 + Math.floor(seeded((p.title || '') + i)() * 400);
                 const bIcon = b => (boards.find(x => x.name === b) || {}).icon || '◉';
                 const row = (p, i) => `<div class="qf-post" data-fitem data-tag="${esc(p.community || '')}" data-go="${esc(A)}-t-${i}"><div class="qf-vote"><span data-act="vote" data-n="${votes(p, i)}">▲</span><b>${votes(p, i).toLocaleString()}</b><span class="qf-down">▼</span></div><div class="qf-main"><div class="qf-meta"><span class="qf-board">${esc(bIcon(p.community))} ${esc(p.community || 'general')}</span> · ${esc(who(p.by))} · ${esc(p.time || (p.day ? 'Day ' + p.day : AGO[(i + 2) % AGO.length]))}</div><div class="qf-title">${p.flair ? `<span class="qf-flair">${esc(p.flair)}</span>` : ''}${esc(p.title)}</div>${p.body ? `<div class="qf-snip">${esc(String(p.body).slice(0, 140))}</div>` : ''}<div class="qf-foot">💬 ${(p.comments || []).length} · ↗ Share</div></div></div>`;
@@ -663,13 +706,13 @@ export function createEngine(story, opts = {}) {
             case 'mail': {
                 const ms = items.map(it => { const o = asObj(it, ['subject', 'body']); o.from = o.from || o.by || 'notification'; o.subject = o.subject || o.title || '(no subject)'; return o; });
                 const isNl = m => /newsletter|digest|weekly|bulletin/i.test((m.kind || '') + ' ' + (m.tag || ''));
-                const row = (m, i) => { const c = getChar(m.from); return `<div class="qa-item qm-row${i < fresh ? ' is-unread' : ''}" data-fitem data-go="${esc(A)}-${i}">${ava(c, 'qt-li-ava')}<div class="qa-main"><div class="qa-title">${isNew(i)}<b>${esc(c.name || m.from)}</b></div><div class="qa-sub" style="font-weight:600">${esc(m.subject)}</div><div class="qa-snip">${esc(String(m.body || '').slice(0, 90))}</div></div><small class="qa-sub">${esc(m.time || AGO[(i + 1) % AGO.length])}</small></div>`; };
+                const row = (m, i) => { const c = getCharPublic(m.from); return `<div class="qa-item qm-row${i < fresh ? ' is-unread' : ''}" data-fitem data-go="${esc(A)}-${i}">${ava(c, 'qt-li-ava')}<div class="qa-main"><div class="qa-title">${isNew(i)}<b>${esc(c.name || m.from)}</b></div><div class="qa-sub" style="font-weight:600">${esc(m.subject)}</div><div class="qa-snip">${esc(String(m.body || '').slice(0, 90))}</div></div><small class="qa-sub">${esc(m.time || AGO[(i + 1) % AGO.length])}</small></div>`; };
                 const inbox = ms.map((m, i) => [m, i]).filter(([m]) => !isNl(m)), nls = ms.map((m, i) => [m, i]).filter(([m]) => isNl(m));
                 const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>${ms.length} messages${fresh ? ` · ${fresh} unread` : ''}</small></div>
           <div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-in">Inbox</span><span class="qa-tab" data-tab="${esc(A)}-nl">Newsletters${nls.length ? ' · ' + nls.length : ''}</span></div>
           <div class="qa-tabpane is-on" data-pane="${esc(A)}-in">${ms.length > 3 ? search('Search mail') : ''}<div class="qa-list">${inbox.length ? inbox.map(([m, i]) => row(m, i)).join('') : hint('Inbox zero.')}</div></div>
           <div class="qa-tabpane" data-pane="${esc(A)}-nl"><div class="qa-list">${nls.length ? nls.map(([m, i]) => row(m, i)).join('') : hint('No newsletters.')}</div></div></div>`;
-                extra = ms.map((m, i) => { const c = getChar(m.from); return detailScreen(`${A}-${i}`, app.label, `<div class="qa-detail"><h3>${esc(m.subject)}</h3><div class="qa-row" style="display:flex;gap:8px;align-items:center">${ava(c, 'qt-li-ava')}<div><b>${esc(c.name || m.from)}</b><div class="qa-sub">to ${esc(owner.handle)} · ${esc(m.time || AGO[(i + 1) % AGO.length])}</div></div></div><div class="qa-body" style="white-space:pre-wrap">${esc(m.body || '')}</div><button class="qa-btn is-ghost" data-act="share" data-text="${esc(m.subject)}">↗ Forward</button></div>`); }).join('');
+                extra = ms.map((m, i) => { const c = getCharPublic(m.from); return detailScreen(`${A}-${i}`, app.label, `<div class="qa-detail"><h3>${esc(m.subject)}</h3><div class="qa-row" style="display:flex;gap:8px;align-items:center">${ava(c, 'qt-li-ava')}<div><b>${esc(c.name || m.from)}</b><div class="qa-sub">to ${esc(owner.handle)} · ${esc(m.time || AGO[(i + 1) % AGO.length])}</div></div></div><div class="qa-body" style="white-space:pre-wrap">${esc(m.body || '')}</div><button class="qa-btn is-ghost" data-act="share" data-text="${esc(m.subject)}">↗ Forward</button></div>`); }).join('');
                 return wrap(body, extra);
             }
             case 'browser': {
@@ -832,7 +875,9 @@ export function createEngine(story, opts = {}) {
         ctx = Object.assign({ seed: th.seed, prior: [], history: [], live: false, interactive: false, extraFeeds: {}, customApps: [], appState: {} }, ctx || {});
         const owner = th.owner, ownerKey = owner.key, isNight = th.mode === 'NIGHT', rnd = seeded(ctx.seed + 'feeds');
         const active0 = new Set(th.moods); (owner.overlays || []).forEach(o => active0.add(String(o).toUpperCase()));
-        CUR_APP = ''; CUR_TOKENS = [isNight ? 'night' : 'day', ...[...active0].map(x => String(x).toLowerCase()), ...(ctx.tokens || []).map(x => String(x).toLowerCase())];
+        const prevViewer = CUR_VIEWER;
+        CUR_VIEWER = owner.id || null; CUR_APP = ''; CUR_TOKENS = [isNight ? 'night' : 'day', ...[...active0].map(x => String(x).toLowerCase()), ...(ctx.tokens || []).map(x => String(x).toLowerCase())];
+        try {
         const pal = owner.palette || DEFAULT_PALETTE, bg = bgUrls(owner);
         const style = [`--bg-image-day:${bg.dayCss}`, `--bg-image-night:${bg.nightCss}`, `--bubble-left-bg:${safeColor(pal.leftBg, DEFAULT_PALETTE.leftBg)}`, `--bubble-left-border:${safeColor(pal.leftBorder, DEFAULT_PALETTE.leftBorder)}`,
             `--bubble-left-text:${safeColor(pal.leftText, DEFAULT_PALETTE.leftText)}`, `--bubble-right-bg:${safeColor(pal.rightBg, DEFAULT_PALETTE.rightBg)}`, `--bubble-right-border:${safeColor(pal.rightBorder, DEFAULT_PALETTE.rightBorder)}`, `--bubble-right-text:${safeColor(pal.rightText, DEFAULT_PALETTE.rightText)}`].join(';');
@@ -882,7 +927,7 @@ export function createEngine(story, opts = {}) {
             (priorHtml ? `<div class="qt-oldwrap">${priorHtml}</div>` : '') + (topStamp || (priorHtml && !hasDayEv ? `<div class="qt-divider">${esc(dotw)} · ${esc(headerTime)}</div>` : '')) +
             chunks.map((c, k) => k < firstVisible ? `<div class="qt-oldwrap">${c.html}</div>` : k >= liveFrom ? `<div class="qt-live" data-side="${c.side || 'left'}" data-buzz="${c.buzz ? 1 : 0}">${c.html}</div>` : c.html).join('\n');
 
-        const overlayHtml = ctx.noFx ? '' : [...active].filter(m => OVERLAY_FILES[m]).map(m => { const u = cssUrl(FIND('shared', ['overlay', String(OVERLAY_FILES[m]).toLowerCase()], []) || imgUrl(fill(PATH.overlay, OVERLAY_FILES[m]))); const cls = String(m).toLowerCase().replace(/[^a-z0-9_-]/g, ''); return u ? `<div class="qt-overlay qt-overlay-${cls}" style="background-image:url('${esc(u)}')"></div>` : ''; }).join('');
+        const overlayHtml = ctx.noFx ? '' : [...active].filter(m => OVERLAY_FILES[m]).map(m => { const of = FIND('shared', ['overlay', String(OVERLAY_FILES[m]).toLowerCase()], [], CUR_VIEWER); const u = of === IMG_BLOCKED ? '' : cssUrl(of || imgUrl(fill(PATH.overlay, OVERLAY_FILES[m]))); const cls = String(m).toLowerCase().replace(/[^a-z0-9_-]/g, ''); return u ? `<div class="qt-overlay qt-overlay-${cls}" style="background-image:url('${esc(u)}')"></div>` : ''; }).join('');
         const fxTokens = ctx.noFx ? '' : [...active].filter(m => FX_TAGS.includes(m)).join(' ');
 
         const chats = buildChatList(th, ctx);
@@ -895,7 +940,7 @@ export function createEngine(story, opts = {}) {
         const contacts = buildContacts(th, chats);
         let lastL = ''; const contactList = contacts.map((x, i) => { const L = String(x.name || '#').trim().charAt(0).toUpperCase(); const h = L !== lastL ? `<div class="qco-letter">${esc(lastL = L)}</div>` : ''; return h + `<div class="qt-li glass" data-fitem data-go="contact-${i}">${ava(x.c, 'qt-li-ava')}<div class="qt-li-main"><div class="qt-li-name">${esc(x.name)}</div><div class="qt-li-prev">${esc(x.rel || x.c.name)}</div></div></div>`; }).join('');
         const contactScreens = contacts.map((x, i) => `<div class="qt-screen qx qx-contacts" data-screen="contact-${i}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>Contact</b></div><div class="qt-pane qt-ccard">
-    ${ava(x.c, 'qt-ccard-ava')}<div class="qt-ccard-name">${esc(x.name)}</div><div class="qt-ccard-sub">${esc(x.c.name)}${x.rel ? ' · ' + esc(x.rel) : ''}</div>${x.c.bio ? `<div class="qt-ccard-bio">${esc(x.c.bio)}</div>` : ''}
+    ${ava(x.c, 'qt-ccard-ava')}<div class="qt-ccard-name">${esc(x.name)}</div><div class="qt-ccard-sub">${esc(x.c.name)}${x.rel ? ' · ' + esc(x.rel) : ''}</div>${x.c.publicBio ? `<div class="qt-ccard-bio">${esc(x.c.publicBio)}</div>` : ''}
     <div class="qt-ccard-btns"><button ${x.chatIdx >= 0 ? `data-go="${chats[x.chatIdx].cur ? 'chat' : (ctx.interactive && chats[x.chatIdx].story ? '' : 'convo-' + x.chatIdx)}"` + (ctx.interactive && chats[x.chatIdx].story ? ` data-act="openchat" data-ckey="${esc(chats[x.chatIdx].ckey)}"` : '') : (ctx.interactive ? `data-act="newchat" data-cid="${esc(x.c.id)}"` : 'disabled')}>💬<small>Message</small></button><button data-act="dial" data-cid="${esc(x.c.id)}" data-name="${esc(x.name)}" data-ava="${esc(avatarUrl(x.c))}">📞<small>Call</small></button><button data-act="block" data-cid="${esc(x.c.id)}">🚫<small>Block</small></button></div></div></div>`).join('');
         const socials = th.messages.filter(m => m.kind === 'social' && m.social && m.social.type === 'IMAGE').map(m => m.social.trigger);
         const ownerApps = (ctx.customApps || []).filter(a => a && a.id).map(a => (a.html || a.js) ? Object.assign({ icon: '✨', color: '#8b5cf6' }, a, { custom: true, id: 'x-' + slug(a.id) }) : Object.assign({ icon: '📱', color: '#64748b', type: 'feed' }, a, { id: slug(a.id) })).filter(a => !APPS.some(b => b.id === a.id));
@@ -968,6 +1013,7 @@ export function createEngine(story, opts = {}) {
     <div class="qt-fx"></div>${overlayHtml}
     <div class="qt-dead"><div>🔋</div><small>Battery empty</small></div>
   </div></div>`;
+        } finally { CUR_VIEWER = prevViewer; }
     }
 
     /* ---------------- H – INTERNAL "mind dossier" cards ---------------- */
@@ -986,20 +1032,22 @@ export function createEngine(story, opts = {}) {
             if (t) { cur = { tag: t[1].trim().toUpperCase(), lines: t[2] ? [t[2]] : [] }; fields.push(cur); }
             else { if (!cur) { cur = { tag: 'NOTE', lines: [] }; fields.push(cur); } cur.lines.push(line); }
         });
+        const prevViewer = CUR_VIEWER; CUR_VIEWER = cfg.id || null;
         const lineHtml = l => {
             const meme = detectMeme(l); if (meme) return `<div class="ms-embed">${innerMeme(meme)}</div>`;
             const mech = detectMech(l); if (mech) return `<div class="ms-embed">${innerMech(mech)}</div>`;
-            const soc = detectSocial(l); if (soc && soc.type === 'IMAGE') return `<div class="ms-embed">${innerSocial(soc.trigger)}</div>`;
+            const soc = detectSocial(l); if (soc && soc.type === 'IMAGE') return isNeverFor(soc.trigger, cfg.id) ? '' : `<div class="ms-embed">${innerSocial(soc.trigger, cfg.id)}</div>`;
             return l.trim() ? `<div class="ms-line">${esc(applyEmoji(l))}</div>` : '';
         };
         const secs = fields.map(f => `<section class="ms-sec"><div class="ms-sec-h">${esc(f.tag)}</div>${f.lines.map(lineHtml).join('')}</section>`).join('');
+        const cfgAva = avatarUrl(cfg, cfg.id); CUR_VIEWER = prevViewer;
         const ac = INTERNAL_MOODS[mood];
         return `<style>.ms-frame{color:#eee;width:min(520px,100%);margin:6px auto 10px;border-radius:22px;border:1px solid rgba(${ac},.55);overflow:hidden;background:linear-gradient(180deg,rgba(18,18,22,.78),rgba(18,18,22,.94));box-shadow:0 18px 60px rgba(0,0,0,.55),0 0 0 1px rgba(${ac},.18) inset}
 .ms-header{display:flex;gap:12px;padding:14px 14px 10px;border-bottom:1px solid rgba(255,255,255,.1)}.ms-avatar{width:42px;height:42px;border-radius:14px;overflow:hidden;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);position:relative;flex:0 0 auto}.ms-avatar img{width:100%;height:100%;object-fit:cover;display:block;position:relative}.ms-avatar b{position:absolute;inset:0;display:grid;place-items:center;color:rgba(255,255,255,.8)}
 .ms-title{font-weight:800}.ms-sub{margin-top:4px;font-size:12px;opacity:.7}.ms-badges{margin-top:8px;display:flex;gap:6px;flex-wrap:wrap}.ms-badge{font-size:11px;font-weight:800;letter-spacing:.7px;padding:5px 9px;border-radius:99px;border:1px solid rgba(${ac},.7);background:rgba(255,255,255,.06)}
 .ms-body{padding:12px 14px 14px}.ms-sec{margin:10px 0;padding:10px 12px;border-radius:16px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);box-shadow:0 0 0 1px rgba(${ac},.15) inset}.ms-sec-h{font-size:12px;font-weight:900;letter-spacing:.8px;margin-bottom:6px;opacity:.9}.ms-line{font-size:14px;line-height:1.35;margin:6px 0;white-space:pre-wrap}.ms-embed{margin:10px 0}
 .qt-meme-card,.qt-social-card{position:relative;border-radius:14px;overflow:hidden;background:#000;margin:0}.qt-meme-img,.qt-social-img{display:block;width:100%}.qt-social-card figcaption{display:none}.qt-meme-caption-top,.qt-meme-caption-bottom{position:absolute;left:50%;transform:translateX(-50%);width:92%;text-align:center;font-family:Impact,sans-serif;text-transform:uppercase;color:#fff;text-shadow:0 0 4px #000,0 0 10px #000}.qt-meme-caption-top{top:6%}.qt-meme-caption-bottom{bottom:5%}.qt-mech-chip{display:inline-flex;gap:6px;padding:2px 8px;border-radius:99px;border:1px solid rgba(255,255,255,.25);font-size:12px}</style>
-<div class="ms-frame"><div class="ms-header"><div class="ms-avatar"><b>◈</b><img src="${esc(avatarUrl(cfg))}" alt="" onerror="this.style.display='none'"></div><div><div class="ms-title">${esc(flags.TITLE || 'Internal Snapshot')}</div><div class="ms-sub">${esc(cfg.name)} • ${esc(mood)}</div>
+<div class="ms-frame"><div class="ms-header"><div class="ms-avatar"><b>◈</b><img src="${esc(cfgAva)}" alt="" onerror="this.style.display='none'"></div><div><div class="ms-title">${esc(flags.TITLE || 'Internal Snapshot')}</div><div class="ms-sub">${esc(cfg.name)} • ${esc(mood)}</div>
 <div class="ms-badges"><span class="ms-badge">${esc(mood)}</span>${overlays.map(o => `<span class="ms-badge">${esc(o)}</span>`).join('')}</div></div></div><div class="ms-body">${secs}</div></div>`;
     }
 

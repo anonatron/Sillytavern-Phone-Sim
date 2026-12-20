@@ -17,8 +17,9 @@ export function psychSection(c, m, api, on) {
     return `<details class="phx-sec phx-psy"><summary><b>🧠 Psychology</b> <small>${on ? 'used by the narrator with your current style' : 'used with Epic plots, Unreliable narrators or Immersive worlds'}${bel.length ? ` · ${bel.length} belief${bel.length === 1 ? '' : 's'}` : ''}</small></summary>
       <label>Outer persona <small>(how they come across: what others see)</small><textarea class="text_pole" rows="2" data-psy="outer">${esc(p.outer || '')}</textarea></label>
       <label>Inner world <small>(beliefs, fears, motives they hide)</small><textarea class="text_pole" rows="3" data-psy="inner">${esc(p.inner || '')}</textarea></label>
-      <label>🔒 Secrets <small>(narrative guidance that is never revealed or hinted at directly: a hidden agenda, a true identity, what they really want. It only shapes how they act; nobody else learns it from this.)</small><textarea class="text_pole" rows="3" data-psy="secrets">${esc(p.secrets || '')}</textarea></label>
-      <div class="phx-row"><button class="menu_button phx-mini" data-psyfill="outer,inner,secrets,beliefs">✨ AI fill psychology</button><button class="menu_button phx-mini" data-psyfill="outer">✨ Outer</button><button class="menu_button phx-mini" data-psyfill="inner">✨ Inner</button><button class="menu_button phx-mini" data-psyfill="secrets">✨ Secrets</button><button class="menu_button phx-mini" data-psyfill="beliefs">✨ Beliefs</button><small class="phx-dim">You pick the sources and review before anything changes.</small></div>
+      <label>🔒 Secrets <small>(kept out of prompts by default unless “Send raw secrets” is on; compile a safe brief below so the AI plays subtle restraint without knowing the spoiler.)</small><textarea class="text_pole" rows="3" data-psy="secrets">${esc(p.secrets || '')}</textarea></label>
+      <label>🛡 Safe secret brief <small>(non-spoiler behavioural cue sent to the AI instead of the raw secret: habits, avoidance, posture only)</small><textarea class="text_pole" rows="2" data-psy="secretBrief" placeholder="e.g. Changes the subject when old harbour contracts come up; tense around uniformed officers.">${esc(p.secretBrief || '')}</textarea></label>
+      <div class="phx-row"><button class="menu_button phx-mini" data-psybrief>✨ Compile safe brief</button><button class="menu_button phx-mini" data-psyfill="outer,inner,secrets,beliefs">✨ AI fill psychology</button><button class="menu_button phx-mini" data-psyfill="outer">✨ Outer</button><button class="menu_button phx-mini" data-psyfill="inner">✨ Inner</button><button class="menu_button phx-mini" data-psyfill="secrets">✨ Secrets</button><button class="menu_button phx-mini" data-psyfill="beliefs">✨ Beliefs</button><small class="phx-dim">You pick the sources and review before anything changes.</small></div>
       <label>Beliefs <small>(what they hold true; tick “mistaken” for a misunderstanding the story keeps alive. Core beliefs change slowly, and only when the story earns it.)</small></label>
       <div class="phx-bels">${bel.map((b, i) => `<div class="phx-bel ${b.wrong ? 'is-wrong' : ''}"><span>${esc(b.text)}${b.about ? ` <small>(about ${esc(nm(b.about))})</small>` : ''}${b.day ? ` <small>· Day ${esc(b.day)}</small>` : ''}</span>
         <label class="checkbox_label"><input type="checkbox" data-belwrong="${i}" ${b.wrong ? 'checked' : ''}> mistaken</label><button class="menu_button phx-mini" data-beldel="${i}" title="Remove">✕</button></div>`).join('') || '<small>None yet. The story watcher adds them as the story shows them (it always asks first).</small>'}</div>
@@ -104,7 +105,20 @@ export function renderWebTab(host, api, ui) {
             (m.threads = m.threads || []).push({ id: newId(), a, b, text: v.slice(0, 160), open: true, since: (m.clock || {}).day || null, by: 'you', userSet: true }); save(); draw(); return;
         }
         const fc = t.closest('[data-wfeelclear]'); if (fc) { e.preventDefault(); const [a, b] = fc.dataset.wfeelclear.split('|'); const c = m.cast[a]; if (c && c.feel) { delete c.feel[b]; save(); draw(); } return; }
-        const kd = t.closest('[data-wknowdel]'); if (kd) { const [a, b, i] = kd.dataset.wknowdel.split('|'); const l = ((m.cast[a] || {}).knows || {})[b]; if (l) { l.splice(Number(i), 1); pin(m.cast[a], 'know:' + b); save(); draw(); } return; }
+        const kd = t.closest('[data-wknowdel]'); if (kd) { e.preventDefault(); const [a, b, i] = kd.dataset.wknowdel.split('|'); const l = ((m.cast[a] || {}).knows || {})[b]; if (l) { l.splice(Number(i), 1); pin(m.cast[a], 'know:' + b); save(); draw(); } return; }
+        const ka = t.closest('[data-wknowadd]');
+        if (ka) {
+            const [a, b] = ka.dataset.wknowadd.split('|'); const c = m.cast[a]; const box = ka.closest('.phx-web-dir');
+            const inp = box && box.querySelector('[data-wknowtext]'); const text = inp && inp.value.trim();
+            if (!c || !text) return;
+            const winp = box && box.querySelector('[data-wknowwith]');
+            const shared = [...new Set(String((winp && winp.value) || '').split(',').map(x => M.resolveId(x.trim())).filter(id => id && id !== a && m.cast[id]))];
+            c.knows = c.knows || {};
+            const list = c.knows[b] = Array.isArray(c.knows[b]) ? c.knows[b] : [];
+            const row = { text: text.slice(0, 200), day: (m.clock || {}).day || null };
+            if (shared.length) row.with = shared;
+            list.push(row); pin(c, 'know:' + b); save(); draw(); return;
+        }
     });
     host.addEventListener('change', e => {
         const t = e.target; const m = M.mem;
@@ -125,7 +139,8 @@ function dirBlock(m, a, b, nm) {
       <div><b>${esc((A.rel || {})[b] || 'no type yet')}</b>${(A.nick || {})[b] ? ` · saved as “${esc(A.nick[b])}”` : ''} · ${(A.num || {})[b] === false ? 'no number' : (A.num || {})[b] ? 'has the number' : 'number unknown'}</div>
       ${FEELS.map(k => { const v = f ? f[k] : FEEL_BASE[k]; return `<label class="phx-web-feel"><span>${k}</span><input type="range" min="0" max="100" value="${v}" data-wfeel="${esc(a)}|${esc(b)}|${k}"><b>${f ? v : '–'}</b></label>`; }).join('')}
       <small>${f ? (pinned ? '📌 You set these by hand: the watcher asks before moving them.' : 'Moved by the story in steps of at most 15.') + ` <a href="#" data-wfeelclear="${esc(a)}|${esc(b)}" onclick="return false">clear</a>` : 'Not set yet: drag a slider or let the story watcher set them.'}</small>
-      ${kn.length ? `<div><b>Knows about ${esc(nm(b))}:</b><ul>${kn.map((k, i) => `<li>${esc(k.text)}${(k.with || []).length ? ` <small>(also known to ${esc(k.with.map(nm).join(', '))})</small>` : ' <small>(only them)</small>'}${k.day ? ` <small>· Day ${esc(k.day)}</small>` : ''} <a href="#" data-wknowdel="${esc(a)}|${esc(b)}|${i}" onclick="return false" title="Remove">✕</a></li>`).join('')}</ul></div>` : ''}
+      <div><b>Knows about ${esc(nm(b))}:</b>${kn.length ? `<ul>${kn.map((k, i) => `<li>${esc(typeof k === 'string' ? k : k.text)}${(k && k.with || []).length ? ` <small>(also known to ${esc(k.with.map(nm).join(', '))})</small>` : ' <small>(only them)</small>'}${k && k.day ? ` <small>· Day ${esc(k.day)}</small>` : ''} <a href="#" data-wknowdel="${esc(a)}|${esc(b)}|${i}" onclick="return false" title="Remove">✕</a></li>`).join('')}</ul>` : ' <small class="phx-dim">Nothing recorded yet.</small>'}
+        <div class="phx-row"><input class="text_pole" data-wknowtext placeholder="Add something ${esc(nm(a))} knows about ${esc(nm(b))}"><input class="text_pole" data-wknowwith placeholder="Also known by (optional, comma)" style="max-width:14em"><button class="menu_button phx-mini" data-wknowadd="${esc(a)}|${esc(b)}">＋</button></div></div>
       ${ls ? `<div><small>Last together: ${ls.day ? 'Day ' + esc(ls.day) : ''}${ls.place ? ' at ' + esc(ls.place) : ''}</small></div>` : ''}
       ${hist.length ? `<div><small>History: ${hist.map(h => `${h.prev ? esc(h.prev) + ' → ' : ''}${esc(h.type)}${h.day ? ' (Day ' + esc(h.day) + ')' : ''}`).join(' · ')}</small></div>` : ''}
     </div>`;

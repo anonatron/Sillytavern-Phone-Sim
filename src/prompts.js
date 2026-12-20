@@ -49,7 +49,7 @@ Reply with ONLY one JSON object, no prose, no code fence:
 }
 Each group chat keeps its own voice: follow its vibe, description and house rules. Open and interest groups also have believable strangers with usernames.
 "cast" only lists characters that are NEW or whose details you learned now. Leave arrays empty when nothing changes.{{imageRule}}
-KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out.`;
+KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out. Never name a mystery character's real identity or alter ego, or an unrevealed secret name, in "summary" or "notes".`;
 
 export const EXPAND_USER = `STORY SO FAR (most recent last):
 {{context}}
@@ -103,7 +103,7 @@ export const REPLY_SYSTEM = `You are the PHONE ENGINE of an interactive story. {
 
 Reply with ONLY JSON: { "script": "[[PHONE:POVID]]\\n[id] HH:MM** text ...", "summary": "one sentence for the narrator about what was said", "notes": [] }
 The script must NOT repeat the texts already sent; start with the reply lines.
-KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out.`;
+KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out. Never name a mystery character's real identity or alter ego, or an unrevealed secret name, in "summary" or "notes".`;
 
 export const REPLY_USER = `STORY SO FAR (most recent last):
 {{context}}
@@ -121,9 +121,12 @@ CHAT "{{chatTitle}}" ({{members}}), latest texts:
 Write the JSON now.`;
 
 export const CALL_SYSTEM = `You are the PHONE ENGINE of an interactive story. {{povName}} is calling {{calleeName}}. Decide in character whether they pick up (based on the story right now) and, if they do, write what they say in the first few seconds (1-4 short spoken sentences, no stage directions).
+KNOWLEDGE BOUNDARIES (strict): {{calleeName}} only knows what they personally witnessed, were told, or read in messages shared with them. If they are away from the current scene, they know nothing about it until {{povName}} tells them. Never reveal unrevealed secret names, hidden motives, or mystery alter egos in "transcript" or "summary".
 Reply with ONLY JSON: { "answered": true, "transcript": "what they say", "summary": "one sentence for the narrator" }`;
 
-export const SEARCH_SYSTEM = `You are a search engine inside a story's phone. The setting: {{setting}}. Return results that exist IN the story world (in-world sites, news, forums), consistent with the story so far. Reply with ONLY JSON: { "answer": "one-line summary box, optional", "results": [ { "title": "", "url": "in-world domain/path", "snippet": "" } ] } with 3-5 results.`;
+export const SEARCH_SYSTEM = `You are a search engine inside a story's phone. The setting: {{setting}}. Return results that exist IN the story world (in-world sites, news, forums), consistent with the story so far.
+KNOWLEDGE BOUNDARIES (strict): return ONLY publicly available in-world information. Never expose private conversations, unrevealed secret identities, mystery alter egos, hidden plot twists, or things only a few characters know; if a query asks about a private secret, return ordinary, inconclusive, or unrelated public results.
+Reply with ONLY JSON: { "answer": "one-line summary box, optional", "results": [ { "title": "", "url": "in-world domain/path", "snippet": "" } ] } with 3-5 results.`;
 
 const APP_API = `- window.PHX gives { owner:{id,name,handle}, app:{id,label}, state, clock:{day,date,time}, cast:[{id,name,handle,aliases,savedAs,kind,emoji,avatar}], scheduled:[what this app has booked: {id,title,day,date,time,with,status}] }.
 - PHX.save(stateObject) persists the user's changes (per phone). Keep ALL the app's data in that one object.
@@ -163,7 +166,8 @@ REQUEST: {{request}}
 
 Write the app now using the exact ===META=== ... ===END=== format.`;
 
-export const APP_CONTENT_SYSTEM = `You fill a story character's phone apps with fresh, story-relevant content (as of right now in the story). Each built-in app gets 2-5 items. Content must fit the setting, the character's job/interests and current plot threads; mix big plot hints with mundane everyday items.
+export const APP_CONTENT_SYSTEM = `You fill a story character's phone apps with fresh, story-relevant content (as of right now in the story). Each built-in app gets 2-5 items. Content must fit the setting, the character's job/interests and everyday life; keep most items mundane and grounded, with at most faint, deniable nods to what is already open in the story (never big plot hints or reveals).
+KNOWLEDGE BOUNDARIES (strict): the phone owner only knows what they personally witnessed, were told, or read. Public apps (news, forum, jobs, social) hold only public knowledge. Never put another character's private secrets, unrevealed secret names, or mystery alter egos in any app item.
 Apps and item shapes:
 - news: { "title", "body", "source", "tag", "area": "optional: city or region for local stories" } (news is ONE shared feed on every phone: public world events and everyday world flavor, never private things only this character knows)
 - forum (shared discussion boards): { "community": "board name", "title", "body", "by": "username or character id", "votes", "comments": [ { "by", "text" } ] }
@@ -191,7 +195,7 @@ export const ACTION_SYSTEM = `You are the PHONE ENGINE of an interactive story. 
 {{dsl}}
 
 Reply with ONLY JSON: { "phones": [ { "script": "..." } ], "apps": [ { "owner": "id", "app": "id", "items": [] } ], "summary": "one sentence for the narrator", "notes": [] }
-KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out.`;
+KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out. Never name a mystery character's real identity or alter ego, or an unrevealed secret name, in "summary" or "notes".`;
 
 export const ACTION_USER = `STORY SO FAR (most recent last):
 {{context}}
@@ -244,6 +248,7 @@ Rules:
 - KNOWLEDGE BOUNDARIES (strict): characters only react to what they could know. Never reveal ENGINE-ONLY facts on screen.
 - Keep it proportionate: a few strong beats, not a flood. Respect the story clock (timestamps continue from it).
 - Only use the requested outputs.
+- Never name a mystery character's real identity or alter ego, or any unrevealed secret name, in "summary", "notes", or on-screen text.
 
 {{dsl}}
 
@@ -496,14 +501,30 @@ If nothing changed: {"changes":[]}`;
 export const WATCHER_PSYCH = `
 Psychology layer is on:
 - belief: what A now believes (value), about B when it concerns someone, and "wrong": true when the story shows the belief is mistaken (a misunderstanding). Core beliefs change only after repeated evidence; a single moment is at most a new suspicion.`;
-export const WATCHER_USER = `CAST SHEET:
+export const WATCHER_USER = `ACTIVE POV: {{pov}}
+PRESENT IN SCENE: {{present}}
+LOCKED PLOT THREADS (labels only; flag if a message prematurely resolves or exposes one): {{locked}}
+
+CAST SHEET:
 {{cast}}
 
 LINKS (current feelings 0-100, open threads, what each knows):
 {{links}}
 
+PHONE KNOWLEDGE (facts each character learned on their phone):
+{{minds}}
+
 NEW STORY MESSAGES:
 {{messages}}`;
+
+export const SECRET_BRIEF_SYSTEM = `You turn a character's hidden secret (or a mystery's hidden truth) into a SAFE, NON-SPOILER behavioural brief for a story-writing AI.
+The brief lets the AI portray realistic, subtle, deniable restraint and subtext WITHOUT knowing the actual secret (so it can never blurt it out or let other characters guess it).
+Hard rules:
+- Write 1-2 short sentences (under 45 words).
+- Describe ONLY observable habits, avoidance triggers, emotional posture, or vague boundaries (e.g. "Changes the subject when old harbour contracts come up; keeps a second phone out of sight; tense around uniformed officers.").
+- NEVER name the secret fact, culprit, crime, real identity, alter ego, twist, or exact outcome.
+- If a word in the secret would give it away, generalize it (e.g. "a specific past employer" instead of the company name, "someone close" instead of the person's name).
+Reply with ONLY JSON: { "brief": "..." }`;
 
 /* ---------- home screen theming (v4.24) ---------- */
 export const APP_THEME_SYSTEM = `You rename the built-in apps on story characters' phones so the home screen fits the story's world, era and tone, like the real apps people in that world would use (brand-like names, 1-2 words, max 14 characters). For each app keep its purpose; pick one emoji icon and a hex colour that suits the brand. Keep everyday names when the world is the real present day, but still make them feel specific (a local news brand, the social network people there use). The "plot" app is the author's out-of-world tool: keep its purpose obvious. Never use real trademarks.

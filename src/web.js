@@ -34,18 +34,28 @@ const pairScore = (m, A, B) => {
     return n;
 };
 
-/** One line per pair (A → B) for the characters present. Absent people's links are never included. */
+/** One line per pair (A → B) for the characters present. When opt.pov is set, only POV → B, B's outer persona, and facts shared with POV are emitted. */
 export function dynamicsLines(m, ids, nameOf, opt = {}) {
     const day = (m.clock || {}).day || 0; const out = []; const shown = new Set();
-    const present = ids.filter(id => m.cast[id]);
+    const pov = opt.pov && m.cast[opt.pov] ? opt.pov : '';
+    const present = [...new Set(ids.filter(id => m.cast[id]))];
     for (const a of present) for (const b of present) {
         if (a === b) continue; const A = m.cast[a], B = m.cast[b];
+        if (pov && a !== pov) {
+            if (opt.knowledge !== false) {
+                const shared = ((A.knows || {})[b] || []).filter(k => k && Array.isArray(k.with) && k.with.includes(pov)).slice(-2);
+                if (shared.length) out.push({ score: 15, text: `${nameOf(a)} → ${nameOf(b)}: shared with ${nameOf(pov)}: ${shared.map(k => k.text).join('; ')}` });
+            }
+            continue;
+        }
         const f = feelOf(A, b); const th = openThreads(m, a, b).filter(t => !shown.has(t.id)); th.forEach(t => shown.add(t.id));
         const rel = (A.rel || {})[b]; const ls = (A.lastSeen || {})[b]; const kn = ((A.knows || {})[b] || []).slice(-2);
-        if (!f && !th.length && !kn.length) continue;
+        const outer = pov && B.persona && B.persona.outer ? String(B.persona.outer).trim() : '';
+        if (!f && !th.length && !kn.length && !outer) continue;
         const bits = [];
         if (rel) bits.push(`sees ${nameOf(b)} as their ${rel}`);
         if (f) bits.push(`${word(f) || 'steady'} (trust ${f.trust}, warmth ${f.warmth}, tension ${f.tension})`);
+        if (outer) bits.push(`appears outwardly: ${outer}`);
         th.slice(0, 2).forEach(t => bits.push(`open: ${t.text}${t.since ? ` (day ${t.since})` : ''}`));
         if (kn.length && opt.knowledge !== false) bits.push(`${nameOf(a)} knows: ${kn.map(k => k.text).join('; ')}`);
         if (ls && ls.day && day && day - ls.day >= 2) bits.push(`last together day ${ls.day}${ls.place ? ' at ' + ls.place : ''}`);

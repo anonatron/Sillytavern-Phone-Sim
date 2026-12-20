@@ -45,26 +45,30 @@ export function profileSection(c, m, api) {
       </details>`; })() : ''}
       ${kind === 'mystery' ? (() => { const y = Object.assign(defaultMystery(), c.mystery || {}); const ppl = Object.values(m.cast).filter(x => x.id !== id && ['character', 'npc'].includes(kindOf(x))); const lk = y.linkedTo && m.cast[y.linkedTo];
         const ta = (k, label, ph, rows = 2) => `<label>${label} <textarea class="text_pole" rows="${rows}" data-my="${k}" placeholder="${esc(ph)}">${esc(y[k] || '')}</textarea></label>`;
-        const secret = `${ta('truth', 'Who they really are', lk ? 'Linked: ' + (lk.name || lk.id) : 'Blank = undecided. The AI keeps it open, or develops it over time if you let it.')}
+        const linkSel = `<label>Alter ego of <select class="text_pole" data-my="linkedTo"><option value="">(not known yet)</option>${ppl.map(x => `<option value="${esc(x.id)}" ${y.linkedTo === x.id ? 'selected' : ''}>${esc(x.name || x.id)}</option>`).join('')}</select></label>`;
+        const revChk = `<label class="checkbox_label"><input type="checkbox" data-my="revealed" ${y.revealed ? 'checked' : ''} ${y.linkedTo ? '' : 'disabled'}> Identity revealed in the story</label>`;
+        const secret = `${y.hideFromMe ? `<div class="phx-grid2">${linkSel}${revChk}</div>` : ''}${ta('truth', 'Who they really are', lk ? 'Linked: ' + (lk.name || lk.id) : 'Blank = undecided. The AI keeps it open, or develops it over time if you let it.')}
+          ${ta('brief', 'Safe surface brief (non-spoiler, sent instead of raw truth)', 'Observable habits, tone, or vague boundaries only; never names the real identity.')}
           ${y.candidates && y.candidates.length ? `<small>AI is weighing: ${y.candidates.map(x => esc((m.cast[x.id] || {}).name || x.id) + (x.why ? ' (' + esc(x.why) + ')' : '')).join(' · ')}</small>` : ''}
           <div class="phx-grid2">${ta('motive', 'What they want', 'e.g. to warn someone without being traced')}${ta('endgame', 'Where it is heading', 'e.g. a reveal at the gala')}${ta('knows', 'What they know that they shouldn\'t', '')}${ta('nextHint', 'Next clue to weave in', 'Filled by the AI; used once, then moved to the clue list')}</div>
           ${ta('clues', 'Clues given so far', 'Added automatically as clues are used', 2)}`;
-        return `<details class="phx-sec" open><summary><b>🎭 Mystery</b> <small>${y.revealed && lk ? 'revealed: ' + esc(lk.name || lk.id) : lk ? 'linked (secret)' : y.decide === 'ai' ? 'identity develops over time' : 'you decide'}</small></summary>
-        <small>An anonymous sender or hidden agent. Their messages stay in their own thread and voice. The phone AI gets the truth as hidden guidance only, and lets slip at most the hints you allow; nobody in the story learns it until you tick Revealed.</small>
+        const sumLabel = y.revealed && lk ? 'revealed: ' + esc(lk.name || lk.id) : y.hideFromMe ? 'hidden (spoiler-safe)' : lk ? 'linked (secret)' : y.decide === 'ai' ? 'identity develops over time' : 'you decide';
+        return `<details class="phx-sec" open><summary><b>🎭 Mystery</b> <small>${sumLabel}</small></summary>
+        <small>An anonymous sender or hidden agent. Their messages stay in their own thread and voice. Raw truth stays withheld unless “Send raw secrets” is on; compile a safe brief so the AI keeps the mystery alive without leaking it.</small>
         <div class="phx-grid2">
-          <label>Alter ego of <select class="text_pole" data-my="linkedTo"><option value="">(not known yet)</option>${ppl.map(x => `<option value="${esc(x.id)}" ${y.linkedTo === x.id ? 'selected' : ''}>${esc(x.name || x.id)}</option>`).join('')}</select></label>
+          ${y.hideFromMe ? '' : linkSel}
           <label>Who decides the identity <select class="text_pole" data-my="decide"><option value="ai" ${y.decide !== 'me' ? 'selected' : ''}>The AI develops it over time</option><option value="me" ${y.decide === 'me' ? 'selected' : ''}>I write it</option></select></label>
           <label>Hints <select class="text_pole" data-my="hints">${HINT_LEVELS.map(([k, l, d]) => `<option value="${k}" title="${esc(d)}" ${y.hints === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
           <label>Re-plan every N messages they send (0 = only when I ask) <input class="text_pole" type="number" min="0" max="100" data-my="developEvery" value="${esc(y.developEvery)}"></label>
           <label>How they write <input class="text_pole" data-my="voice" value="${esc(y.voice || '')}" placeholder="e.g. lowercase, no punctuation, never uses names"></label>
           <label class="checkbox_label"><input type="checkbox" data-my="hideFromMe" ${y.hideFromMe ? 'checked' : ''}> Keep it a mystery to me too</label>
-          <label class="checkbox_label"><input type="checkbox" data-my="revealed" ${y.revealed ? 'checked' : ''} ${y.linkedTo ? '' : 'disabled'}> Identity revealed in the story</label>
+          ${y.hideFromMe ? '' : revChk}
         </div>
-        ${y.hideFromMe ? `<details><summary>Show spoilers</summary>${secret}</details>` : secret}
-        <div class="phx-row"><button class="menu_button" data-act="mydevelop">✨ Develop now</button><small>${y.sent || 0} sent${y.log && y.log.length && !y.hideFromMe ? ' · last: ' + esc(y.log[y.log.length - 1].note || '') : ''}</small></div>
+        ${y.hideFromMe ? `<details class="phx-spoiler"><summary>Show spoilers</summary>${secret}</details>` : secret}
+        <div class="phx-row"><button class="menu_button" data-act="mydevelop">✨ Develop now</button><button class="menu_button" data-act="mybrief">✨ Compile safe brief</button><small>${y.sent || 0} sent${y.log && y.log.length && !y.hideFromMe ? ' · last: ' + esc(y.log[y.log.length - 1].note || '') : ''}</small></div>
       </details>`; })() : ''}
       ${(() => { const alt = Object.values(m.cast).filter(x => kindOf(x) === 'mystery' && x.mystery && x.mystery.linkedTo === id && !x.mystery.hideFromMe); return alt.length ? `<small>🎭 Secretly also: ${alt.map(x => esc(x.name || x.id) + (x.mystery.revealed ? ' (revealed)' : ' (hidden from the story)')).join(', ')}</small>` : ''; })()}
-      ${['character', 'npc'].includes(kind) && c.hasPhone !== false ? (() => { const mm = Object.assign({ on: false, tokens: 400 }, c.memories || {}); return `<details class="phx-sec" ${mm.on ? 'open' : ''}><summary><b>🧠 Memories</b> <small>${mm.on ? 'on · up to ' + esc(mm.tokens) + ' tokens a run' : 'off'}</small></summary>
+      ${['character', 'npc'].includes(kind) ? (() => { const mm = Object.assign({ on: false, tokens: 400 }, c.memories || {}); return `<details class="phx-sec" ${mm.on ? 'open' : ''}><summary><b>🧠 Memories</b> <small>${mm.on ? 'on · up to ' + esc(mm.tokens) + ' tokens a run' : 'off'}</small></summary>
         <small>Writes short lorebook entries of what ${esc(c.name || id)} remembers about scenes they were physically in, in their own biased view: one entry per thing they noticed about someone or something. They go into this chat's lorebook, keyed to their names and nicknames plus who or what the memory is about. Timing and approvals are in the Extensions panel.</small>
         <div class="phx-grid2"><label class="checkbox_label"><input type="checkbox" data-mem="on" ${mm.on ? 'checked' : ''}> Remember scenes for ${esc(c.name || id)}</label>
         <label>Token limit per run <input class="text_pole" type="number" min="100" max="3000" step="50" data-mem="tokens" value="${esc(mm.tokens)}"></label></div>
@@ -125,6 +129,11 @@ export function profileChange(t, c, M, api) {
 export async function profileClick(a, root, sel, M, api, redraw) {
     if (a === 'enttype') { const c = M.mem.cast[sel]; const et = c && ENTITY_TYPES.find(t => t[0] === (c.entity || {}).type); if (!et) return true; c.outreach = Object.assign(defaultOutreach(), c.outreach || {}, { channels: [...et[2]] }); M.save(); redraw(); return true; }
     if (a === 'mydevelop' && sel) { await api.developMystery(sel); redraw(); return true; }
+    if (a === 'mybrief' && sel) {
+        try { const b = await api.compileSecretBrief(sel, { target: 'mystery' }); if (b) { toastr.success('Safe surface brief compiled.', '🎭 Phone Sim'); redraw(); } }
+        catch (err) { toastr.error(String(err.message || err), 'Phone Sim'); }
+        return true;
+    }
     if (a === 'addnet') {
         const name = root.querySelector('[data-newnet]').value.trim(); if (!name) return true;
         const n = M.setNetwork({ name, type: root.querySelector('[data-newnettype]').value }); if (n && sel) M.join(sel, n.id, '');

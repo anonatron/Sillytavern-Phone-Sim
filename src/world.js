@@ -17,32 +17,36 @@ export const WORLD_SECTIONS = [
 
 export function emptySheet() {
     const sections = {};
-    WORLD_SECTIONS.forEach(([k, , uses]) => { sections[k] = { text: '', hidden: false, locked: false, uses: [...uses] }; });
+    WORLD_SECTIONS.forEach(([k, , uses]) => { sections[k] = { text: '', hidden: k === 'offlimits', locked: false, uses: [...uses] }; });
     return { sections, sources: { description: true, personality: true, scenario: true, persona: true, notes: false, lore: [], messages: 30, authorsNote: true, phoneMemory: true }, updated: null };
 }
 export function normalizeSheet(w) {
     const base = emptySheet();
     if (!w || typeof w !== 'object') return base;
     const out = Object.assign(base, w, { sections: base.sections, sources: Object.assign(base.sources, w.sources || {}) });
-    for (const [k, v] of Object.entries((w && w.sections) || {})) out.sections[k] = Object.assign({ text: '', hidden: false, locked: false, uses: [] }, out.sections[k] || {}, v);
+    for (const [k, v] of Object.entries((w && w.sections) || {})) out.sections[k] = Object.assign({ text: '', hidden: k === 'offlimits', locked: false, uses: [] }, out.sections[k] || {}, v);
+    if (out.sections.offlimits) out.sections.offlimits.hidden = true;
     return out;
 }
 
 /** Text for one kind of generation: public facts + hidden facts (engine-only), each limited to sections that opted in. */
-export function worldFor(sheet, use) {
+export function worldFor(sheet, use, { rawHidden = true } = {}) {
     if (!sheet || !sheet.sections) return { pub: '', hidden: '' };
     const pub = [], hid = [];
     for (const [k, label] of WORLD_SECTIONS) {
-        const sec = sheet.sections[k]; if (!sec || !sec.text || !String(sec.text).trim()) continue;
+        const sec = sheet.sections[k]; if (!sec) continue;
         if (use && !(sec.uses || []).includes(use)) continue;
-        (sec.hidden ? hid : pub).push(`${label}: ${String(sec.text).trim()}`);
+        const isHid = k === 'offlimits' || !!sec.hidden;
+        const txt = isHid && !rawHidden ? String(sec.brief || '').trim() : String(sec.text || '').trim();
+        if (!txt) continue;
+        (isHid ? hid : pub).push(`${label}: ${txt}`);
     }
     return { pub: pub.join('\n'), hidden: hid.join('\n') };
 }
-export function worldBlock(sheet, use) {
-    const w = worldFor(sheet, use); const parts = [];
+export function worldBlock(sheet, use, { includeHidden = true, rawHidden = true } = {}) {
+    const w = worldFor(sheet, use, { rawHidden }); const parts = [];
     if (w.pub) parts.push('WORLD (common knowledge in the story world):\n' + w.pub);
-    if (w.hidden) parts.push('WORLD, ENGINE-ONLY (true, but characters do not know it; never put it on screen):\n' + w.hidden);
+    if (includeHidden && w.hidden) parts.push('WORLD, ENGINE-ONLY (true, but characters do not know it; never put it on screen):\n' + w.hidden);
     return parts.join('\n\n') || '(no world sheet yet)';
 }
 /** Merge an AI pull into the sheet. Locked sections are never touched; refresh mode only appends new facts. */

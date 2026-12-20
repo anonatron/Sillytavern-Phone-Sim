@@ -8,7 +8,7 @@ const ctx = () => SillyTavern.getContext();
 const blanks = {}; // unsaved empty rows per character
 const pendingGrp = {}; // v4.36: a group chat picked in a row, waiting for "add each member"
 const groupMembers = (api, name, selfId) => { const g = (api.E().GROUPS || []).find(x => String(x.name).toLowerCase() === String(name).toLowerCase()); return g ? [...new Set(g.real || [...(g.set || [])])].filter(id => id && id !== selfId) : []; };
-const KIND_GROUPS = [['character', 'Characters'], ['npc', 'NPCs'], ['entity', 'Entities']];
+const KIND_GROUPS = [['character', 'Characters'], ['npc', 'NPCs'], ['entity', 'Entities'], ['mystery', 'Mysteries']];
 
 const kvToText = o => Object.entries(o || {}).map(([k, v]) => `${k} = ${v}`).join('\n');
 const textToKv = t => Object.fromEntries(String(t || '').split('\n').map(l => l.split('=')).filter(p => p.length >= 2 && p[0].trim()).map(p => [slug(p[0]), p.slice(1).join('=').trim()]));
@@ -84,7 +84,27 @@ export async function peopleChange(t, c, M, api) {
     }
     const pp = t.dataset.pp; if (!pp) return false;
     const rowEl = t.closest('[data-prow]');
-    if (rowEl && rowEl.dataset.grp) { const pg = pendingGrp[c.id]; if (pp === 'id') { if (String(t.value).startsWith('grp:')) pg.id = t.value; else { delete pendingGrp[c.id]; if (t.value) { const rows0 = readRows(box); rows0.push({ id: t.value, type: '', number: true, savedAs: '' }); setPeopleRows(c, rows0); } } return 'redraw'; } if (pp === 'type') pg.type = t.value; if (pp === 'number') pg.number = t.checked; return true; }
+    if (rowEl && rowEl.dataset.grp) {
+        const pg = pendingGrp[c.id];
+        if (pp === 'id') {
+            if (String(t.value).startsWith('grp:')) pg.id = t.value;
+            else if (t.value === '__new') {
+                delete pendingGrp[c.id];
+                const name = await ctx().callGenericPopup('Name of the new person:', ctx().POPUP_TYPE.INPUT, '');
+                if (name && String(name).trim()) {
+                    const p = M.upsertChar({ name: String(name).trim(), kind: 'npc' }, 'user');
+                    if (p) { const rows0 = readRows(box); rows0.push({ id: p.id, type: '', number: true, savedAs: '' }); setPeopleRows(c, rows0); }
+                }
+            } else {
+                delete pendingGrp[c.id];
+                if (t.value) { const rows0 = readRows(box); rows0.push({ id: t.value, type: '', number: true, savedAs: '' }); setPeopleRows(c, rows0); }
+            }
+            return 'redraw';
+        }
+        if (pp === 'type') pg.type = t.value;
+        if (pp === 'number') pg.number = t.checked;
+        return true;
+    }
     if (pp === 'id' && String(t.value).startsWith('grp:')) { pendingGrp[c.id] = { id: t.value, type: '', number: true }; t.value = ''; blanks[c.id] = Math.max(0, [...box.querySelectorAll('[data-prow]')].filter(r => !r.dataset.grp && !r.querySelector('[data-pp="id"]').value).length - 1); const rows0 = readRows(box); setPeopleRows(c, rows0); return 'redraw'; }
     if (pp === 'id' && t.value === '__new') {
         const name = await ctx().callGenericPopup('Name of the new person:', ctx().POPUP_TYPE.INPUT, '');

@@ -18,15 +18,47 @@ export function revealedNames(c) {
     const s = c && c.secret; if (!s || !s.revealed) return [];
     return (Array.isArray(s.names) ? s.names : String(s.names || '').split(',')).map(x => String(x).trim()).filter(Boolean);
 }
+const PART_STOP = new Set(['the', 'and', 'von', 'van', 'del', 'der', 'den', 'de', 'la', 'le', 'du', 'of', 'mr', 'mrs', 'ms', 'mx', 'dr', 'sir', 'lady', 'lord', 'jr', 'sr', 'ii', 'iii', 'iv']);
+const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const wordTokens = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').split(/[^a-z0-9]+/).filter(Boolean);
+const hasWordPhrase = (hay, phrase) => {
+    const p = String(phrase || '').trim(); if (!p) return false;
+    return new RegExp(`(?<![\\p{L}\\p{N}])${escRe(p).replace(/\s+/g, '\\s+')}(?![\\p{L}\\p{N}])`, 'iu').test(hay);
+};
+/** Full unrevealed secret names and distinctive partial tokens (excluding words in c's public name/handle/id). */
+export function secretTokens(c) {
+    const sec = secretOf(c); if (!sec) return { full: [], parts: [] };
+    const pub = new Set([c.id, c.name, c.handle].flatMap(wordTokens));
+    const parts = new Set();
+    for (const nm of sec.names) {
+        const toks = wordTokens(nm);
+        if (toks.length > 1) for (const t of toks) if (t.length >= 3 && !PART_STOP.has(t) && !pub.has(t)) parts.add(t);
+    }
+    return { full: sec.names.slice(), parts: [...parts] };
+}
 /** Is raw one of c's secret names (case, spaces, punctuation ignored)? */
 export function isSecretName(c, raw) { const sec = secretOf(c); const n = slug(raw); return !!(sec && n && sec.names.some(x => slug(x) === n)); }
+/** Does text contain one of c's unrevealed secret names (or a distinctive token of a multi-word secret name)? Returns matched term or ''. */
+export function containsSecretName(c, raw, { partial = true } = {}) {
+    const text = String(raw || ''); if (!text.trim()) return '';
+    const { full, parts } = secretTokens(c); if (!full.length) return '';
+    const n = slug(text);
+    for (const nm of full) {
+        if ((n && slug(nm) === n) || hasWordPhrase(text, nm)) return nm;
+    }
+    if (partial && parts.length) {
+        const normText = text.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+        for (const pt of parts) if (hasWordPhrase(normText, pt)) return pt;
+    }
+    return '';
+}
 /** The cast id whose secret name this is, or ''. */
 export function secretOwner(cast, raw) { const n = slug(raw); if (!n) return ''; for (const c of Object.values(cast || {})) { const sec = secretOf(c); if (sec && sec.names.some(x => slug(x) === n)) return c.id; } return ''; }
 /** Keep secret names out of the shared name lists (aliases end up in AI prompts and custom apps). */
 export function scrubAliases(c) {
     const sec = secretOf(c); if (!sec || !Array.isArray(c.aliases)) return false;
-    const bad = new Set(sec.names.map(slug)); const before = c.aliases.length;
-    c.aliases = c.aliases.filter(a => !bad.has(slug(a)));
+    const before = c.aliases.length;
+    c.aliases = c.aliases.filter(a => !isSecretName(c, a) && !containsSecretName(c, a));
     return c.aliases.length !== before;
 }
 /** Everyone with a secret name, for notes. ids: limit to these (null = all). */

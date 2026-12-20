@@ -1,6 +1,8 @@
 // Quests: long-term plot hooks that the phones only ever HINT at, for the reader's enjoyment.
 // The premise is never sent with phone content; only the current stage's vague seed brief is, and at most one seed per call.
 
+import { stripHiddenText } from './epistemic.js';
+
 export const SEED_KINDS = [['ad', 'Ads / sponsored posts'], ['spam', 'Spam & wrong-number texts'], ['trending', 'Trending tags'], ['news', 'Background news blurbs'], ['search', 'Search autocomplete / history'], ['glitch', 'App glitches'], ['groupjoke', 'Offhand group chat jokes'], ['stranger', 'Strangers in open groups'], ['notification', 'Odd notifications']];
 export const OBVIOUSNESS = [['faint', 'Faint (easy to miss)'], ['noticeable', 'Noticeable'], ['pointed', 'Pointed (still unexplained)']];
 
@@ -47,16 +49,21 @@ Hard rules: it must look mundane and unremarkable; no character notices it, comm
 Add to your JSON: "seed": { "where": "which app/chat it is in", "text": "the exact text you used" } (or "seed": null if you skipped it).`;
 }
 
-export function recordSeed(q, seed, { turn, day, kind }) {
+export function recordSeed(q, seed, { turn, day, kind, mesId = null }) {
     if (!q || !seed || !seed.text) return false;
-    q.journal = [...(q.journal || []), { at: Date.now(), turn, day, kind, stage: q.stage, where: String(seed.where || kind || ''), text: String(seed.text).slice(0, 300) }].slice(-100);
+    q.journal = [...(q.journal || []), { at: Date.now(), turn, day, kind, stage: q.stage, mesId, where: String(seed.where || kind || ''), text: String(seed.text).slice(0, 300) }].slice(-100);
     q.lastSeedTurn = turn;
     return true;
 }
 
 /** Stage advances only by the user's hand, or when the story itself contains the stage's advance keywords. */
-export function checkAdvance(q, storyText, matchKeywords) {
+export function checkAdvance(q, storyText, matchKeywords, { mesId = null } = {}) {
     const st = q.stages[q.stage]; if (!st || !st.advance || q.stage >= q.stages.length - 1) return false;
-    if (matchKeywords(st.advance, storyText, 'any')) { q.stage++; return true; }
+    const visible = stripHiddenText(storyText);
+    if (matchKeywords(st.advance, visible, 'any')) {
+        const from = q.stage; q.stage++;
+        q.stageHistory = [...(q.stageHistory || []), { from, to: q.stage, mesId, at: Date.now() }].slice(-40);
+        return true;
+    }
     return false;
 }

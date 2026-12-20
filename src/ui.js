@@ -19,6 +19,7 @@ import { canonPanel, canonClick, canonChange } from './ui-canon.js';
 import { npcPanel, npcClick, npcChange } from './ui-npcs.js';
 import { renderWebTab, psychSection, psychChange, psychClick } from './ui-web.js';
 import { pinDiff } from './watcher.js';
+import { scrubAliases } from './names.js';
 import { mountBudget } from './ui-budget.js';
 
 const ctx = () => SillyTavern.getContext();
@@ -64,7 +65,16 @@ function settingsHtml(s) {
     <div class="phx-grid2 phx-style">${Object.entries(STYLE_DIALS).map(([k, d]) => `<label>${d.label} <select class="text_pole" data-s="style.${k}">${d.options.map(([v, l]) => opt(v, (s.style || {})[k], l)).join('')}</select><small class="phx-dim" data-stdesc="${k}"></small></label>`).join('')}</div>
     <div class="phx-note" data-styletier></div>
     <label class="checkbox_label"><input type="checkbox" data-s="style.inject" ${(s.style || {}).inject !== false ? 'checked' : ''}> Send the style guide to the narrator</label>
-    <label>Locked plot lines <small>(this chat only; one per line. The narrator keeps these open and never resolves or reveals them until you delete the line.)</small><textarea class="text_pole" rows="3" data-ui="locked" placeholder="e.g. Who sent the anonymous letters"></textarea></label>
+    <div class="phx-grid2">
+      <label>Active POV <small>(this chat; separate from the pop-out phone)</small><select class="text_pole" data-ui="activePov"><option value="">(auto)</option></select></label>
+      <label>Psychology &amp; beliefs <select class="text_pole" data-s="web.psychology">${opt('auto', (s.web || {}).psychology || 'auto', 'Auto (follows style)')}${opt('on', (s.web || {}).psychology || 'auto', 'Always on')}${opt('off', (s.web || {}).psychology || 'auto', 'Off')}</select></label>
+    </div>
+    <label class="checkbox_label"><input type="checkbox" data-ui="povLocked"> Lock active POV (ignore POV markers in new replies)</label>
+    <label class="checkbox_label" title="Withhold other characters' private texts, inner worlds, narrator-only lore and hidden continuity when no POV is set or outside the active POV."><input type="checkbox" data-s="style.strictPov" ${(s.style || {}).strictPov ? 'checked' : ''}> Strict POV firewall (no head-hopping or off-POV leaks)</label>
+    <label class="checkbox_label" title="Off (recommended): prompts receive only compiled non-spoiler safe briefs, never raw secrets, mystery truths, or locked-thread premises."><input type="checkbox" data-s="web.rawSecrets" ${(s.web || {}).rawSecrets ? 'checked' : ''}> Send raw secrets &amp; mystery truths to prompts (higher leak risk)</label>
+    <label class="checkbox_label" title="On: tells the AI the exact secret real name to avoid (helpful if a card or lorebook already writes it). Off: keeps the real name out of prompts."><input type="checkbox" data-s="names.tellReal" ${(s.names || {}).tellReal === true ? 'checked' : ''}> Tell AIs exact secret real names to avoid</label>
+    <label class="checkbox_label"><input type="checkbox" data-s="names.leakToast" ${(s.names || {}).leakToast !== false ? 'checked' : ''}> Warn with a toast if a secret name or mystery identity slips</label>
+    <label>Locked plot lines <small>(this chat only; one per line. Use <code>label :: hidden premise</code> to keep the premise out of prompts.)</small><textarea class="text_pole" rows="3" data-ui="locked" placeholder="e.g. The anonymous letters :: sent by the harbourmaster"></textarea></label>
     <h4>Phone AI (separate call)</h4>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.enabled" ${s.ai.enabled ? 'checked' : ''}> Use the phone AI</label>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.auto" ${s.ai.auto ? 'checked' : ''}> Run it automatically on new &lt;phone&gt; tags</label>
@@ -92,9 +102,12 @@ function settingsHtml(s) {
     <label class="checkbox_label"><input type="checkbox" data-s="narrator.inject" ${s.narrator.inject ? 'checked' : ''}> Teach the narrator the &lt;phone&gt; tag</label>
     <label class="checkbox_label"><input type="checkbox" data-s="narrator.recap" ${s.narrator.recap ? 'checked' : ''}> Remind the narrator of recent texts + continuity notes</label>
     <label class="checkbox_label"><input type="checkbox" data-s="narrator.legacyTags" ${s.narrator.legacyTags ? 'checked' : ''}> Also render v3 <code>[[PHONE:…]]</code> / <code>[[INTERNAL:…]]</code> code blocks</label>
+    <label class="checkbox_label" title="Splits stable rules, world/dynamics, and immediate phone updates across three depths so deeper prompts stay cache-friendly and less intrusive."><input type="checkbox" data-s="narrator.tiered" ${s.narrator.tiered !== false ? 'checked' : ''}> Tiered injection depths (static / world / immediate)</label>
     <div class="phx-grid2">
-      <label>Injection depth <input class="text_pole" type="number" min="0" max="20" data-s="narrator.depth" value="${s.narrator.depth}"></label>
-      <label>Recap lines <input class="text_pole" type="number" min="2" max="40" data-s="narrator.recapLines" value="${s.narrator.recapLines}"></label>
+      <label>Immediate depth <input class="text_pole" type="number" min="0" max="20" data-s="narrator.depth" value="${s.narrator.depth}"></label>
+      <label>Recap lines <input class="text_pole" type="number" min="0" max="40" data-s="narrator.recapLines" value="${s.narrator.recapLines}"></label>
+      <label>World / dynamics depth <input class="text_pole" type="number" min="0" max="30" data-s="narrator.worldDepth" value="${s.narrator.worldDepth ?? 4}"></label>
+      <label>Static rules depth <input class="text_pole" type="number" min="0" max="40" data-s="narrator.staticDepth" value="${s.narrator.staticDepth ?? 6}"></label>
     </div>
     <label class="checkbox_label" title="Every N story replies, the narrator sees the latest lines of a group chat that someone in the scene belongs to, so they can check it, reply or react on screen"><input type="checkbox" data-s="narrator.groupBeat" ${s.narrator.groupBeat ? 'checked' : ''}> Group chat beats in the scene</label>
     <div class="phx-grid2">
@@ -183,6 +196,7 @@ function settingsHtml(s) {
       <label>Every N messages <input class="text_pole" type="number" min="1" max="200" data-s="memories.every"></label>
       <label>Look back at most (messages) <input class="text_pole" type="number" min="2" max="60" data-s="memories.maxMessages"></label>
       <label class="checkbox_label"><input type="checkbox" data-s="memories.approve"> Ask me first (they wait in Phones & cast → 🧠 Memory)</label>
+      <label class="checkbox_label" title="Runs one separate call per character so each gets their own inner world and phone view without cross-leaking (uses more tokens)."><input type="checkbox" data-s="memories.perChar" ${s.memories.perChar ? 'checked' : ''}> One isolated call per character (prevents cross-leak)</label>
     </div>
     <div class="phx-row"><button class="menu_button phx-mini" data-ui="memrun">▶ Write memories now</button><small data-memwho class="phx-dim"></small></div>
 
@@ -372,13 +386,15 @@ export async function initSettingsUi(api) {
             setPath(s, t.dataset.s, v); api.saveSettings(); markOverrides(wrap);
             if (t.dataset.s === 'ai.source' || /^vision\./.test(t.dataset.s)) showSrc();
             if (/^style\./.test(t.dataset.s)) styleNote(wrap);
-            if (/^(narrator|enabled|story|style)/.test(t.dataset.s)) { api.updateInjection(); api.refreshQueueUi && api.refreshQueueUi(); }
+            if (/^(narrator|enabled|story|style|web|names)/.test(t.dataset.s)) { api.updateInjection(); api.refreshQueueUi && api.refreshQueueUi(); }
             if (t.dataset.s === 'fx') { api.decorateAll(); api.refreshPopout(); }
             if (/^weather\./.test(t.dataset.s)) { if (['weather.climate', 'weather.enabled'].includes(t.dataset.s)) { const m0 = api.state.memory.mem; if (m0 && m0.weather) { m0.weather.days = {}; m0.weather.climate = null; } } api.runWeather(true); api.rebuildEngine(); api.updateInjection(); api.refreshPopout(); }
             if (/^phoneLook\./.test(t.dataset.s)) { api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); }
             if (/^(phoneLinesVisible|liveReveal|autoWeather|autoHackFx|flavorChats|fillerMode|imgBase|inline|showChip|inlineLast|enabled|narrator.legacyTags)$/.test(t.dataset.s)) { api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); }
         }
         if (t.dataset.path) { s.paths[t.dataset.path] = t.value; api.saveSettings(); api.rebuildEngine(); }
+        if (t.dataset.ui === 'activePov') { const M = api.state.memory; if (M.mem) { M.mem.currentPov = t.value; M.mem.povFromMesId = null; M.save(); api.updateInjection(); } return; }
+        if (t.dataset.ui === 'povLocked') { const M = api.state.memory; if (M.mem) { M.mem.povLocked = !!t.checked; M.save(); api.updateInjection(); } return; }
         if (t.dataset.ui === 'locked') { const M = api.state.memory; if (M.mem) { M.mem.lockedThreads = t.value.split('\n').map(x => x.trim()).filter(Boolean); M.save(); api.updateInjection(); } return; }
         if (t.dataset.ui === 'actions') {
             s.actions = t.value.split('\n').map(l => l.split('|')).filter(p => p.length >= 2 && p[0].trim()).map(p => ({ label: p[0].trim(), prompt: p.slice(1).join('|').trim() }));
@@ -440,7 +456,7 @@ export async function openManager(focusId, opts = {}) {
             body = `${watcherPanel(M, api)}${canonPanel(M, api)}${npcPanel(M, api)}<div class="phx-cast">
         <div class="phx-cast-list">${staleIdsNote(api)}${duplicatesNote(M, api)}
           ${(() => { const pend = api.pendingCast(); return pend.length ? `<div class="phx-note">🆕 ${pend.length} new character${pend.length === 1 ? '' : 's'} found: ${esc(pend.slice(0, 4).map(c => c.name || c.id).join(', '))}${pend.length > 4 ? '…' : ''}<div class="phx-row"><button class="menu_button phx-mini" data-act="keepnew">✓ Keep all</button><button class="menu_button phx-mini" data-tab="images">Review</button></div></div>` : ''; })()}
-          <select class="text_pole" data-kindfilter>${[['', 'Everyone'], ['character', '👤 Characters'], ['npc', '🧍 NPCs'], ['entity', '🏢 Entities']].map(([k, l]) => `<option value="${k}" ${kindFilter === k ? 'selected' : ''}>${l} (${k ? castIds.filter(id => kindOf(m.cast[id]) === k).length : castIds.length})</option>`).join('')}</select>
+          <select class="text_pole" data-kindfilter>${[['', 'Everyone'], ['character', '👤 Characters'], ['npc', '🧍 NPCs'], ['entity', '🏢 Entities'], ['mystery', '🎭 Mysteries']].map(([k, l]) => `<option value="${k}" ${kindFilter === k ? 'selected' : ''}>${l} (${k ? castIds.filter(id => kindOf(m.cast[id]) === k).length : castIds.length})</option>`).join('')}</select>
           ${castIds.filter(id => !kindFilter || kindOf(m.cast[id]) === kindFilter).map(id => { const x = e.charById(id); return `<div class="phx-cast-item ${id === sel ? 'is-on' : ''}" data-sel="${esc(id)}"><img src="${esc(e.avatarUrl(x))}" onerror="this.style.visibility='hidden'"><span>${esc(x.name)}${m.cast[id].pending ? '<span class="phx-pendbadge" title="Found by the story; waiting for your OK">new</span>' : ''}<small>${kindIcon(m.cast[id])} ${m.cast[id].hasPhone === false ? 'no phone' : esc(x.handle)}${m.cast[id].outreach && m.cast[id].outreach.enabled ? ' · 📤' : ''}</small></span></div>`; }).join('') || '<small>No characters yet. They appear here as the story introduces them, or use Detect.</small>'}
           <div class="phx-row"><input class="text_pole" data-new placeholder="Add character (name)"><button class="menu_button" data-act="add">＋</button></div>
           ${libOnly.length ? `<select class="text_pole" data-addlib><option value="">＋ from library…</option>${libOnly.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select>` : ''}
@@ -474,7 +490,8 @@ export async function openManager(focusId, opts = {}) {
             <label>Texts/calls from this phone count as story <select class="text_pole" data-f="countTexts">${['', 'yes', 'no'].map(v => `<option value="${v}" ${(c.countTexts || '') === v ? 'selected' : ''}>${v === '' ? 'Use the global setting' : v === 'yes' ? 'Yes' : 'No'}</option>`).join('')}</select></label>
           </div>
           <label>How they text (voice, emoji/kaomoji habits) <textarea class="text_pole" rows="2" data-f="texting">${esc(c.texting || '')}</textarea></label>
-          <label>Who they are (one line, used by the phone AI) <textarea class="text_pole" rows="2" data-f="bio">${esc(c.bio || '')}</textarea></label>
+          <label>Who they are (private, used by the phone AI) <textarea class="text_pole" rows="2" data-f="bio">${esc(c.bio || '')}</textarea></label>
+          <label>Public bio <small>(shown on others' contact cards, social profiles, and public feeds; leave blank to hide)</small><textarea class="text_pole" rows="2" data-f="publicBio">${esc(c.publicBio || '')}</textarea></label>
           <div class="phx-grid2"><label>Role <small>(short: barista, rival's manager…)</small><input class="text_pole" data-f="role" value="${esc(c.role || '')}"></label>
             <label>Hangs out at <small>(places, comma)</small><input class="text_pole" data-f="places" value="${esc(c.places || '')}" placeholder="the café on 5th, the gym"></label></div>
           <label>Lives in <small>(city or area, for local news)</small><input class="text_pole" data-f="area" value="${esc(c.area || '')}"></label>
@@ -601,6 +618,7 @@ export async function openManager(focusId, opts = {}) {
         if (await canonClick(t, M, api)) { draw(); return; }
         if (npcClick(t, api)) { draw(); return; }
         const dup = await duplicatesClick(t, M, api); if (dup) { if (dup.sel) sel = dup.sel; save(); draw(); return; }
+        { const pb = t.closest('[data-psybrief]'); if (pb && sel && M.mem.cast[sel]) { try { const b = await api.compileSecretBrief(sel, { target: 'persona' }); if (b) { toastr.success('Safe secret brief compiled.', 'Phone Sim'); draw(); } } catch (err) { toastr.error(String(err.message || err), 'Phone Sim'); } return; } }
         { const pf = t.closest('[data-psyfill]'); if (pf && sel && M.mem.cast[sel]) { await openFillPopup(sel, api, { fields: pf.dataset.psyfill.split(',') }); draw(); return; } }
         if (sel && M.mem.cast[sel]) { const pz = psychClick(t, M.mem.cast[sel], root); if (pz) { M.mem.cast[sel].locked = true; save(); draw(); return; } }
         if (sel && M.mem.cast[sel]) { const pc0 = M.mem.cast[sel]; const snap0 = JSON.parse(JSON.stringify(pc0)); const pk = await peopleClick(t, pc0, M, api); if (pk) { pc0.locked = true; pinDiff(pc0, snap0); save(); if (pk === 'redraw') draw(); return; } }
@@ -712,14 +730,15 @@ export async function openManager(focusId, opts = {}) {
         const pz = psychChange(t, c); if (pz) { c.locked = true; save(); api.updateInjection(); if (pz === 'redraw') draw(); return; }
         const pc = profileChange(t, c, M, api); if (pc) { c.locked = true; pinNow(); save(); if (pc === 'redraw') draw(); return; }
         const pe = await peopleChange(t, c, M, api); if (pe) { c.locked = true; pinNow(); save(); api.rebuildEngine(); api.refreshPopout(); if (pe === 'redraw') draw(); return; }
-        if (t.dataset.sec === 'tellReal') { const st = api.S(); st.names = Object.assign({}, st.names, { tellReal: t.checked }); api.saveSettings(); api.updateInjection(); return; }
+        if (t.dataset.sec === 'tellReal') { const st = api.S(); st.names = Object.assign({}, st.names, { tellReal: t.checked }); api.saveSettings(); syncSettingsUi(); api.updateInjection(); return; }
         if (t.dataset.sec) { const sc = c.secret = Object.assign({ names: [], knownBy: [] }, c.secret || {}); const k = t.dataset.sec;
-            if (k === 'names') { sc.names = t.value.split(',').map(x => x.trim()).filter(Boolean); const bad = new Set(sc.names.map(x => x.toLowerCase().replace(/[^a-z0-9]+/g, ''))); c.aliases = (c.aliases || []).filter(a => !bad.has(String(a).toLowerCase().replace(/[^a-z0-9]+/g, ''))); }
+            if (!Array.isArray(sc.names)) sc.names = String(sc.names || '').split(',').map(x => x.trim()).filter(Boolean);
+            if (k === 'names') { sc.names = t.value.split(',').map(x => x.trim()).filter(Boolean); scrubAliases(c); }
             else if (k === 'knownBy') { const set = new Set(sc.knownBy); t.checked ? set.add(t.value) : set.delete(t.value); sc.knownBy = [...set]; }
             else sc[k] = t.checked;
             if (!sc.names.length && !sc.knownBy.length) delete c.secret;
             c.locked = true; save(); api.rebuildEngine(); api.updateInjection(); api.refreshPopout(); if (k === 'names' || k === 'revealed') draw(); return; }
-        if (t.dataset.f) { const f = t.dataset.f; c[f] = t.type === 'checkbox' ? t.checked : f === 'aliases' ? t.value.split(',').map(x => x.trim()).filter(Boolean) : t.value; }
+        if (t.dataset.f) { const f = t.dataset.f; c[f] = t.type === 'checkbox' ? t.checked : f === 'aliases' ? t.value.split(',').map(x => x.trim()).filter(Boolean) : t.value; if (f === 'aliases') scrubAliases(c); }
         if (t.dataset.kv) c[t.dataset.kv] = textToKv(t.value);
         if (t.dataset.col) { const l = root.querySelector('[data-col="l"]').value, r = root.querySelector('[data-col="r"]').value; c.colors = paletteFrom(l, r); }
         if (t.dataset.fx) c.overlays = [...root.querySelectorAll('[data-fx]:checked')].map(x => x.dataset.fx);
@@ -738,12 +757,25 @@ function styleNote(wrap) {
     if (!API) return; const i = API.styleInfo(); const el = wrap.querySelector('[data-styletier]'); if (!el) return;
     Object.entries(STYLE_DIALS).forEach(([k, d]) => { const o = d.options.find(x => x[0] === i.style[k]); const sm = wrap.querySelector(`[data-stdesc="${k}"]`); if (sm) sm.textContent = o ? o[2] : ''; });
     el.innerHTML = `<b>Cost tier: ${esc(i.tierLabel)}</b>` + (i.changes.length ? `<br><small>Recommended for this style: ${i.changes.map(c => `${esc(c.label)} ${esc(String(c.from))} → <b>${esc(String(c.to))}</b>`).join(' · ')}</small><div class="phx-row"><button class="menu_button" data-ui="stylerec">Use the recommended settings (${i.changes.length})</button></div>` : '<br><small>Your settings already match this style.</small>');
-    const ta = wrap.querySelector('[data-ui="locked"]'); const M = API.state.memory; if (ta && document.activeElement !== ta) ta.value = ((M.mem && M.mem.lockedThreads) || []).join('\n');
+    const M = API.state.memory; const m = M && M.mem;
+    const ta = wrap.querySelector('[data-ui="locked"]');
+    if (ta && document.activeElement !== ta) ta.value = ((m && m.lockedThreads) || []).map(x => typeof x === 'string' ? x : (x && x.premise ? `${x.label || ''} :: ${x.premise}` : (x && (x.label || x.name || x.text)) || '')).filter(Boolean).join('\n');
+    const povSel = wrap.querySelector('[data-ui="activePov"]');
+    if (povSel && document.activeElement !== povSel) {
+        const cur = (m && m.currentPov) || '';
+        const ppl = Object.values((m && m.cast) || {}).filter(x => x && x.id && !x.pending && x.kind !== 'entity' && x.kind !== 'mystery');
+        povSel.textContent = '';
+        const autoOpt = document.createElement('option'); autoOpt.value = ''; autoOpt.textContent = '(auto)'; povSel.appendChild(autoOpt);
+        for (const x of ppl) { const o = document.createElement('option'); o.value = x.id; o.textContent = x.name || x.id; if (x.id === cur) o.selected = true; povSel.appendChild(o); }
+        povSel.value = ppl.some(x => x.id === cur) ? cur : '';
+    }
+    const lockChk = wrap.querySelector('[data-ui="povLocked"]');
+    if (lockChk) lockChk.checked = !!(m && m.povLocked);
 }
 
 /** Secret real name: the profile name is what everyone knows them as; the real name is matched but never written. */
 function secretSection(c, m, api) {
-    const sc = c.secret || {}; const names = (sc.names || []).join(', '); const kb = new Set(sc.knownBy || []);
+    const sc = c.secret || {}; const names = (Array.isArray(sc.names) ? sc.names : String(sc.names || '').split(',').map(x => x.trim()).filter(Boolean)).join(', '); const kb = new Set(sc.knownBy || []);
     const others = Object.values(m.cast || {}).filter(o => o.id !== c.id && o.kind !== 'entity');
     return `<details class="phx-secret" ${names ? 'open' : ''}><summary>🕶 Secret real name${names ? (sc.revealed ? ' · revealed' : ' · hidden') : ''}</summary>
       <small class="phx-dim">Use this when ${esc(c.name || c.id)} goes by a name that hides who they really are. Everyone sees and says “${esc(c.name || c.id)}”. The real name below still finds this person in the story, tags and picture file names, but it is never listed for the AIs, and both the narrator and the phone are told never to write it or hint at it.</small>
@@ -751,7 +783,7 @@ function secretSection(c, m, api) {
       ${names ? `<div class="phx-dim">Who knows it in the story:</div>
       <div class="phx-row" style="flex-wrap:wrap">${others.map(o => `<label class="checkbox_label"><input type="checkbox" data-sec="knownBy" value="${esc(o.id)}" ${kb.has(o.id) ? 'checked' : ''}> ${esc(o.name || o.id)}</label>`).join('') || '<small>No one else in the cast yet.</small>'}</div>
       <label class="checkbox_label"><input type="checkbox" data-sec="knowersMayUse" ${sc.knowersMayUse ? 'checked' : ''}> People who know may use it, only when alone with ${esc(c.name || c.id)}</label>
-      <label class="checkbox_label" title="On: the AIs are told the exact name to avoid, which helps when a lorebook or the card uses it. Off: they are only told to use the known name."><input type="checkbox" data-sec="tellReal" ${(api.S().names || {}).tellReal !== false ? 'checked' : ''}> Tell the AIs which name to avoid (all characters)</label>
+      <label class="checkbox_label" title="On: the AIs are told the exact name to avoid, which helps when a lorebook or the card uses it. Off: they are only told to use the known name."><input type="checkbox" data-sec="tellReal" ${(api.S().names || {}).tellReal === true ? 'checked' : ''}> Tell the AIs which name to avoid (all characters)</label>
       <label class="checkbox_label"><input type="checkbox" data-sec="revealed" ${sc.revealed ? 'checked' : ''}> Revealed: the secret is out, treat these as normal other names</label>` : ''}
     </details>`;
 }

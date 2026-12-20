@@ -731,11 +731,13 @@ export class PhoneMemory {
     queue(item) {
         if (!this.mem || !item || !item.text) return null;
         const it = makeQueueItem(item);
+        const mesId = item.mesId != null && Number.isFinite(Number(item.mesId)) ? Number(item.mesId) : null;
+        if (mesId != null) it.mesId = mesId;
         this.mem.queue.push(it);
         // keep delivered history short, never drop undelivered items
         const sent = this.mem.queue.filter(q => q.status !== 'new');
         if (sent.length > 60) { const drop = new Set(sent.slice(0, sent.length - 60).map(q => q.id)); this.mem.queue = this.mem.queue.filter(q => !drop.has(q.id)); }
-        (it.knowers || []).forEach(k => { if (k !== 'public' && k !== 'narrator') this.learn(k, it.text, it.id); });
+        (it.knowers || []).forEach(k => { if (k !== 'public' && k !== 'narrator') this.learn(k, it.text, it.id, mesId); });
         return it;
     }
     /** Only the user changes checked state; it then stays that way until they change it again. */

@@ -250,7 +250,7 @@ export function undoEntry(M, id, byUser = true) {
 export function rollbackFrom(M, mesId) {
     const w = watchState(M.mem); let n = 0;
     for (const e of [...w.log].reverse()) if (e.how === 'auto' && e.mesId >= mesId && undoEntry(M, e.id, false)) n++;
-    w.pending = w.pending.filter(p => p.mesId < mesId); w.flags = w.flags.filter(f => !(f.mesId >= mesId));
+    w.pending = w.pending.filter(p => p.mesId < mesId); w.flags = w.flags.filter(f => !(f && f.mesId != null && f.mesId >= mesId));
     if (w.lastMes >= mesId) w.lastMes = mesId - 1;
     return n;
 }

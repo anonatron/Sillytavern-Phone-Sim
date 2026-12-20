@@ -64,7 +64,8 @@ export function renderEventsTab(host, api, ui) {
         const g = [['⭐ Main characters (with a phone)', all.filter(c => kind(c) === 'character' && phone(c)).map(c => [c.id, c.name])],
             ['👤 Characters without a phone', all.filter(c => kind(c) === 'character' && !phone(c)).map(c => [c.id, c.name])],
             ['🙂 NPCs', all.filter(c => kind(c) === 'npc').map(c => [c.id, c.name])],
-            ['🏢 Entities', all.filter(c => kind(c) === 'entity').map(c => [c.id, c.name])]];
+            ['🏢 Entities', all.filter(c => kind(c) === 'entity').map(c => [c.id, c.name])],
+            ['🎭 Mysteries', all.filter(c => kind(c) === 'mystery').map(c => [c.id, c.name])]];
         if (withSets) { g.push(['🕸 Networks', (m.networks || []).map(n => ['net:' + n.id, n.name])]); g.push(['💬 Group chats', (e.GROUPS || []).map(x => ['grp:' + x.name, x.name])]); }
         return g.filter(([, l]) => l.length);
     };

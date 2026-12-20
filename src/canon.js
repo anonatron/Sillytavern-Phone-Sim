@@ -95,24 +95,43 @@ function stillTrue(m, e) {
     return false;
 }
 /** The Canon block: current facts about the people in the scene (only what they know), trimmed to the token cap. */
-export function canonBlock(m, ids, nameOf, cap = 250, w = null, describe = null) {
+export function canonBlock(m, ids, nameOf, cap = 250, w = null, describe = null, opt = {}) {
     const set = new Set(ids); if (set.size === 0) return '';
     const lines = [];
     const cast = m.cast || {};
+    const pov = opt && opt.pov && cast[opt.pov] ? opt.pov : '';
+    const canSee = opt && typeof opt.canSee === 'function' ? opt.canSee : null;
+    const ks = opt && opt.knowers ? (opt.knowers instanceof Set ? opt.knowers : new Set(opt.knowers)) : null;
+    const okKnowers = k => {
+        if (!Array.isArray(k) || !k.length) return true;
+        if (k.includes('__none__')) return false;
+        if (canSee) return canSee(k);
+        if (ks) return k.includes('public') || k.some(id => ks.has(id));
+        if (pov) return k.includes('public') || k.includes(pov);
+        return true;
+    };
     // what the story just changed comes first (it is the most likely to disagree with older notes)
     for (const e of ((w && w.log) || []).slice().reverse()) {
         if (e.how !== 'auto' && e.how !== 'you') continue;
         if (!set.has(e.a) || (e.b && !set.has(e.b))) continue;
         if (!['rel', 'detail', 'network', 'num', 'thread'].includes(e.kind) || !stillTrue(m, e)) continue;
+        if (!okKnowers(e.knowers)) continue;
+        if (pov) {
+            if ((e.kind === 'rel' || e.kind === 'num' || e.kind === 'thread') && e.a !== pov && e.b !== pov) continue;
+            if (e.kind === 'detail' && e.a !== pov && ['bio', 'texting', 'kind'].includes(e.field)) continue;
+        }
         const t = describe ? describe(e) : ''; if (t && !lines.includes(t)) lines.push(t);
         if (lines.length >= 8) break;
     }
     for (const a of set) {
         const c = cast[a]; if (!c) continue;
-        for (const [b, type] of Object.entries(c.rel || {})) if (set.has(b) && type) {
-            const na = nameOf(a), nb = nameOf(b);
-            const t = `${nb} is ${na}'s ${type}`;
-            if (!lines.some(x => x.startsWith(`${nb} is ${na}'s `) || x.startsWith(`${nb} is now ${na}'s `))) lines.push(t);
+        if (c.kind === 'mystery' && a !== pov) continue;
+        if (!pov || a === pov) {
+            for (const [b, type] of Object.entries(c.rel || {})) if (set.has(b) && type) {
+                const na = nameOf(a), nb = nameOf(b);
+                const t = `${nb} is ${na}'s ${type}`;
+                if (!lines.some(x => x.startsWith(`${nb} is ${na}'s `) || x.startsWith(`${nb} is now ${na}'s `))) lines.push(t);
+            }
         }
         if (c.status) lines.push(`${nameOf(a)}: ${c.status}`);
     }
