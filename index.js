@@ -15,6 +15,7 @@ import { DEFAULT_LIBRARY } from './src/preset-default.js';
 import { ImageStore, chatKeyFor, folderFor } from './src/imagestore.js';
 import { MediaLibrary, MEDIA_KINDS, SHAREABLE, SCHEMA_TYPES, schemaName } from './src/media.js';
 import { PhoneMemory } from './src/memory.js';
+import { STYLE_DEFAULTS, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, TIER_LABEL, SETTING_LABEL } from './src/style.js';
 import { callPhoneAI as callPhoneAIRaw, parseJsonLoose, callVisionAI, visionStatus, testVision } from './src/ai.js';
 import * as P from './src/prompts.js';
 import { initSettingsUi, openManager, syncSettingsUi } from './src/ui.js';
@@ -56,6 +57,8 @@ const DEFAULTS = {
     photos: { offerToAI: true, maxOffered: 15, rollLibrary: true, autoScan: true, scope: 'story', eventScope: 'chat' }, // scope: where new pictures go (chat = this chat only, story = all chats) // existing pictures offered to the phone AI; Photos app shows saved library pictures
     showChip: true, autoWeather: true, autoHackFx: true, flavorChats: 4, fillerMode: 'ai', readReceipts: true, historyLines: 24,
     // narrator
+    style: Object.assign({ inject: true }, STYLE_DEFAULTS),
+    watcher: { mode: 'auto', every: 5 },
     narrator: { inject: true, depth: 1, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5 },
     // phone AI
     ai: { enabled: true, auto: true, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
@@ -485,7 +488,7 @@ function syncRecords() {
 function formattingHook(text, fctx) {
     try {
         if (!S().enabled || fctx.isUser && !/<phone\b|\[\[\s*PHONE/i.test(text)) return text;
-        let t = String(text);
+        let t = fctx.isUser ? String(text) : stripStyleMarks(text);
         const blocks = extractBlocks(t);
         for (let i = blocks.length - 1; i >= 0; i--) { const b = blocks[i]; t = t.slice(0, b.start) + `\n\n<div data-phx-slot="${b.idx}">📱</div>\n\n` + t.slice(b.end); }
         t = t.replace(/<phone\b[\s\S]*$/i, '\n\n<div data-phx-slot="incoming">📱 …</div>\n'); // still streaming
@@ -657,6 +660,34 @@ function groupBeat() {
         + `\nIf it fits the moment, one present member may check the chat, type a reply, or show a small reaction (a laugh, a frown, putting the phone away). People nearby who aren't in the chat see only the reaction, never the content. Skip it if a phone would intrude on the scene. Don't quote the chat back or summarise it.]`;
     return { ckey: best.ckey, sig: sig(best), text };
 }
+/** POV markers and hidden narrator notes in a story reply (narrative style). A swipe replaces that reply's notes. */
+function readStyleFrom(mesId, msg) {
+    const m = mem(); const { povs, notes } = readStyleMarks(msg.mes || '');
+    m.narratorNotes = (m.narratorNotes || []).filter(n => n.mesId !== mesId);
+    notes.forEach(text => m.narratorNotes.push({ mesId, text: text.slice(0, 1200) }));
+    m.narratorNotes = m.narratorNotes.slice(-12);
+    if (povs.length) { const raw = povs[povs.length - 1]; const id = state.memory.resolveId(raw); m.currentPov = id || raw; if (id && m.cast[id] && m.cast[id].hasPhone !== false) state.pop.pov = id; }
+    if (povs.length || notes.length) state.memory.save();
+}
+/** The narrative-style block: guidance, locked plot lines, hidden notes (Unreliable), next-POV candidates (Deep 1st). */
+function styleBlock() {
+    const s = S(); const m = mem(); if (!s.style.inject) return '';
+    const st = styleOf(s); const out = styleGuidance(st).map(x => '- ' + x);
+    const locked = (m && m.lockedThreads || []).filter(Boolean);
+    if (locked.length) out.push('- Locked plot lines (keep them open; do not resolve or reveal them): ' + locked.join('; '));
+    if (m && st.narrator === 'unreliable') {
+        const n = (ctx().chat || []).length; const notes = (m.narratorNotes || []).filter(x => x.mesId < n).slice(-3);
+        if (notes.length) out.push('- Your own hidden narrative notes from earlier replies (never shown; no character knows them):\n' + notes.map(x => '    ' + x.text.replace(/\n+/g, ' ')).join('\n'));
+    }
+    if (m && st.perspective === 'deep1st') {
+        const cur = m.cast[m.currentPov] ? nameOf(m.currentPov) : (m.currentPov || '');
+        const cand = (scene().ranked || []).map(x => x.id).filter(id => id !== m.currentPov && m.cast[id] && (m.cast[id].kind || 'character') === 'character').slice(0, 3).map(nameOf);
+        out.push(`- Current POV: ${cur || 'not set yet'}.${cand.length ? ' If a natural beat comes for a switch, the characters with the most presence in this scene are: ' + cand.join(', ') + '.' : ''}`);
+    }
+    return out.length ? '[Narrative style for this story:\n' + out.join('\n') + ']' : '';
+}
+export function styleInfo() { const s = S(); const st = styleOf(s); const tier = styleTier(st); const rec = styleRecommended(st); return { style: st, tier, tierLabel: TIER_LABEL[tier], changes: Object.entries(rec).filter(([k, v]) => getPath(s, k) !== v).map(([k, v]) => ({ path: k, label: SETTING_LABEL[k] || k, from: getPath(s, k), to: v })) }; }
+export function applyStyleRecommended() { const i = styleInfo(); i.changes.forEach(c => setPath(c.path, c.to)); saveSettings(); updateInjection(); return i.changes.length; }
 const HANDOFF_HEAD = '[Background continuity: things that happened on phones since the last reply. Weave them in only where they naturally fit; do not recap them, quote them back, or make them the focus. Characters only know what they were part of.';
 export function updateInjection() {
     const c = ctx(); const s = S();
@@ -665,6 +696,8 @@ export function updateInjection() {
     parts.push = (...xs) => { xs.forEach(x => tagged.push({ key: state._injKey || 'other', tokens: tokGuess(x) })); return push0(...xs); };
     state._injKey = 'direction';
     if (s.narrator.inject) parts.push(s.narrator.direction || P.DEFAULT_NARRATOR_DIRECTION);
+    state._injKey = 'style';
+    { const sb = mem() ? styleBlock() : ''; if (sb) parts.push(sb); }
     state._injKey = 'recap';
     let gb = null;
     if (mem()) {
@@ -1929,6 +1962,7 @@ function onReceived(mesId) {
     mesId = Number(mesId); const s = S(); const msg = ctx().chat[mesId];
     if (!msg || msg.is_user || !s.enabled || !mem()) return;
     onReplyDone();
+    readStyleFrom(mesId, msg);
     (mem().quests || []).forEach(q => { if (q.enabled && checkAdvance(q, msg.mes, matchKeywords)) { state.memory.save(); toastr.info(`Quest "${q.name}" moved to stage ${q.stage + 1}.`, 'Phone Sim', { timeOut: 2500 }); } });
     const tags = extractBlocks(msg.mes).filter(b => b.kind === 'tag');
     if (!tags.length) { syncRecords(); refreshPopout(); return; }
@@ -2423,6 +2457,7 @@ export function contextDashboard() {
     return [
         row('direction', 'inject', 'Narrator direction (how to write <phone> tags)', 'every narrator turn', 'narrator.inject', null),
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
+        row('style', 'inject', 'Narrative style guidance (+ locked plot lines, hidden notes, POV)', 'every narrator turn', 'style.inject', null),
         row('groupbeat', 'inject', 'Group chat beat (recent lines of a group chat someone present is in)', 'every N story replies, when one fits', 'narrator.groupBeat', { path: 'narrator.groupBeatEvery', label: 'every N replies', min: 1, max: 50, step: 1 }),
         row('handoff', 'inject', 'Story Queue hand-off (what happened on phones)', 'when the queue has items', 'story.queue', { path: 'story.queueBudget', label: 'items', min: 0, max: 30, step: 1 }),
         row('quests', 'inject', 'Quest texture hints (reader-only)', 'when a quest stage allows it', null, null),
@@ -2816,7 +2851,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

@@ -180,3 +180,7 @@
 .phx-bulk { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .phx-rmrow .phx-danger { color: #ff8a80; }
 @media (max-width: 700px) { .phx-piclayout { flex-direction: column; } .phx-picpeople { flex-direction: row; max-width: none; overflow-x: auto; position: static; } .phx-picperson { min-width: 120px; } }
+/* Narrative style (4.22) */
+.phx-povmark, .custom-phx-povmark { text-align: center; font-size: .8em; letter-spacing: .12em; text-transform: uppercase; opacity: .65; margin: 1em 0 .6em; }
+.phx-povmark::before, .phx-povmark::after, .custom-phx-povmark::before, .custom-phx-povmark::after { content: '—'; margin: 0 .6em; opacity: .6; }
+.phx-style label { display: flex; flex-direction: column; gap: 2px; }

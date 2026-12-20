@@ -1,0 +1,127 @@
+// Narrative style: four dials (perspective, plot, narrator, world) that shape the narrator guidance and the
+// engine's defaults. Guidance is built from short pieces, one per dial, so it stays small and editable.
+
+export const STYLE_DIALS = {
+    perspective: {
+        label: 'Perspective',
+        options: [
+            ['first', '1st person', 'One POV character tells it.'],
+            ['deep1st', 'Deep 1st (rotating)', 'First person; the POV moves at natural beats to the core character with the most at stake.'],
+            ['second', '2nd person', '“You” is your character.'],
+            ['third', '3rd person', 'A free camera.'],
+            ['group', 'Group (turn-based)', 'Each reply is one character’s turn.'],
+        ],
+    },
+    plot: {
+        label: 'Plot',
+        options: [
+            ['epic', 'Epic', 'Very long story: open plot lines stay open until you allow a resolution; dated time; lasting consequences.'],
+            ['novel', 'Novel', 'Long story with evolving dynamics that can build to a resolution.'],
+            ['roleplay', 'Roleplay', 'In the moment; one character responds.'],
+            ['nonprose', 'Non-prose', 'Planning or world-building chat; no story narration.'],
+        ],
+    },
+    narrator: {
+        label: 'Narrator',
+        options: [
+            ['omniscient', 'Omniscient', 'The reader may know more than the characters.'],
+            ['limited', 'Limited', 'Only what the POV character knows and perceives.'],
+            ['unreliable', 'Unreliable', 'The POV’s biased account, which can be wrong; the narrator keeps hidden notes.'],
+        ],
+    },
+    world: {
+        label: 'World',
+        options: [
+            ['immersive', 'Immersive', 'The world lives off-screen; strangers stay strangers until they meet.'],
+            ['concentrated', 'Concentrated', 'Deep lore centred on the core characters.'],
+            ['whimsical', 'Whimsical', 'Go with the flow; continuity can bend.'],
+        ],
+    },
+};
+export const STYLE_DEFAULTS = { perspective: 'second', plot: 'novel', narrator: 'limited', world: 'concentrated' };
+
+export const POV_MARK_RE = /<pov>\s*([^<\n]{1,60}?)\s*<\/pov>/gi;
+export const NOTES_RE = /<filter\s*=?\s*["']?notes["']?\s*>([\s\S]*?)<\/filter>|<filter\s*=?\s*["']?notes["']?\s*\/>/gi;
+const NOTES_OPEN_RE = /<filter\s*=?\s*["']?notes["']?\s*>[\s\S]*$/i; // still streaming
+
+const GUIDE = {
+    perspective: {
+        first: 'Write in first person as the POV character: only what they perceive, know and believe.',
+        deep1st: 'Write in deep first person. Switch POV only at a natural beat (a scene break or a shift in tension), to the core character with the most at stake right now, and never mid-moment. Begin each POV section with a marker line <pov>Name</pov>. The new POV knows only what that character knows.',
+        second: 'Write in second person: “you” is {{user}}’s character. Never write {{user}}’s dialogue, thoughts or decisions.',
+        third: 'Write in third person.',
+        group: 'Turn-based: this reply is one character’s turn. Write only that character’s words and actions; never speak or act for anyone else.',
+    },
+    plot: {
+        epic: 'This is an epic, long-running story. Keep every open plot line open: no resolutions, confessions, reveals or solved mysteries unless the user allows it. Seed intrigue only through small, deniable details, never as reveals. Track in-story time; consequences last.',
+        novel: 'Long-form story with evolving dynamics. Threads may build toward a resolution over time, never abruptly.',
+        roleplay: 'Stay in the immediate moment and answer the user’s last action.',
+        nonprose: 'This chat is for planning and world-building. Do not narrate a story unless asked.',
+    },
+    narrator: {
+        omniscient: 'The narration may let the reader know more than the characters, but characters act only on what they themselves know.',
+        limited: 'Narrate only what the POV character knows and perceives. Others’ thoughts show only through their behaviour.',
+        unreliable: 'The narration is the POV’s biased account: their beliefs, misreadings and blind spots, which can be wrong. Never correct them in the narration. A new POV does not inherit the last POV’s beliefs. Keep your private narrative strategy (true facts, plans, misdirection) in a hidden block <filter="notes">…</filter> at the end of the reply; it is never shown and no character knows it.',
+    },
+    world: {
+        immersive: 'The world lives off-screen: absent characters keep living their own lives and can come back changed by what happened meanwhile. People with no shared history are strangers who know each other only through introductions, rumours or reputation. Places have their own regulars.',
+        concentrated: 'Keep the world centred on the core characters and what matters to them.',
+        whimsical: 'A loose, playful world: go with the flow; continuity may bend for fun.',
+    },
+};
+const PSYCHOLOGY = 'Every character has an inner world and an outer persona. No one can read another’s thoughts, motives or knowledge; they only see behaviour and draw their own, possibly wrong, conclusions. Core beliefs change slowly, after repeated experience.';
+
+export const styleOf = s => Object.assign({}, STYLE_DEFAULTS, (s && s.style) || {});
+export const psychologyOn = st => st.plot === 'epic' || st.narrator === 'unreliable' || st.world === 'immersive';
+
+/** The narrator guidance for these dials (one short block). */
+export function styleGuidance(st) {
+    const lines = ['perspective', 'plot', 'narrator', 'world'].map(k => (GUIDE[k] || {})[st[k]]).filter(Boolean);
+    if (psychologyOn(st)) lines.push(PSYCHOLOGY);
+    return lines;
+}
+
+/** Light / balanced / max: how much context and how many calls this style is worth. */
+export function styleTier(st) {
+    const score = ({ deep1st: 2, first: 1, second: 0, third: 0, group: 0 })[st.perspective]
+        + ({ epic: 2, novel: 1, roleplay: 0, nonprose: -2 })[st.plot]
+        + ({ unreliable: 1, omniscient: 0, limited: 0 })[st.narrator]
+        + ({ immersive: 2, concentrated: 1, whimsical: 0 })[st.world];
+    return score <= 1 ? 'light' : score >= 5 ? 'max' : 'balanced';
+}
+export const TIER_LABEL = { light: 'Light (0-1 extra AI calls per reply)', balanced: 'Balanced (about 1 extra call per reply)', max: 'Max (2-4 extra calls per reply, bigger context)' };
+
+const TIER_SET = {
+    light: { 'narrator.recapLines': 6, 'narrator.groupBeatEvery': 15, 'story.queueBudget': 3, 'ai.contextMessages': 4, 'ai.maxTokens': 1000, 'ai.expansion': 'faithful', 'events.perTurn': 1, 'outreach.perTurn': 1, 'rules.perTurn': 1 },
+    balanced: { 'narrator.recapLines': 12, 'narrator.groupBeatEvery': 10, 'story.queueBudget': 6, 'ai.contextMessages': 8, 'ai.maxTokens': 1600, 'ai.expansion': 'light', 'events.perTurn': 1, 'outreach.perTurn': 1, 'rules.perTurn': 1 },
+    max: { 'narrator.recapLines': 24, 'narrator.groupBeatEvery': 6, 'story.queueBudget': 12, 'ai.contextMessages': 20, 'ai.maxTokens': 3000, 'ai.expansion': 'rich', 'events.perTurn': 2, 'outreach.perTurn': 2, 'rules.perTurn': 2 },
+};
+/** Settings this style recommends (path → value). You see them before they are applied. */
+export function styleRecommended(st) {
+    const set = Object.assign({}, TIER_SET[styleTier(st)]);
+    set['watcher.every'] = st.plot === 'epic' ? 1 : 5;
+    set['narrator.groupBeat'] = st.plot !== 'nonprose';
+    set['narrator.inject'] = st.plot !== 'nonprose';
+    set['narrator.recap'] = st.plot !== 'nonprose';
+    if (st.world === 'whimsical') set['watcher.every'] = 10;
+    return set;
+}
+export const SETTING_LABEL = {
+    'narrator.recapLines': 'Recap lines', 'narrator.groupBeatEvery': 'Group chat beat every N replies', 'narrator.groupBeat': 'Group chat beats', 'narrator.inject': 'Teach the narrator the phone tag', 'narrator.recap': 'Recent texts recap',
+    'story.queueBudget': 'Story Queue items per turn', 'ai.contextMessages': 'Story messages sent to the phone AI', 'ai.maxTokens': 'Phone AI max tokens', 'ai.expansion': 'Expansion',
+    'events.perTurn': 'Events per turn', 'outreach.perTurn': 'Outreach per turn', 'rules.perTurn': 'Rules per turn', 'watcher.every': 'Continuity watcher every N replies (from 4.23)',
+};
+
+/** Hide markers and hidden notes from what the reader sees. */
+export function stripStyleMarks(t) {
+    return String(t)
+        .replace(NOTES_RE, '')
+        .replace(NOTES_OPEN_RE, '')
+        .replace(POV_MARK_RE, (_, name) => `\n\n<div class="phx-povmark">${String(name).replace(/[<>&"]/g, '')}</div>\n\n`);
+}
+/** POV markers and hidden notes written in one reply. */
+export function readStyleMarks(t) {
+    const povs = [...String(t).matchAll(POV_MARK_RE)].map(x => x[1].trim());
+    const notes = [...String(t).matchAll(NOTES_RE)].map(x => (x[1] || '').trim()).filter(Boolean);
+    return { povs, notes };
+}

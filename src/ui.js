@@ -12,6 +12,7 @@ import { renderAppsTab, installedChips } from './ui-apps.js';
 import { renderCopilotTab } from './ui-copilot.js';
 import { enhanceAssist } from './ui-assist.js';
 import { IMAGE_USES, IMAGE_BACKENDS, IMAGE_APPROVAL } from './images.js';
+import { STYLE_DIALS } from './style.js';
 
 const ctx = () => SillyTavern.getContext();
 let API = null;
@@ -41,6 +42,12 @@ function settingsHtml(s) {
       <button class="menu_button" data-ui="scan">🔍 Detect cast</button>
     </div>
 
+    <h4>🎭 Narrative style</h4>
+    <small>How your story is told. The narrator gets a short guide built from these, and the phone's defaults follow them. You can still change any setting by hand.</small>
+    <div class="phx-grid2 phx-style">${Object.entries(STYLE_DIALS).map(([k, d]) => `<label>${d.label} <select class="text_pole" data-s="style.${k}">${d.options.map(([v, l]) => opt(v, (s.style || {})[k], l)).join('')}</select><small class="phx-dim" data-stdesc="${k}"></small></label>`).join('')}</div>
+    <div class="phx-note" data-styletier></div>
+    <label class="checkbox_label"><input type="checkbox" data-s="style.inject" ${(s.style || {}).inject !== false ? 'checked' : ''}> Send the style guide to the narrator</label>
+    <label>Locked plot lines <small>(this chat only; one per line. The narrator keeps these open and never resolves or reveals them until you delete the line.)</small><textarea class="text_pole" rows="3" data-ui="locked" placeholder="e.g. Who sent the anonymous letters"></textarea></label>
     <h4>Phone AI (separate call)</h4>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.enabled" ${s.ai.enabled ? 'checked' : ''}> Use the phone AI</label>
     <label class="checkbox_label"><input type="checkbox" data-s="ai.auto" ${s.ai.auto ? 'checked' : ''}> Run it automatically on new &lt;phone&gt; tags</label>
@@ -235,7 +242,7 @@ function markOverrides(wrap) {
 export function syncSettingsUi() {
     const wrap = document.getElementById('phx-settings-root'); if (!wrap || !API) return; const s = API.S();
     wrap.querySelectorAll('[data-s]').forEach(el => { const v = getPath(s, el.dataset.s); if (el.type === 'checkbox') el.checked = !!v; else if (document.activeElement !== el) el.value = v ?? ''; });
-    markOverrides(wrap);
+    markOverrides(wrap); styleNote(wrap);
 }
 export async function initSettingsUi(api) {
     API = api;
@@ -243,7 +250,7 @@ export async function initSettingsUi(api) {
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     const wrap = document.createElement('div'); wrap.id = 'phx-settings-root'; wrap.innerHTML = settingsHtml(s); host.appendChild(wrap);
     const showSrc = () => { wrap.querySelectorAll('.phx-src').forEach(el => { el.style.display = el.classList.contains('phx-src-' + s.ai.source) ? '' : 'none'; }); wrap.querySelectorAll('.phx-vsrc').forEach(el => { el.style.display = el.classList.contains('phx-vsrc-' + s.vision.source) ? '' : 'none'; }); const st = wrap.querySelector('.phx-vstat'); if (st) { const v = api.visionStatus(s); st.textContent = v.text; st.style.color = v.ok === true ? '#4ade80' : v.ok === false ? '#f87171' : ''; } };
-    showSrc();
+    showSrc(); styleNote(wrap);
     wrap.addEventListener('input', e => {
         const t = e.target;
         if (t.name === 'phx-scope') { api.state.settingsScope = t.value; markOverrides(wrap); return; }
@@ -252,11 +259,13 @@ export async function initSettingsUi(api) {
             const v = t.type === 'checkbox' ? t.checked : (typeof cur === 'number' ? Number(t.value) : t.value);
             setPath(s, t.dataset.s, v); api.saveSettings(); markOverrides(wrap);
             if (t.dataset.s === 'ai.source' || /^vision\./.test(t.dataset.s)) showSrc();
-            if (/^(narrator|enabled|story)/.test(t.dataset.s)) { api.updateInjection(); api.refreshQueueUi && api.refreshQueueUi(); }
+            if (/^style\./.test(t.dataset.s)) styleNote(wrap);
+            if (/^(narrator|enabled|story|style)/.test(t.dataset.s)) { api.updateInjection(); api.refreshQueueUi && api.refreshQueueUi(); }
             if (t.dataset.s === 'fx') { api.decorateAll(); api.refreshPopout(); }
             if (/^(phoneLinesVisible|liveReveal|autoWeather|autoHackFx|flavorChats|fillerMode|imgBase|inline|showChip|inlineLast|enabled|narrator.legacyTags)$/.test(t.dataset.s)) { api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); }
         }
         if (t.dataset.path) { s.paths[t.dataset.path] = t.value; api.saveSettings(); api.rebuildEngine(); }
+        if (t.dataset.ui === 'locked') { const M = api.state.memory; if (M.mem) { M.mem.lockedThreads = t.value.split('\n').map(x => x.trim()).filter(Boolean); M.save(); api.updateInjection(); } return; }
         if (t.dataset.ui === 'actions') {
             s.actions = t.value.split('\n').map(l => l.split('|')).filter(p => p.length >= 2 && p[0].trim()).map(p => ({ label: p[0].trim(), prompt: p.slice(1).join('|').trim() }));
             api.saveSettings(); api.refreshPopout();
@@ -273,6 +282,10 @@ export async function initSettingsUi(api) {
             api.updateInjection(); api.refreshPopout(); toastr.info('Restored the default.', 'Phone Sim'); return;
         }
         const b = e.target.closest('[data-ui]'); if (!b || b.tagName === 'TEXTAREA') return;
+        if (b.dataset.ui === 'stylerec') {
+            const i = api.styleInfo(); i.changes.forEach(c => setPath(s, c.path, c.to)); api.saveSettings(); markOverrides(wrap); syncSettingsUi(); api.updateInjection(); api.rebuildEngine(); styleNote(wrap);
+            toastr.success(`${i.changes.length} setting${i.changes.length === 1 ? '' : 's'} set for this style.`, 'Phone Sim'); return;
+        }
         if (b.dataset.ui === 'resetpaths') { s.paths = JSON.parse(JSON.stringify(api.DEFAULTS.paths)); api.saveSettings(); api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); wrap.querySelectorAll('[data-path]').forEach(el => { el.value = s.paths[el.dataset.path] || ''; }); toastr.info('Image paths reset.', 'Phone Sim'); }
         if (b.dataset.ui === 'ovclear') { api.ovClear([]); syncSettingsUi(); api.rebuildEngine(); api.updateInjection(); api.refreshPopout(); api.decorateAll(); toastr.info('This chat uses the all-chats settings again.', 'Phone Sim'); return; }
         if (b.dataset.ui === 'vtest') { const st = wrap.querySelector('.phx-vstat'); if (st) st.textContent = 'Testing…'; api.testVision(s).then(() => { api.saveSettings(); showSrc(); }); return; }
@@ -573,4 +586,12 @@ export async function openManager(focusId, opts = {}) {
     draw();
     await ctx().callGenericPopup(root, ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: 'Done' });
     mo.disconnect();
+}
+
+/** Tier and recommended-settings note under the style dials, plus each dial's one-line meaning. */
+function styleNote(wrap) {
+    if (!API) return; const i = API.styleInfo(); const el = wrap.querySelector('[data-styletier]'); if (!el) return;
+    Object.entries(STYLE_DIALS).forEach(([k, d]) => { const o = d.options.find(x => x[0] === i.style[k]); const sm = wrap.querySelector(`[data-stdesc="${k}"]`); if (sm) sm.textContent = o ? o[2] : ''; });
+    el.innerHTML = `<b>Cost tier: ${esc(i.tierLabel)}</b>` + (i.changes.length ? `<br><small>Recommended for this style: ${i.changes.map(c => `${esc(c.label)} ${esc(String(c.from))} → <b>${esc(String(c.to))}</b>`).join(' · ')}</small><div class="phx-row"><button class="menu_button" data-ui="stylerec">Use the recommended settings (${i.changes.length})</button></div>` : '<br><small>Your settings already match this style.</small>');
+    const ta = wrap.querySelector('[data-ui="locked"]'); const M = API.state.memory; if (ta && document.activeElement !== ta) ta.value = ((M.mem && M.mem.lockedThreads) || []).join('\n');
 }
