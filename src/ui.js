@@ -362,6 +362,7 @@ export async function openManager(focusId, opts = {}) {
             <label>Their bubbles (others) <input type="color" data-col="l" value="${hexOf(full.palette.leftBorder)}"></label>
             <label>Own bubbles <input type="color" data-col="r" value="${hexOf(full.palette.rightBorder)}"></label>
           </div>
+          ${secretSection(Object.assign({ id: sel }, c), m, api)}
           <div class="phx-grid2">
             <label>Screen effects on this phone <select class="text_pole" data-f="fxMode">${['', 'on', 'off'].map(v => `<option value="${v}" ${(c.fxMode || '') === v ? 'selected' : ''}>${v === '' ? 'Use the global switch' : v === 'on' ? 'Always on' : 'Always off'}</option>`).join('')}</select></label>
             <label>Texts/calls from this phone count as story <select class="text_pole" data-f="countTexts">${['', 'yes', 'no'].map(v => `<option value="${v}" ${(c.countTexts || '') === v ? 'selected' : ''}>${v === '' ? 'Use the global setting' : v === 'yes' ? 'Yes' : 'No'}</option>`).join('')}</select></label>
@@ -589,6 +590,13 @@ export async function openManager(focusId, opts = {}) {
         const pz = psychChange(t, c); if (pz) { c.locked = true; save(); api.updateInjection(); if (pz === 'redraw') draw(); return; }
         const pc = profileChange(t, c, M, api); if (pc) { c.locked = true; pinNow(); save(); if (pc === 'redraw') draw(); return; }
         const pe = await peopleChange(t, c, M, api); if (pe) { c.locked = true; pinNow(); save(); api.rebuildEngine(); api.refreshPopout(); if (pe === 'redraw') draw(); return; }
+        if (t.dataset.sec === 'tellReal') { const st = api.S(); st.names = Object.assign({}, st.names, { tellReal: t.checked }); api.saveSettings(); api.updateInjection(); return; }
+        if (t.dataset.sec) { const sc = c.secret = Object.assign({ names: [], knownBy: [] }, c.secret || {}); const k = t.dataset.sec;
+            if (k === 'names') { sc.names = t.value.split(',').map(x => x.trim()).filter(Boolean); const bad = new Set(sc.names.map(x => x.toLowerCase().replace(/[^a-z0-9]+/g, ''))); c.aliases = (c.aliases || []).filter(a => !bad.has(String(a).toLowerCase().replace(/[^a-z0-9]+/g, ''))); }
+            else if (k === 'knownBy') { const set = new Set(sc.knownBy); t.checked ? set.add(t.value) : set.delete(t.value); sc.knownBy = [...set]; }
+            else sc[k] = t.checked;
+            if (!sc.names.length && !sc.knownBy.length) delete c.secret;
+            c.locked = true; save(); api.rebuildEngine(); api.updateInjection(); api.refreshPopout(); if (k === 'names' || k === 'revealed') draw(); return; }
         if (t.dataset.f) { const f = t.dataset.f; c[f] = t.type === 'checkbox' ? t.checked : f === 'aliases' ? t.value.split(',').map(x => x.trim()).filter(Boolean) : t.value; }
         if (t.dataset.kv) c[t.dataset.kv] = textToKv(t.value);
         if (t.dataset.col) { const l = root.querySelector('[data-col="l"]').value, r = root.querySelector('[data-col="r"]').value; c.colors = paletteFrom(l, r); }
@@ -609,4 +617,19 @@ function styleNote(wrap) {
     Object.entries(STYLE_DIALS).forEach(([k, d]) => { const o = d.options.find(x => x[0] === i.style[k]); const sm = wrap.querySelector(`[data-stdesc="${k}"]`); if (sm) sm.textContent = o ? o[2] : ''; });
     el.innerHTML = `<b>Cost tier: ${esc(i.tierLabel)}</b>` + (i.changes.length ? `<br><small>Recommended for this style: ${i.changes.map(c => `${esc(c.label)} ${esc(String(c.from))} → <b>${esc(String(c.to))}</b>`).join(' · ')}</small><div class="phx-row"><button class="menu_button" data-ui="stylerec">Use the recommended settings (${i.changes.length})</button></div>` : '<br><small>Your settings already match this style.</small>');
     const ta = wrap.querySelector('[data-ui="locked"]'); const M = API.state.memory; if (ta && document.activeElement !== ta) ta.value = ((M.mem && M.mem.lockedThreads) || []).join('\n');
+}
+
+/** Secret real name: the profile name is what everyone knows them as; the real name is matched but never written. */
+function secretSection(c, m, api) {
+    const sc = c.secret || {}; const names = (sc.names || []).join(', '); const kb = new Set(sc.knownBy || []);
+    const others = Object.values(m.cast || {}).filter(o => o.id !== c.id && o.kind !== 'entity');
+    return `<details class="phx-secret" ${names ? 'open' : ''}><summary>🕶 Secret real name${names ? (sc.revealed ? ' · revealed' : ' · hidden') : ''}</summary>
+      <small class="phx-dim">Use this when ${esc(c.name || c.id)} goes by a name that hides who they really are. Everyone sees and says “${esc(c.name || c.id)}”. The real name below still finds this person in the story, tags and picture file names, but it is never listed for the AIs, and both the narrator and the phone are told never to write it or hint at it.</small>
+      <label>Real name(s) <small>(comma, e.g. full name and first name)</small><input class="text_pole" data-sec="names" value="${esc(names)}" placeholder="their real full name, first name"></label>
+      ${names ? `<div class="phx-dim">Who knows it in the story:</div>
+      <div class="phx-row" style="flex-wrap:wrap">${others.map(o => `<label class="checkbox_label"><input type="checkbox" data-sec="knownBy" value="${esc(o.id)}" ${kb.has(o.id) ? 'checked' : ''}> ${esc(o.name || o.id)}</label>`).join('') || '<small>No one else in the cast yet.</small>'}</div>
+      <label class="checkbox_label"><input type="checkbox" data-sec="knowersMayUse" ${sc.knowersMayUse ? 'checked' : ''}> People who know may use it, only when alone with ${esc(c.name || c.id)}</label>
+      <label class="checkbox_label" title="On: the AIs are told the exact name to avoid, which helps when a lorebook or the card uses it. Off: they are only told to use the known name."><input type="checkbox" data-sec="tellReal" ${(api.S().names || {}).tellReal !== false ? 'checked' : ''}> Tell the AIs which name to avoid (all characters)</label>
+      <label class="checkbox_label"><input type="checkbox" data-sec="revealed" ${sc.revealed ? 'checked' : ''}> Revealed: the secret is out, treat these as normal other names</label>` : ''}
+    </details>`;
 }

@@ -5,6 +5,7 @@
  */
 import { REL_REVERSE } from './profiles.js';
 import { FEELS, applyFeel, openThreads } from './web.js';
+import { isSecretName } from './names.js';
 
 export const DETAIL_FIELDS = ['bio', 'texting', 'look', 'aliases', 'kind', 'emoji'];
 const KINDS = ['rel', 'num', 'nick', 'detail', 'network', 'person', 'feel', 'know', 'thread', 'met', 'belief', 'flag'];
@@ -108,6 +109,7 @@ function isSame(M, ch) {
     if (ch.kind === 'met') { const ls = (c.lastSeen || {})[ch.b]; const day = (M.mem.clock || {}).day || null; return !!(ls && ls.day === day && low(ls.place) === low(ch.value)); }
     if (ch.kind === 'belief') return (c.beliefs || []).some(b => low(b.text) === low(ch.value));
     const cur = current(M, ch);
+    if (ch.kind === 'detail' && ch.field === 'aliases' && isSecretName(((M && M.mem && M.mem.cast) || {})[ch.a], ch.value)) return true; // a secret real name is never added as a visible name
     if (ch.kind === 'detail' && ch.field === 'aliases') return (cur || []).some(x => String(x).toLowerCase() === String(ch.value).toLowerCase());
     if (ch.kind === 'num') return cur != null && !!cur === ch.value;
     return cur != null && String(cur).toLowerCase() === String(ch.value).toLowerCase();

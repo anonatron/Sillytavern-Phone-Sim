@@ -33,6 +33,7 @@ import { KINDS, FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexCol
 import { newRule, ruleHolds, markRule, scopeIds, ruleSummary, PHOTO_WHERE } from './src/rules.js';
 import { KITS, KIT_LEVERS, kitDefaults, kitCode } from './src/appkits.js';
 import { defaultIntegrationSettings, parseBunnyBlocks, tagsFor, skipKeywords, tunnelVisionInstalled, desInstalled, desTracker, DES_EVENT } from './src/integrations.js';
+import * as NAMES from './src/names.js';
 import { defaultLoreSettings, effectiveDefaults, bookName, defaultsText, toEntry, gateEntries } from './src/lore.js';
 
 const MODULE = 'phone_sim';
@@ -83,6 +84,7 @@ const DEFAULTS = {
     images: defaultImageSettings(), // picture generation, OFF by default
     usage: { inPrice: 0, outPrice: 0, imagePrice: 0 }, // $ per 1M tokens / per picture, for the usage meter (0 = don't show cost)
     npcs: { enabled: true, narrator: 'auto', narratorMax: 1, phoneMax: 3, privacy: 'auto', offscreen: 'auto', offscreenMax: 3, promoteAfter: 5 }, // v4.29 NPCs and scene privacy
+    names: { tellReal: true }, // v4.30 secret names: tell the AIs which real name never to use
     canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {} }, // v4.28 canon and conflicts
     feeds: { newsDaily: true, forumDaily: false }, // v4.27: a new edition of the shared News (and Forum) each story day
     phoneLook: { textSize: 1.15, frost: 0.55 }, // phone text size (×) and how frosted/dark message bubbles are (0-0.9)
@@ -114,6 +116,7 @@ const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules',
 async function callPhoneAI(p, s, o = {}) {
     { const kind = o.kind || callKind(p.system); const cap = Number(((s && s.ai && s.ai.tokensByKind) || {})[kind]); if (cap > 0) o = Object.assign({}, o, { maxTokens: cap }); }
     if (!o.noUndo) snapshot(o.label || 'phone AI result');
+    { try { const nn = mem() ? NAMES.namesNote(mem(), nameOf, { tellReal: (S().names || {}).tellReal !== false, phone: true }) : ''; if (nn) p = Object.assign({}, p, { user: p.user + '\n\n' + nn }); } catch (e) { console.warn('[Phone Sim] names', e); } }
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = npcSheet(o.pov); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] npc list', e); } }
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = photoSheet({ eventId: o.eventId, text: p.user }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
     let out = await callPhoneAIRaw(p, s, o);
@@ -215,7 +218,7 @@ export function buildStory() {
         const base = byId.get(c.id) || {};
         const cc = clean(c); if (!(S().integrations.bunnymo.enabled && S().integrations.bunnymo.useInPrompts)) delete cc.tags;
         byId.set(c.id, Object.assign({}, base, cc, {
-            aliases: [...new Set([...(base.aliases || []), ...(c.aliases || [])])],
+            aliases: [...new Set([...(base.aliases || []), ...(c.aliases || []), ...NAMES.revealedNames(c)])].filter(a => !NAMES.isSecretName(c, a)),
             ...(() => { const L = effectiveLinks(c, mem.cast); return { rel: Object.assign({}, base.rel || {}, L.rel), num: L.num, relVia: L.via, relNets: Object.entries(c.netRel || {}).map(([nid, v]) => ({ name: ((mem.networks || []).find(n => n.id === nid) || {}).name || nid, type: v.type, number: v.number })) }; })(),
             nick: Object.assign({}, base.nick || {}, c.nick || {}),
             colors: c.colors && Object.keys(c.colors).length ? Object.assign({}, base.colors || {}, c.colors) : base.colors,
@@ -459,7 +462,7 @@ function storyContext(n, uptoIdx) {
 /** Cast ids named in this text (by id, name, handle, alias or saved-as name). */
 function mentionedIds(text) {
     const m = mem(); const hay = String(text || '').toLowerCase(); if (!m) return [];
-    return Object.keys(m.cast || {}).filter(id => { const c = m.cast[id]; const ch = E().charById(id) || {}; return [id, c.name, ch.name, ch.handle, ...(c.aliases || ch.aliases || []), ...Object.values(c.nick || {})].some(n => n && String(n).length > 2 && hay.includes(String(n).toLowerCase())); }).slice(0, 25);
+    return Object.keys(m.cast || {}).filter(id => { const c = m.cast[id]; const ch = E().charById(id) || {}; return [id, c.name, ch.name, ch.handle, ...(c.aliases || ch.aliases || []), ...((c.secret && c.secret.names) || []), ...Object.values(c.nick || {})].some(n => n && String(n).length > 2 && hay.includes(String(n).toLowerCase())); }).slice(0, 25);
 }
 function relevantCastSheet(extraText) {
     const e = E(), m = mem(); const ids = new Set(Object.keys((m && m.cast) || {}));
@@ -808,6 +811,8 @@ export function updateInjection() {
     parts.push = (...xs) => { xs.forEach(x => tagged.push({ key: state._injKey || 'other', tokens: tokGuess(x) })); return push0(...xs); };
     state._injKey = 'canon';
     { const cb = mem() ? canonInjection() : ''; if (cb) parts.push(cb); }
+    state._injKey = 'names';
+    { const nn = mem() ? NAMES.namesNote(mem(), nameOf, { tellReal: (S().names || {}).tellReal !== false }) : ''; if (nn) parts.push(nn); }
     state._injKey = 'direction';
     if (s.narrator.inject) parts.push(s.narrator.direction || P.DEFAULT_NARRATOR_DIRECTION);
     state._injKey = 'style';
@@ -2456,7 +2461,7 @@ async function conflictTexts(ids) {
     const d = state.des; if (d && (d.location || (d.present || []).length)) out.push({ src: 'des', book: '', uid: '', comment: 'DES tracker', content: `Location: ${d.location || ''}. Present: ${(d.present || []).join(', ')}.` });
     return out.filter(t => !t.override);
 }
-function namesFor(id) { const m = mem(); const c = (m && m.cast[id]) || {}; let e = null; try { e = E().charById(id); } catch (x) { /* */ } return [...new Set([c.name, e && e.name, c.handle, ...(c.aliases || [])].filter(Boolean).map(String))]; }
+function namesFor(id) { const m = mem(); const c = (m && m.cast[id]) || {}; let e = null; try { e = E().charById(id); } catch (x) { /* */ } return [...new Set([c.name, e && e.name, c.handle, ...(c.aliases || []), ...((c.secret && c.secret.names) || [])].filter(Boolean).map(String))]; }
 const conflictList = () => { const m = mem(); if (!m) return []; return m.conflicts || (m.conflicts = []); };
 /** Check facts against older notes. entries = watcher log entries (what the story just changed); with none, checks the scene's current relationships. */
 export async function checkConflicts(entries, { quiet = true } = {}) {
@@ -2664,7 +2669,7 @@ export function applyProfile(id, vals) {
         if (k === 'rel' || k === 'nick' || k === 'num') { const out = {}; for (const [oid, x] of Object.entries(v || {})) { const id = state.memory.resolveId(oid); if (id && id !== c.id) out[id] = k === 'num' ? (x === true || /^(y|yes|true|1)$/i.test(String(x))) : x; } c[k] = Object.assign({}, c[k] || {}, out); continue; }
         if (k === 'activity') { c.activity = Object.assign(defaultActivity(), c.activity || {}, v); continue; }
         if (k === 'outreach') { c.outreach = Object.assign(defaultOutreach(), c.outreach || {}, v, { state: (c.outreach && c.outreach.state) || defaultOutreach().state }); continue; }
-        if (k === 'aliases') { c.aliases = [...new Set([...(c.aliases || []), ...(Array.isArray(v) ? v : String(v).split(',')).map(x => String(x).trim()).filter(Boolean)])]; continue; }
+        if (k === 'aliases') { c.aliases = [...new Set([...(c.aliases || []), ...(Array.isArray(v) ? v : String(v).split(',')).map(x => String(x).trim()).filter(Boolean)])]; NAMES.scrubAliases(c); continue; }
         if (k === 'kind') { c.kind = v; if (v === 'entity') c.hasPhone = false; continue; }
         if (k === 'bubbles') { const own = hexColor(v && v.own), theirs = hexColor(v && v.theirs); if (own && theirs) c.colors = paletteFrom(theirs, own); continue; }
         c[k] = v;
@@ -3109,6 +3114,7 @@ export function contextDashboard() {
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
         row('style', 'inject', 'Narrative style guidance (+ locked plot lines, hidden notes, POV)', 'every narrator turn', 'style.inject', null),
         row('web', 'inject', 'Relationship dynamics of the characters present (feelings, open threads, what they know; POV beliefs with deep styles)', 'every narrator turn', 'web.hint', { path: 'web.hintTokens', label: 'max tokens', min: 40, max: 1000, step: 10 }),
+        row('names', 'inject', 'Secret names: use only the known name; the real name is never written', 'every turn, when someone has a secret name', null),
         row('canon', 'inject', 'Canon block: current facts for the people in the scene (wins over older notes)', 'every narrator turn, when on', 'canon.block', { path: 'canon.tokens', label: 'max tokens', min: 50, max: 1000, step: 10 }),
         row('npcs', 'inject', 'NPC presence hint (who may be around, public scenes only)', 'once per turn, when one fits', null, { path: 'npcs.narratorMax', label: 'max per reply', min: 1, max: 3, step: 1 }),
         row('offscreen', 'inject', 'Off-screen life of characters returning to the scene', 'when they come back', null, null),
@@ -3305,7 +3311,7 @@ export function integrationStatus() {
 /* ------------------------------------------------------------------ media library: your existing pictures, photos in context */
 function castForMedia() {
     const chars = (buildStory().characters || []).filter(c => c && c.id && !E().SYSTEM_IDS.has(c.id));
-    return chars.map(c => ({ id: c.id, name: c.name, handle: c.handle, aliases: c.aliases || [], nicks: chars.map(o => (o.nick || {})[c.id]).filter(Boolean) }));
+    return chars.map(c => ({ id: c.id, name: c.name, handle: c.handle, aliases: c.aliases || [], hidden: (c.secret && Array.isArray(c.secret.names)) ? c.secret.names : [], nicks: chars.map(o => (o.nick || {})[c.id]).filter(Boolean) }));
 }
 const castSig = () => Object.keys((mem() && mem().cast) || {}).sort().join(',');
 let _mediaSig = '';
@@ -3707,7 +3713,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

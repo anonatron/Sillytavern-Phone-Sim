@@ -132,7 +132,7 @@ export function createEngine(story, opts = {}) {
     const CHAR_BY_KEY = {}, ALIAS = {};
     CHARACTERS.forEach(c => { c.id = slug(c.id) || slug(c.name); if (!c.name) c.name = c.id.charAt(0).toUpperCase() + c.id.slice(1); if (!c.handle) c.handle = c.name; c.key = c.id.toUpperCase(); c.palette = Object.assign({}, DEFAULT_PALETTE, c.colors || {}); CHAR_BY_KEY[c.key] = c; });
     const addAlias = (a, c) => { const n = norm(a); if (n && !ALIAS[n]) ALIAS[n] = c.key; };
-    CHARACTERS.forEach(c => [c.id, c.name, c.handle, ...(c.aliases || [])].forEach(a => addAlias(a, c)));
+    CHARACTERS.forEach(c => [c.id, c.name, c.handle, ...(c.aliases || []), ...((c.secret && Array.isArray(c.secret.names)) ? c.secret.names : [])].forEach(a => addAlias(a, c))); // secret names resolve but are never listed
     CHARACTERS.forEach(c => String(c.name || '').split(/\s+/).forEach(w => { if (w.length >= 4) addAlias(w, c); }));
     const DEFAULT_CHAR = { key: 'DEFAULT', id: 'unknown', name: 'Chat', handle: 'Chat', aliases: [], rel: {}, nick: {}, overlays: [], palette: DEFAULT_PALETTE };
 

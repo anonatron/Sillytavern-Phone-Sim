@@ -87,7 +87,7 @@ export function nameIndex(cast) {
         const ph = new Set();
         const add = v => { const t = tokens(v); if (t.length && t.join('').length > 2) ph.add(t.join(' ')); };
         add(c.name); add(String(c.handle || '').replace(/^@/, '')); add(c.id);
-        (c.aliases || []).forEach(add); (c.nicks || []).forEach(add);
+        (c.aliases || []).forEach(add); (c.nicks || []).forEach(add); (c.hidden || []).forEach(add); // secret names: matched, never shown
         const parts = tokens(c.name); if (parts.length > 1) { if (parts[0].length > 2) ph.add(parts[0]); if (parts[parts.length - 1].length > 3) ph.add(parts[parts.length - 1]); }
         out.push({ id: c.id, name: c.name || c.id, phrases: [...ph].map(p => p.split(' ')) });
     }

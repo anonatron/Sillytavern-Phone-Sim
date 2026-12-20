@@ -2,6 +2,7 @@
 // It keeps every phone screen ever generated, each detected character's phone (profile, apps, app content, app state),
 // group chats, continuity notes and the phone actions the narrator has not heard about yet.
 import { hash32, slug, liftPhoto } from './engine.js';
+import { secretOwner, isSecretName, scrubAliases, revealedNames } from './names.js';
 const feedKey = it => { const o = it && typeof it === 'object' ? it : { title: it }; const t = String(o.title || o.text || o.q || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); return t ? (o.community ? slug(o.community) + '|' : '') + t.slice(0, 80) : ''; };
 import { normalizeProfile, REL_REVERSE, kindOf } from './profiles.js';
 import { newRule } from './rules.js';
@@ -137,7 +138,8 @@ export class PhoneMemory {
         const cast = (this.mem && this.mem.cast) || {}; const n = slug(raw); if (!n) return '';
         if (cast[n]) return n;
         const merged = (this.mem.mergedIds || {})[n]; if (merged && cast[merged]) return merged;
-        for (const c of Object.values(cast)) if ([c.name, c.handle, ...(c.aliases || [])].some(x => slug(x) === n)) return c.id;
+        for (const c of Object.values(cast)) if ([c.name, c.handle, ...(c.aliases || []), ...revealedNames(c)].some(x => slug(x) === n)) return c.id;
+        { const sid = secretOwner(cast, raw); if (sid) return sid; } // a secret real name still finds its person
         for (const c of Object.values(cast)) for (const [oid, nk] of Object.entries(c.nick || {})) if (cast[oid] && slug(nk) === n) return oid;
         return '';
     }
@@ -192,6 +194,8 @@ export class PhoneMemory {
             if (!seed && source === 'ai' && this.autoAccept && !this.autoAccept()) cur.pending = true; // waits for the user's OK (still usable in the story)
         }
         const userOwned = cur.locked; // the user edited it by hand: AI only fills blanks
+        // a secret real name never renames anyone and never becomes a visible other name
+        if (existed && (isSecretName(cur, p.name) || isSecretName(cur, p.handle) || (Array.isArray(p.aliases) && p.aliases.some(a => isSecretName(cur, a))))) { p = Object.assign({}, p); if (isSecretName(cur, p.name)) delete p.name; if (isSecretName(cur, p.handle)) delete p.handle; if (Array.isArray(p.aliases)) p.aliases = p.aliases.filter(a => !isSecretName(cur, a)); }
         // a known person mentioned under another name keeps their name; the new one becomes another name for them
         if (existed && p.name && slug(p.name) !== slug(cur.name || id) && !(cur.aliases || []).some(x => slug(x) === slug(p.name)) || (existed && p.name && cur.name && slug(p.name) !== slug(cur.name))) { cur.aliases = [...new Set([...(cur.aliases || []), String(p.name)])].slice(0, 12); p = Object.assign({}, p); delete p.name; if (p.handle && cur.handle) delete p.handle; }
         for (const k of ['name', 'handle', 'texting', 'bio', 'emoji', 'work', 'avatar', 'bgDay', 'bgNight', 'avatarId', 'colors', 'overlays', 'look']) {
@@ -200,6 +204,7 @@ export class PhoneMemory {
             cur[k] = p[k];
         }
         if (Array.isArray(p.aliases)) cur.aliases = [...new Set([...(cur.aliases || []), ...p.aliases.map(String).filter(Boolean)])].slice(0, 12);
+        scrubAliases(cur);
         if (p.rel) cur.rel = Object.assign({}, p.rel, cur.rel || {});
         if (p.nick) cur.nick = Object.assign({}, p.nick, cur.nick || {});
         if (p.kind && ['character', 'npc', 'entity'].includes(p.kind) && !(userOwned && cur.kind)) cur.kind = p.kind;
