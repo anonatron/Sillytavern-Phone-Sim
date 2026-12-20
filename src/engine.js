@@ -134,6 +134,7 @@ export function createEngine(story, opts = {}) {
     const addAlias = (a, c) => { const n = norm(a); if (n && !ALIAS[n]) ALIAS[n] = c.key; };
     CHARACTERS.forEach(c => [c.id, c.name, c.handle, ...(c.aliases || []), ...((c.secret && Array.isArray(c.secret.names)) ? c.secret.names : [])].forEach(a => addAlias(a, c))); // secret names resolve but are never listed
     CHARACTERS.forEach(c => String(c.name || '').split(/\s+/).forEach(w => { if (w.length >= 4) addAlias(w, c); }));
+    Object.entries(story.renamedIds || {}).forEach(([o, n]) => { const c = CHARACTERS.find(x => x.id === n); if (c) addAlias(o, c); }); // old ids (v4.30.1): only old records use them, real names win
     const DEFAULT_CHAR = { key: 'DEFAULT', id: 'unknown', name: 'Chat', handle: 'Chat', aliases: [], rel: {}, nick: {}, overlays: [], palette: DEFAULT_PALETTE };
 
     function getCharKnown(raw) { const k = ALIAS[norm(raw)]; return k ? CHAR_BY_KEY[k] : null; }

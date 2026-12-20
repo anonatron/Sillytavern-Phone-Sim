@@ -291,6 +291,7 @@ export class MediaLibrary {
                 tags = r.src === 'sprite' ? [String(r.file).toLowerCase()] : [];
             }
             const o = ov[it.key] || {};
+            if (owner && this.renamed && this.renamed[owner] && !castIds.has(owner)) owner = this.renamed[owner]; // file written under an old id (v4.30.1)
             if (o.owner != null) { owner = o.owner; why = 'set by you'; }
             if (o.kind) kind = o.kind;
             if (Array.isArray(o.tags)) tags = o.tags;

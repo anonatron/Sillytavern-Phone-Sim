@@ -214,8 +214,11 @@ const clean = o => Object.fromEntries(Object.entries(o || {}).filter(([, v]) => 
 export function buildStory() {
     const lib = library(), mem = state.memory.mem;
     const byId = new Map((lib.characters || []).map(c => [c.id, JSON.parse(JSON.stringify(c))]));
+    // renamed ids (v4.30.1): the library entry under the old id belongs to the renamed person, not to a second character
+    const renamed = (mem && mem.renamedIds) || {}; const oldOf = {};
+    for (const [o, n] of Object.entries(renamed)) { if (byId.has(o) && !(mem.cast || {})[o]) { const b = byId.get(o); byId.delete(o); b.aliases = (b.aliases || []).filter(a => String(a).toLowerCase().replace(/[^a-z0-9]+/g, '') !== o); if (!byId.has(n)) oldOf[n] = Object.assign(b, { id: n }); } }
     for (const c of Object.values((mem && mem.cast) || {})) {
-        const base = byId.get(c.id) || {};
+        const base = byId.get(c.id) || oldOf[c.id] || {};
         const cc = clean(c); if (!(S().integrations.bunnymo.enabled && S().integrations.bunnymo.useInPrompts)) delete cc.tags;
         byId.set(c.id, Object.assign({}, base, cc, {
             aliases: [...new Set([...(base.aliases || []), ...(c.aliases || []), ...NAMES.revealedNames(c)])].filter(a => !NAMES.isSecretName(c, a)),
@@ -228,7 +231,7 @@ export function buildStory() {
     const own = (mem && mem.groups) || []; const ownKeys = new Set(own.map(g => String(g.name).toLowerCase()));
     const groups = [...(lib.groups || []).filter(g => !ownKeys.has(String(g.name).toLowerCase())), ...own];
     const apps = withBuiltinApps(lib.apps);
-    return Object.assign({}, lib, { networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, appSkins: appSkinsNow(), look: Object.assign({ textSize: 1.15, frost: 0.55 }, S().phoneLook || {}), clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
+    return Object.assign({}, lib, { renamedIds: (mem && mem.renamedIds) || {}, networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, appSkins: appSkinsNow(), look: Object.assign({ textSize: 1.15, frost: 0.55 }, S().phoneLook || {}), clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
 }
 /** Library apps plus the built-ins every phone has (Mail, and from v4.27 the Forum). */
 function withBuiltinApps(apps) {
@@ -1691,6 +1694,16 @@ async function paintMedia(j, { request = '', owner = '', kind = '', eventId = ''
     await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
     return slot._key || '';
 }
+/** Give a character a new id that matches their (changed) name. Pictures they own follow them. */
+export async function renameCharacterId(oldId, newId) {
+    const M = state.memory; const id = M.rekeyChar(oldId, newId || ((M.mem.cast[oldId] || {}).name || '').split(/\s+/)[0]); if (!id || id === oldId) return id;
+    try { const lib = state.media; await lib.loadStore(); let n = 0;
+        for (const o of Object.values(lib.store.items || {})) { if (!o) continue; if (o.owner === oldId) { o.owner = id; n++; } (o.holders || []).forEach(h => { if (h && h.id === oldId) { h.id = id; n++; } }); }
+        if (n) await lib.saveStore(); } catch (e) { console.warn('[Phone Sim] rename pictures', e); }
+    M.save(); rebuildEngine(); updateInjection(); await scanMedia(); refreshPopout(); decorateAll();
+    return id;
+}
+export const staleIds = () => state.memory.staleIds();
 /** Merge two cast entries that are the same person (Phones & cast → "Same person?"). */
 export async function mergeCharacters(keep, drop) {
     const M = state.memory; if (!M.mergeChar(keep, drop)) return false;
@@ -3317,6 +3330,7 @@ const castSig = () => Object.keys((mem() && mem().cast) || {}).sort().join(',');
 let _mediaSig = '';
 /** Re-read every image source and match pictures to characters. */
 export async function scanMedia() {
+    state.media.renamed = (mem() && mem().renamedIds) || {};
     state.media.eventIds = ((mem() && mem().events) || []).map(e => e.id);
     await state.media.scan(castForMedia(), { chatKey: state.store.chatId || state.store.chatKey, chatId: state.store.chatId, legacyKey: state.store.chatKey });
     state.store.setAliases(state.media.store.files);
@@ -3326,6 +3340,7 @@ export async function scanMedia() {
 /** The cast changed: re-match the pictures already found (no new requests). */
 function rematchMedia() {
     if (!state.media.raw) return; const sig = castSig(); if (sig === _mediaSig) return; _mediaSig = sig;
+    state.media.renamed = (mem() && mem().renamedIds) || {};
     state.media.cast = castForMedia(); state.media.castIds = new Set(state.media.cast.map(c => c.id)); state.media.rebuild(); rebuildEngine();
 }
 /** Every photo shown on a phone so far: id -> [{ by, where, members, stamp, day, order, how }] (pov: skip chats deleted on that phone). */
@@ -3713,7 +3728,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

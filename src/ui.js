@@ -333,7 +333,7 @@ export async function openManager(focusId, opts = {}) {
             const c = sel && m.cast[sel]; const full = sel ? e.charById(sel) : null; const ph = sel ? M.phone(sel) : null;
             const libOnly = (lib().characters || []).filter(x => !m.cast[x.id] && !e.SYSTEM_IDS.has(x.id));
             body = `${watcherPanel(M, api)}${canonPanel(M, api)}${npcPanel(M, api)}<div class="phx-cast">
-        <div class="phx-cast-list">${duplicatesNote(M, api)}
+        <div class="phx-cast-list">${staleIdsNote(api)}${duplicatesNote(M, api)}
           ${(() => { const pend = api.pendingCast(); return pend.length ? `<div class="phx-note">🆕 ${pend.length} new character${pend.length === 1 ? '' : 's'} found: ${esc(pend.slice(0, 4).map(c => c.name || c.id).join(', '))}${pend.length > 4 ? '…' : ''}<div class="phx-row"><button class="menu_button phx-mini" data-act="keepnew">✓ Keep all</button><button class="menu_button phx-mini" data-tab="images">Review</button></div></div>` : ''; })()}
           <select class="text_pole" data-kindfilter>${[['', 'Everyone'], ['character', '👤 Characters'], ['npc', '🧍 NPCs'], ['entity', '🏢 Entities']].map(([k, l]) => `<option value="${k}" ${kindFilter === k ? 'selected' : ''}>${l} (${k ? castIds.filter(id => kindOf(m.cast[id]) === k).length : castIds.length})</option>`).join('')}</select>
           ${castIds.filter(id => !kindFilter || kindOf(m.cast[id]) === kindFilter).map(id => { const x = e.charById(id); return `<div class="phx-cast-item ${id === sel ? 'is-on' : ''}" data-sel="${esc(id)}"><img src="${esc(e.avatarUrl(x))}" onerror="this.style.visibility='hidden'"><span>${esc(x.name)}${m.cast[id].pending ? '<span class="phx-pendbadge" title="Found by the story; waiting for your OK">new</span>' : ''}<small>${kindIcon(m.cast[id])} ${m.cast[id].hasPhone === false ? 'no phone' : esc(x.handle)}${m.cast[id].outreach && m.cast[id].outreach.enabled ? ' · 📤' : ''}</small></span></div>`; }).join('') || '<small>No characters yet. They appear here as the story introduces them, or use Detect.</small>'}
@@ -348,6 +348,7 @@ export async function openManager(focusId, opts = {}) {
           <div class="phx-row"><img class="phx-big-ava" src="${esc(e.avatarUrl(full))}" onerror="this.style.visibility='hidden'"><div style="flex:1">
             <label>Name <input class="text_pole" data-f="name" value="${esc(c.name || full.name)}"></label>
             <label>Chat handle <input class="text_pole" data-f="handle" value="${esc(c.handle || full.handle)}"></label></div></div>
+          <div class="phx-row phx-idrow"><small class="phx-dim" title="The id is what Phone Sim uses inside: file names (${esc(sel)}__…), chat keys and the lists the AIs read. It should match the name you use now.">Id: <code>${esc(sel)}</code></small><input class="text_pole" data-rekeyid value="${esc(sel)}" style="max-width:12em"><button class="menu_button phx-mini" data-act="rekey">Change id</button>${(api.staleIds().find(x => x.id === sel) ? ` <small class="phx-warn">⚠ left over from an earlier name</small>` : '')}</div>
           <label class="checkbox_label"><input type="checkbox" data-f="hasPhone" ${c.hasPhone !== false ? 'checked' : ''}> Has a phone profile (shows up as a phone you can open)</label>
           ${profileSection(Object.assign({ id: sel }, c), m, api)}
           <div class="phx-grid2">
@@ -536,6 +537,17 @@ export async function openManager(focusId, opts = {}) {
         if (a === 'usagereset') { M.mem.usage = { calls: 0, inTok: 0, outTok: 0, images: 0, since: Date.now() }; M.save(); draw(); return; }
         if (a === 'restorechats' && sel) { api.restoreChats(sel); draw(); return; }
         if (a === 'keepnew') { api.acceptCast(api.pendingCast().map(c => c.id)); draw(); return; }
+        if (a === 'rekey' && sel) {
+            const want = (root.querySelector('[data-rekeyid]') || {}).value || ''; if (!want.trim() || slug(want) === sel) return;
+            if (!(await ctx().callGenericPopup(`<h3>Change ${esc(sel)} → ${esc(slug(want))}?</h3><p>Every reference in this chat's phone memory moves to the new id: chats, contacts, relationships, the web, groups, apps and picture owners. Old phone records and picture files under the old id still find this person, but the old id is no longer one of their names, so it can't pull in someone else's pictures or confuse the AIs.</p>`, ctx().POPUP_TYPE.CONFIRM))) return;
+            const nid = await api.renameCharacterId(sel, want); if (nid) { sel = nid; toastr.success('Id changed to ' + nid + '.', 'Phone Sim'); } draw(); return;
+        }
+        if (a === 'rekeyall') {
+            const list = api.staleIds(); if (!list.length) return;
+            if (!(await ctx().callGenericPopup(`<h3>Update ${list.length} ids to match the names?</h3><p>${list.map(x => `<code>${esc(x.id)}</code> → <code>${esc(x.suggest)}</code> (${esc(x.name)})`).join('<br>')}</p><p>All references in this chat move with them. Old records and picture files still find each person.</p>`, ctx().POPUP_TYPE.CONFIRM))) return;
+            for (const x of list) { const nid = await api.renameCharacterId(x.id, x.suggest); if (sel === x.id) sel = nid; }
+            toastr.success(`${list.length} ids updated.`, 'Phone Sim'); draw(); return;
+        }
         if (a === 'keepone' && sel) { api.acceptCast([sel]); draw(); return; }
         if (a === 'dismissone' && sel) { api.dismissCast([sel]); sel = null; draw(); return; }
         if (a === 'bunny') { const n = await api.attachBunnyTags(); toastr.info(n ? `Tags attached to ${n} profile${n > 1 ? 's' : ''}.` : 'No new BunnyMo tags found for these profiles.', 'Phone Sim'); draw(); return; }
@@ -632,4 +644,10 @@ function secretSection(c, m, api) {
       <label class="checkbox_label" title="On: the AIs are told the exact name to avoid, which helps when a lorebook or the card uses it. Off: they are only told to use the known name."><input type="checkbox" data-sec="tellReal" ${(api.S().names || {}).tellReal !== false ? 'checked' : ''}> Tell the AIs which name to avoid (all characters)</label>
       <label class="checkbox_label"><input type="checkbox" data-sec="revealed" ${sc.revealed ? 'checked' : ''}> Revealed: the secret is out, treat these as normal other names</label>` : ''}
     </details>`;
+}
+
+/** People whose id is left over from an earlier name. */
+function staleIdsNote(api) {
+    const list = api.staleIds(); if (!list.length) return '';
+    return `<div class="phx-note">⚠ ${list.length === 1 ? 'One person still uses' : list.length + ' people still use'} an id from an earlier name: ${list.map(x => `<code>${esc(x.id)}</code> (now ${esc(x.name)})`).join(', ')}. <button class="menu_button phx-mini" data-act="rekeyall">Update ids</button></div>`;
 }

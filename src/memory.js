@@ -181,11 +181,51 @@ export class PhoneMemory {
         delete m.cast[drop];
         return true;
     }
+    /**
+     * Give a character a new id (v4.30.1): when the name was changed, the old id kept showing up in prompts, file names and
+     * picture matching. Every reference in this chat's phone memory is rewritten. The old id is NOT kept as another name
+     * (it may belong to someone else); m.renamedIds[old] = new only lets old phone records and picture files find them.
+     */
+    rekeyChar(oldId, newId) {
+        const m = this.mem; if (!m || !m.cast[oldId]) return '';
+        let id = slug(newId); if (!id) return ''; if (id === oldId) return oldId;
+        if (m.cast[id]) { let i = 2; while (m.cast[id + i]) i++; id = id + i; }
+        const PROSE = new Set(['text', 'desc', 'bio', 'texting', 'look', 'summary', 'title', 'body', 'content', 'prompt', 'name', 'handle', 'label', 'msg', 'caption', 'brief', 'why', 'note', 'notes', 'html', 'css', 'js', 'raw', 'aliases', 'places', 'area', 'role', 'work']);
+        const swapKey = k => { if (k === oldId) return id; if (k.includes('+')) { const pre = k.match(/^[A-Z]:/) ? k.slice(0, 2) : ''; const parts = k.slice(pre.length).split('+'); if (parts.includes(oldId)) return pre + parts.map(x => x === oldId ? id : x).sort().join('+'); } return k; };
+        const walk = (o, depth) => {
+            if (!o || typeof o !== 'object' || depth > 12) return o;
+            if (Array.isArray(o)) { for (let i = 0; i < o.length; i++) { if (o[i] === oldId) o[i] = id; else walk(o[i], depth + 1); } return o; }
+            for (const k of Object.keys(o)) {
+                const v = o[k]; const nk = PROSE.has(k) ? k : swapKey(k);
+                if (typeof v === 'string') { if (!PROSE.has(k) && v === oldId) o[k] = id; else if (!PROSE.has(k) && /^[A-Z]:[^ ]*\+/.test(v)) o[k] = swapKey(v); }
+                else walk(v, depth + 1);
+                if (nk !== k) { if (!(nk in o)) o[nk] = o[k]; delete o[k]; }
+            }
+            return o;
+        };
+        const c = m.cast[oldId]; delete m.cast[oldId];
+        for (const [k, v] of Object.entries(m)) if (k !== 'cast' && k !== 'renamedIds' && k !== 'mergedIds') walk(v, 0);
+        walk(m.cast, 0); // other people's rel/nick/num/feel/knows keyed by this id
+        c.id = id; m.cast[id] = c; walk(c, 0);
+        c.aliases = (c.aliases || []).filter(a => slug(a) !== oldId);
+        const R = m.renamedIds = m.renamedIds || {}; R[oldId] = id; for (const [k, v] of Object.entries(R)) if (v === oldId) R[k] = id;
+        for (const [k, v] of Object.entries(m.mergedIds || {})) if (v === oldId) m.mergedIds[k] = id;
+        return id;
+    }
+    /** People whose id no longer fits their name (left over from an earlier name). */
+    staleIds() {
+        const m = this.mem; if (!m) return [];
+        return Object.values(m.cast || {}).filter(c => c.name && !c.virtual && !['user', 'unknown'].includes(c.id)).filter(c => {
+            const words = String(c.name).toLowerCase().replace(/['"]/g, '').split(/[^a-z0-9]+/).filter(Boolean); const full = slug(c.name);
+            return !(c.id === full || words.includes(c.id) || full.startsWith(c.id) || (c.handle && slug(c.handle) === c.id) || /\d$/.test(c.id) && full.startsWith(c.id.replace(/\d+$/, '')));
+        }).map(c => ({ id: c.id, name: c.name, suggest: slug(String(c.name).split(/\s+/)[0]) || slug(c.name) }));
+    }
     upsertChar(p, source) {
         if (!this.mem || !p) return null;
         // one identity per person: reuse whoever already answers to this id, name or any alias
         let id = (p.id && this.resolveId(p.id)) || (p.name && this.resolveId(p.name)) || (Array.isArray(p.aliases) ? p.aliases.map(a => this.resolveId(a)).find(Boolean) : '') || slug(p.id || p.name);
         if (!id) return null;
+        { const R = this.mem.renamedIds || {}; if (!this.mem.cast[id] && R[id] && this.mem.cast[R[id]]) { const o = id; id = R[id]; p = Object.assign({}, p); if (slug(p.name) === o) delete p.name; if (slug(p.handle) === o) delete p.handle; if (Array.isArray(p.aliases)) p.aliases = p.aliases.filter(a => slug(a) !== o); } } // an old id never brings back a second person
         if (!this.mem.cast[id] && (this.mem.blocked || []).includes(id) && source !== 'user') return null;
         let cur = this.mem.cast[id]; const existed = !!cur;
         if (!cur) { // first time this character shows up in this chat: start from the library entry if there is one
