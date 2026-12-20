@@ -24,7 +24,7 @@ import { normalizeSheet, worldBlock, mergePulled } from './src/world.js';
 import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeywords, dateMatches } from './src/events.js';
 import { newQuest, pickSeed, seedBlock, recordSeed, checkAdvance } from './src/quests.js';
 import { defaultImageSettings, findSlots, templatePrompt, underCaps, slashSafe, customEndpoint, fileSafe, idToWords } from './src/images.js';
-import { KINDS, FILL_FIELDS, normalizeProfile, hasNumber, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf } from './src/profiles.js';
+import { KINDS, FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf } from './src/profiles.js';
 import { newRule, ruleHolds, markRule, scopeIds, ruleSummary, PHOTO_WHERE } from './src/rules.js';
 import { KITS, KIT_LEVERS, kitDefaults, kitCode } from './src/appkits.js';
 import { defaultIntegrationSettings, parseBunnyBlocks, tagsFor, skipKeywords, tunnelVisionInstalled, desInstalled, desTracker, DES_EVENT } from './src/integrations.js';
@@ -194,7 +194,8 @@ export function buildStory() {
         const cc = clean(c); if (!(S().integrations.bunnymo.enabled && S().integrations.bunnymo.useInPrompts)) delete cc.tags;
         byId.set(c.id, Object.assign({}, base, cc, {
             aliases: [...new Set([...(base.aliases || []), ...(c.aliases || [])])],
-            rel: Object.assign({}, base.rel || {}, c.rel || {}), nick: Object.assign({}, base.nick || {}, c.nick || {}),
+            ...(() => { const L = effectiveLinks(c, mem.cast); return { rel: Object.assign({}, base.rel || {}, L.rel), num: L.num, relVia: L.via, relNets: Object.entries(c.netRel || {}).map(([nid, v]) => ({ name: ((mem.networks || []).find(n => n.id === nid) || {}).name || nid, type: v.type, number: v.number })) }; })(),
+            nick: Object.assign({}, base.nick || {}, c.nick || {}),
             colors: c.colors && Object.keys(c.colors).length ? Object.assign({}, base.colors || {}, c.colors) : base.colors,
         }));
     }
@@ -1563,7 +1564,7 @@ export async function generateBacklog(pov, { force = false } = {}) {
     const ph = state.memory.phone(pov); if (ph.backlog && !force) return ph.backlog;
     state.backlogBusy = state.backlogBusy || {}; if (state.backlogBusy[pov]) return null; state.backlogBusy[pov] = true;
     try {
-        const e = E(); const me = e.charById(pov); const c = m.cast[pov];
+        const e = E(); const me = e.charById(pov); const c = Object.assign({}, m.cast[pov], effectiveLinks(m.cast[pov], m.cast));
         const contacts = Object.keys(Object.assign({}, c.rel || {}, c.nick || {}, c.num || {})).filter(id => id !== pov && m.cast[id] && hasNumber(c, id)).slice(0, Math.max(1, Number(s.flavorChats) || 4) + 2);
         if (!contacts.length) { ph.backlog = { dms: {}, groups: {}, at: Date.now() }; state.memory.save(); return ph.backlog; }
         const who = id => { const x = e.charById(id); const cc = m.cast[id] || {}; return `${id} | ${x.name} | saved as "${(c.nick || {})[id] || x.name}" | owner is their ${(c.rel || {})[id] || 'contact'}${cc.bio ? ' | ' + cc.bio : ''}${cc.texting ? ' | texts: ' + cc.texting : ''}`; };
@@ -2251,7 +2252,7 @@ async function runPhotoRule(r, env, force) {
     const where = t.where || 'dm';
     let to = [...(t.sendTo || []), ...netMembers(t.sendToNet)]; if (!to.length && ['dm', 'group', 'email'].includes(where)) to = [pov];
     to = [...new Set(to)].filter(id => id !== sender && m.cast[id] && !never.has(id));
-    if (where === 'dm') to = to.filter(id => hasNumber(m.cast[sender], id) || force);
+    if (where === 'dm') { const L = Object.assign({}, m.cast[sender], effectiveLinks(m.cast[sender], m.cast)); to = to.filter(id => hasNumber(L, id) || force); }
     if (['dm', 'group', 'email'].includes(where) && !to.length) { if (force) toastr.info(`Rule “${r.name}”: nobody to send it to (check "has number" and "never share with").`, 'Phone Sim'); return 'skip'; }
     const c = m.clock || {}; const stamp = c.day ? `Day ${c.day}${c.time ? ', ' + c.time : ''}` : '';
     const desc = String(it.desc || '').replace(/^[^:]*:\s*/, '');

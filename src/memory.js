@@ -306,7 +306,7 @@ export class PhoneMemory {
         if (n.group) this.linkGroup(id, n.group, true);
         return cur;
     }
-    removeNetwork(id) { if (!this.mem) return; this.mem.networks = (this.mem.networks || []).filter(x => x.id !== id); Object.values(this.mem.cast).forEach(c => { if (c.networks) delete c.networks[id]; }); }
+    removeNetwork(id) { if (!this.mem) return; this.mem.networks = (this.mem.networks || []).filter(x => x.id !== id); Object.values(this.mem.cast).forEach(c => { if (c.networks) delete c.networks[id]; if (c.netRel) delete c.netRel[id]; }); }
     join(charId, netId, role) { const c = this.mem && this.mem.cast[charId]; if (!c) return; c.networks = c.networks || {}; c.networks[netId] = Object.assign({}, c.networks[netId] || {}, role != null ? { role } : {}); this.networkToGroup(netId); }
     leave(charId, netId) { const c = this.mem && this.mem.cast[charId]; if (c && c.networks) { delete c.networks[netId]; this.networkToGroup(netId, charId); } }
     /** Tick / untick one person in a group chat (from their profile). Library groups are copied into this chat first. */

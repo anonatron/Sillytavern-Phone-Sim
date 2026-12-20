@@ -17,13 +17,24 @@ function personOptions(m, api, selfId, cur, taken) {
         const list = ids.filter(id => kindOf(m.cast[id]) === k && (id === cur || !taken.has(id))).sort((a, b) => e.charById(a).name.localeCompare(e.charById(b).name));
         return list.length ? `<optgroup label="${l}">${list.map(id => `<option value="${esc(id)}" ${id === cur ? 'selected' : ''}>${esc(e.charById(id).name)}</option>`).join('')}</optgroup>` : '';
     }).join('');
-    return `<option value="">Choose a person…</option>${groups}<option value="__new">＋ New person…</option>`;
+    const nets = (m.networks || []).filter(n => cur === 'net:' + n.id || !taken.has('net:' + n.id));
+    const netGroup = nets.length ? `<optgroup label="Networks (everyone in it)">${nets.map(n => { const k = Object.values(m.cast).filter(x => x.id !== selfId && x.networks && x.networks[n.id]).length; return `<option value="net:${esc(n.id)}" ${cur === 'net:' + n.id ? 'selected' : ''}>🕸 ${esc(n.name)} (${k})</option>`; }).join('')}</optgroup>` : '';
+    return `<option value="">Choose a person or network…</option>${groups}${netGroup}<option value="__new">＋ New person…</option>`;
 }
 
 export function peopleSection(c, m, api) {
     const rows = peopleRows(c); const n = blanks[c.id] || 0; const types = relTypes(m, api.S());
     const taken = new Set(rows.map(r => r.id)); const e = api.E();
-    const row = (r, i) => `<div class="phx-prow" data-prow="${i}">
+    const netName = id => ((m.networks || []).find(n => 'net:' + n.id === id) || {}).name || id.slice(4);
+    const netMembersOf = id => Object.values(m.cast).filter(x => x.id !== c.id && x.networks && x.networks[id.slice(4)]);
+    const row = (r, i) => String(r.id).startsWith('net:') ? `<div class="phx-prow is-net" data-prow="${i}">
+        <select class="text_pole" data-pp="id">${personOptions(m, api, c.id, r.id, taken)}</select>
+        <select class="text_pole" data-pp="type" title="What ${esc(c.name || c.id)} is to each of them"><option value="">${esc(c.name || c.id)} is their…</option>${[...new Set([...types, ...(r.type ? [r.type] : [])])].map(t => `<option value="${esc(t)}" ${t === r.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}<option value="__custom">＋ Custom…</option></select>
+        <label class="checkbox_label phx-pnum" title="Everyone in this network is in their contacts"><input type="checkbox" data-pp="number" ${r.number ? 'checked' : ''}> has numbers</label>
+        <input class="text_pole" data-pp="savedAs" disabled placeholder="saved as: each person's own name">
+        <span></span>
+        <button class="menu_button phx-mini" data-pa="remove" title="Remove this network row">✕</button>
+        <small class="phx-pnetwho">Everyone in ${esc(netName(r.id))}: ${netMembersOf(r.id).map(x => esc(x.name || x.id) + (rows.some(o => o.id === x.id) ? ' <i>(own row)</i>' : '')).join(', ') || 'no members yet'}. A row for one person below overrides this.</small></div>` : `<div class="phx-prow" data-prow="${i}">
         <select class="text_pole" data-pp="id">${personOptions(m, api, c.id, r.id, taken)}</select>
         <select class="text_pole" data-pp="type" title="What ${esc(c.name || c.id)} is to them"><option value="">${esc(c.name || c.id)} is their…</option>${[...new Set([...types, ...(r.type ? [r.type] : [])])].map(t => `<option value="${esc(t)}" ${t === r.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}<option value="__custom">＋ Custom…</option></select>
         <label class="checkbox_label phx-pnum" title="They have each other's number: shows in Contacts, can text and call"><input type="checkbox" data-pp="number" ${r.number ? 'checked' : ''}> has number</label>
@@ -32,9 +43,9 @@ export function peopleSection(c, m, api) {
         <button class="menu_button phx-mini" data-pa="remove" title="Remove this row">✕</button></div>`;
     const all = [...rows, ...Array.from({ length: n }, () => ({ id: '', type: '', number: true, savedAs: '' }))];
     return `<div class="phx-people" data-people="${esc(c.id)}">
-      <b>People in ${esc(c.name || c.id)}'s life</b> <small>Each row reads “${esc(c.name || c.id)} is their ___”: what ${esc(c.name || c.id)} is TO that person. Only people with “has number” are phone contacts.</small>
+      <b>People in ${esc(c.name || c.id)}'s life</b> <small>Each row reads “${esc(c.name || c.id)} is their ___”: what ${esc(c.name || c.id)} is TO that person. Only people with “has number” are phone contacts. Pick a 🕸 network to add everyone in it at once; a row for one person overrides the network row for them.</small>
       <div class="phx-prows">${all.map(row).join('') || '<small>No one yet.</small>'}</div>
-      <div class="phx-row"><button class="menu_button phx-mini" data-pa="add">＋ Add person</button>${api.S().fillerMode === 'ai' ? `<button class="menu_button phx-mini" data-pa="backlog" title="Rewrite the older chats on this phone from these people">↻ Rewrite older chats</button>` : ''}</div>
+      <div class="phx-row"><button class="menu_button phx-mini" data-pa="add">＋ Add person or network</button>${api.S().fillerMode === 'ai' ? `<button class="menu_button phx-mini" data-pa="backlog" title="Rewrite the older chats on this phone from these people">↻ Rewrite older chats</button>` : ''}</div>
       <details class="phx-padv"><summary>Advanced: edit as text</summary>
         <div class="phx-grid2">
           <label>Relationships <small>(id = what ${esc(c.name || c.id)} is to them)</small><textarea class="text_pole" rows="4" data-kv="rel">${esc(kvToText(c.rel))}</textarea></label>

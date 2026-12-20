@@ -866,9 +866,10 @@ export function createEngine(story, opts = {}) {
             if (c.activity) { const a = c.activity, l = v => (v >= 80 ? 'very active' : v >= 55 ? 'active' : v >= 30 ? 'occasional' : v > 0 ? 'rare' : 'never'); bits.push(`activity – groups: ${l(a.groups)}, social: ${l(a.social)}, reactions: ${l(a.reacts)}`); }
             if (c.tags) bits.push('traits (BunnyMo tags): ' + String(c.tags).slice(0, 400));
             if (c.texting) bits.push('texts: ' + c.texting);
-            const rel = Object.entries(c.rel || {}).map(([k, v]) => `${v} to ${k}`).join(', '); if (rel) bits.push('is: ' + rel);
+            const via = c.relVia || {};
+            const rel = Object.entries(c.rel || {}).filter(([k]) => !via[k]).map(([k, v]) => `${v} to ${k}`).concat((c.relNets || []).map(n => `${n.type || 'connected'} to everyone in ${n.name}${n.number ? ' (has their numbers)' : ''}`)).join(', '); if (rel) bits.push('is: ' + rel);
             const nick = Object.entries(c.nick || {}).map(([k, v]) => `${k}→"${v}"`).join(', '); if (nick) bits.push('saved as: ' + nick);
-            const noNum = Object.keys(Object.assign({}, c.rel || {}, c.num || {})).filter(k => !hasNum(c, k)); if (noNum.length) bits.push('does NOT have the number of: ' + noNum.join(', ') + ' (no texts or calls between them)');
+            const noNum = Object.keys(Object.assign({}, c.rel || {}, c.num || {})).filter(k => !via[k] && !hasNum(c, k)); if (noNum.length) bits.push('does NOT have the number of: ' + noNum.join(', ') + ' (no texts or calls between them)');
             return '- ' + bits.join(' | ');
         }).join('\n');
     }

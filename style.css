@@ -184,3 +184,5 @@
 .phx-povmark, .custom-phx-povmark { text-align: center; font-size: .8em; letter-spacing: .12em; text-transform: uppercase; opacity: .65; margin: 1em 0 .6em; }
 .phx-povmark::before, .phx-povmark::after, .custom-phx-povmark::before, .custom-phx-povmark::after { content: '—'; margin: 0 .6em; opacity: .6; }
 .phx-style label { display: flex; flex-direction: column; gap: 2px; }
+.phx-prow.is-net { border-left: 3px solid var(--SmartThemeQuoteColor, #8b5cf6); padding-left: 4px; }
+.phx-pnetwho { grid-column: 1 / -1; opacity: .75; }

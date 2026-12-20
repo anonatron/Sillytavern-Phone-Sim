@@ -149,13 +149,32 @@ export function relTypes(mem, settings) {
 /** One row per person this character has a relationship with, a number for, or a nickname for. */
 export function peopleRows(c) {
     const ids = [...new Set([...Object.keys(c.rel || {}), ...Object.keys(c.nick || {}), ...Object.keys(c.num || {})])];
-    return ids.map(id => ({ id, type: (c.rel || {})[id] || '', number: hasNumber(c, id), savedAs: (c.nick || {})[id] || '' }));
+    const nets = Object.entries(c.netRel || {}).map(([nid, v]) => ({ id: 'net:' + nid, net: nid, type: (v && v.type) || '', number: !!(v && v.number), savedAs: '' }));
+    return [...nets, ...ids.map(id => ({ id, type: (c.rel || {})[id] || '', number: hasNumber(c, id), savedAs: (c.nick || {})[id] || '' }))];
+}
+/**
+ * Relationships and numbers as the phones see them: a network row ("everyone in Hero Agency: colleague, has numbers")
+ * fills in every member of that network; a row for one person always wins over the network row.
+ * Returns { rel, num, via } where via[id] = network id that supplied the link.
+ */
+export function effectiveLinks(c, cast) {
+    const rel = Object.assign({}, c.rel || {}); const num = Object.assign({}, c.num || {}); const via = {};
+    const own = new Set([...Object.keys(c.rel || {}), ...Object.keys(c.num || {}), ...Object.keys(c.nick || {})]);
+    for (const [nid, v] of Object.entries(c.netRel || {})) {
+        for (const o of Object.values(cast || {})) {
+            if (!o || o.id === c.id || !o.networks || !o.networks[nid] || own.has(o.id) || via[o.id]) continue;
+            if (v && v.type) rel[o.id] = v.type;
+            num[o.id] = !!(v && v.number); via[o.id] = nid;
+        }
+    }
+    return { rel, num, via };
 }
 /** Write the rows back to rel / nick / num on the profile. */
 export function setPeopleRows(c, rows) {
-    c.rel = {}; c.nick = {}; c.num = {};
+    c.rel = {}; c.nick = {}; c.num = {}; c.netRel = {};
     for (const r of rows || []) {
         if (!r || !r.id || r.id === c.id) continue;
+        if (String(r.id).startsWith('net:')) { c.netRel[r.id.slice(4)] = { type: String(r.type || '').trim().toLowerCase(), number: !!r.number }; continue; }
         if (r.type) c.rel[r.id] = String(r.type).trim().toLowerCase();
         c.num[r.id] = !!r.number;
         if (r.number && r.savedAs && String(r.savedAs).trim()) c.nick[r.id] = String(r.savedAs).trim();
