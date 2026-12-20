@@ -9,8 +9,18 @@ function toText(res) {
     if (res == null) return '';
     if (typeof res === 'string') return res;
     if (typeof res.content === 'string') return res.content;
-    if (res.choices && res.choices[0]) return res.choices[0].message?.content ?? res.choices[0].text ?? '';
+    if (Array.isArray(res.content)) return res.content.filter(x => x && x.type === 'text').map(x => x.text).join('');
+    if (res.choices && res.choices[0]) { const m = res.choices[0].message; const c = m ? m.content : res.choices[0].text; return Array.isArray(c) ? c.map(x => (x && x.text) || '').join('') : (c ?? ''); }
+    if (res.candidates && res.candidates[0]) return ((res.candidates[0].content || {}).parts || []).map(x => x.text || '').join('');
+    if (typeof res.output === 'string') return res.output;
     return String(res);
+}
+/** Why the API ended the last reply ('stop', 'length', 'max_tokens', …) when the source tells us; '' otherwise. */
+let lastFinish = '';
+export const lastFinishReason = () => lastFinish;
+function finishOf(res) {
+    if (!res || typeof res !== 'object') return '';
+    return String((res.choices && res.choices[0] && res.choices[0].finish_reason) || res.stop_reason || (res.candidates && res.candidates[0] && res.candidates[0].finishReason) || res.finish_reason || '');
 }
 
 /**
@@ -23,10 +33,10 @@ export async function callPhoneAI(p, s, o = {}) {
     const maxTokens = o.maxTokens || Number(s.ai.maxTokens) || 1600;
     const messages = [{ role: 'system', content: p.system }, { role: 'user', content: p.user }];
     const source = s.ai.source || 'main';
-    let raw;
+    let raw; lastFinish = '';
     if (source === 'profile') {
         if (!s.ai.profileId) throw new Error('Pick a connection profile in Phone Sim settings.');
-        raw = await c.ConnectionManagerRequestService.sendRequest(s.ai.profileId, messages, maxTokens, { stream: false, signal: o.signal || null, extractData: true, includePreset: !!s.ai.usePreset, includeInstruct: true });
+        raw = await c.ConnectionManagerRequestService.sendRequest(s.ai.profileId, messages, maxTokens, { stream: false, signal: o.signal || null, extractData: !o.rawFinish, includePreset: !!s.ai.usePreset, includeInstruct: true });
     } else if (source === 'custom') {
         if (!s.ai.customUrl || !s.ai.customModel) throw new Error('Set the custom endpoint URL and model in Phone Sim settings.');
         const payload = {
@@ -34,10 +44,12 @@ export async function callPhoneAI(p, s, o = {}) {
             max_tokens: maxTokens, temperature: Number(s.ai.temperature ?? 0.9),
         };
         if (s.ai.customKey) payload.custom_include_headers = `Authorization: "Bearer ${String(s.ai.customKey).replace(/"/g, '')}"`;
-        raw = await c.ChatCompletionService.processRequest(payload, {}, true, o.signal || null);
+        raw = await c.ChatCompletionService.processRequest(payload, {}, !o.rawFinish, o.signal || null);
     } else {
         raw = await c.generateRaw({ prompt: p.user, systemPrompt: p.system, responseLength: maxTokens, trimNames: false });
     }
+    lastFinish = finishOf(raw);
+    if (o.rawFinish) console.log(`[Phone Sim] ${source} reply: finish_reason=${lastFinish || '?'}, max_tokens sent=${maxTokens}`);
     const text = toText(raw).trim();
     if (!text) throw new Error('The phone AI returned an empty reply.');
     return text;
@@ -90,6 +102,8 @@ export async function callVisionAI(prompt, b64, s) {
         if (key) payload.custom_include_headers = `Authorization: "Bearer ${String(key).replace(/"/g, '')}"`;
         raw = await c.ChatCompletionService.processRequest(payload, {}, true, null);
     }
+    lastFinish = finishOf(raw);
+    if (o.rawFinish) console.log(`[Phone Sim] ${source} reply: finish_reason=${lastFinish || '?'}, max_tokens sent=${maxTokens}`);
     const text = toText(raw).trim(); if (!text) throw new Error('The picture reader returned nothing.');
     return text;
 }

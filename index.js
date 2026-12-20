@@ -16,7 +16,7 @@ import { ImageStore, chatKeyFor, folderFor } from './src/imagestore.js';
 import { MediaLibrary, MEDIA_KINDS, SHAREABLE, SCHEMA_TYPES, schemaName } from './src/media.js';
 import { PhoneMemory } from './src/memory.js';
 import { STYLE_DEFAULTS, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, TIER_LABEL, SETTING_LABEL } from './src/style.js';
-import { callPhoneAI as callPhoneAIRaw, parseJsonLoose, callVisionAI, visionStatus, testVision } from './src/ai.js';
+import { callPhoneAI as callPhoneAIRaw, lastFinishReason, parseJsonLoose, callVisionAI, visionStatus, testVision } from './src/ai.js';
 import * as P from './src/prompts.js';
 import * as W from './src/watcher.js';
 import { initSettingsUi, openManager, syncSettingsUi } from './src/ui.js';
@@ -1893,7 +1893,7 @@ export async function scanCast() {
 function sectionWhole(kind, code) {
     const t = String(code || '').trim(); if (!t) return false;
     const bal = (o, c) => (t.split(o).length - t.split(c).length);
-    if (kind === 'JS') { try { new Function(t); return true; } catch (e) { return e instanceof SyntaxError ? false : bal('{', '}') === 0; } }
+    if (kind === 'JS') { try { new Function('return async function(){\n' + t + '\n}'); return true; } catch (e) { return e instanceof SyntaxError ? false : bal('{', '}') === 0; } }
     if (kind === 'CSS') return bal('{', '}') === 0 && /}\s*$/.test(t);
     if (kind === 'HTML') { const open = (t.match(/<(div|section|main|ul|form|header|footer|nav)\b/gi) || []).length; const close = (t.match(/<\/(div|section|main|ul|form|header|footer|nav)>/gi) || []).length; return open === close && />\s*$/.test(t); }
     return false;
@@ -1914,16 +1914,23 @@ function parseAppReply(text, { partial = false } = {}) {
 }
 /** App build/edit call: if the reply stops before the end, ask the model to continue from where it stopped (up to 3 times). */
 async function callAppAI(p, s, o = {}) {
-    let out = await callPhoneAI(p, s, o);
+    o = Object.assign({}, o, { rawFinish: true });
+    let out = await callPhoneAI(p, s, o); const finishes = [lastFinishReason()];
     for (let i = 0; i < 3; i++) {
         let j; try { j = parseAppReply(out, { partial: true }); } catch (e) { return parseAppReply(out); }
         if (j.complete) return j;
+        // the model says it finished on purpose: trust the code it wrote instead of asking for more
+        if (/^(stop|end_turn|stop_sequence|STOP|eos)$/.test(finishes[finishes.length - 1]) && (j.html != null || j.css != null || j.js != null) && i > 0) return Object.assign(j, { complete: true });
         console.log(`[Phone Sim] app reply stopped after ~${tokGuess(out)} tokens; asking the model to continue (${i + 1}/3)`);
         const more = await callPhoneAI({ system: p.system, user: `${p.user}\n\nYOUR REPLY SO FAR (it stopped before the end):\n${out}\n\nContinue exactly from the last character above. Do not repeat anything already written and do not add commentary. Finish the current section, add any remaining sections, and end with ===END===.` }, s, Object.assign({}, o, { noUndo: true }));
         const seam = String(more || '').replace(/^\s*```[a-z]*\n?/i, '');
-        out = out + (/^\s*===/.test(seam) ? '\n' : '') + seam;
+        out = out + (/^\s*===/.test(seam) ? '\n' : '') + seam; finishes.push(lastFinishReason());
     }
-    return parseAppReply(out);
+    try { return parseAppReply(out); } catch (err) {
+        const f = finishes.filter(Boolean);
+        if (f.some(x => /length|max_tokens|MAX_TOKENS/.test(x))) throw new Error(`Your API cut each reply short (finish reason "${f[f.length - 1]}") even though ${APP_TOKENS()} tokens were requested. The API, proxy or model has its own output cap. Check the model's max output and any proxy or provider limit.`);
+        throw err;
+    }
 }
 const APP_TOKENS = () => Math.max(1000, Number((S().ai.tokensByKind || {}).apps) || Number(S().ai.appTokens) || 8000);
 const appSys = sys => sys.split('{{appKB}}').join(String(Math.max(8, Math.round(APP_TOKENS() * 3 / 1000)))); // ~3 bytes of code per token
