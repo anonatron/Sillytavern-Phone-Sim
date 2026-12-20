@@ -118,10 +118,12 @@ export function activityHint(c) {
 /** Fields the AI can fill per profile (key, label, kind of value) */
 export const FILL_FIELDS = [
     ['name', 'Name'], ['handle', 'Chat handle'], ['aliases', 'Other names'], ['kind', 'Kind'], ['bio', 'Who they are'], ['texting', 'How they text'],
-    ['look', 'Look (for pictures)'], ['emoji', 'Icon emoji'], ['rel', 'Relationships (what they are to each person)'], ['num', 'Has their number'], ['nick', 'Saved in their phone as'], ['networks', 'Networks'],
+    ['look', 'Look (for pictures)'], ['emoji', 'Icon emoji'], ['rel', 'Relationships (what each person is to them)'], ['num', 'Has their number'], ['nick', 'Saved in their phone as'], ['networks', 'Networks'],
     ['activity', 'Activity levels'], ['outreach', 'Outreach (entities and NPCs)'], ['tags', 'BunnyMo tags'], ['bubbles', 'Bubble colours'],
+    ['outer', '🧠 Outer persona'], ['inner', '🧠 Inner world'], ['secrets', '🧠 Secrets'], ['beliefs', '🧠 Beliefs'],
 ];
-export const FILL_SOURCES = [['messages', 'Recent story messages'], ['card', 'Character card'], ['lore', 'Active lorebooks'], ['world', 'World sheet'], ['phone', 'Phone history (their texts)'], ['tags', 'BunnyMo tags found in lore and chat']];
+export const PSYCH_FIELDS = ['outer', 'inner', 'secrets', 'beliefs'];
+export const FILL_SOURCES = [['messages', 'Recent story messages (this chat)'], ['card', 'Character card'], ['lore', 'Lorebook entries about them'], ['world', 'World sheet'], ['phone', 'Phone history (their texts)'], ['tags', 'BunnyMo tags found in lore and chat']];
 
 /** Text bubble colours: "own" = this character's sent texts, "theirs" = texts others send them (on this character's phone). */
 const HEX_RE = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i;
@@ -133,8 +135,8 @@ export function bubblesOf(c) { return c && c.colors && c.colors.leftBorder ? { o
 /* ---------- people & contacts (v4.18) ---------- */
 export const REL_TYPES = ['close', 'friend', 'family', 'parent', 'child', 'partner', 'crush', 'ex', 'work', 'classmate', 'neighbour', 'rival', 'teacher', 'student', 'mentor', 'mentee', 'boss', 'employee', 'enemy', 'acquaintance'];
 export const REL_REVERSE = { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' };
-/** c.rel[other] = what c is TO other ("Maya is Leo's teacher" = maya.rel.leo = 'teacher'). What other is to c: */
-export const relOf = (c, other, otherProfile) => (otherProfile && (otherProfile.rel || {})[c.id]) || (REL_REVERSE[(c.rel || {})[other]] || (c.rel || {})[other] || '');
+/** v4.36: c.rel[other] = what other is TO c, from c's side ("Leo is Maya's teacher" = maya.rel.leo = 'teacher'). */
+export const relOf = (c, other, otherProfile) => (c.rel || {})[other] || (otherProfile && (REL_REVERSE[(otherProfile.rel || {})[c.id]] || (otherProfile.rel || {})[c.id])) || '';
 /** Relationship types where people usually do NOT swap numbers (new rows start with "has their number" off). */
 export const REL_NO_NUMBER = ['enemy', 'rival', 'acquaintance'];
 /** Does `c` have `otherId`'s number? Explicit switch first; older profiles (before v4.18) treated every relationship and nickname as a contact. */

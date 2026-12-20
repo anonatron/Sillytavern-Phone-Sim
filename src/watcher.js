@@ -74,7 +74,7 @@ export function normalizeChanges(list, M, mesRange) {
         if (r.kind === 'belief') { ch.value = clip(r.value || r.text, 200); if (!ch.value) continue; ch.b = M.resolveId(String(r.b || r.about || '')) || ''; ch.wrong = r.wrong === true || /^(true|yes)$/i.test(String(r.wrong)); if (isSame(M, ch)) continue; out.push(ch); continue; }
         if (['rel', 'num', 'nick'].includes(r.kind)) {
             const b = M.resolveId(String(r.b || '')); if (!b || b === a || !M.mem.cast[b]) continue; ch.b = b;
-            if (r.kind === 'rel') { ch.value = clip(r.type || r.value, 30).toLowerCase(); if (!ch.value) continue; if (r.typeBA) ch.typeBA = clip(r.typeBA, 30).toLowerCase(); }
+            if (r.kind === 'rel') { ch.value = clip(r.type || r.value, 30).toLowerCase(); if (!ch.value) continue; if (r.typeBA) ch.typeBA = clip(r.typeBA, 30).toLowerCase(); const x = ch.a; ch.a = ch.b; ch.b = x; } // v4.36: stored on the side whose life it is: ch.a.rel[ch.b] = what ch.b is to ch.a
             if (r.kind === 'num') ch.value = !/^(no|false|0|off|lost|deleted)$/i.test(String(r.value ?? r.number ?? 'yes'));
             if (r.kind === 'nick') { ch.value = clip(r.value || r.nick, 40); if (!ch.value) continue; }
         } else if (r.kind === 'detail') {
@@ -131,7 +131,7 @@ export function decide(M, ch, mode) {
 export function describe(M, ch, nameOf) {
     const nm = id => { const c = M.mem.cast[id]; return (nameOf && nameOf(id)) || (c && (c.name || c.handle)) || id; };
     if (ch.kind === 'person') return `New person: ${ch.value}${ch.bio ? ` (${ch.bio})` : ''}`;
-    if (ch.kind === 'rel') return `${nm(ch.a)} is now ${ch.value} to ${nm(ch.b)}${ch.before && ch.before[0] && ch.before[0].had ? ` (was ${ch.before[0].val})` : ''}`;
+    if (ch.kind === 'rel') return `${nm(ch.b)} is now ${nm(ch.a)}'s ${ch.value}${ch.before && ch.before[0] && ch.before[0].had ? ` (was ${ch.before[0].val})` : ''}`;
     if (ch.kind === 'num') return ch.value ? `${nm(ch.a)} has ${nm(ch.b)}'s number` : `${nm(ch.a)} no longer has ${nm(ch.b)}'s number`;
     if (ch.kind === 'nick') return `${nm(ch.a)} saved ${nm(ch.b)} as “${ch.value}”`;
     if (ch.kind === 'detail') return `${nm(ch.a)}: ${{ bio: 'who they are', texting: 'how they text', look: 'look', aliases: 'new name', kind: 'kind', emoji: 'icon' }[ch.field]} → ${String(ch.value).slice(0, 120)}`;

@@ -27,7 +27,7 @@ export function triggersBlock(key, holder, o = {}) {
             case 'weather': return chips(i, 'conds', conds, t.conds);
             case 'weatherChange': return `from ${sel(i, 'from', [['', 'anything'], ...conds], t.from)} to ${sel(i, 'to', [['', 'anything else'], ...conds], t.to)}`;
             case 'season': return sel(i, 'season', SEASONS, t.season);
-            case 'temp': return `${sel(i, 'op', [['above', 'above'], ['below', 'below']], t.op)} ${inp(i, 'f', t.f, '', 'number', '70px')} °F`;
+            case 'temp': return `${sel(i, 'op', [['above', 'above'], ['below', 'below']], t.op)} ${inp(i, 'deg', t.deg ?? t.f, '', 'number', '70px')} ${sel(i, 'unit', [['C', '°C'], ['F', '°F']], t.deg != null ? t.unit || 'C' : 'F')}`;
             case 'location': return inp(i, 'words', t.words, 'the station, downtown');
             case 'present': return `${sel(i, 'mode', [['any', 'any of'], ['all', 'all of']], t.mode)} ${chips(i, 'ids', people, t.ids)}`;
             case 'absent': return chips(i, 'ids', people, t.ids);

@@ -12,7 +12,7 @@ export const MEMORY_VERSION = 2;
 
 export function emptyMemory(chatId) {
     return {
-        version: MEMORY_VERSION, chatId, created: Date.now(), updated: Date.now(), relV: 2,
+        version: MEMORY_VERSION, chatId, created: Date.now(), updated: Date.now(), relV: 3,
         world: {},          // networkName, chatAppName, socialAppName, location overrides found by the AI
         cast: {},           // id -> character profile (only characters introduced in THIS chat)
         groups: [],         // [{ name, members }]
@@ -109,6 +109,8 @@ export class PhoneMemory {
         for (const l of Object.values(mem.publicFeeds || {})) (l || []).forEach(liftPhoto);
         // v4.20: c.rel[other] now means "what c is TO other" (it used to mean "what other is to c"): flip the one-way types
         if (relV0 < 2) { for (const c of Object.values(mem.cast || {})) for (const [o, t] of Object.entries(c.rel || {})) if (REL_REVERSE[t]) c.rel[o] = REL_REVERSE[t]; mem.relV = 2; }
+        // v4.36: c.rel[other] means "what other is TO c" (c's own view: the People in c's life list). Flip the one-way types back.
+        if ((mem.relV || 0) < 3) { for (const c of Object.values(mem.cast || {})) { for (const [o, t] of Object.entries(c.rel || {})) if (REL_REVERSE[t]) c.rel[o] = REL_REVERSE[t]; for (const v of Object.values(c.netRel || {})) if (v && REL_REVERSE[v.type]) v.type = REL_REVERSE[v.type]; } mem.relV = 3; }
         mem.clock = Object.assign({ day: null, time: null, date: null, updated: null }, mem.clock || {});
         Object.values(mem.cast || {}).forEach(normalizeProfile);
         mem.rules = (mem.rules || []).map(r => newRule(r));
@@ -263,7 +265,7 @@ export class PhoneMemory {
         // never creates people as a side effect: both must already be in the cast
         const ia = this.resolveId(r.a), ib = this.resolveId(r.b); if (!ia || !ib || ia === ib) return;
         const a = this.mem.cast[ia], b = this.mem.cast[ib]; a.rel = a.rel || {}; b.rel = b.rel || {}; a.nick = a.nick || {}; b.nick = b.nick || {};
-        if (r.type) { if (!a.rel[b.id] || !a.locked) a.rel[b.id] = r.type; if (!b.rel[a.id] || !b.locked) b.rel[a.id] = r.typeBA || REL_REVERSE[r.type] || r.type; }
+        if (r.type) { if (!b.rel[a.id] || !b.locked) b.rel[a.id] = r.type; if (!a.rel[b.id] || !a.locked) a.rel[b.id] = r.typeBA || REL_REVERSE[r.type] || r.type; } // r.type = what A is to B, stored on B's side
         if (r.nickAforB && (!a.nick[b.id] || !a.locked)) a.nick[b.id] = r.nickAforB;
         if (r.nickBforA && (!b.nick[a.id] || !b.locked)) b.nick[a.id] = r.nickBforA;
         if (r.number != null) { a.num = a.num || {}; b.num = b.num || {}; if (!a.locked || a.num[b.id] == null) a.num[b.id] = !!r.number; if (!b.locked || b.num[a.id] == null) b.num[a.id] = !!r.number; }

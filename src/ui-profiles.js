@@ -90,13 +90,13 @@ export async function profileClick(a, root, sel, M, api, redraw) {
 
 /* ------------------------------------------------------------------ AI fill popup */
 const show = v => (v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v));
-export async function openFillPopup(id, api) {
+export async function openFillPopup(id, api, opt = {}) {
     const M = api.state.memory; const c = M.mem.cast[id]; if (!c) return;
     const box = document.createElement('div'); box.className = 'phx-fill';
     const kind = kindOf(c);
     box.innerHTML = `<h3>✨ AI fill / update: ${esc(c.name || id)}</h3>
-      <b>Read from</b><div class="phx-chips">${FILL_SOURCES.map(([k, l]) => chip('data-src', k, ['messages', 'card', 'lore', 'phone', 'tags'].includes(k), l)).join('')}</div>
-      <b>Fields</b> <small>(only these are proposed; you choose what to keep next)</small><div class="phx-chips">${FILL_FIELDS.map(([k, l]) => chip('data-fld', k, !(k === 'outreach' && kind === 'character') && !['name'].includes(k), l)).join('')}</div>
+      <b>Read from</b><div class="phx-chips">${FILL_SOURCES.map(([k, l]) => chip('data-src', k, ['card', 'lore', 'world', 'tags'].includes(k), l)).join('')}</div><small class="phx-dim">By default the AI reads who they are in the world (card, their lorebook entries, world sheet), not this chat. Tick the story or phone history to include this chat.</small>
+      <b>Fields</b> <small>(only these are proposed; you choose what to keep next)</small><div class="phx-chips">${FILL_FIELDS.map(([k, l]) => chip('data-fld', k, opt.fields ? opt.fields.includes(k) : !(k === 'outreach' && kind === 'character') && !['name'].includes(k), l)).join('')}</div>
       <label>Your direction (optional) <textarea class="text_pole" rows="2" data-fp placeholder="e.g. She's the café's cheerful manager; make her texts formal."></textarea></label>`;
     const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Ask the AI', cancelButton: 'Cancel', wide: true });
     if (!ok) return;
@@ -114,7 +114,7 @@ async function reviewFill(id, res, api) {
     box.innerHTML = `<h3>Keep which values?</h3>${res.why ? `<small>${esc(res.why)}</small>` : ''}
       ${keys.map(k => { const v = res.fields[k]; const guess = (res.unsure || []).includes(k); const big = typeof v === 'object' || String(v).length > 60;
         return `<div class="phx-fillrow"><label class="checkbox_label"><input type="checkbox" data-keep="${esc(k)}" ${guess ? '' : 'checked'}><b>${esc((FILL_FIELDS.find(f => f[0] === k) || [k, k])[1])}</b>${guess ? ' <small>(a guess)</small>' : ''}</label>
-          ${(() => { const now = k === 'bubbles' ? bubblesOf(c) : c[k]; return now != null && now !== '' ? `<small>now: ${esc(show(now).slice(0, 140))}</small>` : ''; })()}
+          ${(() => { const now = k === 'bubbles' ? bubblesOf(c) : ['outer', 'inner', 'secrets'].includes(k) ? (c.persona || {})[k] : k === 'beliefs' ? (c.beliefs || []).map(b => b.text).join('; ') : c[k]; return now != null && now !== '' ? `<small>now: ${esc(show(now).slice(0, 140))}</small>` : ''; })()}
           ${['rel', 'nick', 'num'].includes(k) && v && typeof v === 'object' ? `<div class="phx-kvrows" data-val="${esc(k)}">${Object.entries(v).map(([oid, x]) => { const id = api.state.memory.resolveId(oid); return id ? `<label class="phx-row"><span style="min-width:9em">${esc(api.E().charById(id).name)}</span>${k === 'num' ? `<input type="checkbox" data-kvid="${esc(id)}" ${x === true || /^(y|yes|true|1)$/i.test(String(x)) ? 'checked' : ''}> has their number` : `<input class="text_pole" data-kvid="${esc(id)}" value="${esc(String(x))}">`}</label>` : `<small>skipped “${esc(oid)}”: not in the cast</small>`; }).join('')}</div>` : k === 'bubbles' ? `<div class="phx-row" data-val="bubbles"><label>Own <input type="color" data-bub="own" value="${esc(hexColor(v && v.own) || '#3b82f6')}"></label><label>Theirs <input type="color" data-bub="theirs" value="${esc(hexColor(v && v.theirs) || '#64748b')}"></label>${v && v.why ? `<small>${esc(v.why)}</small>` : ''}</div>` : big ? `<textarea class="text_pole phx-mono" rows="3" data-val="${esc(k)}">${esc(typeof v === 'object' ? JSON.stringify(v, null, 1) : v)}</textarea>` : `<input class="text_pole" data-val="${esc(k)}" value="${esc(show(v))}">`}</div>`; }).join('')}`;
     const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Apply ticked', cancelButton: 'Discard', wide: true, allowVerticalScrolling: true });
     if (!ok) return;

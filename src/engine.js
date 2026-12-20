@@ -507,7 +507,7 @@ export function createEngine(story, opts = {}) {
         const owner = th.owner, ids = uniq([...[...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})].filter(id => hasNum(owner, id)), ...th.chat.members, ...chats.filter(c => c.cid).map(c => c.cid)])
             .filter(id => id !== owner.id && !SYSTEM_IDS.has(id));
         return ids.map(id => charById(id)).sort((a, b) => dmTitle(owner, a).localeCompare(dmTitle(owner, b)))
-            .map(c => { const r = ((c.rel || {})[owner.id]) || REL_FLIP[(owner.rel || {})[c.id]] || (owner.rel || {})[c.id] || ''; return { c, name: dmTitle(owner, c), rel: REL_LABEL[r] || r, chatIdx: chats.findIndex(x => x.cid === c.id) }; });
+            .map(c => { const r = ((owner.rel || {})[c.id]) || REL_FLIP[(c.rel || {})[owner.id]] || (c.rel || {})[owner.id] || ''; return { c, name: dmTitle(owner, c), rel: REL_LABEL[r] || r, chatIdx: chats.findIndex(x => x.cid === c.id) }; });
     }
 
     function feedItems(app, th, rnd, extraFeeds) {
@@ -1015,7 +1015,7 @@ export function createEngine(story, opts = {}) {
             if (c.tags) bits.push('traits (BunnyMo tags): ' + String(c.tags).slice(0, 400));
             if (c.texting) bits.push('texts: ' + c.texting);
             const via = c.relVia || {};
-            const rel = Object.entries(c.rel || {}).filter(([k]) => !via[k] && ok(k)).map(([k, v]) => `${v} to ${k}`).concat((c.relNets || []).map(n => `${n.type || 'connected'} to everyone in ${n.name}${n.number ? ' (has their numbers)' : ''}`)).join(', '); if (rel) bits.push('is: ' + rel);
+            const rel = Object.entries(c.rel || {}).filter(([k]) => !via[k] && ok(k)).map(([k, v]) => `${k} is their ${v}`).concat((c.relNets || []).map(n => `everyone in ${n.name} is their ${n.type || 'contact'}${n.number ? ' (has their numbers)' : ''}`)).join(', '); if (rel) bits.push('is: ' + rel);
             const nick = Object.entries(c.nick || {}).filter(([k]) => ok(k)).map(([k, v]) => `${k}→"${v}"`).join(', '); if (nick) bits.push('saved as: ' + nick);
             const noNum = Object.keys(Object.assign({}, c.rel || {}, c.num || {})).filter(k => !via[k] && ok(k) && !hasNum(c, k)); if (noNum.length) bits.push('does NOT have the number of: ' + noNum.join(', ') + ' (no texts or calls between them)');
             return '- ' + bits.join(' | ');

@@ -292,7 +292,7 @@ const AUTO_SHAPE = `{ "name": "", "prompt": "what happens on the phones, 1-3 sen
 export const TRIGGER_CATALOG = `TRIGGER TYPES (use only these, with exactly these fields):
 - every {n}: every n user messages
 - weekday {days:["mon","sat",...]}; date {when:"MM-DD" or "Day 3"}; storyDay {op:"gte|eq|lte", n}; time {from:"HH:MM", to:"HH:MM"}
-- weather {conds:[sunny|partly|cloudy|fog|windy|drizzle|rain|storm|snow|sleet|hail|heat|cold]}; weatherChange {from:"", to:"rain"}; season {season:"spring|summer|autumn|winter"}; temp {op:"above|below", f}
+- weather {conds:[sunny|partly|cloudy|fog|windy|drizzle|rain|storm|snow|sleet|hail|heat|cold]}; weatherChange {from:"", to:"rain"}; season {season:"spring|summer|autumn|winter"}; temp {op:"above|below", deg, unit:"C|F"}
 - location {words}; present {ids:[...], mode:"any|all"}; absent {ids:[...]}; keywords {words:"comma list", mode:"any|all"}
 - rel {a, b, field:"trust|warmth|tension|type", op:"above|below|crosses|changes|is", value}: how A feels about B
 - knows {a, b, words}: A learns something (about B); network {a, net, change:"joins|leaves|member"}
@@ -367,17 +367,20 @@ PICTURES TO WRITE PROMPTS FOR:
 
 
 /* ------------------------------------------------------------------ v4.9 profiles: AI fill, contact generator, outreach */
-export const PROFILE_FILL_SYSTEM = `You fill in ONE profile for an interactive story's phone simulation from the sources given. Only use what the sources support or strongly imply; for anything else, make a fitting, modest choice and mark it in "unsure". Never invent secrets or reveal hidden facts.
+export const PROFILE_FILL_SYSTEM = `You fill in ONE profile for an interactive story's phone simulation from the sources given. Only use what the sources support or strongly imply; for anything else, make a fitting, modest choice and mark it in "unsure". Base it on who this person is in the world (their lore and card), not on passing moments in one chat unless those sources are given. Never reveal hidden facts in any field except "secrets".
 Reply with ONLY JSON:
 { "fields": { only the requested fields:
    "name": "", "handle": "chat username", "aliases": ["other names"], "kind": "character|npc|entity", "bio": "one line: who they are to the story",
    "texting": "how they text: caps, punctuation, emoji/kaomoji habits (entities: house style)", "look": "appearance for pictures", "emoji": "one emoji",
-   "rel": { "other id": "what THIS person is TO them: close|friend|family|parent|child|partner|crush|ex|work|rival|teacher|student|mentor|boss|employee|enemy" }, "num": { "other id": true }, (true = they have that person's phone number; false = they know them but cannot text or call them)
+   "rel": { "other id": "what that person is TO this person, from this person's side: close|friend|family|parent|child|partner|crush|ex|work|rival|teacher|student|mentor|boss|employee|enemy" }, "num": { "other id": true }, (true = they have that person's phone number; false = they know them but cannot text or call them)
    "nick": { "other id": "how they saved that person in their phone (only people they have the number of)" },
    "networks": [ { "id": "network id (reuse existing ids)", "name": "", "type": "family|friends|guild|team|school|company|agency|club|fandom|neighbourhood|online|other", "role": "their role in it" } ],
    "activity": { "groups": 0-100, "social": 0-100, "reacts": 0-100 },
    "outreach": { "enabled": true, "chance": 0-100, "perDay": 1, "channels": ["text|group|email|newsletter|social|call|alert"], "target": "networks|pov|scene", "prompt": "what they send and why, in one or two lines" },
    "tags": "BunnyMo/CarrotKernel-style trait tags, e.g. <SPECIES:Human>, <GENDER:Female>, <DERE:Tsundere>, <PERSONALITY:Blunt> (reuse the tag names found in the sources)",
+   "outer": "outer persona: how they come across and the face they show others (2-3 sentences)", "inner": "inner world: what drives them, what they fear and want, what they hide (2-4 sentences)",
+   "secrets": "narrative guidance that must never be revealed or hinted at directly: a hidden agenda, a true identity, what they really want or did. Take it from the sources; if they have none, suggest one subtle, story-rich possibility and list \"secrets\" in unsure",
+   "beliefs": ["things they hold true about themselves, others or the world; mark a misunderstanding with a leading '(mistaken) '"],
    "bubbles": { "own": "#hex for the texts THEY send (their signature colour: favourite colour, aesthetic, personality, powers, team colours)", "theirs": "#hex for texts others send them, a colour that pairs with theirs and fits their taste", "why": "a few words" } },
 Bubble colours: mid-tone or darker so white text stays readable (no pastels or near-white), the two clearly different, and not the same as other cast members' when avoidable.
   "unsure": ["field names you guessed"], "why": "one line on what you based it on" }`;

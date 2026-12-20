@@ -44,7 +44,7 @@ export function dynamicsLines(m, ids, nameOf, opt = {}) {
         const rel = (A.rel || {})[b]; const ls = (A.lastSeen || {})[b]; const kn = ((A.knows || {})[b] || []).slice(-2);
         if (!f && !th.length && !kn.length) continue;
         const bits = [];
-        if (rel) bits.push(rel);
+        if (rel) bits.push(`sees ${nameOf(b)} as their ${rel}`);
         if (f) bits.push(`${word(f) || 'steady'} (trust ${f.trust}, warmth ${f.warmth}, tension ${f.tension})`);
         th.slice(0, 2).forEach(t => bits.push(`open: ${t.text}${t.since ? ` (day ${t.since})` : ''}`));
         if (kn.length && opt.knowledge !== false) bits.push(`${nameOf(a)} knows: ${kn.map(k => k.text).join('; ')}`);

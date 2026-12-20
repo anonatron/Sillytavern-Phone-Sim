@@ -4,7 +4,7 @@ import { DEFAULT_NARRATOR_DIRECTION } from './prompts.js';
 import { renderWorldTab, renderEventsTab } from './ui-plot.js';
 import { renderQuestsTab, renderLoreTab } from './ui-lore.js';
 import { renderImagesTab } from './ui-images.js';
-import { profileSection, profileChange, profileClick, renderNetworksTab } from './ui-profiles.js';
+import { profileSection, profileChange, profileClick, renderNetworksTab, openFillPopup } from './ui-profiles.js';
 import { peopleSection, peopleChange, peopleClick, duplicatesNote, duplicatesClick } from './ui-people.js';
 import { kindIcon, kindOf, paletteFrom } from './profiles.js';
 import { renderRulesTab } from './ui-rules.js';
@@ -123,7 +123,7 @@ function settingsHtml(s) {
       <label class="checkbox_label"><input type="checkbox" data-s="weather.inject"> Tell the narrator today's weather and the next days</label>
       <label>Update every <span class="phx-row"><input class="text_pole" type="number" min="1" max="50" data-s="weather.every" style="width:70px"> turns</span></label>
       <label>Days ahead in the narrator note <input class="text_pole" type="number" min="0" max="6" data-s="weather.ahead"></label>
-      <label>Units <select class="text_pole" data-s="weather.units"><option value="F">°F</option><option value="C">°C</option></select></label>
+      <label>Units <select class="text_pole" data-s="weather.units"><option value="C">°C</option><option value="F">°F</option></select></label>
       <label>Climate <select class="text_pole" data-s="weather.climate"><option value="auto">Guess from the location</option><option value="temperate">Temperate</option><option value="coastal">Coastal / mild</option><option value="continental">Continental (cold winters)</option><option value="desert">Desert</option><option value="tropical">Tropical</option><option value="subarctic">Subarctic</option></select></label>
       <label class="checkbox_label phx-span2"><input type="checkbox" data-s="weather.askStart"> Ask for the story's start date (MM-DD, 24 h time, weekday) when a chat has none</label>
     </div>
@@ -571,6 +571,7 @@ export async function openManager(focusId, opts = {}) {
         if (await canonClick(t, M, api)) { draw(); return; }
         if (npcClick(t, api)) { draw(); return; }
         const dup = await duplicatesClick(t, M, api); if (dup) { if (dup.sel) sel = dup.sel; save(); draw(); return; }
+        { const pf = t.closest('[data-psyfill]'); if (pf && sel && M.mem.cast[sel]) { await openFillPopup(sel, api, { fields: pf.dataset.psyfill.split(',') }); draw(); return; } }
         if (sel && M.mem.cast[sel]) { const pz = psychClick(t, M.mem.cast[sel], root); if (pz) { M.mem.cast[sel].locked = true; save(); draw(); return; } }
         if (sel && M.mem.cast[sel]) { const pc0 = M.mem.cast[sel]; const snap0 = JSON.parse(JSON.stringify(pc0)); const pk = await peopleClick(t, pc0, M, api); if (pk) { pc0.locked = true; pinDiff(pc0, snap0); save(); if (pk === 'redraw') draw(); return; } }
         const up = t.closest('[data-up]');

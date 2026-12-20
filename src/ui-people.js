@@ -6,6 +6,8 @@ import { relTypes, peopleRows, setPeopleRows, hasNumber, REL_NO_NUMBER, REL_REVE
 
 const ctx = () => SillyTavern.getContext();
 const blanks = {}; // unsaved empty rows per character
+const pendingGrp = {}; // v4.36: a group chat picked in a row, waiting for "add each member"
+const groupMembers = (api, name, selfId) => { const g = (api.E().GROUPS || []).find(x => String(x.name).toLowerCase() === String(name).toLowerCase()); return g ? [...new Set(g.real || [...(g.set || [])])].filter(id => id && id !== selfId) : []; };
 const KIND_GROUPS = [['character', 'Characters'], ['npc', 'NPCs'], ['entity', 'Entities']];
 
 const kvToText = o => Object.entries(o || {}).map(([k, v]) => `${k} = ${v}`).join('\n');
@@ -19,7 +21,9 @@ function personOptions(m, api, selfId, cur, taken) {
     }).join('');
     const nets = (m.networks || []).filter(n => cur === 'net:' + n.id || !taken.has('net:' + n.id));
     const netGroup = nets.length ? `<optgroup label="Networks (everyone in it)">${nets.map(n => { const k = Object.values(m.cast).filter(x => x.id !== selfId && x.networks && x.networks[n.id]).length; return `<option value="net:${esc(n.id)}" ${cur === 'net:' + n.id ? 'selected' : ''}>🕸 ${esc(n.name)} (${k})</option>`; }).join('')}</optgroup>` : '';
-    return `<option value="">Choose a person or network…</option>${groups}${netGroup}<option value="__new">＋ New person…</option>`;
+    const grps = (e.GROUPS || []).filter(g => groupMembers(api, g.name, selfId).length);
+    const grpGroup = grps.length ? `<optgroup label="Group chats (add each member)">${grps.map(g => `<option value="grp:${esc(g.name)}" ${cur === 'grp:' + g.name ? 'selected' : ''}>👥 ${esc(g.name)} (${groupMembers(api, g.name, selfId).length})</option>`).join('')}</optgroup>` : '';
+    return `<option value="">Choose a person, network or group chat…</option>${groups}${netGroup}${grpGroup}<option value="__new">＋ New person…</option>`;
 }
 
 export function peopleSection(c, m, api) {
@@ -29,26 +33,35 @@ export function peopleSection(c, m, api) {
     const netMembersOf = id => Object.values(m.cast).filter(x => x.id !== c.id && x.networks && x.networks[id.slice(4)]);
     const row = (r, i) => String(r.id).startsWith('net:') ? `<div class="phx-prow is-net" data-prow="${i}">
         <select class="text_pole" data-pp="id">${personOptions(m, api, c.id, r.id, taken)}</select>
-        <select class="text_pole" data-pp="type" title="What ${esc(c.name || c.id)} is to each of them"><option value="">${esc(c.name || c.id)} is their…</option>${[...new Set([...types, ...(r.type ? [r.type] : [])])].map(t => `<option value="${esc(t)}" ${t === r.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}<option value="__custom">＋ Custom…</option></select>
+        <select class="text_pole" data-pp="type" title="What each of them is to ${esc(c.name || c.id)}"><option value="">They are ${esc(c.name || c.id)}'s…</option>${[...new Set([...types, ...(r.type ? [r.type] : [])])].map(t => `<option value="${esc(t)}" ${t === r.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}<option value="__custom">＋ Custom…</option></select>
         <label class="checkbox_label phx-pnum" title="Everyone in this network is in their contacts"><input type="checkbox" data-pp="number" ${r.number ? 'checked' : ''}> has numbers</label>
         <input class="text_pole" data-pp="savedAs" disabled placeholder="saved as: each person's own name">
         <span></span>
+        <button class="menu_button phx-mini" data-pa="expand" title="Give every member their own row, starting with this relationship and number setting, so you can adjust nicknames and relationships per person">＋ Each member</button>
         <button class="menu_button phx-mini" data-pa="remove" title="Remove this network row">✕</button>
         <small class="phx-pnetwho">Everyone in ${esc(netName(r.id))}: ${netMembersOf(r.id).map(x => esc(x.name || x.id) + (rows.some(o => o.id === x.id) ? ' <i>(own row)</i>' : '')).join(', ') || 'no members yet'}. A row for one person below overrides this.</small></div>` : `<div class="phx-prow" data-prow="${i}">
         <select class="text_pole" data-pp="id">${personOptions(m, api, c.id, r.id, taken)}</select>
-        <select class="text_pole" data-pp="type" title="What ${esc(c.name || c.id)} is to them"><option value="">${esc(c.name || c.id)} is their…</option>${[...new Set([...types, ...(r.type ? [r.type] : [])])].map(t => `<option value="${esc(t)}" ${t === r.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}<option value="__custom">＋ Custom…</option></select>
+        <select class="text_pole" data-pp="type" title="What they are to ${esc(c.name || c.id)}"><option value="">What they are to ${esc(c.name || c.id)}…</option>${[...new Set([...types, ...(r.type ? [r.type] : [])])].map(t => `<option value="${esc(t)}" ${t === r.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}<option value="__custom">＋ Custom…</option></select>
         <label class="checkbox_label phx-pnum" title="They have each other's number: shows in Contacts, can text and call"><input type="checkbox" data-pp="number" ${r.number ? 'checked' : ''}> has number</label>
         <input class="text_pole" data-pp="savedAs" placeholder="saved as: ${esc(r.id ? e.charById(r.id).name : 'name')}" value="${esc(r.savedAs)}" ${r.number ? '' : 'disabled'} title="The name ${esc(c.name || c.id)} saved them under">
         <button class="menu_button phx-mini" data-pa="mirror" title="Give the other person the matching row (reverse type, same number status)" ${r.id ? '' : 'disabled'}>⇄</button>
         <button class="menu_button phx-mini" data-pa="remove" title="Remove this row">✕</button></div>`;
+    const pg = pendingGrp[c.id];
+    const grpRow = pg ? `<div class="phx-prow is-net" data-prow="grp" data-grp="${esc(pg.id)}">
+        <select class="text_pole" data-pp="id">${personOptions(m, api, c.id, pg.id, taken)}</select>
+        <select class="text_pole" data-pp="type" title="What the members are to ${esc(c.name || c.id)}"><option value="">They are ${esc(c.name || c.id)}'s…</option>${types.map(t => `<option value="${esc(t)}" ${t === pg.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
+        <label class="checkbox_label phx-pnum"><input type="checkbox" data-pp="number" ${pg.number ? 'checked' : ''}> has numbers</label>
+        <span></span><button class="menu_button phx-mini" data-pa="expand">＋ Add each member</button>
+        <button class="menu_button phx-mini" data-pa="remove" title="Cancel">✕</button>
+        <small class="phx-pnetwho">Set the relationship for the whole group first, then add everyone as their own row and adjust each person. Members: ${groupMembers(api, pg.id.slice(4), c.id).map(id => esc(e.charById(id).name) + (rows.some(o => o.id === id) ? ' <i>(has a row)</i>' : '')).join(', ')}</small></div>` : '';
     const all = [...rows, ...Array.from({ length: n }, () => ({ id: '', type: '', number: true, savedAs: '' }))];
     return `<div class="phx-people" data-people="${esc(c.id)}">
-      <b>People in ${esc(c.name || c.id)}'s life</b> <small>Each row reads “${esc(c.name || c.id)} is their ___”: what ${esc(c.name || c.id)} is TO that person. Only people with “has number” are phone contacts. Pick a 🕸 network to add everyone in it at once; a row for one person overrides the network row for them.</small>
-      <div class="phx-prows">${all.map(row).join('') || '<small>No one yet.</small>'}</div>
+      <b>People in ${esc(c.name || c.id)}'s life</b> <small>Each row reads “they are ${esc(c.name || c.id)}'s ___”: what that person is TO ${esc(c.name || c.id)}, from ${esc(c.name || c.id)}'s side. How they see ${esc(c.name || c.id)} goes on their own profile. Only people with “has number” are phone contacts. Pick a 🕸 network to add everyone in it at once; a row for one person overrides the network row for them.</small>
+      <div class="phx-prows">${all.map(row).join('')}${grpRow}${all.length || grpRow ? '' : '<small>No one yet.</small>'}</div>
       <div class="phx-row"><button class="menu_button phx-mini" data-pa="add">＋ Add person or network</button>${api.S().fillerMode === 'ai' ? `<button class="menu_button phx-mini" data-pa="backlog" title="Rewrite the older chats on this phone from these people">↻ Rewrite older chats</button>` : ''}</div>
       <details class="phx-padv"><summary>Advanced: edit as text</summary>
         <div class="phx-grid2">
-          <label>Relationships <small>(id = what ${esc(c.name || c.id)} is to them)</small><textarea class="text_pole" rows="4" data-kv="rel">${esc(kvToText(c.rel))}</textarea></label>
+          <label>Relationships <small>(id = what they are to ${esc(c.name || c.id)})</small><textarea class="text_pole" rows="4" data-kv="rel">${esc(kvToText(c.rel))}</textarea></label>
           <label>Saved in their phone as <small>(id = name)</small><textarea class="text_pole" rows="4" data-kv="nick">${esc(kvToText(c.nick))}</textarea></label>
           <label>Has number <small>(id = yes / no)</small><textarea class="text_pole" rows="4" data-kv="num">${esc(Object.keys(Object.assign({}, c.rel || {}, c.nick || {}, c.num || {})).map(id => `${id} = ${hasNumber(c, id) ? 'yes' : 'no'}`).join('\n'))}</textarea></label>
           <small>Ids: ${Object.keys(m.cast).filter(id => id !== c.id).map(id => `<code>${esc(id)}</code> ${esc(e.charById(id).name)}`).join(' · ')}</small>
@@ -56,8 +69,8 @@ export function peopleSection(c, m, api) {
 }
 
 function readRows(box) {
-    return [...box.querySelectorAll('[data-prow]')].map(r => ({ id: r.querySelector('[data-pp="id"]').value, type: r.querySelector('[data-pp="type"]').value, number: r.querySelector('[data-pp="number"]').checked, savedAs: r.querySelector('[data-pp="savedAs"]').value.trim() }))
-        .filter(r => r.id && r.id !== '__new');
+    return [...box.querySelectorAll('[data-prow]')].filter(r => !r.dataset.grp).map(r => ({ id: r.querySelector('[data-pp="id"]').value, type: r.querySelector('[data-pp="type"]').value, number: r.querySelector('[data-pp="number"]').checked, savedAs: r.querySelector('[data-pp="savedAs"]').value.trim() }))
+        .filter(r => r.id && r.id !== '__new' && !String(r.id).startsWith('grp:'));
 }
 function dropBacklog(M, id) { const p = M.mem.phones && M.mem.phones[id]; if (p) { delete p.backlog; delete p.backlogAt; } } // new contacts get older chats next time; shared threads stay
 
@@ -71,6 +84,8 @@ export async function peopleChange(t, c, M, api) {
     }
     const pp = t.dataset.pp; if (!pp) return false;
     const rowEl = t.closest('[data-prow]');
+    if (rowEl && rowEl.dataset.grp) { const pg = pendingGrp[c.id]; if (pp === 'id') { if (String(t.value).startsWith('grp:')) pg.id = t.value; else { delete pendingGrp[c.id]; if (t.value) { const rows0 = readRows(box); rows0.push({ id: t.value, type: '', number: true, savedAs: '' }); setPeopleRows(c, rows0); } } return 'redraw'; } if (pp === 'type') pg.type = t.value; if (pp === 'number') pg.number = t.checked; return true; }
+    if (pp === 'id' && String(t.value).startsWith('grp:')) { pendingGrp[c.id] = { id: t.value, type: '', number: true }; t.value = ''; blanks[c.id] = Math.max(0, [...box.querySelectorAll('[data-prow]')].filter(r => !r.dataset.grp && !r.querySelector('[data-pp="id"]').value).length - 1); const rows0 = readRows(box); setPeopleRows(c, rows0); return 'redraw'; }
     if (pp === 'id' && t.value === '__new') {
         const name = await ctx().callGenericPopup('Name of the new person:', ctx().POPUP_TYPE.INPUT, '');
         if (!name || !String(name).trim()) { t.value = ''; return false; }
@@ -102,6 +117,17 @@ export async function peopleClick(t, c, M, api) {
     const b = t.closest('button[data-pa]'); if (!b || !b.closest('[data-people]')) return false;
     const a = b.dataset.pa; const rowEl = b.closest('[data-prow]'); const box = b.closest('[data-people]');
     if (a === 'add') { blanks[c.id] = (blanks[c.id] || 0) + 1; return 'redraw'; }
+    if (a === 'expand' && rowEl) {
+        const isGrp = !!rowEl.dataset.grp; const sel = rowEl.querySelector('[data-pp="id"]').value || (isGrp ? pendingGrp[c.id].id : '');
+        const type = rowEl.querySelector('[data-pp="type"]').value; const number = rowEl.querySelector('[data-pp="number"]').checked;
+        const ids = isGrp ? groupMembers(api, String(sel).slice(4), c.id) : Object.values(M.mem.cast).filter(x => x.id !== c.id && x.networks && x.networks[String(sel).slice(4)]).map(x => x.id);
+        const rows0 = readRows(box); const have = new Set(rows0.map(r => r.id)); let added = 0;
+        for (const id of ids) { if (have.has(id) || !M.mem.cast[id]) continue; rows0.push({ id, type, number, savedAs: '' }); added++; }
+        setPeopleRows(c, rows0); if (isGrp) delete pendingGrp[c.id]; dropBacklog(M, c.id);
+        toastr.success(added ? `${added} ${added === 1 ? 'person' : 'people'} added${type ? ' as ' + type : ''}. Adjust each row as you like.` : 'Everyone already has a row.', 'Phone Sim');
+        return 'redraw';
+    }
+    if (a === 'remove' && rowEl && rowEl.dataset.grp) { delete pendingGrp[c.id]; return 'redraw'; }
     if (a === 'remove' && rowEl) {
         const id = rowEl.querySelector('[data-pp="id"]').value;
         if (!id) { blanks[c.id] = Math.max(0, (blanks[c.id] || 0) - 1); return 'redraw'; }
@@ -113,7 +139,7 @@ export async function peopleClick(t, c, M, api) {
         o.rel = o.rel || {}; o.num = o.num || {};
         if (type) o.rel[c.id] = REL_REVERSE[type] || type;
         o.num[c.id] = number; o.locked = true; dropBacklog(M, id);
-        toastr.success(`${o.name || id} is now ${c.name || c.id}'s ${type ? (REL_REVERSE[type] || type) : 'contact'}${number ? ', with their number' : ''}.`, 'Phone Sim');
+        toastr.success(`${c.name || c.id} is now ${o.name || id}'s ${type ? (REL_REVERSE[type] || type) : 'contact'}${number ? ', with their number' : ''}.`, 'Phone Sim');
         return true;
     }
     if (a === 'backlog') {

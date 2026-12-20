@@ -178,7 +178,7 @@ export const TRIGGER_TYPES = [
 export const SEASONS = [['spring', 'Spring'], ['summer', 'Summer'], ['autumn', 'Autumn'], ['winter', 'Winter']];
 export const newTrigger = type => Object.assign({ type, id: 't' + Math.random().toString(36).slice(2, 7) }, {
     every: { n: 5 }, weekday: { days: [] }, date: { when: '' }, storyDay: { op: 'gte', n: 1 }, time: { from: '07:00', to: '09:00' },
-    weather: { conds: [] }, weatherChange: { from: '', to: '' }, season: { season: 'summer' }, temp: { op: 'above', f: 80 },
+    weather: { conds: [] }, weatherChange: { from: '', to: '' }, season: { season: 'summer' }, temp: { op: 'above', deg: 25, unit: 'C' },
     location: { words: '' }, present: { ids: [], mode: 'any' }, absent: { ids: [] }, keywords: { words: '', mode: 'any' },
     rel: { a: '', b: '', field: 'trust', op: 'above', value: 50 }, knows: { a: '', b: '', words: '' }, network: { a: '', net: '', change: 'joins' },
     fired: { id: '' }, flag: { flag: '', not: false }, quest: { quest: '', stage: 1 }, phone: { what: 'text', who: '', to: '', app: '' },
@@ -200,7 +200,7 @@ export function triggerHolds(t, env, st = {}) {
         case 'weather': return !!(env.weather && (t.conds || []).includes(env.weather.cond));
         case 'weatherChange': return !!(env.weather && env.weather.prev && env.weather.prev !== env.weather.cond && (!t.from || t.from === env.weather.prev) && (!t.to || t.to === env.weather.cond));
         case 'season': return seasonOf(c.date) === t.season;
-        case 'temp': { const f = env.weather && env.weather.f; if (f == null) return false; return t.op === 'below' ? f < Number(t.f) : f > Number(t.f); }
+        case 'temp': { const f = env.weather && env.weather.f; if (f == null) return false; const lim = t.deg != null ? (t.unit === 'F' ? Number(t.deg) : Number(t.deg) * 9 / 5 + 32) : Number(t.f); return t.op === 'below' ? f < lim : f > lim; }
         case 'location': return matchKeywords(t.words, env.location || '', 'any') && !!String(t.words || '').trim();
         case 'present': { const ids = t.ids || []; if (!ids.length) return false; return t.mode === 'all' ? ids.every(id => env.sceneAll.includes(id)) : ids.some(id => env.sceneAll.includes(id)); }
         case 'absent': return (t.ids || []).length > 0 && !(t.ids || []).some(id => env.sceneAll.includes(id));
@@ -253,7 +253,7 @@ export function triggerText(t, n = x => x) {
         case 'weather': return `weather is ${(t.conds || []).join(' or ') || '(pick)'}`;
         case 'weatherChange': return `weather turns ${t.from ? 'from ' + t.from + ' ' : ''}${t.to ? 'to ' + t.to : '(any change)'}`;
         case 'season': return `in ${t.season}`;
-        case 'temp': return `temperature ${t.op} ${t.f}°F`;
+        case 'temp': return `temperature ${t.op} ${t.deg ?? t.f}°${t.deg != null ? t.unit || 'C' : 'F'}`;
         case 'location': return `at ${t.words || '(place)'}`;
         case 'present': return `${(t.ids || []).map(n).join(t.mode === 'all' ? ' and ' : ' or ') || '(pick)'} in the scene`;
         case 'absent': return `${(t.ids || []).map(n).join(', ') || '(pick)'} not in the scene`;

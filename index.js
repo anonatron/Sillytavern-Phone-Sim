@@ -66,7 +66,7 @@ const DEFAULTS = {
     // narrator
     style: Object.assign({ inject: true }, STYLE_DEFAULTS),
     watcher: { mode: 'auto', every: 5 },
-    web: { hint: true, hintTokens: 150, beliefs: true },
+    web: { hint: true, hintTokens: 150, beliefs: true, secrets: true },
     narrator: { inject: true, depth: 1, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5 },
     // phone AI
     context: { castScope: 'scene' }, // v4.31: 'scene' = only the people a call needs; 'all' = whole cast
@@ -88,7 +88,7 @@ const DEFAULTS = {
     npcs: { enabled: true, narrator: 'auto', narratorMax: 1, phoneMax: 3, privacy: 'auto', offscreen: 'auto', offscreenMax: 3, promoteAfter: 5 }, // v4.29 NPCs and scene privacy
     automations: { combine: true, combinedMax: 2400 }, // v4.34 one call for everything due on the same message (0 = no cap)
     budget: { perMessage: 0, overflow: 'defer', horizon: 12, dayTurns: 10 }, // v4.33 Budget center: 0 = no ceiling
-    weather: { enabled: true, every: 1, units: 'F', climate: 'auto', inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
+    weather: { enabled: true, every: 1, units: 'C', climate: 'auto', inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
     names: { tellReal: true }, // v4.30 secret names: tell the AIs which real name never to use
     canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {} }, // v4.28 canon and conflicts
     feeds: { newsDaily: true, forumDaily: false, // v4.27 (kept in step with schedule.news / schedule.forum)
@@ -119,7 +119,7 @@ export function undoLast() {
     toastr.info(`Undid: ${snap.label}`, 'Phone Sim'); return true;
 }
 const tokGuess = t => Math.ceil(String(t || '').length / 4);
-const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules', 'actions', 'appfill', 'calls']);
+const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules', 'actions', 'appfill', 'calls', 'combined', 'cadence', 'offscreen', 'presence']);
 /* v4.33 Budget center: every call is logged; background calls wait for the next turn when a message's total would pass the ceiling. */
 export const BACKGROUND_KINDS = new Set(['feed:social', 'feed:calendar', 'feed:jobs', 'combined', 'events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'canon', 'weave', 'lore', 'other']);
 class BudgetWait extends Error { constructor(msg) { super(msg); this.budget = true; } }
@@ -138,6 +138,7 @@ async function callPhoneAI(p, s, o = {}) {
     { const kind = o.kind || callKind(p.system); budgetGate(kind, tokGuess(p.system) + tokGuess(p.user) + (Number(o.maxTokens) || Number(s.ai.maxTokens) || 1600), o.label); }
     if (!o.noUndo) snapshot(o.label || 'phone AI result');
     { try { const nn = mem() ? NAMES.namesNote(mem(), nameOf, { tellReal: (S().names || {}).tellReal !== false, phone: true }) : ''; if (nn) p = Object.assign({}, p, { user: p.user + '\n\n' + nn }); } catch (e) { console.warn('[Phone Sim] names', e); } }
+    if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = psycheSheet(p.user, o.ids); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] psyche', e); } }
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = npcSheet(o.pov); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] npc list', e); } }
     if (!o.noPhotos && PHOTO_CALLS.has(o.kind || callKind(p.system))) { try { const extra = photoSheet({ eventId: o.eventId, text: p.user }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
     let out = await callPhoneAIRaw(p, s, o);
@@ -177,6 +178,7 @@ export function S() {
         if (s[k] === undefined) s[k] = JSON.parse(JSON.stringify(v));
         else if (v && typeof v === 'object' && !Array.isArray(v) && s[k] && typeof s[k] === 'object') for (const [k2, v2] of Object.entries(v)) if (s[k][k2] === undefined) s[k][k2] = JSON.parse(JSON.stringify(v2));
     }
+    if (s.weather && !s.weather._v436) { s.weather.units = 'C'; s.weather._v436 = true; } // v4.36: °C is the default
     if (s.feeds && !s.feeds._v435) { const sc = s.feeds.schedule; sc.news.mode = s.feeds.newsDaily === false ? 'off' : 'day'; sc.forum.mode = s.feeds.forumDaily ? 'day' : 'off'; s.feeds._v435 = true; }
     if (s.feeds && s.feeds.schedule) for (const [k, v] of Object.entries(DEFAULTS.feeds.schedule)) s.feeds.schedule[k] = Object.assign({}, v, s.feeds.schedule[k] || {});
     // v4.7: new image layout (PhoneSim_shared / PhoneSim_<character>) and a fresh default library
@@ -500,6 +502,14 @@ function mentionedIds(text) {
  * and any extra ids (event targets, chat members). Everyone else, and connections to them, stay out of the prompt.
  * s.context.castScope = 'all' brings back the old whole-cast list.
  */
+/** v4.36: hidden psychology for the people a phone call involves (inner world + secrets). It shapes behaviour only. */
+function psycheSheet(text, extraIds = []) {
+    const m = mem(); if (!m) return ''; let ids = [];
+    try { ids = [...activeIds(text, extraIds || [])]; } catch (e) { return ''; }
+    const rows = ids.map(id => m.cast[id]).filter(c => c && c.persona && (c.persona.inner || c.persona.secrets || c.persona.outer)).slice(0, 8)
+        .map(c => `- ${c.name || c.id}${c.persona.outer ? ` | comes across as: ${c.persona.outer}` : ''}${c.persona.inner ? ` | inside: ${c.persona.inner}` : ''}${c.persona.secrets ? ` | SECRET (never state or hint at directly; only let it steer their choices): ${c.persona.secrets}` : ''}`);
+    return rows.length ? `\n\nHIDDEN CHARACTER GUIDANCE (private to you, the writer. It shapes how each person acts and what they choose to say or avoid. Nobody else knows it, nobody mentions it, and nothing on screen reveals or hints at it directly):\n${rows.join('\n')}` : '';
+}
 function activeIds(extraText, extraIds = []) {
     const e = E(), m = mem(); const ids = new Set();
     try { scene().top.forEach(id => ids.add(id)); } catch (x) { /* */ }
@@ -737,7 +747,7 @@ function weatherModel() {
     const m = mem(); const s = S(); const today = storyDate();
     if (!m || !s.weather || s.weather.enabled === false) return null;
     const w = m.weather || {};
-    return { today, units: s.weather.units || 'F', climate: (WX.CLIMATES[w.climate] || {}).label || '', location: (state.des && state.des.location) || '', week: today ? WX.weekView(w, today) : [], next: today ? WX.weekView(w, today, 1) : [], time: (m.clock || {}).time || '' };
+    return { today, units: s.weather.units || 'C', climate: (WX.CLIMATES[w.climate] || {}).label || '', location: (state.des && state.des.location) || '', week: today ? WX.weekView(w, today) : [], next: today ? WX.weekView(w, today, 1) : [], time: (m.clock || {}).time || '' };
 }
 /** Today's weather for triggers: { cond, f } (temperature in °F) or null. */
 function todayWeather() {
@@ -745,7 +755,7 @@ function todayWeather() {
     const d = (m.weather.days || {})[today]; if (!d) return null;
     return { cond: d.cond || '', f: d.hi != null ? Number(d.hi) : d.temp != null ? Number(d.temp) : null };
 }
-function weatherInjection() { const s = S(); const m = mem(); const today = storyDate(); if (!m || !s.weather || s.weather.enabled === false || s.weather.inject === false || !today || !m.weather) return ''; return WX.weatherNote(m.weather, today, s.weather.units || 'F', Number(s.weather.ahead) || 3); }
+function weatherInjection() { const s = S(); const m = mem(); const today = storyDate(); if (!m || !s.weather || s.weather.enabled === false || s.weather.inject === false || !today || !m.weather) return ''; return WX.weatherNote(m.weather, today, s.weather.units || 'C', Number(s.weather.ahead) || 3); }
 /** Set the story's start date: mmdd 'MM-DD', time 'HH:MM', weekday, optional year. */
 export function setStoryStart({ mmdd, time, weekday, year } = {}) {
     const m = mem(); if (!m) return false;
@@ -974,6 +984,8 @@ export function updateInjection() {
             const st = styleOf(s);
             if ((s.web || {}).beliefs !== false && psychologyOn(st) && mem().currentPov && mem().cast[mem().currentPov]) { const bh = WEB.beliefsHint(mem(), mem().currentPov, nameOf, st.narrator); if (bh) parts.push(bh); }
         }
+        state._injKey = 'secrets';
+        if ((s.web || {}).secrets !== false) { const r = scene(); const rows = (r.top || []).map(id => mem().cast[id]).filter(c => c && c.persona && c.persona.secrets).slice(0, 4).map(c => `${c.name || c.id}: ${c.persona.secrets}`); if (rows.length) parts.push(`[Hidden guidance for the characters in this scene. Never state, reveal or hint at these directly, and no other character knows them; let them steer only what each person chooses to do, say or avoid: ${rows.join(' | ')}]`); }
         state._injKey = 'npcs';
         { const nh = npcNarratorHint(); if (nh) parts.push(nh); }
         state._injKey = 'offscreen';
@@ -2045,7 +2057,7 @@ export async function generateBacklog(pov, { force = false } = {}) {
         const contacts = all.filter(id => force || !store.pairs[pairKey(pov, id)]);
         const groupList = (buildStory().groups || []).filter(g => (g.members || []).map(slug).includes(pov)).slice(0, 1).map(g => ({ key: String(g.name).toUpperCase().replace(/[^A-Z0-9]+/g, ''), g })).filter(x => force || !store.groups[x.key]);
         if (!contacts.length && !groupList.length) { ph.backlogAt = Date.now(); state.memory.save(); return backlogView(pov); }
-        const who = id => { const x = e.charById(id); const cc = m.cast[id] || {}; return `${id} | ${x.name} | saved as "${(c.nick || {})[id] || x.name}" | owner is their ${(c.rel || {})[id] || 'contact'}${cc.bio ? ' | ' + cc.bio : ''}${cc.texting ? ' | texts: ' + cc.texting : ''}`; };
+        const who = id => { const x = e.charById(id); const cc = m.cast[id] || {}; return `${id} | ${x.name} | saved as "${(c.nick || {})[id] || x.name}" | they are the owner's ${(c.rel || {})[id] || 'contact'}${cc.bio ? ' | ' + cc.bio : ''}${cc.texting ? ' | texts: ' + cc.texting : ''}`; };
         const groups = groupList.map(({ key, g }) => `${key} | ${g.name} | members: ${(g.members || []).map(slug).filter(x => x !== pov).join(', ')}`);
         const user = `OWNER: ${pov} | ${me.name}${c.bio ? ' | ' + c.bio : ''}${c.texting ? ' | texts: ' + c.texting : ''}${c.tags ? ' | traits: ' + String(c.tags).slice(0, 200) : ''}\n\nWHAT THE OWNER KNOWS:\n${mindSheet(pov)}\n\nCONTACTS (id | name | saved as | what the owner is to them | about | texting):\n${contacts.map(who).join('\n') || '(none)'}\n\nGROUPS (key | name | members):\n${groups.join('\n') || '(none)'}\n\nWORLD:\n${worldFor('phone')}\n\nThese threads are shared: the same chat also appears on the other person's phone, so write them as a real two-sided conversation.\n\nWrite the JSON now.`;
         const j = parseJsonLoose(await callPhoneAI({ system: P.BACKLOG_SYSTEM, user }, s, { maxTokens: 1600, label: `older chats for ${me.name}`, noUndo: true, kind: 'expand', noPhotos: true }));
@@ -3008,7 +3020,7 @@ export async function fillProfile(id, { sources = {}, fields = [], prompt = '' }
     const t = toastr.info(`Reading the story for ${c.name || id}…`, 'Phone Sim', { timeOut: 0 });
     try {
         const ctxText = await profileSources(id, sources);
-        const cur = JSON.stringify(Object.fromEntries(FILL_FIELDS.map(([k]) => [k, k === 'bubbles' ? bubblesOf(c) : c[k]]).filter(([, v]) => v != null && v !== '')));
+        const cur = JSON.stringify(Object.fromEntries(FILL_FIELDS.map(([k]) => [k, k === 'bubbles' ? bubblesOf(c) : ['outer', 'inner', 'secrets'].includes(k) ? (c.persona || {})[k] : k === 'beliefs' ? (c.beliefs || []).map(b => (b.wrong ? '(mistaken) ' : '') + b.text) : c[k]]).filter(([, v]) => v != null && v !== '' && !(Array.isArray(v) && !v.length))));
         const taken = Object.values(m.cast).filter(x => x.id !== id && bubblesOf(x)).map(x => `${x.id} ${bubblesOf(x).own}`).join(', ');
         const user = `PROFILE: ${id}\nCURRENT VALUES: ${cur}\nFIELDS TO FILL: ${(fields.length ? fields : FILL_FIELDS.map(f => f[0])).join(', ')}\nEXISTING NETWORKS: ${(m.networks || []).map(n => n.id + ' (' + n.name + ')').join(', ') || 'none'}\nOTHER PEOPLE: ${Object.values(m.cast).filter(x => x.id !== id).map(x => `${x.id} (${x.name || x.id}, ${kindOf(x)})`).join(', ') || 'none'}\n${taken ? 'OTHER PEOPLE\'S BUBBLE COLOURS: ' + taken + '\n' : ''}${prompt ? 'USER REQUEST: ' + prompt + '\n' : ''}\nSOURCES:\n${ctxText || '(none selected)'}\n\nWrite the JSON now.`;
         const j = parseJsonLoose(await callPhoneAI({ system: P.PROFILE_FILL_SYSTEM, user }, s, { maxTokens: 1200, label: `AI fill for ${c.name || id}` }));
@@ -3028,6 +3040,8 @@ export function applyProfile(id, vals) {
         if (k === 'aliases') { c.aliases = [...new Set([...(c.aliases || []), ...(Array.isArray(v) ? v : String(v).split(',')).map(x => String(x).trim()).filter(Boolean)])]; NAMES.scrubAliases(c); continue; }
         if (k === 'kind') { c.kind = v; if (v === 'entity') c.hasPhone = false; continue; }
         if (k === 'bubbles') { const own = hexColor(v && v.own), theirs = hexColor(v && v.theirs); if (own && theirs) c.colors = paletteFrom(theirs, own); continue; }
+        if (['outer', 'inner', 'secrets'].includes(k)) { c.persona = Object.assign({}, c.persona, { [k]: String(v).trim() }); continue; }
+        if (k === 'beliefs') { const have = new Set((c.beliefs || []).map(b => String(b.text).toLowerCase())); (Array.isArray(v) ? v : String(v).split('\n')).map(x => String(x || '').trim()).filter(Boolean).forEach(x => { const wrong = /^\(mistaken\)\s*/i.test(x); const text = x.replace(/^\(mistaken\)\s*/i, '').slice(0, 200); if (!have.has(text.toLowerCase())) (c.beliefs = c.beliefs || []).push({ text, about: '', wrong }); }); continue; }
         c[k] = v;
     }
     normalizeProfile(c); c.locked = true;
@@ -3469,6 +3483,7 @@ export function contextDashboard() {
         row('direction', 'inject', 'Narrator direction (how to write <phone> tags)', 'every narrator turn', 'narrator.inject', null),
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
         row('style', 'inject', 'Narrative style guidance (+ locked plot lines, hidden notes, POV)', 'every narrator turn', 'style.inject', null),
+        row('secrets', 'inject', 'Secrets of the characters in the scene (hidden guidance, never revealed)', 'every narrator turn', 'web.secrets'),
         row('web', 'inject', 'Relationship dynamics of the characters present (feelings, open threads, what they know; POV beliefs with deep styles)', 'every narrator turn', 'web.hint', { path: 'web.hintTokens', label: 'max tokens', min: 40, max: 1000, step: 10 }),
         row('weather', 'inject', 'Weather note: today and the next days, so the weather stays consistent', 'every turn, when the story date is set', 'weather.inject', { path: 'weather.ahead', label: 'days ahead', min: 0, max: 6, step: 1 }),
         row('names', 'inject', 'Secret names: use only the known name; the real name is never written', 'every turn, when someone has a secret name', null),
