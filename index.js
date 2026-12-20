@@ -15,10 +15,11 @@ import { DEFAULT_LIBRARY } from './src/preset-default.js';
 import { ImageStore, chatKeyFor, folderFor } from './src/imagestore.js';
 import { MediaLibrary, MEDIA_KINDS, SHAREABLE, SCHEMA_TYPES, schemaName } from './src/media.js';
 import { PhoneMemory } from './src/memory.js';
-import { STYLE_DEFAULTS, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, TIER_LABEL, SETTING_LABEL } from './src/style.js';
+import { STYLE_DEFAULTS, psychologyOn, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, TIER_LABEL, SETTING_LABEL } from './src/style.js';
 import { callPhoneAI as callPhoneAIRaw, lastFinishReason, parseJsonLoose, callVisionAI, visionStatus, testVision } from './src/ai.js';
 import * as P from './src/prompts.js';
 import * as W from './src/watcher.js';
+import * as WEB from './src/web.js';
 import { initSettingsUi, openManager, syncSettingsUi } from './src/ui.js';
 import { rankScene, selectHandoff, compactHandoff, knowersText } from './src/story.js';
 import { normalizeSheet, worldBlock, mergePulled } from './src/world.js';
@@ -60,6 +61,7 @@ const DEFAULTS = {
     // narrator
     style: Object.assign({ inject: true }, STYLE_DEFAULTS),
     watcher: { mode: 'auto', every: 5 },
+    web: { hint: true, hintTokens: 150, beliefs: true },
     narrator: { inject: true, depth: 1, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5 },
     // phone AI
     ai: { appTokens: 8000, tokensByKind: {}, enabled: true, auto: true, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
@@ -399,6 +401,11 @@ function storyContext(n, uptoIdx) {
         if (t.length > 2200) t = t.slice(0, 600) + ' […] ' + t.slice(-1500);
         return `${x.name}: ${t}`;
     }).join('\n\n');
+}
+/** Cast ids named in this text (by id, name, handle, alias or saved-as name). */
+function mentionedIds(text) {
+    const m = mem(); const hay = String(text || '').toLowerCase(); if (!m) return [];
+    return Object.keys(m.cast || {}).filter(id => { const c = m.cast[id]; const ch = E().charById(id) || {}; return [id, c.name, ch.name, ch.handle, ...(c.aliases || ch.aliases || []), ...Object.values(c.nick || {})].some(n => n && String(n).length > 2 && hay.includes(String(n).toLowerCase())); }).slice(0, 25);
 }
 function relevantCastSheet(extraText) {
     const e = E(), m = mem(); const ids = new Set(Object.keys((m && m.cast) || {}));
@@ -764,6 +771,13 @@ export function updateInjection() {
             });
             if (lines.length) parts.push('[Recent phone texts, for continuity. Only the members of each chat know what was said in it:\n' + lines.join('\n') + ']');
             const notes = (mem().notes || []).slice(-5); if (notes.length) parts.push('[Hidden phone continuity (no character knows these unless the story shows them finding out): ' + notes.join(' | ') + ']');
+        }
+        state._injKey = 'web';
+        if ((s.web || {}).hint !== false) {
+            const r = scene(); const ids = [...new Set([...(r.top || []), ...(mem().cast[mem().currentPov] ? [mem().currentPov] : [])])];
+            const dh = WEB.dynamicsHint(mem(), ids, nameOf, Number((s.web || {}).hintTokens) || 150); if (dh) parts.push(dh);
+            const st = styleOf(s);
+            if ((s.web || {}).beliefs !== false && psychologyOn(st) && mem().currentPov && mem().cast[mem().currentPov]) { const bh = WEB.beliefsHint(mem(), mem().currentPov, nameOf, st.narrator); if (bh) parts.push(bh); }
         }
         state._injKey = 'groupbeat';
         if (gb) parts.push(gb.text);
@@ -2109,13 +2123,16 @@ export async function runWatcher({ upTo, quiet = false } = {}) {
     const t0 = quiet ? null : toastr.info('Checking the story for relationship and profile changes…', 'Phone Sim', { timeOut: 0 });
     try {
         const text = msgs.join('\n\n');
-        const out = await callPhoneAI({ system: P.WATCHER_SYSTEM, user: P.fillTemplate(P.WATCHER_USER, { cast: relevantCastSheet(text), messages: text }) }, s, { kind: 'watcher', noUndo: true, noPhotos: true, label: 'continuity watcher' });
+        const ids = mentionedIds(text);
+        const sys = P.WATCHER_SYSTEM + (psychologyOn(styleOf(s)) ? P.WATCHER_PSYCH : '');
+        const out = await callPhoneAI({ system: sys, user: P.fillTemplate(P.WATCHER_USER, { cast: relevantCastSheet(text), messages: text, links: WEB.linksSheet(m, ids, nameOf) || '(none yet)' }) }, s, { kind: 'watcher', noUndo: true, noPhotos: true, label: 'continuity watcher' });
         const j = parseJsonLoose(out);
         const res = W.intake(state.memory, W.normalizeChanges(j.changes, state.memory, [lo, hi]), (s.watcher || {}).mode || 'auto');
         w.lastMes = hi; w.since = 0; w.lastRun = Date.now();
         state.memory.save();
         if (res.applied.length) { rebuildEngine(); refreshPopout(); }
-        if (res.applied.length || res.asked.length) toastr.info(`📝 Story updates: ${res.applied.length ? `${res.applied.length} applied` : ''}${res.applied.length && res.asked.length ? ', ' : ''}${res.asked.length ? `${res.asked.length} to review` : ''}. See Characters & phones.`, 'Phone Sim', { timeOut: 4000 });
+        const fl = Number(res.flagged) || 0;
+        if (res.applied.length || res.asked.length || fl) toastr.info(`📝 Story updates: ${[res.applied.length ? `${res.applied.length} applied` : '', res.asked.length ? `${res.asked.length} to review` : '', fl ? `${fl} continuity flag${fl === 1 ? '' : 's'}` : ''].filter(Boolean).join(', ')}. See Characters & phones.`, 'Phone Sim', { timeOut: 4000 });
         else if (!quiet) toastr.info('No relationship or profile changes found.', 'Phone Sim');
         syncSettingsUi();
         return res;
@@ -2139,6 +2156,8 @@ export function watcherAction(act, id, edit) {
     if (act === 'dismiss') ok = W.dismissPending(M, id);
     if (act === 'undo') ok = W.undoEntry(M, id);
     if (act === 'dismissall') { W.watchState(M.mem).pending = []; ok = true; }
+    if (act === 'dismissflag') ok = W.dismissFlag(M, id);
+    if (act === 'clearflags') { W.watchState(M.mem).flags = []; ok = true; }
     if (ok) { M.save(); rebuildEngine(); refreshPopout(); }
     return ok;
 }
@@ -2684,6 +2703,7 @@ export function contextDashboard() {
         row('direction', 'inject', 'Narrator direction (how to write <phone> tags)', 'every narrator turn', 'narrator.inject', null),
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
         row('style', 'inject', 'Narrative style guidance (+ locked plot lines, hidden notes, POV)', 'every narrator turn', 'style.inject', null),
+        row('web', 'inject', 'Relationship dynamics of the characters present (feelings, open threads, what they know; POV beliefs with deep styles)', 'every narrator turn', 'web.hint', { path: 'web.hintTokens', label: 'max tokens', min: 40, max: 1000, step: 10 }),
         row('groupbeat', 'inject', 'Group chat beat (recent lines of a group chat someone present is in)', 'every N story replies, when one fits', 'narrator.groupBeat', { path: 'narrator.groupBeatEvery', label: 'every N replies', min: 1, max: 50, step: 1 }),
         row('handoff', 'inject', 'Story Queue hand-off (what happened on phones)', 'when the queue has items', 'story.queue', { path: 'story.queueBudget', label: 'items', min: 0, max: 30, step: 1 }),
         row('quests', 'inject', 'Quest texture hints (reader-only)', 'when a quest stage allows it', null, null),
@@ -3084,7 +3104,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

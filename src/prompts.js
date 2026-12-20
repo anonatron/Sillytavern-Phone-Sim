@@ -445,16 +445,28 @@ export const WATCHER_SYSTEM = `You keep the cast records of an interactive story
 - detail: a profile fact that changed for A. field is one of bio (who they are: job, role, situation), texting (how they text), look (appearance), aliases (a new name), kind (character, npc or entity), emoji. For bio, texting and look give the whole updated text, keeping what is still true.
 - network: A joined or left a network from the NETWORKS list (net = its id, value "join" or "leave").
 - person: a new named person who matters and is not on the sheet (value = name, bio = one line, npc = true unless they are central).
+- feel: how A's feelings toward B moved, as small changes: "trust", "warmth", "tension", each a number from -15 to 15 (leave out what did not move). Only for a real moment between them on screen.
+- know: A learned a fact or secret about B (value = the fact, with = ids of others who also know it).
+- thread: something unresolved between A and B opened (action "open": an unanswered confession, a debt, a promise, a fight not settled) or was resolved (action "close", value = which one).
+- met: A and B were together in this scene (place = where).
+- flag: a possible continuity slip worth a look, for example a character acting on something they never learned, or contradicting the sheet (a = who, value = what looks off). Never a style note.
 Rules:
 - Facts only from the new messages. A belief, suspicion, lie, rumour, dream or plan is not a change. An unreliable narrator's opinion is not a fact.
-- Relationships move slowly: one kind moment does not make strangers friends, one fight does not make enemies.
+- Relationships move slowly: one kind moment does not make strangers friends, one fight does not make enemies. Feelings move a few points per scene, never more than 15.
+- Each person only knows what they saw, heard or were told on screen. Use the LINKS list for the current state.
 - Leave out anything the sheet already says, and anything about the future.
 - certainty: "stated" (said outright), "shown" (clearly happens on screen, e.g. they swap numbers), or "implied" (a fair reading, not certain).
 - mes: the [#number] of the message that shows it. quote: the shortest exact words that prove it (under 25 words).
 Reply with JSON only: {"changes":[{"kind":"rel","a":"id","b":"id","type":"friend","certainty":"shown","mes":12,"quote":"...","why":"few words"}]}
 If nothing changed: {"changes":[]}`;
+export const WATCHER_PSYCH = `
+Psychology layer is on:
+- belief: what A now believes (value), about B when it concerns someone, and "wrong": true when the story shows the belief is mistaken (a misunderstanding). Core beliefs change only after repeated evidence; a single moment is at most a new suspicion.`;
 export const WATCHER_USER = `CAST SHEET:
 {{cast}}
+
+LINKS (current feelings 0-100, open threads, what each knows):
+{{links}}
 
 NEW STORY MESSAGES:
 {{messages}}`;

@@ -40,6 +40,8 @@
 
 **Continuity watcher.** Every few story replies, the phone AI reads what happened and keeps relationships, phone numbers, saved names, profile details and network memberships in step. Changes the story states or shows are applied with undo, while implied changes and anything you set by hand wait in a Story updates list for your OK. Each profile keeps a relationship history with the line that caused each change, and swiping, editing or deleting a message undoes what it caused.
 
+**Relationship web.** Each direction of a link also tracks trust, warmth and tension (0 to 100), what one person knows about the other and who else knows it, open threads between them, and when and where they were last together. The watcher moves feelings a few points at a time, always with the line that caused it, and flags possible continuity slips for you without fixing them. A 🔗 Web tab maps the cast (main characters in the middle, NPCs grouped by network around them; colour = relationship type, thickness = tension); click a line to see and edit both sides, or a person to open their profile. The narrator gets a short dynamics note for the characters present, with its own token cap, and never sees links of people who are not there. With deeper narrative styles, profiles add an outer persona, an inner world and a list of beliefs, including mistaken ones the story keeps alive.
+
 **One place for characters.** Each character has a profile: who they are, how they text, relationships, networks (family, friends, company), outreach and apps. You can fill any field with AI or write it yourself. New characters found in the story wait for your OK.
 
 ![A character profile in the Characters & phones tab](docs/characters.png)

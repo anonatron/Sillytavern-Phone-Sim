@@ -14,6 +14,7 @@ import { enhanceAssist } from './ui-assist.js';
 import { IMAGE_USES, IMAGE_BACKENDS, IMAGE_APPROVAL } from './images.js';
 import { STYLE_DIALS } from './style.js';
 import { watcherPanel, watcherClick, watcherChange, relHistorySection } from './ui-watcher.js';
+import { renderWebTab, psychSection, psychChange, psychClick } from './ui-web.js';
 import { pinDiff } from './watcher.js';
 
 const ctx = () => SillyTavern.getContext();
@@ -326,13 +327,13 @@ export async function openManager(focusId, opts = {}) {
     const root = document.createElement('div'); root.className = 'phx-manager';
     let tab = opts.tab || 'cast', sel = focusId || Object.keys(M.mem.cast)[0] || null;
     let gsel = null, gdraft = null; let dragId = null; let kindFilter = '';
-    const plotUi = { focusEvent: opts.event };
+    const plotUi = { focusEvent: opts.event, openProfile: id => { tab = 'cast'; sel = id; draw(); } };
     const lib = () => api.library();
     const draw = () => {
         if (tab === 'groups' && gdraft && root.querySelector('[data-g]')) readDraft();
         const e = api.E(); const m = M.mem;
         const castIds = Object.keys(m.cast).sort((a, b) => (m.cast[a].name || a).localeCompare(m.cast[b].name || b));
-        const tabs = `<div class="phx-mtabs">${[['cast', '👤 Characters & phones'], ['networks', '🕸 Networks'], ['groups', '👥 Group chats'], ['rules', '⚡ Rules'], ['apps', '📲 Apps'], ['copilot', '🧭 Co-pilot & context'], ['world', '🌍 World'], ['events', '📣 Events'], ['quests', '🧩 Quests'], ['lore', '🗂 Lorebooks'], ['images', '🎨 Pictures'], ['memory', '🧠 Memory'], ['library', '📚 Library']].map(([k, l]) => `<button class="menu_button ${tab === k ? 'is-on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>`;
+        const tabs = `<div class="phx-mtabs">${[['cast', '👤 Characters & phones'], ['web', '🔗 Web'], ['networks', '🕸 Networks'], ['groups', '👥 Group chats'], ['rules', '⚡ Rules'], ['apps', '📲 Apps'], ['copilot', '🧭 Co-pilot & context'], ['world', '🌍 World'], ['events', '📣 Events'], ['quests', '🧩 Quests'], ['lore', '🗂 Lorebooks'], ['images', '🎨 Pictures'], ['memory', '🧠 Memory'], ['library', '📚 Library']].map(([k, l]) => `<button class="menu_button ${tab === k ? 'is-on' : ''}" data-tab="${k}">${l}</button>`).join('')}</div>`;
         let body = '';
         if (tab === 'cast') {
             const c = sel && m.cast[sel]; const full = sel ? e.charById(sel) : null; const ph = sel ? M.phone(sel) : null;
@@ -380,6 +381,7 @@ export async function openManager(focusId, opts = {}) {
           </div>
           ${peopleSection(Object.assign({ id: sel }, c, { name: c.name || full.name }), m, api)}
           ${relHistorySection(Object.assign({ id: sel }, c, { name: c.name || full.name }), M, api)}
+          ${psychSection(c, m, api, api.styleInfo ? api.psychologyOn() : false)}
           <div>
           </div>
           <label>Always-on screen effects <span class="phx-chips">${[...FX, ...Object.keys(lib().overlayFiles || {})].filter((v, i, a) => a.indexOf(v) === i).map(f => `<label><input type="checkbox" data-fx="${f}" ${(c.overlays || []).includes(f) ? 'checked' : ''}>${f}</label>`).join('')}</span></label>
@@ -439,7 +441,7 @@ export async function openManager(focusId, opts = {}) {
           <div class="phx-row"><button class="menu_button" data-act="gsave">💾 Save group</button>${own.has(String(d._old || '').toLowerCase()) ? '<button class="menu_button phx-red" data-act="gdel">Delete group</button>' : ''}</div>
           <small>${d._old && !own.has(String(d._old).toLowerCase()) ? 'This group comes from the library. Saving makes a copy for this chat.' : 'Saved to this chat\'s phone memory.'}</small>
         ` : '<small>Pick a group or make a new one.</small>'}</div></div>`;
-        } else if (['networks', 'rules', 'apps', 'copilot', 'world', 'events', 'quests', 'lore', 'images'].includes(tab)) {
+        } else if (['web', 'networks', 'rules', 'apps', 'copilot', 'world', 'events', 'quests', 'lore', 'images'].includes(tab)) {
             body = '<div data-plot-host></div>';
         } else if (tab === 'memory') {
             const recs = api.validRecords(); const sums = api.threadSummaries();
@@ -459,7 +461,7 @@ export async function openManager(focusId, opts = {}) {
         }
         root.innerHTML = tabs + `<div class="phx-mbody">${body}</div>`;
         const ph = root.querySelector('[data-plot-host]');
-        if (ph) ({ networks: renderNetworksTab, rules: renderRulesTab, apps: renderAppsTab, copilot: renderCopilotTab, world: renderWorldTab, events: renderEventsTab, quests: renderQuestsTab, lore: renderLoreTab, images: renderImagesTab })[tab](ph, api, plotUi);
+        if (ph) ({ web: renderWebTab, networks: renderNetworksTab, rules: renderRulesTab, apps: renderAppsTab, copilot: renderCopilotTab, world: renderWorldTab, events: renderEventsTab, quests: renderQuestsTab, lore: renderLoreTab, images: renderImagesTab })[tab](ph, api, plotUi);
     };
     const save = () => { M.save(); api.rebuildEngine(); api.refreshPopout(); api.decorateAll(); };
     const readDraft = () => { if (!gdraft) return; root.querySelectorAll('[data-g]').forEach(x => { gdraft[x.dataset.g] = x.type === 'checkbox' ? x.checked : x.value.trim(); }); };
@@ -489,6 +491,7 @@ export async function openManager(focusId, opts = {}) {
         const si = t.closest('[data-sel]'); if (si) { sel = si.dataset.sel; draw(); return; }
         if (await watcherClick(t, M, api)) { draw(); return; }
         const dup = await duplicatesClick(t, M, api); if (dup) { if (dup.sel) sel = dup.sel; save(); draw(); return; }
+        if (sel && M.mem.cast[sel]) { const pz = psychClick(t, M.mem.cast[sel], root); if (pz) { M.mem.cast[sel].locked = true; save(); draw(); return; } }
         if (sel && M.mem.cast[sel]) { const pc0 = M.mem.cast[sel]; const snap0 = JSON.parse(JSON.stringify(pc0)); const pk = await peopleClick(t, pc0, M, api); if (pk) { pc0.locked = true; pinDiff(pc0, snap0); save(); if (pk === 'redraw') draw(); return; } }
         const up = t.closest('[data-up]');
         if (up) {
@@ -582,6 +585,7 @@ export async function openManager(focusId, opts = {}) {
         if (t.dataset.inst !== undefined && sel) { api.setAppInstalled(t.dataset.inst, sel, t.checked); draw(); return; }
         if (!c) return;
         const snap = JSON.parse(JSON.stringify(c)); const pinNow = () => pinDiff(c, snap); // what you set by hand, the watcher asks about
+        const pz = psychChange(t, c); if (pz) { c.locked = true; save(); api.updateInjection(); if (pz === 'redraw') draw(); return; }
         const pc = profileChange(t, c, M, api); if (pc) { c.locked = true; pinNow(); save(); if (pc === 'redraw') draw(); return; }
         const pe = await peopleChange(t, c, M, api); if (pe) { c.locked = true; pinNow(); save(); api.rebuildEngine(); api.refreshPopout(); if (pe === 'redraw') draw(); return; }
         if (t.dataset.f) { const f = t.dataset.f; c[f] = t.type === 'checkbox' ? t.checked : f === 'aliases' ? t.value.split(',').map(x => x.trim()).filter(Boolean) : t.value; }
