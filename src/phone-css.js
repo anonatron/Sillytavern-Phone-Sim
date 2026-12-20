@@ -202,4 +202,17 @@ button{font:inherit;color:inherit}
 .qy-dlab{width:92px;flex:0 0 auto;display:flex;flex-direction:column;font-size:12px}.qy-dlab small{opacity:.6;font-size:10px}.qy-ditems{display:flex;flex-wrap:wrap;gap:4px;align-items:flex-start}
 .qy-di{font-size:11px;padding:2px 7px;border-radius:99px;background:rgba(255,255,255,.1)}.qy-di--soon{background:rgba(59,130,246,.3)}.qy-di--fired{background:rgba(234,88,12,.3)}.qy-di--clue{background:rgba(168,85,247,.25)}
 `;
-export const PHONE_CSS_FN = () => CSS;
+/* readability (v4.23.5): text size and bubble frost follow the Phone look settings (--phx-fs, --phx-frost) */
+const LOOK = `
+.qt-bubble{font-size:calc(.88rem * var(--phx-fs,1.15));backdrop-filter:blur(var(--phx-blur,16px)) saturate(140%);-webkit-backdrop-filter:blur(var(--phx-blur,16px)) saturate(140%);text-shadow:0 1px 1px rgba(0,0,0,.55)}
+.qt-row--left .qt-bubble,.qt-row--right .qt-bubble{background-color:rgba(14,16,28,var(--phx-frost,.55))}
+.qt-author{font-size:calc(.66rem * var(--phx-fs,1.15))}
+.qt-row-meta,.qt-time{font-size:calc(.6rem * var(--phx-fs,1.15))}
+.qt-header-main{font-size:calc(.8rem * var(--phx-fs,1.15))}
+.qt-li-name{font-size:calc(.8rem * var(--phx-fs,1.15))}.qt-li-prev{font-size:calc(.68rem * var(--phx-fs,1.15))}
+.qt-header-avatar-main{width:32px;height:32px}
+.qt-header-avatar-circle{width:30px;height:30px}
+.qt-header-participants{gap:6px;margin-top:5px}
+.qt-input-real{font-size:calc(.8rem * var(--phx-fs,1.15))}
+`;
+export const PHONE_CSS_FN = () => CSS + LOOK;

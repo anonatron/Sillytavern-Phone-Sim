@@ -131,9 +131,17 @@ export function iframeMain() {
     const meta = document.createElement('div'); meta.className = 'qt-row-meta qt-row-meta--right'; meta.textContent = 'Sending…';
     scroller.appendChild(row); scroller.appendChild(meta); toBottom(); post('send', { text: t });
   }
+  // custom apps run in a sandbox that SillyTavern's image headers block: pictures from SillyTavern are fetched here and handed over as data
+  const IMG_CACHE = new Map();
+  function imgData(url) {
+    if (!/^https?:/i.test(url) || new URL(url).origin !== location.origin && new URL(url).origin !== (parent && parent.location && parent.location.origin)) return Promise.resolve('');
+    if (!IMG_CACHE.has(url)) IMG_CACHE.set(url, fetch(url).then(r => r.ok ? r.blob() : null).then(b => !b || !/^image\//.test(b.type) ? '' : new Promise(res => { const fr = new FileReader(); fr.onload = () => res(String(fr.result || '')); fr.onerror = () => res(''); fr.readAsDataURL(b); })).catch(() => ''));
+    return IMG_CACHE.get(url);
+  }
   // messages from SillyTavern (replies) and from nested AI apps
   window.addEventListener('message', ev => {
     const d = ev.data || {};
+    if (d.phxImg) { const src = ev.source; imgData(d.phxImg).then(data => { try { src.postMessage({ phxImgUrl: d.phxImg, data }, '*'); } catch (e) { /* frame gone */ } }); return; }
     if (d.phxApp) { post('app', { appId: d.appId, kind: d.phxApp, state: d.state, text: d.text, data: d.data }); return; }
     if (d.phxSearch) { const out = $('[data-results="' + d.app + '"]'); if (out) out.innerHTML = (d.answer ? '<div class="qb-result" style="background:rgba(232,240,254,.95)"><div>' + escH(d.answer) + '</div></div>' : '') + (d.results || []).map(r => '<div class="qb-result"><small>' + escH(r.url || '') + '</small><b>' + escH(r.title || '') + '</b><div>' + escH(r.snippet || '') + '</div></div>').join(''); }
     if (d.phxCall) { if (cs.dataset.state === 'dial') { cs.dataset.transcript = d.transcript || ''; if (d.answered === false) { st0('No answer'); setTimeout(() => call.end('No answer'), 1200); } else call.answer(); } }

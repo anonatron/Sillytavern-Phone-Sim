@@ -196,6 +196,8 @@ function settingsHtml(s) {
     <label>Date stamps between messages ${rst('dateStamps')}<select class="text_pole" data-s="dateStamps">${opt('both', s.dateStamps, 'Story day and date (Day 3 · Fri, Mar 6)')}${opt('day', s.dateStamps, 'Story day only (Day 3)')}${opt('date', s.dateStamps, 'Date only (when the story gives one)')}${opt('off', s.dateStamps, 'Off')}</select></label>
     <label class="checkbox_label" title="Off: characters the AI finds in the story are marked new until you keep them (Pictures or Characters tab)"><input type="checkbox" data-s="autoAcceptCast" ${s.autoAcceptCast ? 'checked' : ''}> Add newly found characters without asking</label>
     <label class="checkbox_label" title="The phone AI sees a short list of your existing photos and uses one when someone shares a picture"><input type="checkbox" data-s="photos.offerToAI" ${s.photos.offerToAI ? 'checked' : ''}> Offer my existing photos to the phone AI</label>
+    <div class="phx-grid2"><label title="1 = original size">Phone text size <input class="text_pole" type="number" min="0.8" max="1.8" step="0.05" data-s="phoneLook.textSize" value="${esc((s.phoneLook || {}).textSize ?? 1.15)}"></label>
+    <label title="0 = clear glass, 0.9 = nearly solid">Bubble frost (0 to 0.9) <input class="text_pole" type="number" min="0" max="0.9" step="0.05" data-s="phoneLook.frost" value="${esc((s.phoneLook || {}).frost ?? 0.55)}"></label></div>
     <label class="checkbox_label"><input type="checkbox" data-s="fx" ${s.fx ? 'checked' : ''}> Screen effects (rain, cracks, glitch, overlays, buzz) — also the FX switch on the phone</label>
     <label class="checkbox_label"><input type="checkbox" data-s="inline" ${s.inline ? 'checked' : ''}> Show phones inside chat messages</label>
     <label class="checkbox_label"><input type="checkbox" data-s="showChip" ${s.showChip ? 'checked' : ''}> Show the 📱 card above each phone</label>
@@ -265,6 +267,7 @@ export async function initSettingsUi(api) {
             if (/^style\./.test(t.dataset.s)) styleNote(wrap);
             if (/^(narrator|enabled|story|style)/.test(t.dataset.s)) { api.updateInjection(); api.refreshQueueUi && api.refreshQueueUi(); }
             if (t.dataset.s === 'fx') { api.decorateAll(); api.refreshPopout(); }
+            if (/^phoneLook\./.test(t.dataset.s)) { api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); }
             if (/^(phoneLinesVisible|liveReveal|autoWeather|autoHackFx|flavorChats|fillerMode|imgBase|inline|showChip|inlineLast|enabled|narrator.legacyTags)$/.test(t.dataset.s)) { api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); }
         }
         if (t.dataset.path) { s.paths[t.dataset.path] = t.value; api.saveSettings(); api.rebuildEngine(); }

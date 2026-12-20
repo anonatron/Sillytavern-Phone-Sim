@@ -125,12 +125,13 @@ Reply with ONLY JSON: { "answered": true, "transcript": "what they say", "summar
 
 export const SEARCH_SYSTEM = `You are a search engine inside a story's phone. The setting: {{setting}}. Return results that exist IN the story world (in-world sites, news, forums), consistent with the story so far. Reply with ONLY JSON: { "answer": "one-line summary box, optional", "results": [ { "title": "", "url": "in-world domain/path", "snippet": "" } ] } with 3-5 results.`;
 
-const APP_API = `- window.PHX gives { owner:{id,name,handle}, app:{id,label}, state, clock:{day,date,time}, cast:[{id,name}], scheduled:[what this app has booked: {id,title,day,date,time,with,status}] }.
+const APP_API = `- window.PHX gives { owner:{id,name,handle}, app:{id,label}, state, clock:{day,date,time}, cast:[{id,name,handle,aliases,savedAs,kind,emoji,avatar}], scheduled:[what this app has booked: {id,title,day,date,time,with,status}] }.
 - PHX.save(stateObject) persists the user's changes (per phone). Keep ALL the app's data in that one object.
 - PHX.act("short description") reports a story-relevant action to the narrator, e.g. PHX.act("transferred $500 to Alex").
 - PHX.schedule({ id, title, day | date | inDays, time, with:[cast ids], where:"phone"|"story", details }) books something for a future story day (an appointment, a session, a meeting, a reminder). When that day comes it plays out as a phone event (reminders, confirmations, last-minute messages). day = story day number; date = "YYYY-MM-DD"; inDays = days from today (PHX.clock.day). Use the same id again to move it.
 - PHX.unschedule(id) cancels it. PHX.schedule returns the id. Keep your own copy in PHX.save too, so the app can show it right away.
 - Use PHX.clock for "today" in calendars and planners, and PHX.cast for pickers of people.
+- People's pictures: PHX.avatar(idOrName) returns the URL of that character's profile picture ("" if unknown), PHX.person(idOrName) returns their cast entry; both match the id, name, handle, any other name, what the owner saved them as, or a single first/last name, so store whatever name the story uses and look people up through these. Use them in <img src> with an onerror fallback to initials or emoji. Never guess image file paths yourself.
 - Apps made from a kit (forum, game, shop) also read PHX.data (shared data), PHX.levers and PHX.names, and report with PHX.send("post"|"score"|"order", data). Keep those calls working.`;
 const APP_FORMAT = `Reply in this exact format (sections in this order, nothing before or after):
 ===META===
