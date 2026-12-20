@@ -158,7 +158,7 @@ export function renderImagesTab(host, api, ui) {
         const owners = new Set(matched.map(it => it.owner).filter(o => o !== 'shared'));
         const inbox = lib.inbox.length, needed = api.neededPhotos().length;
         const tidyable = lib.items.filter(it => it.src === 'folder' && it.owner && !it.hidden && !it.dupOf && !it.tidiedTo && it.kind !== 'expression').length;
-        const originals = Object.keys(lib.store.tidied || {}).filter(k => { const it = lib.byKey.get(k); return it && it.src === 'folder'; }).length;
+        const copiesFromYours = Object.values(lib.store.items || {}).some(v => v && v.from && !/^\/?user\/images\/PhoneSim/i.test(decodeURIComponent(String(v.from))));
         const unnamed = lib.items.filter(it => !it.named && !it.hidden && !it.dupOf && (it.src === 'folder' || it.src === 'phonesim') && it.kind !== 'expression' && !/^profile__|^ui__/.test(it.file)).length;
         const v = ui.picView;
         const tabs = [['people', `👤 People`], ['inbox', `📥 Inbox (${inbox})`], ['needed', `📷 Needed (${needed})`], ['events', '📣 Event pictures'], ['generated', '🎨 Generated']];
@@ -173,7 +173,7 @@ export function renderImagesTab(host, api, ui) {
             <label title="Where new camera-roll pictures (uploads, generated, created) are saved">New camera-roll pictures: <select class="text_pole" data-mi="scope">${opt('chat', s.photos.scope, 'this chat only')}${opt('story', s.photos.scope, 'the library (every chat)')}</select></label>
 
             <button class="menu_button" data-mi="tidy" ${tidyable ? '' : 'disabled'} title="Move matched pictures from your own folders into this chat's folder with phone names (each ends up stored once)">🧹 Move into this chat (${tidyable})</button>
-            ${originals ? `<button class="menu_button" data-mi="rmorig" title="Delete the originals that were already copied into the phone folders">🗑 Remove ${originals} originals</button>` : ''}
+            ${copiesFromYours ? `<button class="menu_button" data-mi="restoreorig" title="Older versions deleted the originals after copying. This puts any missing ones back in their own folder from the phone's copy.">♻️ Put back originals</button>` : ''}
             <button class="menu_button" data-mi="storage" title="Sizes, duplicates, old-layout folders, folders of deleted chats">🗄 Storage & clean-up</button>
             <label class="checkbox_label" title="The phone AI sees a short list of existing photos and picks one when someone shares a picture"><input type="checkbox" data-mi="offer" ${s.photos.offerToAI ? 'checked' : ''}> Offer these photos to the phone AI</label>
             <label class="checkbox_label" title="Each phone's Photos app also shows that character's own photos and selfies from your folders"><input type="checkbox" data-mi="roll" ${s.photos.rollLibrary ? 'checked' : ''}> Photos app shows saved pictures</label>
@@ -381,10 +381,10 @@ export function renderImagesTab(host, api, ui) {
             }
             if (a === 'tidy') {
                 const list = await api.tidyMedia({ dry: true });
-                const ok = await ctx().callGenericPopup(`<h3>🧹 Move ${list.length} pictures into this chat?</h3><p>Each matched picture is written into <code>user/images/${esc(api.state.store.chatFolder)}/</code> with a phone name, read back to check it, and then <b>the original in your own folder is deleted</b>, so every picture exists once. Pictures already saved there are reused. Your descriptions, tags and share settings carry over.</p>`, ctx().POPUP_TYPE.CONFIRM);
+                const ok = await ctx().callGenericPopup(`<h3>🧹 Copy ${list.length} pictures into this chat?</h3><p>Each matched picture is copied into <code>user/images/${esc(api.state.store.chatFolder)}/</code> with a phone name. <b>The originals stay where they are</b>: Phone Sim never deletes or moves files outside its own PhoneSim folders, so other extensions (DES, sprites, galleries) keep working. Pictures already saved there are reused. Your descriptions, tags and share settings carry over.</p>`, ctx().POPUP_TYPE.CONFIRM);
                 if (!ok) return;
-                busy = `Moving ${list.length} pictures…`; draw();
-                const n = await api.tidyMedia(); const d = await api.removeTidiedOriginals(); busy = ''; toastr.success(`${n} pictures moved into this chat; ${d} originals removed.`, 'Phone Sim'); return after();
+                busy = `Copying ${list.length} pictures…`; draw();
+                const n = await api.tidyMedia(); busy = ''; toastr.success(`${n} pictures copied into this chat. Your originals were left in place.`, 'Phone Sim'); return after();
             }
             if (a === 'storage') { ui.storage = ui.storage ? null : { loading: true }; draw(); if (ui.storage) { try { ui.storage = { report: await api.storageReport() }; } catch (e) { ui.storage = { error: String(e.message || e) }; } draw(); } return; }
             if (a === 'reorgplan') { ui.storage.busy = 'Checking every old file (fingerprints)…'; draw(); try { ui.storage.plan = await api.reorganizePlan(); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } ui.storage.busy = ''; return draw(); }
@@ -403,11 +403,16 @@ export function renderImagesTab(host, api, ui) {
                 const ok = await ctx().callGenericPopup(`<h3>Give this chat its own copy of its pictures?</h3><p>Branches share the folder of the chat they came from, so nothing is stored twice. Splitting copies the ${ui.storage.report.chat.files} pictures (${ui.storage.report.fmt(ui.storage.report.chat.size)}) into a new folder for this chat only, so the two timelines are fully separate. It uses that much more disk.</p>`, ctx().POPUP_TYPE.CONFIRM);
                 if (!ok) return; ui.storage.busy = 'Copying…'; draw(); try { const n = await api.splitPictures(); toastr.success(`${n} pictures copied; this chat now has its own folder.`, 'Phone Sim'); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } ui.storage = { report: await api.storageReport() }; return after();
             }
-            if (a === 'rmorig') {
-                const n0 = Object.keys(lib.store.tidied || {}).length;
-                const ok = await ctx().callGenericPopup(`<h3>Delete ${n0} original files?</h3><p>Tidy already copied them into PhoneSim folders. This deletes the originals from your own folders in user/images and can't be undone.</p>`, ctx().POPUP_TYPE.CONFIRM);
-                if (!ok) return;
-                const n = await api.removeTidiedOriginals(); toastr.success(`${n} originals deleted.`, 'Phone Sim'); return after();
+            if (a === 'restoreorig') {
+                busy = 'Checking which originals are missing…'; draw();
+                const list = await api.restoreOriginals({ dry: true }); busy = '';
+                if (!list.length) { toastr.info('All originals are still in their folders. Nothing to put back.', 'Phone Sim'); return draw(); }
+                const folders = [...new Set(list.map(x => x.folder))];
+                const ok = await ctx().callGenericPopup(`<h3>♻️ Put back ${list.length} originals?</h3><p>These files were deleted from your own folders by an older version after they were copied. Each one is written back under its old name, from the phone's copy, into: ${folders.map(f => '<code>' + esc(f) + '</code>').join(', ')}. Existing files are not touched.</p>`, ctx().POPUP_TYPE.CONFIRM);
+                if (!ok) return draw();
+                busy = `Putting back ${list.length} files…`; draw();
+                try { const r = await api.restoreOriginals(); toastr.success(`${r.restored} originals put back.${r.errors.length ? ' ' + r.errors.length + ' failed (see console).' : ''}`, 'Phone Sim'); if (r.errors.length) console.warn('[Phone Sim] restore', r.errors); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); }
+                busy = ''; return after();
             }
         }
         const b = t.closest('[data-im]'); if (!b) return; ev.preventDefault();

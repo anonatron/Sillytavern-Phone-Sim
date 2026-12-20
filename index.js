@@ -1520,7 +1520,7 @@ async function renderImage(prompt, negative, slot) {
         const fmt = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
         const mine = await saveImageB64(await blobToB64(blob), fmt, slot);
         const rel = decodeURIComponent(url.split('?')[0]).replace(/^\/+/, '');
-        if (/^user\/images\//.test(rel)) fetch('/api/images/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ path: rel }) }).catch(() => {});
+        if (V.safePath(rel)) V.deleteFile(rel).catch(() => {}); // only ever inside PhoneSim folders
         return mine;
     } catch (e) { console.warn('[Phone Sim] could not move the picture into the phone folders, keeping SillyTavern\'s copy', e); return url; }
 }
@@ -1562,7 +1562,7 @@ export async function generateImages(slots, { ask = false, force = false, prompt
 }
 /** File a picture under its schema name (owner__TYPE__situation-description) in this chat's folder or the library. The id stays,
  *  so texts that show it keep working. Pictures already in PhoneSim folders are moved (one copy); your own folders' files are
- *  copied and remembered as tidied, so "Remove originals" can delete them after you confirm. */
+ *  copied and remembered as tidied; the originals are never deleted. */
 export async function applySchemaName(key, { scope = null, force = false } = {}) {
     const lib = state.media; await lib.loadStore(); const it = lib.byKey.get(key); if (!it || (it.named && !force && it.src === 'phonesim' && it.circuit !== 'legacy') || (it.needsDesc && !(force && it.src === 'phonesim'))) return '';
     // PhoneSim files keep their name when they only change folder (profile__avatar, meme__…, undescribed photos)
@@ -1580,7 +1580,7 @@ export async function applySchemaName(key, { scope = null, force = false } = {})
     const used = photoUses().has(it.id);
     const w = await writePicture(blob, { folder, name, format: ext, keepOriginal: true, skipKey: key });
     const newKey = w.key; if (newKey === key) return '';
-    lib.store.items[newKey] = clean(Object.assign({}, lib.store.items[newKey] || {}, { kind: it.kind, desc: old.desc, share: old.share, eventId: it.eventId || undefined, situation: old.situation, owner: old.owner, holders: old.holders, released: old.released, notBefore: old.notBefore, notIn: old.notIn, role: role === 'event' ? 'event' : undefined, id: used || old.id ? it.id : undefined, at: Date.now() }));
+    lib.store.items[newKey] = clean(Object.assign({}, lib.store.items[newKey] || {}, { kind: it.kind, desc: old.desc, share: old.share, eventId: it.eventId || undefined, situation: old.situation, owner: old.owner, holders: old.holders, released: old.released, notBefore: old.notBefore, notIn: old.notIn, role: role === 'event' ? 'event' : undefined, id: used || old.id ? it.id : undefined, from: it.src === 'phonesim' ? old.from : (it.path || key), at: Date.now() }));
     if (it.src === 'phonesim' && V.safePath(key)) { // our own folder: a move, never a second copy
         await V.deleteFile(key).catch(() => {}); const pk = V.splitKey(key); if (pk) state.store.remove(pk.folder, pk.file);
         delete lib.store.items[key]; delete (lib.store.files || {})[key]; lib.store.redirects[key] = newKey;
@@ -3430,8 +3430,8 @@ export async function uploadPicture(file, { owner = 'shared', name = '', scope =
 export async function deleteMediaFile(key) {
     const lib = state.media; const it = lib.byKey.get(key);
     if (!it || !it.path || !/^user\/images\//.test(String(it.path).replace(/^\//, ''))) throw new Error('Only files in user/images can be deleted here.');
-    if (V.safePath(key)) await V.deleteFile(key);
-    else { const r = await fetch('/api/images/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path: String(it.path).replace(/^\//, '') }) }); if (!r.ok) throw new Error('Could not delete ' + it.file + ': ' + r.status); }
+    if (!V.safePath(key)) throw new Error('Phone Sim never deletes files outside its own PhoneSim folders. Hide this picture instead, or delete it yourself.');
+    await V.deleteFile(key);
     { const pk = V.splitKey(key); if (pk) state.store.remove(pk.folder, pk.file); }
     await lib.loadStore(); delete lib.store.items[key]; delete (lib.store.files || {})[key];
     for (const [k, v] of Object.entries(lib.store.tidied || {})) if (k === key || v === key) delete lib.store.tidied[k];
@@ -3442,8 +3442,7 @@ export async function deleteMediaFile(key) {
     await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
     return { rules };
 }
-/** Move matched pictures from your own folders into this chat's folder with phone names (step 1: a checked copy; the
- *  originals are deleted by removeTidiedOriginals once you confirm, so in the end each picture exists once). */
+/** Copy matched pictures from your own folders into this chat's folder with phone names. The originals always stay. */
 export async function tidyMedia({ dry = false, scope = 'chat' } = {}) {
     const lib = state.media; await lib.loadStore();
     const todo = lib.items.filter(it => it.src === 'folder' && it.owner && !it.hidden && !it.dupOf && !it.tidiedTo && it.kind !== 'expression');
@@ -3467,16 +3466,37 @@ export async function tidyMedia({ dry = false, scope = 'chat' } = {}) {
     await lib.saveStore(); await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
     return n;
 }
-/** After Tidy: delete the originals that now have a PhoneSim copy (asks first in the UI). */
-export async function removeTidiedOriginals() {
-    const lib = state.media; const c = ctx(); let n = 0;
-    for (const [from, to] of Object.entries(lib.store.tidied || {})) {
-        const it = lib.byKey.get(from); if (!it || it.src !== 'folder' || !it.path || !lib.byKey.has(to)) continue;
-        const r = await fetch('/api/images/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ path: it.path }) });
-        if (r.ok || r.status === 404) { delete lib.store.tidied[from]; delete lib.store.items[from]; n++; }
+/** Older versions deleted the originals after Tidy. Files outside PhoneSim folders are never deleted now: the originals stay
+ *  where they are (other extensions such as DES may use them) and the phone simply uses its own copy. */
+export async function removeTidiedOriginals() { return 0; }
+/** Put back originals that older versions deleted from your own folders after Tidy / naming, using the phone's copy. */
+export async function restoreOriginals({ dry = false } = {}) {
+    const lib = state.media; await lib.loadStore(); await state.store.refresh();
+    const todo = []; const seen = new Set();
+    for (const [key, v] of Object.entries(lib.store.items || {})) {
+        const from = v && v.from; if (!from || seen.has(from)) continue;
+        const pk = V.splitKey(from); if (!pk || /^PhoneSim/i.test(pk.folder)) continue;
+        seen.add(from);
+        const head = await fetch(V.keyOf(pk.folder, pk.file), { method: 'HEAD', cache: 'no-store' }).catch(() => null);
+        if (head && head.ok) continue; // still there
+        todo.push({ copy: key, folder: pk.folder, file: pk.file });
     }
-    await lib.saveStore(); await scanMedia(); rebuildEngine(); refreshPopout();
-    return n;
+    if (dry) return todo;
+    let n = 0; const errors = [];
+    for (const t of todo) {
+        try {
+            let blob = await (await fetch(t.copy.split('?')[0], { cache: 'no-store' })).blob();
+            const ext = t.file.split('.').pop().toLowerCase(); const base = t.file.slice(0, -(ext.length + 1));
+            const want = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' }[ext];
+            if (want && blob.type !== want) blob = await reencode(blob, want) || blob;
+            await V.restoreBlob(blob, t.folder, base, ext); n++;
+        } catch (e) { errors.push(t.folder + '/' + t.file + ': ' + (e.message || e)); }
+    }
+    await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
+    return { restored: n, errors };
+}
+async function reencode(blob, type) {
+    try { const bmp = await createImageBitmap(blob); const cv = document.createElement('canvas'); cv.width = bmp.width; cv.height = bmp.height; cv.getContext('2d').drawImage(bmp, 0, 0); return await new Promise(r => cv.toBlob(r, type, 0.95)); } catch (e) { return null; }
 }
 /* ---------- v4.26 picture storage: Reorganize, storage meter, clean-up, split */
 async function pool(list, n, fn) { const out = []; let i = 0; await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => { while (i < list.length) { const k = i++; try { out[k] = await fn(list[k], k); } catch (e) { out[k] = { error: String(e.message || e) }; } } })); return out; }
@@ -3687,7 +3707,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

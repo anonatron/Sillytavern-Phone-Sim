@@ -72,7 +72,15 @@ export async function uploadBlob(blob, folder, name, format) {
     if (!r.ok) throw new Error('Could not save the picture: ' + r.status);
     return keyOf(folder, name + '.' + format);
 }
-/** Delete one file, only inside a PhoneSim folder. */
+/** Put a file back into one of YOUR folders (only used to restore originals that older versions deleted).
+ *  It never overwrites: callers check the file is missing first. */
+export async function restoreBlob(blob, folder, name, format) {
+    if (!folder || /[/\\]|\.\./.test(folder) || /[/\\]|\.\./.test(name) || /^PhoneSim/i.test(folder)) throw new Error('Refused: bad restore target.');
+    const r = await fetch('/api/images/upload', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ image: await blobToB64(blob), format, ch_name: folder, filename: name }) });
+    if (!r.ok) throw new Error('Could not restore ' + folder + '/' + name + ': ' + r.status);
+    return keyOf(folder, name + '.' + format);
+}
+/** Delete one file, only inside a PhoneSim folder. Files in any other folder (yours, DES, sprites…) are never deleted. */
 export async function deleteFile(k) {
     const p = safePath(k); if (!p) throw new Error('Refused: not a file in a PhoneSim folder.');
     const r = await fetch('/api/images/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path: p }) });
