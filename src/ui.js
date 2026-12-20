@@ -128,9 +128,15 @@ function settingsHtml(s) {
       <label class="checkbox_label phx-span2"><input type="checkbox" data-s="weather.askStart"> Ask for the story's start date (MM-DD, 24 h time, weekday) when a chat has none</label>
     </div>
     <small>No AI call: today follows the DES tracker when it has weather, and the forecast shifts gradually with the season. Rain, storms, snow, sleet and hail never last two days in a row. Set the start date from the phone's Settings app (📅 Story start date).</small>
-    <h4>Events</h4>
-    <small>Create and edit events in <b>Phones & cast → 📣 Events</b>, or the 🎬 Plot app on the phone.</small>
-    <label class="checkbox_label"><input type="checkbox" data-s="events.enabled" ${s.events.enabled ? 'checked' : ''}> Let events fire before my turns ${rst('events.enabled')}</label>
+    <h4>⚡ Automations</h4>
+    <small>Everything that happens on the phones by itself: events, rules, app activity and outreach, with when each one runs and whether it's ready. Switch them on or off here; edit them in <b>Phones & cast → ⚡ Automations</b>.</small>
+    <div id="phx-autos"></div>
+    <div class="phx-row"><button class="menu_button" data-ui="autoedit">⚡ Open the Automations editor</button></div>
+    <label class="checkbox_label"><input type="checkbox" data-s="automations.combine"> Automations due on the same message share one call</label>
+    <label>Max tokens for a shared call <small>(0 = their total)</small><input class="text_pole" type="number" min="0" max="200000" step="100" data-s="automations.combinedMax"></label>
+    <details class="phx-adv"><summary>Advanced: limits and defaults</summary>
+    <b>Events</b>
+        <label class="checkbox_label"><input type="checkbox" data-s="events.enabled" ${s.events.enabled ? 'checked' : ''}> Let events fire before my turns ${rst('events.enabled')}</label>
     <div class="phx-grid2">
       <label>Events per turn (max) ${rst('events.perTurn')}<input class="text_pole" type="number" min="1" max="5" data-s="events.perTurn" value="${s.events.perTurn}"></label>
       <label>Events per story day (max, 0 = no cap) ${rst('events.perDay')}<input class="text_pole" type="number" min="0" max="20" data-s="events.perDay" value="${s.events.perDay}"></label>
@@ -140,7 +146,7 @@ function settingsHtml(s) {
       <label>New events: +% per miss ${rst('events.chanceStep')}<input class="text_pole" type="number" min="0" max="100" data-s="events.chanceStep" value="${s.events.chanceStep}"></label>
     </div>
 
-    <h4>📤 Outreach and contacts</h4>
+    <b>📤 Outreach and contacts</b>
     <small>Profiles with <b>Outreach</b> switched on (Phones & cast → a profile) text, email, post or send newsletters on their own, by their own chance, limits and quiet hours.</small>
     <label class="checkbox_label"><input type="checkbox" data-s="outreach.enabled" ${s.outreach.enabled ? 'checked' : ''}> Let profiles reach out before my turns ${rst('outreach.enabled')}</label>
     <div class="phx-grid2">
@@ -151,14 +157,23 @@ function settingsHtml(s) {
       <label>AI fill: story messages to read ${rst('outreach.fillMessages')}<input class="text_pole" type="number" min="0" max="200" data-s="outreach.fillMessages" value="${s.outreach.fillMessages}"></label>
     </div>
 
-    <h4>⚡ Rules</h4>
-    <small>IF/THEN rules live in <b>Phones & cast → ⚡ Rules</b> (per chat).</small>
+    <b>⚡ Rules</b>
     <label class="checkbox_label"><input type="checkbox" data-s="rules.enabled" ${s.rules.enabled ? 'checked' : ''}> Let rules run before my turns ${rst('rules.enabled')}</label>
     <div class="phx-grid2">
       <label>Rules per turn (max) ${rst('rules.perTurn')}<input class="text_pole" type="number" min="1" max="5" data-s="rules.perTurn" value="${s.rules.perTurn}"></label>
       <label>Token limit per rule ${rst('rules.tokens')}<input class="text_pole" type="number" min="200" max="4000" step="100" data-s="rules.tokens" value="${s.rules.tokens}"></label>
       <label>Ask first? ${rst('rules.mode')}<select class="text_pole" data-s="rules.mode">${opt('surprise', s.rules.mode, 'No, run silently')}${opt('approve', s.rules.mode, 'Yes, ask before each one')}</select></label>
     </div>
+
+    </details>
+
+    <h4>📰 Shared feeds</h4>
+    <small>Apps every phone shares. Each runs on its own schedule with its own token limit, writes everyday world-building, and never reveals plot unless an event made it public. Social and Jobs keep each phone's own items too.</small>
+    ${[['news', '📰 News'], ['forum', '🗨️ Forum'], ['social', '📸 Social'], ['calendar', '🗓️ Calendar'], ['jobs', '💼 Jobs']].map(([k, l]) => `<div class="phx-cadrow phx-feedrow"><div class="phx-row"><b style="flex:1">${l}</b><button class="menu_button phx-mini" data-feedrun="${k}" title="Run now">▶ Run now</button></div>
+      <div class="phx-grid2"><label>When <select class="text_pole" data-s="feeds.schedule.${k}.mode"><option value="off">Off</option><option value="day">Once per story day</option><option value="every">Every N messages</option></select></label>
+      <label>Every N messages <input class="text_pole" type="number" min="1" max="200" data-s="feeds.schedule.${k}.every"></label>
+      <label>Max tokens <input class="text_pole" type="number" min="200" max="200000" step="100" data-s="feeds.schedule.${k}.tokens"></label>
+      <label>Focus <small>(optional)</small><input class="text_pole" data-s="feeds.schedule.${k}.focus" placeholder="e.g. the upcoming festival"></label></div></div>`).join('')}
 
     <h4>🔌 Integrations</h4>
     <small>Status for this chat is in <b>Phones & cast → 🧭 Co-pilot & context</b>.</small>
@@ -269,6 +284,31 @@ function markOverrides(wrap) {
     wrap.classList.toggle('is-chatscope', API.state.settingsScope === 'chat');
 }
 /** Re-read every drawer input from settings (after the phone's Settings app changed something). */
+/** v4.35: every h4 section of the drawer folds; open/closed is remembered. */
+function collapseSections(root) {
+    const box = root.querySelector('.inline-drawer-content'); if (!box) return;
+    let saved = {}; try { saved = JSON.parse(localStorage.getItem('phx-drawer-open') || '{}'); } catch (e) { /* */ }
+    let cur = null;
+    for (const el of [...box.children]) {
+        if (el.tagName === 'H4') {
+            const d = document.createElement('details'); d.className = 'phx-dsec'; const key = el.textContent.trim().replace(/\s+/g, ' ').slice(0, 40); d.dataset.key = key;
+            d.open = key in saved ? !!saved[key] : /Budget|Automations/.test(key);
+            const sm = document.createElement('summary'); sm.innerHTML = el.innerHTML; d.appendChild(sm); el.replaceWith(d); cur = d; continue;
+        }
+        if (cur) cur.appendChild(el);
+    }
+    box.addEventListener('toggle', e => { const d = e.target; if (!d.classList || !d.classList.contains('phx-dsec')) return; saved[d.dataset.key] = d.open; try { localStorage.setItem('phx-drawer-open', JSON.stringify(saved)); } catch (x) { /* */ } }, true);
+}
+/** v4.35: one overview of every automation, with on/off switches. */
+function autosHtml(api) {
+    let rows = []; try { rows = api.automationRows(); } catch (e) { return '<small>Open a chat to see its automations.</small>'; }
+    if (!rows.length) return '<small>No automations in this chat yet. Open the editor to add one, start from a template, or ask the AI for ideas.</small>';
+    const kinds = { event: '📣 Event', rule: '⚡ Rule', cadence: '🔁 App activity', outreach: '📤 Outreach' };
+    return `<table class="phx-dash phx-autotab"><tr><th></th><th>Automation</th><th>Runs when</th><th>Now</th><th>Max tok</th></tr>${rows.map(r => `<tr class="${r.on ? '' : 'is-off'}"><td><input type="checkbox" data-auton="${esc(r.kind + '|' + r.id)}" ${r.on ? 'checked' : ''}></td>
+      <td><a href="#" data-autoopen="${esc(r.kind + '|' + r.id)}">${esc(r.icon)} ${esc(r.name)}</a><br><small class="phx-dim">${esc(kinds[r.kind] || r.kind)}${r.runs ? ` · ran ${r.runs}×` : ''}</small></td>
+      <td><small>${esc(r.when)}</small></td><td><small>${esc(r.on ? r.status : 'off')}</small></td><td><small>${esc(r.tokens)}</small></td></tr>`).join('')}</table>
+      <div class="phx-row"><button class="menu_button phx-mini" data-ui="autorefresh">↻ Refresh</button></div>`;
+}
 export function syncSettingsUi() {
     const wrap = document.getElementById('phx-settings-root'); if (!wrap || !API) return; const s = API.S();
     wrap.querySelectorAll('[data-s]').forEach(el => { const v = getPath(s, el.dataset.s); if (el.type === 'checkbox') el.checked = !!v; else if (document.activeElement !== el) el.value = v ?? ''; });
@@ -279,9 +319,23 @@ export async function initSettingsUi(api) {
     const s = api.S();
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     const wrap = document.createElement('div'); wrap.id = 'phx-settings-root'; wrap.innerHTML = settingsHtml(s); host.appendChild(wrap);
+    collapseSections(wrap); syncSettingsUi();
+    const autosDraw = () => { const el = wrap.querySelector('#phx-autos'); if (el) el.innerHTML = autosHtml(api); };
+    API.redrawAutos = autosDraw; autosDraw();
+    wrap.addEventListener('change', e => {
+        const t = e.target;
+        if (t.dataset.auton) { api.setAutomationOn(t.dataset.auton, t.checked); autosDraw(); return; }
+        if (/^feeds\.schedule\./.test(t.dataset.s || '')) setTimeout(() => { const sc = s.feeds.schedule; s.feeds.newsDaily = sc.news.mode === 'day'; s.feeds.forumDaily = sc.forum.mode === 'day'; api.saveSettings(); api.rebuildEngine(); api.refreshPopout(); }, 0);
+    });
+    wrap.addEventListener('click', e => {
+        const f = e.target.closest('[data-feedrun]'); if (f) { e.preventDefault(); api.runSharedFeed(f.dataset.feedrun, {}).then(() => API.redrawBudget && API.redrawBudget()); return; }
+        const ae = e.target.closest('[data-autoopen]'); if (ae) { e.preventDefault(); const [k, id] = ae.dataset.autoopen.split('|'); if (k === 'outreach') openManager(id); else openManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' }); return; }
+        if (e.target.closest('[data-ui="autoedit"]')) { openManager(null, { tab: 'events' }); }
+        if (e.target.closest('#phx-autos [data-ui="autorefresh"]')) autosDraw();
+    });
     const showSrc = () => { wrap.querySelectorAll('.phx-src').forEach(el => { el.style.display = el.classList.contains('phx-src-' + s.ai.source) ? '' : 'none'; }); wrap.querySelectorAll('.phx-vsrc').forEach(el => { el.style.display = el.classList.contains('phx-vsrc-' + s.vision.source) ? '' : 'none'; }); const st = wrap.querySelector('.phx-vstat'); if (st) { const v = api.visionStatus(s); st.textContent = v.text; st.style.color = v.ok === true ? '#4ade80' : v.ok === false ? '#f87171' : ''; } };
     showSrc(); styleNote(wrap);
-    const budgetDraw = mountBudget(wrap.querySelector('#phx-budget'), api); API.redrawBudget = () => { try { budgetDraw && budgetDraw(); } catch (x) { /* */ } };
+    const budgetDraw = mountBudget(wrap.querySelector('#phx-budget'), api); API.redrawBudget = () => { try { budgetDraw && budgetDraw(); autosDraw(); } catch (x) { /* */ } };
     wrap.addEventListener('change', () => setTimeout(() => API.redrawBudget && API.redrawBudget(), 50));
     wrap.addEventListener('input', e => {
         const t = e.target;

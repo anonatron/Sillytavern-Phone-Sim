@@ -694,6 +694,20 @@ export function createEngine(story, opts = {}) {
                   ${W.climate ? `<div class="qw-foot">${esc(W.climate)} climate</div>` : ''}</div>`;
                 return wrap(body);
             }
+            case 'calendar': { // v4.35: the world's public calendar, shared by every phone
+                const today = String((story.clock || {}).date || '');
+                const evs = items.map(it => asObj(it, ['title', 'body'])).filter(e => e.date || e.title).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+                const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']; const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+                const lab = d => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d || ''); if (!m) return { wd: '', dd: d || '?', mo: '' }; const dt = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])); return { wd: WD[dt.getUTCDay()], dd: String(+m[3]), mo: MON[+m[2] - 1] }; };
+                const up = evs.filter(e => !today || !e.date || e.date >= today); const past = evs.filter(e => today && e.date && e.date < today).slice(-3);
+                const ICO = { holiday: '🎉', sports: '🏟️', school: '🎓', work: '💼', local: '📍', culture: '🎭', deadline: '⏰' };
+                const row = (e, i, old) => { const L = lab(e.date); return `<div class="qc-row${old ? ' is-past' : ''}${e.date === today ? ' is-today' : ''}"><div class="qc-date"><small>${esc(L.wd)}</small><b>${esc(L.dd)}</b><small>${esc(L.mo)}</small></div><div class="qc-main"><b>${ICO[e.kind] || '•'} ${esc(e.title || '')}</b>${e.body ? `<small>${esc(e.body)}</small>` : ''}</div>${i < fresh && !old ? '<span class="qa-chip is-new">new</span>' : ''}</div>`; };
+                const tl = lab(today);
+                const body = `<div class="qa qc"><div class="qc-hero"><div><small>${esc(tl.wd)}</small><h2>${esc(tl.mo)} ${esc(tl.dd)}</h2></div><small>${up.length} coming up</small></div>
+                  <div class="qa-list">${up.length ? up.map((e, i) => row(e, i, false)).join('') : hint('Nothing on the calendar yet. Public dates arrive on the schedule you set in the Extensions panel (Shared feeds).')}
+                  ${past.length ? `<div class="qc-sep">Earlier</div>${past.map((e, i) => row(e, i, true)).join('')}` : ''}</div></div>`;
+                return wrap(body);
+            }
             case 'camera': { // the owner's own camera: the shutter asks the phone AI what they would photograph right now
                 const galleryId = (APPS.find(a => a.type === 'gallery') || { id: 'gallery' }).id;
                 const shots = ((extraFeeds && extraFeeds[A]) || []).filter(x => x && typeof x === 'object' && x.img).slice().reverse();
@@ -792,7 +806,7 @@ export function createEngine(story, opts = {}) {
 
     // ctx = { seed, prior:[lines], history:[chat summaries], live, interactive, extraFeeds:{appId:[items]}, customApps:[...] }
     /* v4.27 home screen: folders (Inbox, World, Utilities, Media) until the user arranges their own (story.homeLayout) */
-    const HOME_FOLDERS = [['Inbox', ['chats', 'contacts', 'phone', 'mail']], ['World', ['news', 'board', 'login', 'browser', 'forum', 'weather']], ['Utilities', ['settings', 'plot', 'notes']], ['Media', ['social', 'gallery', 'camera']]];
+    const HOME_FOLDERS = [['Inbox', ['chats', 'contacts', 'phone', 'mail']], ['World', ['news', 'board', 'login', 'browser', 'forum', 'weather', 'calendar']], ['Utilities', ['settings', 'plot', 'notes']], ['Media', ['social', 'gallery', 'camera']]];
     function homeModel(allApps) {
         const ids = new Set(allApps.map(a => a.id)), used = new Set(), out = [];
         const L = Array.isArray(story.homeLayout) && story.homeLayout.length ? story.homeLayout : null;

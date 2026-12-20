@@ -306,6 +306,9 @@ export const AUTOMATION_IDEAS_SYSTEM = `You suggest automations for a phone simu
 ${TRIGGER_CATALOG}
 Reply with ONLY JSON: { "automations": [ ${AUTO_SHAPE} ] } with 3-5 automations, each with fitting triggers.`;
 
+export const SHARED_FEED_SYSTEM = `You write shared content for apps that every phone in a roleplay story sees: public social posts, the world's public calendar, or job postings. It is background texture that makes the world feel alive and lived-in.
+Write in the world's own voice and names. Everyday, specific and varied. Only public knowledge: never reveal anything hidden, private or secret, never resolve or advance plot threads on your own, and never invent big events unless they are listed as public events. Reply with ONLY the JSON asked for.`;
+
 export const LORE_SYSTEM = `You write SillyTavern lorebook (World Info) entries from confirmed story facts, for the story's narrator.
 Write one entry per distinct subject (merge facts about the same subject). Content: concise, factual, third person, at most ~80 words, and say plainly who knows it if it is not public ("Only Sam and Alex know…").
 

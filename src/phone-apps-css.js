@@ -199,6 +199,10 @@ export const APPS_CSS = `
 .qw-ic{font-size:18px;text-align:center}.qw-t{white-space:nowrap}.qw-t b{margin-right:4px}
 .qw-foot{position:relative;text-align:center;font-size:11px;opacity:.7;margin-top:8px}
 .qw-btn{margin-top:10px;border:0;border-radius:99px;padding:7px 14px;background:#fff;color:#0b4a7a;font-weight:700}
+.qc-hero{display:flex;justify-content:space-between;align-items:flex-end;padding:16px 14px 10px;background:linear-gradient(135deg,#ef4444,#f97316);color:#fff}.qc-hero h2{margin:0;font-size:26px}.qc-hero small{opacity:.85}
+.qc-row{display:flex;gap:10px;align-items:center;padding:8px 12px;border-bottom:1px solid rgba(127,127,127,.15)}.qc-row.is-past{opacity:.5}.qc-row.is-today .qc-date{background:#ef4444;color:#fff}
+.qc-date{display:flex;flex-direction:column;align-items:center;min-width:44px;padding:4px;border-radius:10px;background:rgba(239,68,68,.1);line-height:1.1}.qc-date b{font-size:18px}.qc-date small{font-size:10px;text-transform:uppercase;opacity:.8}
+.qc-main{display:flex;flex-direction:column;flex:1;min-width:0}.qc-main small{opacity:.75}.qc-sep{padding:6px 12px;font-size:11px;text-transform:uppercase;opacity:.6}
 .qw-none{background:linear-gradient(180deg,#334155,#64748b)}.qw-big{font-size:48px}
 .qw-sunny{background:linear-gradient(180deg,#1e88e5,#64b5f6 60%,#ffd54f)}
 .qw-sunny .qw-fx i:first-child{inset:auto;top:-60px;right:-60px;width:220px;height:220px;border-radius:50%;background:radial-gradient(circle,rgba(255,236,150,.95),rgba(255,200,60,.35) 45%,transparent 70%);animation:qw-pulse 6s ease-in-out infinite}

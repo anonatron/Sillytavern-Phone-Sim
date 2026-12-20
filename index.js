@@ -91,7 +91,9 @@ const DEFAULTS = {
     weather: { enabled: true, every: 1, units: 'F', climate: 'auto', inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
     names: { tellReal: true }, // v4.30 secret names: tell the AIs which real name never to use
     canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {} }, // v4.28 canon and conflicts
-    feeds: { newsDaily: true, forumDaily: false }, // v4.27: a new edition of the shared News (and Forum) each story day
+    feeds: { newsDaily: true, forumDaily: false, // v4.27 (kept in step with schedule.news / schedule.forum)
+        // v4.35 shared feeds on a schedule: mode off | day (once per story day) | every (every N of your messages)
+        schedule: { news: { mode: 'day', every: 10, tokens: 1800, focus: '' }, forum: { mode: 'off', every: 12, tokens: 2600, focus: '' }, social: { mode: 'off', every: 6, tokens: 1200, focus: '' }, calendar: { mode: 'off', every: 20, tokens: 900, focus: '' }, jobs: { mode: 'off', every: 15, tokens: 1000, focus: '' } } },
     phoneLook: { textSize: 1.15, frost: 0.55 }, // phone text size (×) and how frosted/dark message bubbles are (0-0.9)
     fx: true,          // screen effects master switch (per-phone override in Phones & cast)
     actAs: false,      // 🎭 record significant phone actions as the phone owner's
@@ -119,7 +121,7 @@ export function undoLast() {
 const tokGuess = t => Math.ceil(String(t || '').length / 4);
 const PHOTO_CALLS = new Set(['expand', 'replies', 'events', 'outreach', 'rules', 'actions', 'appfill', 'calls']);
 /* v4.33 Budget center: every call is logged; background calls wait for the next turn when a message's total would pass the ceiling. */
-export const BACKGROUND_KINDS = new Set(['combined', 'events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'canon', 'weave', 'lore', 'other']);
+export const BACKGROUND_KINDS = new Set(['feed:social', 'feed:calendar', 'feed:jobs', 'combined', 'events', 'outreach', 'rules', 'cadence', 'watcher', 'copilot', 'news', 'forum', 'offscreen', 'canon', 'weave', 'lore', 'other']);
 class BudgetWait extends Error { constructor(msg) { super(msg); this.budget = true; } }
 function turnSpend() { const m = mem(); const t = (m && m.turn) || 0; if (!state.spend || state.spend.turn !== t) state.spend = { turn: t, tokens: 0, calls: 0, waited: 0 }; return state.spend; }
 function budgetGate(kind, estimate, label) {
@@ -175,6 +177,8 @@ export function S() {
         if (s[k] === undefined) s[k] = JSON.parse(JSON.stringify(v));
         else if (v && typeof v === 'object' && !Array.isArray(v) && s[k] && typeof s[k] === 'object') for (const [k2, v2] of Object.entries(v)) if (s[k][k2] === undefined) s[k][k2] = JSON.parse(JSON.stringify(v2));
     }
+    if (s.feeds && !s.feeds._v435) { const sc = s.feeds.schedule; sc.news.mode = s.feeds.newsDaily === false ? 'off' : 'day'; sc.forum.mode = s.feeds.forumDaily ? 'day' : 'off'; s.feeds._v435 = true; }
+    if (s.feeds && s.feeds.schedule) for (const [k, v] of Object.entries(DEFAULTS.feeds.schedule)) s.feeds.schedule[k] = Object.assign({}, v, s.feeds.schedule[k] || {});
     // v4.7: new image layout (PhoneSim_shared / PhoneSim_<character>) and a fresh default library
     if ((s.layoutV || 0) < 2) { s.paths = { ...DEFAULT_PATHS }; if (s.library !== 'custom') s.library = 'default'; s.layoutV = 2; }
     if (!s.paths.socialShared) s.paths.socialShared = DEFAULT_PATHS.socialShared;
@@ -259,11 +263,13 @@ function withBuiltinApps(apps) {
     const out = [...(apps || [])];
     if (!out.some(a => a.type === 'mail')) out.push({ id: 'mail', icon: '✉️', label: 'Mail', color: '#3b82f6', type: 'mail' });
     if (!out.some(a => a.type === 'forum' || a.id === 'forum')) out.push({ id: 'forum', icon: '🗨️', label: 'Forum', color: '#ff4500', type: 'forum' });
+    const cal = ((S().feeds || {}).schedule || {}).calendar; if (cal && cal.mode !== 'off' && !out.some(a => a.type === 'calendar')) out.push({ id: 'calendar', icon: '🗓️', label: 'Calendar', color: '#ef4444', type: 'calendar' });
     if (S().weather && S().weather.enabled !== false && !out.some(a => a.type === 'weather')) out.push({ id: 'weather', icon: '🌤️', label: 'Weather', color: '#0ea5e9', type: 'weather' });
     return out;
 }
 /** App ids whose content is one shared feed for every phone (News-type apps and the forum). */
-function sharedFeedIds() { return withBuiltinApps(library().apps).filter(a => a.type === 'news' || a.type === 'forum').map(a => slug(a.id)); }
+/** (Social and Jobs keep each phone's own items too; their shared items are added on top.) */
+function sharedFeedIds() { return withBuiltinApps(library().apps).filter(a => a.type === 'news' || a.type === 'forum' || a.type === 'calendar').map(a => slug(a.id)); }
 /* ------------------------------------------------------------------ v4.24 home screen: app names, icons and colours per story */
 const SYSTEM_HOME_APPS = [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }, { id: 'phxplot', label: 'Plot', icon: '🎬', color: '#b45309', type: 'plot' }, { id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#6b7280', type: 'settings' }];
 function appSkinsNow() {
@@ -1012,7 +1018,7 @@ async function onBeforeGenerate(type, _opts, dryRun) {
     // a swipe/regenerate re-sends what the replaced reply was told, so continuity survives rerolls
     state.forceHandoff = (type === 'swipe' || type === 'regenerate') && mem().lastHandoff ? mem().lastHandoff.ids : null;
     scene({ adopt: true });
-    if (!type || type === 'normal') { mem().turn = (mem().turn || 0) + 1; syncDES(); try { runWeather(); } catch (e) { console.warn('[Phone Sim] weather', e); } if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {}); await runAutomations(); try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ } try { await runCopilot(); } catch (e) { console.error('[Phone Sim] co-pilot', e); } }
+    if (!type || type === 'normal') { mem().turn = (mem().turn || 0) + 1; syncDES(); try { runWeather(); } catch (e) { console.warn('[Phone Sim] weather', e); } if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {}); await runAutomations(); try { api.redrawBudget && api.redrawBudget(); api.redrawAutos && api.redrawAutos(); } catch (e) { /* */ } try { await runCopilot(); } catch (e) { console.error('[Phone Sim] co-pilot', e); } }
     await weaveHandoff();
     updateInjection();
     state.inflight = state.handoff.ids.slice();
@@ -1345,6 +1351,7 @@ async function runAutomations() {
     try { await runCadence(); } catch (e) { console.error('[Phone Sim] app activity', e); }
     try { await flushBatch(); } catch (e) { console.error('[Phone Sim] combined call', e); } finally { state.batch = null; }
     try { runQuestTriggers(); } catch (e) { console.warn('[Phone Sim] quest triggers', e); }
+    try { await runSharedFeeds(); } catch (e) { console.warn('[Phone Sim] shared feeds', e); }
     const m = mem(); if (m) { const wx = todayWeather(); m.trigPrev = triggerSnapshot(m.cast, wx && wx.cond); state.memory.save(); }
 }
 /** Quest stages can move on by shared triggers too (stage.triggers, all must hold). */
@@ -1538,6 +1545,15 @@ export async function automationIdeas(direction = '') {
         toastr.success(`${out.length} ideas added, switched off until you turn them on.`, 'Phone Sim');
         return out;
     } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: ideas failed'); return []; } finally { toastr.clear(t); }
+}
+/** v4.35 switch one automation on or off from the overview. key = 'kind|id'. */
+export function setAutomationOn(key, on) {
+    const m = mem(); if (!m) return; const [k, id] = String(key).split('|');
+    if (k === 'event') { const x = (m.events || []).find(e => e.id === id); if (x) { x.enabled = !!on; if (on && x.state) x.state.delayedUntil = null; } }
+    if (k === 'rule') { const x = (m.rules || []).find(r => r.id === id); if (x) x.enabled = !!on; }
+    if (k === 'cadence') { const x = (m.appCadence || []).find(c => c.id === id); if (x) x.enabled = !!on; }
+    if (k === 'outreach') { const c = m.cast[id]; if (c && c.outreach) c.outreach.enabled = !!on; }
+    state.memory.save();
 }
 /** v4.34 every automation in one list: events, rules, app activity, outreach. */
 export function automationRows() {
@@ -2148,13 +2164,9 @@ function settingsModel(pov) {
         { title: 'Story', rows: [
             { key: 'actAs', label: '🎭 Act as character', sub: 'likes, shares, searches count as story', type: 'toggle', value: !!s.actAs },
             { key: 'story.queue', label: 'Hand phone activity to the narrator', type: 'toggle', value: !!s.story.queue },
-            Object.assign({ key: 'story.queueStyle', label: 'Hand-off style', type: 'select' }, sel(s.story.queueStyle, [['compact', 'Compact notes'], ['woven', 'Woven prose']])),
-            { key: 'story.queueBudget', label: 'Items per turn', type: 'number', value: s.story.queueBudget, min: 1, max: 30 },
             { key: 'story.countMinor', label: 'Likes & searches always count', type: 'toggle', value: !!s.story.countMinor },
             { key: 'clock', label: 'Story clock', type: 'info', value: clockText() },
             Object.assign({ key: 'npcs.privacy', label: '🔒 This scene is', sub: (() => { try { const r = sceneRating(); return `now: ${r.rating} (${r.why})`; } catch (e) { return ''; } })(), type: 'select' }, sel(s.npcs.privacy, [['auto', 'Rated automatically'], ['private', 'Private (no outsiders)'], ['semi', 'Semi-public'], ['public', 'Public']])),
-            { key: 'feeds.newsDaily', label: '📰 New edition of the News each story day', type: 'toggle', value: !!s.feeds.newsDaily },
-            { key: 'feeds.forumDaily', label: '🗨️ New Forum threads each story day', type: 'toggle', value: !!s.feeds.forumDaily },
         ] },
         { title: 'Phone AI', rows: [
             { key: 'ai.replies', label: 'Contacts text back', type: 'toggle', value: !!s.ai.replies },
@@ -2470,6 +2482,43 @@ function publicEventsSheet(n = 8) {
     const m = mem(); return ((m && m.eventLog) || []).filter(l => (l.knowers || []).includes('public')).slice(-n).map(l => `- ${l.day ? 'Day ' + l.day + ': ' : ''}${l.name}: ${l.summary || ''}`).join('\n') || '(none yet)';
 }
 const sharedAppId = type => { const a = withBuiltinApps(library().apps).find(x => x.type === type); return a ? slug(a.id) : type; };
+/* v4.35 shared feeds on a schedule */
+export const SHARED_FEEDS = [['news', '📰 News', 'news'], ['forum', '🗨️ Forum', 'forum'], ['social', '📸 Social (public posts)', 'social'], ['calendar', '🗓️ Calendar (world events)', 'calendar'], ['jobs', '💼 Jobs / postings', 'board']];
+const feedCfg = k => ((S().feeds || {}).schedule || {})[k] || {};
+const feedRules = f => `\n\nFEED RULES: Keep it immersive, everyday and world-building. Only public knowledge: nothing hidden, private or secret, and no plot reveals or big turns unless they are in PUBLIC EVENTS above.${f && f.focus ? '\nFOCUS: ' + f.focus : ''}`;
+function sharedFeedApp(kind) { const type = (SHARED_FEEDS.find(x => x[0] === kind) || [])[2] || kind; const a = withBuiltinApps(library().apps).find(x => x.type === type || slug(x.id) === kind); return a || null; }
+/** Social, Calendar and Jobs: one call adds shared items every phone sees. */
+export async function refreshSharedFeed(kind, { quiet = false } = {}) {
+    const s = S(); const m = mem(); if (!m) return 0; const app = sharedFeedApp(kind); if (!app) return 0; const id = slug(app.id);
+    const busy = 'feedBusy_' + kind; if (state[busy]) return 0; state[busy] = true;
+    const t = quiet ? null : toastr.info(`Updating ${app.label}…`, 'Phone Sim', { timeOut: 0 });
+    try {
+        const f = feedCfg(kind); const prev = ((m.publicFeeds || {})[id] || []).slice(-12).map(x => '- ' + ((x && (x.title || x.text)) || x)).join('\n') || '(none yet)';
+        const pub = Object.values(m.cast).filter(c => !state.memory.noPhoneContent(c.id) || (c.kind === 'entity')).filter(c => !(c.secret && c.secret.names)).slice(0, 40).map(c => `${c.id} = ${c.name || c.id}${c.kind && c.kind !== 'character' ? ' (' + c.kind + ')' : ''}${c.bio ? ': ' + String(c.bio).slice(0, 80) : ''}`).join('\n');
+        const what = { social: 'public social media posts (each { "by": "id from PEOPLE or a new public account handle", "text": "", "comments": [{ "by": "", "text": "" }] }) from public figures, organisations and the people below, about everyday life and public happenings', calendar: `public dates in this world (each { "date": "YYYY-MM-DD", "title": "", "body": "one line", "kind": "holiday|sports|school|work|local|culture|deadline" }) from ${storyDate() || 'now'} to about six weeks ahead: holidays, matches, festivals, term dates, public deadlines`, jobs: 'job or task postings (each { "title": "", "body": "", "where": "place", "reward": "pay", "rank": "S|A|B|C|D|E if the world ranks jobs, else omit", "area": "optional" }) that fit this world' }[kind];
+        const user = `WORLD:\n${worldFor('news')}\n\nCLOCK: ${clockText()}${storyDate() ? ' · date ' + storyDate() : ''}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nPEOPLE AND ACCOUNTS:\n${pub || '(none)'}\n\nALREADY IN THE APP (do not repeat):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(Math.min(6, s.ai.contextMessages))}${feedRules(f)}\n\nWrite 3 to 6 new items: ${what}. Reply with ONLY JSON: { "items": [ ... ] }`;
+        const j = parseJsonLoose(await callPhoneAI({ system: P.SHARED_FEED_SYSTEM, user }, s, { maxTokens: Number(f.tokens) || 1000, label: kind, kind: 'feed:' + kind }));
+        const items = (j.items || []).filter(x => x && (x.title || x.text)).map(x => clean(Object.assign({}, x, { by: x.by ? slug(x.by) : undefined, day: m.clock && m.clock.day })));
+        const added = state.memory.addPublic(id, items); state.memory.save(); rebuildEngine(); refreshPopout(); if (added.length && kind === 'social') imagesPass({ j: { public: [{ app: id, items: added }] } });
+        if (!quiet) toastr.success(`${added.length} new in ${app.label}.`, 'Phone Sim');
+        return added.length;
+    } catch (err) { if (!quiet && !err.budget) toastr.error(String(err.message || err), `Phone Sim: ${kind} failed`); return 0; } finally { state[busy] = false; if (t) toastr.clear(t); }
+}
+export async function runSharedFeed(kind, o = {}) {
+    if (!appEnabled(slug((sharedFeedApp(kind) || { id: kind }).id))) return 0;
+    const m = mem(); if (m) { m.feedLast = m.feedLast || {}; m.feedLast[kind] = m.turn || 0; }
+    if (kind === 'news') return refreshNews(o); if (kind === 'forum') return refreshForum(null, o); return refreshSharedFeed(kind, o);
+}
+/** Before each of your messages: feeds set to "every N messages" that are due. */
+async function runSharedFeeds() {
+    const s = S(); const m = mem(); if (!m || !s.ai.enabled || !s.ai.auto) return; m.feedLast = m.feedLast || {};
+    for (const [k, f] of Object.entries((s.feeds || {}).schedule || {})) {
+        if (f.mode !== 'every') continue; const n = Math.max(1, Number(f.every) || 10);
+        if (m.feedLast[k] == null) { m.feedLast[k] = m.turn || 0; continue; }
+        if ((m.turn || 0) - m.feedLast[k] < n) continue;
+        await runSharedFeed(k, { quiet: true }).catch(() => {});
+    }
+}
 /** One AI call adds fresh articles to the shared News feed (same for every phone). */
 export async function refreshNews({ quiet = false } = {}) {
     const s = S(); const m = mem(); if (!m) return 0; const id = sharedAppId('news');
@@ -2479,7 +2528,7 @@ export async function refreshNews({ quiet = false } = {}) {
         const prev = ((m.publicFeeds || {})[id] || []).slice(-12).map(x => `- ${(x && (x.title || x.text)) || x}${x && x.area ? ' [' + x.area + ']' : ''}`).join('\n') || '(none yet)';
         const areas = [...new Set(Object.values(m.cast || {}).map(c => c && c.area).filter(Boolean))];
         const user = `WORLD:\n${worldFor('news')}\n\nCLOCK: ${clockText()}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nEARLIER HEADLINES (do not repeat; follow-ups are fine):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(Math.min(6, s.ai.contextMessages))}${areas.length ? `\n\nAREAS PEOPLE LIVE IN: ${areas.join(', ')}` : ''}\n\nWrite 4-6 new articles. Write the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.NEWS_SYSTEM, user }, s, { maxTokens: 1800, label: 'news', kind: 'news' }));
+        const f = feedCfg('news'); const j = parseJsonLoose(await callPhoneAI({ system: P.NEWS_SYSTEM, user: user + feedRules(f) }, s, { maxTokens: Number(f.tokens) || 1800, label: 'news', kind: 'news' }));
         const items = (j.items || []).filter(x => x && x.title).map(x => clean({ title: String(x.title), body: x.body, source: x.source, tag: x.tag, area: x.area || undefined, day: m.clock && m.clock.day, img: x.img }));
         const added = state.memory.addPublic(id, items); state.memory.save(); rebuildEngine(); refreshPopout(); if (added.length) imagesPass({ j: { public: [{ app: id, items: added }] } });
         if (!quiet) toastr.success(`${added.length} new article${added.length === 1 ? '' : 's'}.`, '📰 Phone Sim');
@@ -2497,7 +2546,7 @@ export async function refreshForum(pov, { quiet = false } = {}) {
         const prev = ((m.publicFeeds || {})[id] || []).slice(-15).map(x => `- [${x.community || '?'}] ${x.title || ''}`).join('\n') || '(none yet)';
         const nets = (m.networks || []).map(n => n.name).filter(Boolean); const groups = (buildStory().groups || []).map(g => g.name).filter(Boolean);
         const user = `WORLD:\n${worldFor('news')}\n\nCLOCK: ${clockText()}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nRECENT HEADLINES:\n${((m.publicFeeds || {})[sharedAppId('news')] || []).slice(-6).map(x => '- ' + ((x && x.title) || x)).join('\n') || '(none)'}\n\nBOARDS SO FAR:\n${boards.map(b => `${b.name} | ${b.about || ''}`).join('\n') || '(none: invent 5-8 that fit this world)'}\n\nINTERESTS IN THIS STORY (networks, group chats): ${[...nets, ...groups].slice(0, 20).join(', ') || '(none)'}\n${favs.length ? `\nFOCUS BOARDS (most new threads go here): ${favs.join(', ')}\n` : ''}\nEARLIER THREADS (do not repeat):\n${prev}\n\nCHARACTER IDS (only if they would post publicly): ${Object.keys(m.cast || {}).slice(0, 30).join(', ')}\n\nWrite 5-8 new threads, each with 2-5 comments. Write the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.FORUM_SYSTEM, user }, s, { maxTokens: 2600, label: 'forum', kind: 'forum' }));
+        const f = feedCfg('forum'); const j = parseJsonLoose(await callPhoneAI({ system: P.FORUM_SYSTEM, user: user + feedRules(f) }, s, { maxTokens: Number(f.tokens) || 2600, label: 'forum', kind: 'forum' }));
         for (const b of j.communities || []) { const name = String((b && b.name) || '').replace(/^r\//i, '').trim(); if (name && !boards.some(x => x.name.toLowerCase() === name.toLowerCase())) boards.push(clean({ name, about: b.about, icon: b.icon })); }
         const items = (j.items || []).filter(x => x && x.title && x.community).map(x => {
             const name = String(x.community).replace(/^r\//i, '').trim(); if (!boards.some(b => b.name.toLowerCase() === name.toLowerCase())) boards.push({ name });
@@ -2625,8 +2674,7 @@ function feedsTick() {
     const s = S(), m = mem(); if (!m || !s.ai.enabled || !m.clock || !m.clock.day) return;
     if (m.feedsDay == null) { m.feedsDay = m.clock.day; return; }
     if (m.clock.day <= m.feedsDay) return; m.feedsDay = m.clock.day;
-    if (s.feeds.newsDaily && appEnabled(sharedAppId('news'))) refreshNews({ quiet: true });
-    if (s.feeds.forumDaily && appEnabled(sharedAppId('forum'))) refreshForum(null, { quiet: true });
+    for (const [k, f] of Object.entries(s.feeds.schedule || {})) if (f.mode === 'day') runSharedFeed(k, { quiet: true }).catch(() => {});
     if (offscreenOn()) offscreenDay(m.clock.day);
 }
 /* ------------------------------------------------------------------ v4.23 continuity watcher */
@@ -3471,8 +3519,8 @@ export function budgetModel() {
         if (s.rules.enabled && ((m && m.rules) || []).some(r => r.enabled !== false)) add('rules', 'IF/THEN rules', 1, Number(s.rules.perTurn) || 1, avgIn('rules', 3000), cap('rules', Number(s.rules.tokens) || 900), { note: 'when conditions hold' });
         ((m && m.appCadence) || []).filter(c => c.enabled).forEach(c => add('cadence:' + c.id, `App activity: ${c.space}${c.who && c.who !== 'ai' ? ' · ' + c.who.replace(/^(net|grp):/, '') : ''}`, Number(c.every) || 5, 1, avgIn('cadence', 3000), Number(tk.cadence) > 0 ? Number(tk.cadence) : Number(c.tokens) || 900, { cadence: c.id }));
         if (s.copilot && s.copilot.ai) add('copilot', 'Co-pilot ideas (AI)', Number(s.copilot.every) || 3, 1, avgIn('copilot', 2500), cap('copilot', 800));
-        if (s.feeds && s.feeds.newsDaily) add('news', 'News edition (once per story day)', dayTurns, 1, avgIn('news', 2500), cap('news', 1800), { note: `counted as every ${dayTurns} messages` });
-        if (s.feeds && s.feeds.forumDaily) add('forum', 'Forum refresh (once per story day)', dayTurns, 1, avgIn('forum', 2500), cap('forum', 2600), { note: `counted as every ${dayTurns} messages` });
+        for (const [k, lab] of SHARED_FEEDS) { const f = ((s.feeds || {}).schedule || {})[k]; if (!f || f.mode === 'off') continue; const kk = k === 'news' || k === 'forum' ? k : 'feed:' + k;
+            add(kk, `${lab} (${f.mode === 'day' ? 'once per story day' : 'every ' + f.every + ' messages'})`, f.mode === 'day' ? dayTurns : Number(f.every) || 10, 1, avgIn(kk, 2500), Number(f.tokens) || 1000, Object.assign({ feed: k }, f.mode === 'day' ? { note: `counted as every ${dayTurns} messages` } : {})); }
         try { if (offscreenOn()) add('offscreen', 'Off-screen life (once per story day)', dayTurns, Number(NPC.npcSettings(s).offscreenMax) || 3, avgIn('offscreen', 1200), cap('offscreen', 400), { note: `counted as every ${dayTurns} messages` }); } catch (e) { /* */ }
         if (s.story && s.story.queueStyle === 'woven') add('weave', 'Woven hand-off', 1, 1, avgIn('weave', 1500), cap('weave', 600), { note: 'when the queue changes' });
     }
@@ -3493,6 +3541,7 @@ export function adjustBudget() {
     for (const r of b.rows) {
         const nv = Math.max(200, Math.floor(r.outCap * f / 50) * 50);
         if (r.cadence) { const c = ((m && m.appCadence) || []).find(x => x.id === r.cadence); if (c) c.tokens = nv; }
+        else if (r.feed) { const f = ((s.feeds || {}).schedule || {})[r.feed]; if (f) f.tokens = nv; }
         else s.ai.tokensByKind[r.key] = nv;
     }
     if (m) state.memory.save(); saveSettings();
@@ -4070,7 +4119,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {
