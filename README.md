@@ -18,7 +18,7 @@
 
 ![Leo's DM with a photo, the Flat 4B group chat, a DM with a day stamp, and the home screen](docs/phones.png)
 
-**Real apps.** Messages, Photos, News, Social, Browser, Notes, Jobs, Mail, Phone and Contacts all work. The Photos app collects what each character took, received or posted, grouped by story day. The AI can also build custom apps for a character, such as a forum, a shop, a game or anything else that fits the story.
+**Real apps.** Messages, Photos, News, Social, Browser, Notes, Jobs, Mail, Phone and Contacts all work. The Photos app collects what each character took, received or posted, grouped by story day. The AI can also build custom apps for a character, such as a forum, a shop, a game or anything else that fits the story, and extend them later with ✨ Edit with AI. Apps can book things for a future story day (a session, a meeting, a reminder); when the story reaches that day it plays out on the phones.
 
 ![Messages list, Photos app, News app and Social app](docs/apps.png)
 

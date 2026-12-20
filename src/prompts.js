@@ -125,15 +125,31 @@ Reply with ONLY JSON: { "answered": true, "transcript": "what they say", "summar
 
 export const SEARCH_SYSTEM = `You are a search engine inside a story's phone. The setting: {{setting}}. Return results that exist IN the story world (in-world sites, news, forums), consistent with the story so far. Reply with ONLY JSON: { "answer": "one-line summary box, optional", "results": [ { "title": "", "url": "in-world domain/path", "snippet": "" } ] } with 3-5 results.`;
 
+const APP_API = `- window.PHX gives { owner:{id,name,handle}, app:{id,label}, state, clock:{day,date,time}, cast:[{id,name}], scheduled:[what this app has booked: {id,title,day,date,time,with,status}] }.
+- PHX.save(stateObject) persists the user's changes (per phone). Keep ALL the app's data in that one object.
+- PHX.act("short description") reports a story-relevant action to the narrator, e.g. PHX.act("transferred $500 to Alex").
+- PHX.schedule({ id, title, day | date | inDays, time, with:[cast ids], where:"phone"|"story", details }) books something for a future story day (an appointment, a session, a meeting, a reminder). When that day comes it plays out as a phone event (reminders, confirmations, last-minute messages). day = story day number; date = "YYYY-MM-DD"; inDays = days from today (PHX.clock.day). Use the same id again to move it.
+- PHX.unschedule(id) cancels it. PHX.schedule returns the id. Keep your own copy in PHX.save too, so the app can show it right away.
+- Use PHX.clock for "today" in calendars and planners, and PHX.cast for pickers of people.`;
+const APP_FORMAT = `Reply in this exact format (sections in this order, nothing before or after):
+===META===
+{ "id": "short-id", "label": "App Name", "icon": "one emoji", "color": "#hex", "about": "one line" }
+===HTML===
+(body content)
+===CSS===
+(css)
+===JS===
+(vanilla js)
+===END===`;
 export const APP_SYSTEM = `You design a phone app that belongs on a specific story character's phone. It must look and behave like a REAL mobile app (not a chat log): proper header, tabs or sections, cards, buttons, inputs, small animations, believable data from the story world. Personalise it to the character's personality, job, secrets and current plot.
 
 Technical rules:
-- Output HTML body content, CSS and vanilla JS. No external resources, no fetch, no images from the internet (use emoji, CSS gradients, inline SVG).
+- HTML body content, CSS and vanilla JS. No external resources, no fetch, no images from the internet (use emoji, CSS gradients, inline SVG).
 - It renders in a 327x560 px sandboxed frame. Dark, glassy, mobile UI. Root font 13px. Scroll inside your own containers.
-- window.PHX gives { owner:{id,name,handle}, app:{id,label}, state }. Persist user changes with PHX.save(stateObject). Report a story-relevant user action with PHX.act("short description"), e.g. PHX.act("transferred $500 to Alex").
-- Keep it under ~9 KB total.
+${APP_API}
+- Keep it under ~24 KB total.
 
-Reply with ONLY JSON: { "id": "short-id", "label": "App Name", "icon": "one emoji", "color": "#hex", "html": "...", "css": "...", "js": "...", "about": "one line" }`;
+${APP_FORMAT}`;
 
 export const APP_USER = `CHARACTER:
 {{character}}
@@ -369,8 +385,15 @@ Reply with ONLY JSON for the app's kit:
 - forum: { "boards": [ { "id": "", "name": "", "about": "", "threads": [ { "id": "", "title": "", "by": "id", "pinned": false, "posts": [ { "by": "id", "text": "", "time": "e.g. 2d, 3h, Day 2 21:10" } ] } ] } ]  (new threads or new posts in existing threads; older history is fine)
 - shop: { "catalog": [ { "name": "", "price": 12.5, "desc": "", "emoji": "", "cat": "" } ] }
 - game: { "scores": [ { "by": "character id", "score": 0, "when": "" } ] }  (believable scores for characters who'd play it)`;
-export const APP_EDIT_SYSTEM = `You edit an existing phone app for an interactive story. Apply the requested change and keep everything else working. Same technical rules as before: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame, window.PHX { owner, app, state }, PHX.save(state), PHX.act("text"). Keep it under ~9 KB.
-Reply with ONLY JSON: { "label": "", "icon": "", "color": "#hex", "about": "", "html": "...", "css": "...", "js": "..." }`;
+export const APP_EDIT_SYSTEM = `You extend or change an existing phone app for an interactive story. Apply the requested change fully (new screens, features and logic, not just labels) and keep every existing feature and the user's saved data working: read SAVED DATA to see the shape of PHX.state and stay compatible with it (add new fields, never rename old ones).
+Technical rules: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame.
+${APP_API}
+- Keep it under ~24 KB total.
+
+Return only the sections you change, each one complete (a returned section replaces the old one whole; a section you leave out stays as it is). Always end with ===END===.
+${APP_FORMAT}`;
+export const KIT_EDIT_SYSTEM = `You adjust a built-in phone app kit (forum, game or shop) for an interactive story. You can change its description, its story context and its levers (the kit's settings). Apply the requested change as far as these allow.
+Reply with ONLY JSON: { "label": "", "icon": "", "about": "", "context": "", "levers": { ... }, "note": "one line on anything the kit cannot do" }`;
 
 /* ------------------------------------------------------------------ v4.12 assist + co-pilot */
 export const ASSIST_SYSTEM = `You help fill one field of a settings form for an interactive story's phone simulation. Fit the story, the other fields of the form and the user's direction. Be concrete and short; match the field's format (a line, a list, keywords, a prompt…). Never reveal hidden facts.

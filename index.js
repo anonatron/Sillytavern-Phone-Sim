@@ -114,7 +114,7 @@ async function callPhoneAI(p, s, o = {}) {
     }
     return out;
 }
-const CALL_KINDS = () => new Map([[P.EXPAND_SYSTEM, 'expand'], [P.REPLY_SYSTEM, 'replies'], [P.CALL_SYSTEM, 'calls'], [P.SEARCH_SYSTEM, 'search'], [P.SCAN_SYSTEM, 'scan'], [P.APP_SYSTEM, 'apps'], [P.APP_EDIT_SYSTEM, 'apps'], [P.APP_CONTENT_SYSTEM, 'appfill'], [P.KIT_FILL_SYSTEM, 'appfill'], [P.KIT_PROFILE_SYSTEM, 'apps'], [P.ACTION_SYSTEM, 'actions'], [P.WEAVE_SYSTEM, 'weave'], [P.WORLD_SYSTEM, 'world'], [P.SUGGEST_EVENTS_SYSTEM, 'suggest'], [P.SUGGEST_RULES_SYSTEM, 'suggest'], [P.LORE_SYSTEM, 'lore'], [P.QUEST_BRIEF_SYSTEM, 'quests'], [P.IMAGE_SYSTEM, 'pictures'], [P.PROFILE_FILL_SYSTEM, 'profiles'], [P.CONTACTS_SYSTEM, 'profiles'], [P.ASSIST_SYSTEM, 'suggest'], [P.COPILOT_SYSTEM, 'copilot']]);
+const CALL_KINDS = () => new Map([[P.EXPAND_SYSTEM, 'expand'], [P.REPLY_SYSTEM, 'replies'], [P.CALL_SYSTEM, 'calls'], [P.SEARCH_SYSTEM, 'search'], [P.SCAN_SYSTEM, 'scan'], [P.APP_SYSTEM, 'apps'], [P.APP_EDIT_SYSTEM, 'apps'], [P.KIT_EDIT_SYSTEM, 'apps'], [P.APP_CONTENT_SYSTEM, 'appfill'], [P.KIT_FILL_SYSTEM, 'appfill'], [P.KIT_PROFILE_SYSTEM, 'apps'], [P.ACTION_SYSTEM, 'actions'], [P.WEAVE_SYSTEM, 'weave'], [P.WORLD_SYSTEM, 'world'], [P.SUGGEST_EVENTS_SYSTEM, 'suggest'], [P.SUGGEST_RULES_SYSTEM, 'suggest'], [P.LORE_SYSTEM, 'lore'], [P.QUEST_BRIEF_SYSTEM, 'quests'], [P.IMAGE_SYSTEM, 'pictures'], [P.PROFILE_FILL_SYSTEM, 'profiles'], [P.CONTACTS_SYSTEM, 'profiles'], [P.ASSIST_SYSTEM, 'suggest'], [P.COPILOT_SYSTEM, 'copilot']]);
 let _ck = null; function callKind(sys) { _ck = _ck || [...CALL_KINDS()].map(([k, v]) => [String(k).split('{{')[0].slice(0, 80), v]); const t = String(sys || ''); const hit = _ck.find(([k]) => k && t.startsWith(k)); return hit ? hit[1] : 'other'; }
 export function usageText() {
     const m = mem(); const u = (m && m.usage) || { calls: 0, inTok: 0, outTok: 0, images: 0 }; const pr = S().usage || {};
@@ -203,7 +203,7 @@ export function buildStory() {
     const own = (mem && mem.groups) || []; const ownKeys = new Set(own.map(g => String(g.name).toLowerCase()));
     const groups = [...(lib.groups || []).filter(g => !ownKeys.has(String(g.name).toLowerCase())), ...own];
     const apps = (lib.apps || []).some(a => a.type === 'mail') ? lib.apps : [...(lib.apps || []), { id: 'mail', icon: '✉️', label: 'Mail', color: '#3b82f6', type: 'mail' }];
-    return Object.assign({}, lib, { photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
+    return Object.assign({}, lib, { clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
 }
 /* ---------- SillyTavern's own images as defaults: card/persona avatars and the chat background */
 const norm = t => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -1771,6 +1771,7 @@ async function onPhoneMessage(d) {
             const ph = state.memory.phone(state.pop.pov);
             if (d.kind === 'save') { ph.appState[d.appId] = d.state; state.memory.save(); }
             if (['post', 'score', 'order'].includes(d.kind)) onKitAction(state.pop.pov, d);
+            if (d.kind === 'schedule' || d.kind === 'unschedule') onAppSchedule(state.pop.pov, d);
             if (d.kind === 'act') { const it = queueStory({ kind: 'act', minor: !d.story, text: `${e.charById(state.pop.pov).name} (in their ${d.appId.replace(/^x-/, '')} app): ${d.text}.`, chars: [state.pop.pov], knowers: [state.pop.pov] }); if (it) toastr.info(d.text, 'Added to the Story Queue', { timeOut: 2500 }); }
         }
     } catch (err) { console.error('[Phone Sim]', err); toastr.error(String(err.message || err), 'Phone Sim'); }
@@ -1885,11 +1886,25 @@ export async function scanCast() {
         toastr.success(`${(j.cast || []).length} characters, ${(j.relationships || []).length} relationships found.`, 'Phone Sim');
     } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: scan failed'); } finally { toastr.clear(t); }
 }
+/** App code replies come as ===META=== / ===HTML=== / ===CSS=== / ===JS=== / ===END=== sections (older replies: JSON). */
+function parseAppReply(text, { partial = false } = {}) {
+    const raw = String(text || '');
+    const parts = {}; const re = /^[ \t]*===\s*(META|HTML|CSS|JS|END)\s*===[ \t]*$/gim; let mm; const marks = [];
+    while ((mm = re.exec(raw))) marks.push({ k: mm[1].toUpperCase(), at: mm.index, end: mm.index + mm[0].length });
+    if (!marks.length) { const j = parseJsonLoose(raw); return Object.assign({ complete: true }, j); }
+    marks.forEach((x, i) => { if (x.k !== 'END') parts[x.k] = raw.slice(x.end, i + 1 < marks.length ? marks[i + 1].at : raw.length).replace(/^\s*\n|\n\s*$/g, '').replace(/^```[a-z]*\n?|\n?```$/g, ''); });
+    let meta = {}; if (parts.META) { try { meta = parseJsonLoose(parts.META); } catch (e) { /* keep going */ } }
+    const out = Object.assign({}, meta, { complete: marks.some(x => x.k === 'END') });
+    if (parts.HTML != null) out.html = parts.HTML; if (parts.CSS != null) out.css = parts.CSS; if (parts.JS != null) out.js = parts.JS;
+    if (!out.complete && !partial) throw new Error('The app reply was cut off before the end. Raise the phone AI max tokens, or ask for a smaller change.');
+    return out;
+}
+const APP_TOKENS = () => Math.max(8000, Number(S().ai.maxTokens) || 0);
 export async function buildAppFor(id, request) {
     const s = S(); if (!mem() || !id) return;
     const t = toastr.info(`Building an app for ${E().charById(id).name}…`, 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseJsonLoose(await callPhoneAI({ system: P.APP_SYSTEM, user: P.fillTemplate(P.APP_USER, { character: charSheetFor(id), context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent the one app this character would obviously have that nobody else would, tied to their personality and the current plot.' }) }, s, { maxTokens: 4000 }));
+        const j = parseAppReply(await callPhoneAI({ system: P.APP_SYSTEM, user: P.fillTemplate(P.APP_USER, { character: charSheetFor(id), context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent the one app this character would obviously have that nobody else would, tied to their personality and the current plot.' }) }, s, { maxTokens: APP_TOKENS() }));
         if (!j.html) throw new Error('The AI did not return app HTML.');
         const app = { id: slug(j.id || j.label) || 'app' + Date.now(), label: String(j.label || 'App').slice(0, 18), icon: j.icon || '✨', color: j.color || '#8b5cf6', html: j.html, css: j.css || '', js: j.js || '', about: j.about || '', request: request || '', created: Date.now() };
         const ph = state.memory.phone(id); ph.apps = ph.apps.filter(a => a.id !== app.id); ph.apps.push(app);
@@ -2370,7 +2385,7 @@ export async function createApp({ request = '', kit = '', installOn = [], label 
             def = { id: slug(j.id || j.label || label || kit) || kit + Date.now().toString(36), label: String(label || j.label || kit).slice(0, 18), icon: j.icon || '📱', color: j.color || '#8b5cf6', about: j.about || '', kit, context: j.context || '', triggers: j.triggers || '', levers: Object.assign({}, KIT_LEVERS[kit], j.levers || {}) };
         } else {
             const owner = installOn[0]; const who = owner ? charSheetFor(owner) : '(an app for this story world; several characters may have it)';
-            const j = parseJsonLoose(await callPhoneAI({ system: P.APP_SYSTEM, user: P.fillTemplate(P.APP_USER, { character: who, context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent an app that fits this story world.' }) }, s, { maxTokens: 4000, label: 'new app' }));
+            const j = parseAppReply(await callPhoneAI({ system: P.APP_SYSTEM, user: P.fillTemplate(P.APP_USER, { character: who, context: storyContext(s.ai.contextMessages) + '\n\n' + worldFor('apps'), request: request || 'Invent an app that fits this story world.' }) }, s, { maxTokens: APP_TOKENS(), label: 'new app' }));
             if (!j.html) throw new Error('The AI did not return app HTML.');
             def = { id: slug(j.id || j.label) || 'app' + Date.now().toString(36), label: String(label || j.label || 'App').slice(0, 18), icon: j.icon || '✨', color: j.color || '#8b5cf6', html: j.html, css: j.css || '', js: j.js || '', about: j.about || '' };
         }
@@ -2383,15 +2398,27 @@ export async function createApp({ request = '', kit = '', installOn = [], label 
         return key;
     } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: app build failed'); return null; } finally { toastr.clear(t); }
 }
-/** Edit a custom app's HTML/CSS/JS with AI from a described change. */
+/** Edit an app with AI from a described change. Custom apps: the AI returns only the code sections it changes.
+ *  Kit apps (forum / game / shop): the AI adjusts the description, story context and levers. */
 export async function editAppAI(id, change) {
-    const s = S(); const p = appProfiles().find(x => x.id === id); if (!p || !p.html) { toastr.info('Only custom HTML apps can be edited this way. Kit apps change through their levers.', 'Phone Sim'); return false; }
+    const s = S(); const m = mem(); const p = appProfiles().find(x => x.id === id); if (!p) return false;
     const t = toastr.info(`Editing ${p.label}…`, 'Phone Sim', { timeOut: 0 });
     try {
-        const j = parseJsonLoose(await callPhoneAI({ system: P.APP_EDIT_SYSTEM, user: `CURRENT APP:\n${JSON.stringify({ label: p.label, icon: p.icon, color: p.color, about: p.about, html: p.html, css: p.css, js: p.js })}\n\nCHANGE: ${change}\n\nWrite the JSON now.` }, s, { maxTokens: 4000, label: `edit ${p.label}` }));
-        if (!j.html && !j.js && !j.css) throw new Error('The AI returned no code.');
+        if (p.kit && !p.html) {
+            const lv = Object.assign({}, KIT_LEVERS[p.kit] || {}, p.levers || {});
+            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_EDIT_SYSTEM, user: `APP: ${JSON.stringify({ kit: p.kit, label: p.label, icon: p.icon, about: p.about, context: p.context || '', levers: lv })}\n\nCHANGE: ${change}\n\nWrite the JSON now.` }, s, { maxTokens: 1500, label: `edit ${p.label}` }));
+            saveAppProfile(id, { label: j.label || p.label, icon: j.icon || p.icon, about: j.about || p.about, context: j.context ?? p.context, levers: Object.assign({}, lv, j.levers || {}) });
+            toastr.success(`${p.label} updated.${j.note ? ' ' + j.note : ''}`, 'Phone Sim'); return true;
+        }
+        if (!p.html && !p.js) { toastr.info('This app has no code to edit. Built-in apps change through their content and settings.', 'Phone Sim'); return false; }
+        const owner = (p.installedOn || [])[0]; const saved = owner && m.phones && m.phones[owner] && m.phones[owner].appState ? m.phones[owner].appState[id] || m.phones[owner].appState[id.replace(/^x-/, '')] : null;
+        const cur = `===META===\n${JSON.stringify({ label: p.label, icon: p.icon, color: p.color, about: p.about })}\n===HTML===\n${p.html || ''}\n===CSS===\n${p.css || ''}\n===JS===\n${p.js || ''}\n===END===`;
+        const user = `CURRENT APP:\n${cur}\n\nSAVED DATA (PHX.state on ${owner ? nameOf(owner) : 'a'} phone; keep it compatible):\n${JSON.stringify(saved || {}).slice(0, 3000)}\n\nOWNER: ${owner ? charSheetFor(owner) : '(several characters)'}\n\nSTORY RIGHT NOW:\n${storyContext(Math.min(6, s.ai.contextMessages))}\n\nCHANGE: ${change}\n\nWrite the changed sections now.`;
+        const j = parseAppReply(await callPhoneAI({ system: P.APP_EDIT_SYSTEM, user }, s, { maxTokens: APP_TOKENS(), label: `edit ${p.label}` }));
+        if (j.html == null && j.js == null && j.css == null && !j.label) throw new Error('The AI returned no changes.');
         saveAppProfile(id, { label: j.label || p.label, icon: j.icon || p.icon, color: j.color || p.color, about: j.about || p.about, html: j.html ?? p.html, css: j.css ?? p.css, js: j.js ?? p.js });
-        toastr.success(`${p.label} updated on every phone that has it.`, 'Phone Sim'); return true;
+        const what = ['html', 'css', 'js'].filter(k => j[k] != null).map(k => k.toUpperCase()).join(', ');
+        toastr.success(`${p.label} updated on every phone that has it (${what || 'details'} changed).`, 'Phone Sim'); return true;
     } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: app edit failed'); return false; } finally { toastr.clear(t); }
 }
 /** Fill or refresh an app's content: kit data (boards, catalog, NPC scores) or a library app's feed for each phone that has it. */
@@ -2422,6 +2449,45 @@ export async function fillApp(id, request = '') {
         }
         toastr.success(`${p.label} filled.`, 'Phone Sim'); return true;
     } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: fill failed'); return false; } finally { toastr.clear(t); }
+}
+/**
+ * PHX.schedule from any app: a booking becomes a one-time dated event in the Events tab, aimed at the phone owner and
+ * the people in it. When the story clock reaches that day it plays out on the phones (reminders, confirmations,
+ * last-minute messages); the appointment itself belongs to the story. Moving it re-arms it; cancelling removes it.
+ */
+function onAppSchedule(pov, d) {
+    const m = mem(); if (!m) return; const x = d.data || {}; const appId = String(d.appId || ''); const sid = slug(x.id || x.title || '') || 's' + Date.now().toString(36);
+    const evId = 'app-' + slug(appId) + '-' + slug(pov) + '-' + sid;
+    m.events = m.events || []; m.appSchedule = m.appSchedule || [];
+    const old = m.events.find(ev => ev.id === evId); const oldItem = m.appSchedule.find(it => it.evId === evId);
+    const appName = (appProfiles().find(p => p.id === appId || p.id === 'x-' + appId) || {}).label || appId.replace(/^x-/, '');
+    const who = nameOf(pov);
+    if (d.kind === 'unschedule') {
+        if (old && !old.runs) m.events = m.events.filter(ev => ev.id !== evId);
+        if (oldItem) { oldItem.status = 'cancelled'; queueStory({ kind: 'act', text: `${who} cancelled "${oldItem.title}" in their ${appName} app.`, chars: [pov, ...(oldItem.with || [])], knowers: [pov] }); }
+        state.memory.save(); rebuildEngine(); return;
+    }
+    if (old && old.runs) { toastr.info('That booking already happened in the story.', 'Phone Sim'); return; }
+    const clock = m.clock || {};
+    let day = Number(x.day) || null; const date = /^\d{4}-\d{2}-\d{2}$/.test(String(x.date || '')) ? x.date : '';
+    if (!day && !date && x.inDays != null && clock.day) day = clock.day + Math.max(0, Number(x.inDays) || 0);
+    if (!day && !date) { toastr.warning(`${appName}: a booking needs a story day or date. Set the story clock first if it has none.`, 'Phone Sim'); return; }
+    const withIds = [...new Set((Array.isArray(x.with) ? x.with : [x.with]).map(v => state.memory.resolveId(String(v || ''))).filter(id => id && id !== pov))];
+    const names = withIds.map(nameOf).join(' and ');
+    const title = String(x.title || 'Appointment').slice(0, 80); const when = day ? 'Day ' + day : date;
+    m.events = m.events.filter(ev => ev.id !== evId);
+    m.events.push(newEvent({
+        id: evId, name: `${title} (${who}${names ? ' with ' + names : ''})`, type: 'time', reach: 'private', targets: [pov, ...withIds],
+        outputs: x.where === 'story' ? ['alert'] : ['alert', 'dm', 'call'], mode: S().events.mode || 'approve', chance: 100, recurring: false, maxRuns: 1, cooldownTurns: 0, tokens: S().events.tokens,
+        timing: { kind: 'date', when },
+        prompt: `${who} booked "${title}" in their ${appName} app for ${when}${x.time ? ' at ' + x.time : ''}${names ? ' with ' + names : ''}.${x.details ? ' Details: ' + String(x.details).slice(0, 400) : ''} It is now that day. Show the lead-up on the phones of the people involved (a reminder, a confirmation, a last-minute message). The appointment itself and how it goes belong to the story.`,
+        source: { app: appId, owner: pov, id: sid },
+    }));
+    const item = { id: sid, evId, appId, owner: pov, title, day, date, time: x.time || '', with: withIds, status: 'booked', at: Date.now() };
+    m.appSchedule = m.appSchedule.filter(it => it.evId !== evId); m.appSchedule.push(item); m.appSchedule = m.appSchedule.slice(-200);
+    queueStory({ kind: 'act', text: `${who} ${old ? 'moved' : 'booked'} "${title}" for ${when}${x.time ? ' at ' + x.time : ''}${names ? ' with ' + names : ''} (in their ${appName} app).`, chars: [pov, ...withIds], knowers: [pov] });
+    state.memory.save(); rebuildEngine();
+    toastr.success(`Booked for ${when}. It will play out on the phones when the story reaches that day.`, appName, { timeOut: 3000 });
 }
 /** Actions coming back from kit apps (PHX.send). */
 function onKitAction(pov, d) {
