@@ -242,3 +242,11 @@
 .phx-conflict { border-left: 3px solid #f5a524; padding-left: 8px; }
 .phx-canon .phx-wctl label, .phx-canon [data-cbook] label { display: inline-flex; align-items: center; gap: 4px; }
 .phx-npcs .phx-wctl label { display: inline-flex; align-items: center; gap: 4px; }
+
+/* v4.31 new-content chips for other phones */
+.phx-pop-unread{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-left:6px}
+.phx-unread-chip{font-size:11px;line-height:1;padding:3px 7px;border-radius:99px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:inherit;cursor:pointer}
+.phx-unread-chip b{background:#ef4444;color:#fff;border-radius:99px;padding:1px 5px;margin-left:3px;font-size:10px}
+.phx-cadrow{border:1px solid rgba(255,255,255,.12);border-radius:8px;padding:6px 8px;margin:6px 0}
+.phx-pickgroup{margin:2px 0 4px}
+.phx-evphoto select,.phx-evphoto input{min-width:0;flex:1}

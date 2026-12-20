@@ -25,6 +25,7 @@ export function iframeMain() {
     $$('.qt-folder-pop').forEach(p => p.remove());
     $$('.qt-screen').forEach(s => s.classList.toggle('is-active', s.dataset.screen === name));
     if (push !== false && stack[stack.length - 1] !== name) stack.push(name);
+    if (interactive) { const tile = $('.qt-app[data-go="' + name + '"][data-total]'); if (tile && tile.dataset.total !== '' && +tile.dataset.badge) { post('seen', { key: tile.dataset.seen, n: +tile.dataset.total }); tile.dataset.badge = '0'; const b = tile.querySelector('.qt-badge'); if (b) b.remove(); } } // v4.31: opening an app clears its badge
     if (name === 'chat') { toBottom(); if (scroller) scroller.dispatchEvent(new Event('scroll')); startReveal(); }
   }
   document.addEventListener('click', e => {

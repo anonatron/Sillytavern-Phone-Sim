@@ -3,6 +3,8 @@
 
 export const EVENT_TYPES = [['character', '👤 Character'], ['location', '📍 Location'], ['weather', '🌧 Weather'], ['time', '🕰 Time'], ['world', '🌍 World'], ['social', '📣 Social'], ['random', '🎲 Random']];
 export const EVENT_OUTPUTS = [['alert', 'Alerts / push'], ['news', 'News article'], ['search', 'Search history'], ['social', 'Social posts'], ['group', 'Group chat commentary'], ['dm', 'Private DMs'], ['call', 'Missed calls / voicemail'], ['app', 'App updates']];
+/** Where an event's picture goes (v4.31). */
+export const EVENT_PLACES = [['ai', 'Wherever fits (AI picks)'], ['news', 'News article image'], ['social', 'Social post'], ['dm', 'Chat image (private text)'], ['group', 'Group chat image'], ['forum', 'Forum post media'], ['mail', 'Email attachment']];
 export const EVENT_MODES = [['approve', 'Activate with approval'], ['surprise', 'Surprise me (silent)'], ['suggest', 'Suggest only (Plot app)']];
 export const TIMING_KINDS = [['none', 'Whenever conditions are met'], ['timeOfDay', 'Time of day (any day)'], ['date', 'Specific day or date'], ['every', 'Every N…'], ['random', 'Random (no conditions)']];
 export const EVERY_UNITS = [['turns', 'chat turns'], ['storyHours', 'story hours'], ['storyDays', 'story days'], ['realHours', 'real hours'], ['realDays', 'real days']];
@@ -10,7 +12,7 @@ export const EVERY_UNITS = [['turns', 'chat turns'], ['storyHours', 'story hours
 export function newEvent(p = {}) {
     const ev = Object.assign({
         id: 'ev' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), name: 'New event', type: 'world', enabled: true, recurring: false, maxRuns: 0, runs: 0,
-        mode: 'approve', prompt: '', reach: 'mixed', targets: [], outputs: ['alert', 'news', 'group'], tokens: 1200,
+        mode: 'approve', prompt: '', reach: 'mixed', targets: [], outputs: ['alert', 'news', 'group'], tokens: 1200, apps: [], media: { generate: false, where: 'ai', prompt: '' }, photos: [],
         conditions: { keywords: '', keywordMode: 'any', chars: [], charMode: 'present', location: '', weather: '', requires: '', sets: '', match: 'all' },
         timing: { kind: 'none', from: '07:00', to: '09:00', when: '', everyN: 2, everyUnit: 'storyDays', randMin: 5, randMax: 15 },
         chance: 25, chanceStep: 10, cooldownTurns: 3, escalate: false, chain: { eventId: '', minTurns: 2, maxTurns: 4 },
@@ -19,6 +21,7 @@ export function newEvent(p = {}) {
     }, JSON.parse(JSON.stringify(p)));
     ev.conditions = Object.assign(newEvent.blankCond(), ev.conditions || {});
     ev.timing = Object.assign(newEvent.blankTiming(), ev.timing || {});
+    ev.apps = Array.isArray(ev.apps) ? ev.apps : []; ev.photos = Array.isArray(ev.photos) ? ev.photos : []; ev.media = Object.assign({ generate: false, where: 'ai', prompt: '' }, ev.media || {});
     ev.state = Object.assign({ bonus: 0, lastTurn: null, lastAt: null, lastStoryMin: null, nextDue: null, armedTurn: null, delayedUntil: null, level: 0 }, ev.state || {});
     return ev;
 }

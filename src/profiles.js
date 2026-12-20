@@ -56,9 +56,10 @@ export function sharedNetworks(cast, id) {
 }
 
 /** One line per network for the phone AI. */
-export function networksSheet(networks, cast) {
-    return (networks || []).map(n => {
-        const mem = Object.values(cast || {}).filter(c => c.networks && c.networks[n.id]).map(c => `${c.id}${c.networks[n.id].role ? ' (' + c.networks[n.id].role + ')' : ''}`);
+export function networksSheet(networks, cast, only = null) {
+    const keep = only ? new Set(only) : null;
+    return (networks || []).filter(n => !keep || Object.values(cast || {}).some(c => keep.has(c.id) && c.networks && c.networks[n.id])).map(n => {
+        const mem = Object.values(cast || {}).filter(c => c.networks && c.networks[n.id] && (!keep || keep.has(c.id))).map(c => `${c.id}${c.networks[n.id].role ? ' (' + c.networks[n.id].role + ')' : ''}`);
         return `- ${n.id}: ${n.name} [${n.type}]${n.about ? ' – ' + n.about : ''}${mem.length ? ' · members: ' + mem.join(', ') : ''}`;
     }).join('\n');
 }

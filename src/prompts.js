@@ -249,7 +249,7 @@ Rules:
 
 Reply with ONLY JSON:
 { "phones": [ { "script": "[[PHONE:OWNERID:...]]\n[id] HH:MM** text ..." } ],
-  "public": [ { "app": "news|alert|social|browser", "items": [ { "title": "", "body": "", "source": "", "tag": "", "by": "id (social)", "text": "(social)" } ] } ],
+  "public": [ { "app": "news|alert|social|forum|browser", "items": [ { "title": "", "body": "", "source": "", "tag": "", "by": "id (social)", "text": "(social)" } ] } ],
   "apps": [ { "owner": "id", "app": "news|jobs|social|browser|notes|work|mail|<custom id>", "items": [] } ],
   "groups": [ { "name": "", "members": [], "vibe": "", "desc": "" } ],
   "knowers": ["ids who know about the event now, or \"public\""],

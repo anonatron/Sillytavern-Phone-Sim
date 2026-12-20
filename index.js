@@ -26,7 +26,7 @@ import * as NPC from './src/npcs.js';
 import { initSettingsUi, openManager, syncSettingsUi } from './src/ui.js';
 import { rankScene, selectHandoff, compactHandoff, knowersText } from './src/story.js';
 import { normalizeSheet, worldBlock, mergePulled } from './src/world.js';
-import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeywords, dateMatches } from './src/events.js';
+import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeywords, dateMatches, EVENT_PLACES } from './src/events.js';
 import { newQuest, pickSeed, seedBlock, recordSeed, checkAdvance } from './src/quests.js';
 import { defaultImageSettings, findSlots, templatePrompt, underCaps, slashSafe, customEndpoint, fileSafe, idToWords } from './src/images.js';
 import { KINDS, FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf } from './src/profiles.js';
@@ -68,6 +68,7 @@ const DEFAULTS = {
     web: { hint: true, hintTokens: 150, beliefs: true },
     narrator: { inject: true, depth: 1, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5 },
     // phone AI
+    context: { castScope: 'scene' }, // v4.31: 'scene' = only the people a call needs; 'all' = whole cast
     ai: { appTokens: 8000, tokensByKind: {}, enabled: true, auto: true, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
     imgBase: '',                  // blank = <ST>/user/images/
     paths: { ...DEFAULT_PATHS },
@@ -467,13 +468,29 @@ function mentionedIds(text) {
     const m = mem(); const hay = String(text || '').toLowerCase(); if (!m) return [];
     return Object.keys(m.cast || {}).filter(id => { const c = m.cast[id]; const ch = E().charById(id) || {}; return [id, c.name, ch.name, ch.handle, ...(c.aliases || ch.aliases || []), ...((c.secret && c.secret.names) || []), ...Object.values(c.nick || {})].some(n => n && String(n).length > 2 && hay.includes(String(n).toLowerCase())); }).slice(0, 25);
 }
-function relevantCastSheet(extraText) {
-    const e = E(), m = mem(); const ids = new Set(Object.keys((m && m.cast) || {}));
-    const hay = String(extraText || '').toLowerCase();
-    e.CHARACTERS.forEach(c => { if ([c.id, c.name, c.handle, ...(c.aliases || [])].some(n => n && String(n).length > 2 && hay.includes(String(n).toLowerCase()))) ids.add(c.id); });
+/**
+ * The people a call needs (v4.31): who is in the scene, the POV, anyone named in the recent story or this call's text,
+ * and any extra ids (event targets, chat members). Everyone else, and connections to them, stay out of the prompt.
+ * s.context.castScope = 'all' brings back the old whole-cast list.
+ */
+function activeIds(extraText, extraIds = []) {
+    const e = E(), m = mem(); const ids = new Set();
+    try { scene().top.forEach(id => ids.add(id)); } catch (x) { /* */ }
+    if (m && m.currentPov && m.cast[m.currentPov]) ids.add(m.currentPov);
+    if (state.pop && state.pop.pov) ids.add(state.pop.pov);
+    const hay = (String(extraText || '') + ' ' + storyContext(4)).toLowerCase();
+    e.CHARACTERS.forEach(c => { if ([c.id, c.name, c.handle, ...(c.aliases || []), ...((c.secret && c.secret.names) || [])].some(n => n && String(n).length > 2 && hay.includes(String(n).toLowerCase()))) ids.add(c.id); });
+    (extraIds || []).forEach(id => id && ids.add(id));
+    return ids;
+}
+function relevantCastSheet(extraText, opt = {}) {
+    const e = E(), m = mem(); const all = ((S().context || {}).castScope === 'all') || opt.all;
+    const ids = all ? new Set(Object.keys((m && m.cast) || {})) : activeIds(extraText, opt.ids);
+    if (all) { const hay = String(extraText || '').toLowerCase(); e.CHARACTERS.forEach(c => { if ([c.id, c.name, c.handle, ...(c.aliases || [])].some(n => n && String(n).length > 2 && hay.includes(String(n).toLowerCase()))) ids.add(c.id); }); }
     ids.add('unknown');
-    const sheet = e.castSheet([...ids].slice(0, 50)) || '(empty – detect characters from the story)';
-    const nets = m && (m.networks || []).length ? networksSheet(m.networks, m.cast) : '';
+    const list = [...ids].slice(0, 50);
+    const sheet = e.castSheet(list, all ? {} : { linksTo: list }) || '(empty – detect characters from the story)';
+    const nets = m && (m.networks || []).length ? networksSheet(m.networks, m.cast, all ? null : list) : '';
     const appsTxt = m ? appsSheet() : ''; const sheet2 = appsTxt ? `${sheet}\nAPPS IN THIS STORY (only these have story context; disabled apps are left out):\n${appsTxt}` : sheet;
     return nets ? `${sheet2}\nNETWORKS (who belongs together; members get that network's group texts, emails and newsletters):\n${nets}` : sheet2;
 }
@@ -669,6 +686,28 @@ function phoneOf(id) {
     const near = it => { const a = String((it && typeof it === 'object' && it.area) || '').toLowerCase().trim(); return !a || !area || /^(global|world|national|everywhere)$/.test(a) || a.includes(area) || area.includes(a); };
     for (const [k, items] of Object.entries(pub)) feeds[k] = [...(feeds[k] || []), ...items.filter(near)].slice(k === 'forum' ? -120 : -40);
     return Object.assign({}, ph, { feeds });
+}
+/* v4.31 notifications: ph.seen[appId] = how many items the app had when this phone last opened it; ph.seen['c:'+ckey] = chat lines read.
+   The first time a phone is seen, everything already there counts as read, so only new content shows a badge. */
+function phoneTotals(pov) {
+    const out = {}; const ph = phoneOf(pov);
+    for (const [k, items] of Object.entries(ph.feeds || {})) out[k] = (items || []).length;
+    try { out.gallery = photoRoll(pov).filter(p => p.tag !== 'Saved').length; } catch (e) { /* */ }
+    try { threadSummaries(Infinity, pov).filter(su => su.members.includes(pov) || su.owner === pov).forEach(su => { out['c:' + su.ckey] = su.lines.length; }); } catch (e) { /* */ }
+    const hid = hiddenFor(pov); Object.keys(hid).forEach(k => delete out['c:' + k]);
+    return out;
+}
+function seenOf(pov) {
+    const m = mem(); if (!m || !pov) return {}; const ph = state.memory.phone(pov);
+    if (!ph.seen) { ph.seen = phoneTotals(pov); state.memory.save(); }
+    return ph.seen;
+}
+/** New items on a phone since it was last opened (apps + chats). */
+export function unreadFor(pov) {
+    if (!mem() || !pov) return 0;
+    const sn = seenOf(pov); const tot = phoneTotals(pov); let n = 0;
+    for (const [k, v] of Object.entries(tot)) n += Math.max(0, v - (sn[k] || 0));
+    return n;
 }
 function renderInlineFrame(slot, type, html, key, append) {
     if (!html) return;
@@ -890,7 +929,7 @@ async function onBeforeGenerate(type, _opts, dryRun) {
     // a swipe/regenerate re-sends what the replaced reply was told, so continuity survives rerolls
     state.forceHandoff = (type === 'swipe' || type === 'regenerate') && mem().lastHandoff ? mem().lastHandoff.ids : null;
     scene({ adopt: true });
-    if (!type || type === 'normal') { mem().turn = (mem().turn || 0) + 1; syncDES(); if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {}); try { await runEvents(); } catch (e) { console.error('[Phone Sim] events', e); } try { await runOutreach(); } catch (e) { console.error('[Phone Sim] outreach', e); } try { await runRules(); } catch (e) { console.error('[Phone Sim] rules', e); } try { await runCopilot(); } catch (e) { console.error('[Phone Sim] co-pilot', e); } }
+    if (!type || type === 'normal') { mem().turn = (mem().turn || 0) + 1; syncDES(); if (S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach && mem().turn % 5 === 0) attachBunnyTags().catch(() => {}); try { await runEvents(); } catch (e) { console.error('[Phone Sim] events', e); } try { await runOutreach(); } catch (e) { console.error('[Phone Sim] outreach', e); } try { await runRules(); } catch (e) { console.error('[Phone Sim] rules', e); } try { await runCadence(); } catch (e) { console.error('[Phone Sim] app activity', e); } try { await runCopilot(); } catch (e) { console.error('[Phone Sim] co-pilot', e); } }
     await weaveHandoff();
     updateInjection();
     state.inflight = state.handoff.ids.slice();
@@ -953,7 +992,6 @@ export function renderPopout() {
     state.pop.pov = pov;
     // POV list
     const sel = host.querySelector('.phx-pov'); const ids = [...new Set([...povList(), pov])];
-    sel.innerHTML = ids.map(id => `<option value="${esc(id)}" ${id === pov ? 'selected' : ''}>${esc(e.charById(id).name)}</option>`).join('');
     const sums = threadSummaries(Infinity, pov).filter(su => su.members.includes(pov));
     let ckey = state.pop.ckey;
     if (ckey && !sums.some(su => su.ckey === ckey) && !state.pop.fresh) ckey = null;
@@ -965,10 +1003,14 @@ export function renderPopout() {
     if (!th) return;
     if (th.owner.id !== pov) th.owner = e.charById(pov);
     state.pop.ckey = th.ckey;
+    { const start = state.pop.screen || (sums.length || state.pop.fresh ? 'chat' : 'chats'); const sn = seenOf(pov); const cur = sums.find(su => su.ckey === th.ckey); if (cur && start === 'chat') sn['c:' + th.ckey] = cur.lines.length; } // the chat on screen is read
+    { const counts = Object.fromEntries(ids.map(id => [id, id === pov ? 0 : unreadFor(id)]));
+      sel.innerHTML = ids.map(id => `<option value="${esc(id)}" ${id === pov ? 'selected' : ''}>${esc(e.charById(id).name)}${counts[id] ? ` (${counts[id]} new)` : ''}</option>`).join('');
+      const strip = host.querySelector('.phx-pop-unread'); if (strip) strip.innerHTML = ids.filter(id => counts[id]).map(id => `<button class="phx-unread-chip" data-unread-pov="${esc(id)}" title="Open ${esc(e.charById(id).name)}'s phone">${esc(e.charById(id).name)} <b>${counts[id]}</b></button>`).join(''); }
     const history = sums.filter(su => su.ckey !== th.ckey).reverse();
     const ph = phoneOf(pov);
-    if (s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !ph.backlogAt && !(state.backlogBusy || {})[pov] && s.ai && s.ai.enabled) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
-    const html = e.renderPhone(th, { plotModel: plotModel(pov), settingsModel: settingsModel(pov), noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, extraFeeds: ph.feeds, photoRoll: photoRoll(pov), backlog: backlogView(pov), hiddenChats: Object.keys(hiddenFor(pov)), ...appsFor(pov), appState: ph.appState, openPhoto: state.pop.openPhoto || '', picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: state.pop.screen || (sums.length || state.pop.fresh ? 'chat' : 'chats') });
+    if (s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !state.memory.noPhoneContent(pov) && !ph.backlogAt && !(state.backlogBusy || {})[pov] && s.ai && s.ai.enabled) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
+    const html = e.renderPhone(th, { plotModel: plotModel(pov), settingsModel: settingsModel(pov), noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, seen: seenOf(pov), extraFeeds: ph.feeds, photoRoll: photoRoll(pov), backlog: backlogView(pov), hiddenChats: Object.keys(hiddenFor(pov)), ...appsFor(pov), appState: ph.appState, openPhoto: state.pop.openPhoto || '', picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: state.pop.screen || (sums.length || state.pop.fresh ? 'chat' : 'chats') });
     state.pop.screen = null; state.pop.openPhoto = null; state.pop.lockOnce = false; state.pop.event = false; state.pop.key = null;
     const f = host.querySelector('iframe.phx-pop-frame');
     f.srcdoc = e.buildSrcdoc('PHONE', html, 'popout');
@@ -1003,7 +1045,7 @@ window.addEventListener('resize', () => { const h = document.getElementById('phx
 function buildPopout() {
     const s = S();
     const host = document.createElement('div'); host.id = 'phx-popout';
-    host.innerHTML = `<div class="phx-pop-head"><span class="phx-pop-grip">⋮⋮</span><span class="phx-pop-title">Phone</span><select class="phx-pov" title="Whose phone"></select>
+    host.innerHTML = `<div class="phx-pop-head"><span class="phx-pop-grip">⋮⋮</span><span class="phx-pop-title">Phone</span><select class="phx-pov" title="Whose phone"></select><span class="phx-pop-unread" title="New on other phones since you last opened them"></span>
     <button class="phx-btn phx-pill" data-pop="fx" title="Screen effects on/off for this phone">FX</button><button class="phx-btn phx-pill" data-pop="actas" title="Act as character: likes, shares, accepts and searches are recorded as this character's actions for the story">🎭</button>
     <button class="phx-btn" data-pop="ai" title="Phone AI tools">✨</button><button class="phx-btn" data-pop="manage" title="Phones, cast and apps">⚙</button><button class="phx-btn" data-pop="zoom" title="Size">⤢</button><button class="phx-btn" data-pop="close" title="Close">✕</button></div>
     <div class="phx-pop-menu" hidden><button data-pop="newapp">✨ Build an app for this phone</button><button data-pop="refreshapps">🔄 Refresh this phone's app content</button><button data-pop="scan">🔍 Detect cast from the story</button><button data-pop="gen">📱 Re-run phone AI on the latest reply</button></div>
@@ -1018,6 +1060,7 @@ function buildPopout() {
     head.addEventListener('pointermove', e => { if (!drag) return; host.style.left = (drag.l + e.clientX - drag.x) + 'px'; host.style.top = Math.max(0, drag.t + e.clientY - drag.y) + 'px'; });
     head.addEventListener('pointerup', () => { if (!drag) return; drag = null; s.popout.x = host.offsetLeft; s.popout.y = host.offsetTop; saveSettings(); });
     host.querySelector('.phx-pov').addEventListener('change', e => { state.pop = { pov: e.target.value, ckey: null, key: null }; renderPopout(); });
+    host.querySelector('.phx-pop-unread').addEventListener('click', e => { const b = e.target.closest('[data-unread-pov]'); if (!b) return; state.pop = { pov: b.dataset.unreadPov, ckey: null, key: null, screen: 'apps' }; renderPopout(); });
     host.addEventListener('click', async e => {
         const b = e.target.closest('[data-pop]'); const a = e.target.closest('.phx-act');
         const menu = host.querySelector('.phx-pop-menu');
@@ -1164,6 +1207,32 @@ function eventEnv() {
     };
 }
 /** Runs before each new user turn: fire due events (up to the per-turn cap) so the narrator hears about them this turn. */
+/* v4.31 app activity cadence: a network, a group chat or the AI's pick engages in one app / group chat every N turns. */
+export function cadenceList() { const m = mem(); if (!m) return []; return (m.appCadence = m.appCadence || []); }
+export function newCadence() { const l = cadenceList(); const c = { id: 'cd' + Date.now().toString(36), space: 'social', who: 'ai', every: 5, tokens: 900, enabled: true, prompt: '', last: null }; l.push(c); state.memory.save(); return c; }
+function cadenceEvent(c) {
+    const e = E(); const apps = withBuiltinApps(library().apps); const isGroup = String(c.space).startsWith('grp:');
+    const app = isGroup ? null : apps.find(a => slug(a.id) === slug(c.space)) || { id: c.space, label: c.space, type: c.space };
+    const where = isGroup ? `the group chat "${c.space.slice(4)}"` : `the ${app.label} app`;
+    const tg = c.who === 'ai' ? { ids: [], text: '' } : expandTargets([c.who]);
+    const out = isGroup ? ['group'] : app.type === 'social' ? ['social'] : app.type === 'forum' ? ['social'] : app.type === 'news' ? ['news'] : ['app'];
+    const pub = !isGroup && ['social', 'forum', 'news'].includes(app.type);
+    return { id: 'cad:' + c.id, routine: true, cadence: true, name: `${c.who === 'ai' ? 'Activity' : tg.text.split(' (')[0]} in ${isGroup ? c.space.slice(4) : app.label}`, type: 'social', mode: 'surprise', reach: pub ? 'public' : 'private',
+        targets: c.who === 'ai' ? (isGroup ? [c.space] : []) : [c.who], outputs: out, apps: isGroup ? [] : [app.id], tokens: Number(c.tokens) || 900, state: {}, conditions: {}, timing: {},
+        prompt: `Routine activity: ${c.who === 'ai' ? 'pick the few people who would plausibly be active right now (people in the scene and their circles first)' : 'members of ' + tg.text} engage in ${where}${app && app.type === 'forum' ? ' (forum posts and replies, use "public" with app "forum")' : ''}: posting, replying and reacting to what is going on in the story now, each in their own voice. Keep it small (a few items), no big plot moves.${c.prompt ? ' Focus: ' + c.prompt : ''}` };
+}
+async function runCadence() {
+    const m = mem(); const s = S(); if (!m || !s.ai || !s.ai.enabled || !s.ai.auto) return;
+    const turn = m.turn || 0;
+    for (const c of cadenceList()) {
+        if (!c.enabled || !(Number(c.every) > 0)) continue;
+        if (c.last != null && turn - c.last < Number(c.every)) continue;
+        if (c.last == null) { c.last = turn; continue; } // start counting from now
+        c.last = turn; state.memory.save();
+        await fireEvent(cadenceEvent(c), { quiet: true });
+    }
+}
+export async function runCadenceNow(id) { const c = cadenceList().find(x => x.id === id); if (!c) return false; c.last = (mem().turn || 0); state.memory.save(); return fireEvent(cadenceEvent(c), {}); }
 async function runEvents() {
     const s = S(); const m = mem(); if (!m || !s.events.enabled || !(m.events || []).length) return;
     const env = eventEnv(); let fired = 0;
@@ -1197,13 +1266,32 @@ async function approveEvent(ev, env) {
     const reach = ev.reach === 'public' ? 'every phone' : ev.reach === 'private' ? 'only the phones involved' : 'a public headline + private reactions';
     const box = document.createElement('div'); box.className = 'phx-approve';
     box.innerHTML = `<h3>📣 Trigger event: ${esc(ev.name)}?</h3>
-      <small>${esc(ev.type)} · reaches ${esc(reach)} · outputs: ${esc((ev.outputs || []).join(', '))}${(ev.targets || []).length ? ' · about ' + esc(ev.targets.map(id => e.charById(id).name).join(', ')) : ''} · up to ${Number(ev.tokens) || S().events.tokens} tokens</small>
+      <small>${esc(ev.type)} · reaches ${esc(reach)} · outputs: ${esc((ev.outputs || []).join(', '))}${(ev.targets || []).length ? ' · about ' + esc(expandTargets(ev.targets).text) : ''} · up to ${Number(ev.tokens) || S().events.tokens} tokens</small>
       <label>What happens (edit before sending)<textarea class="text_pole" rows="4" data-ap="prompt">${esc(ev.prompt || '')}</textarea></label>
       <div class="phx-row"><label>Delay by <input class="text_pole" type="number" min="1" max="50" value="3" data-ap="turns" style="width:60px"> turns</label></div>`;
     let action = 'allow';
     const res = await c.callGenericPopup(box, c.POPUP_TYPE.CONFIRM, '', { okButton: 'Allow', cancelButton: 'Skip', customButtons: [{ text: 'Delay', result: 3, classes: [] }], wide: true });
     if (res === 3) action = 'delay'; else if (res === null || res === undefined) { action = 'delay'; box.querySelector('[data-ap="turns"]').value = 1; } else if (!res) action = 'skip';
     return { action, prompt: box.querySelector('[data-ap="prompt"]').value.trim() || ev.prompt, turns: Math.max(1, Number(box.querySelector('[data-ap="turns"]').value) || 3) };
+}
+/* v4.31 event targets can be people, networks ('net:<id>') or group chats ('grp:<name>'). */
+function expandTargets(list) {
+    const m = mem(); const e = E(); const ids = new Set(); const parts = [];
+    for (const t of list || []) {
+        if (String(t).startsWith('net:')) { const id = t.slice(4); const n = ((m && m.networks) || []).find(x => x.id === id); if (!n) continue; const mem0 = Object.values(m.cast).filter(c => c.networks && c.networks[id]).map(c => c.id); mem0.forEach(x => ids.add(x)); parts.push(`the network "${n.name}" (members: ${mem0.map(x => e.charById(x).name).join(', ') || 'none yet'})`); }
+        else if (String(t).startsWith('grp:')) { const nm = t.slice(4); const g = (e.GROUPS || []).find(x => String(x.name).toLowerCase() === nm.toLowerCase()); const mem0 = g ? (g.real || [...(g.set || [])]) : []; mem0.forEach(x => ids.add(x)); parts.push(`the group chat "${nm}" (members: ${mem0.map(x => e.charById(x).name).join(', ') || '?'})`); }
+        else { ids.add(t); parts.push(`${e.charById(t).name} (${t})`); }
+    }
+    return { ids: [...ids], text: parts.join(', ') };
+}
+/** Extra instructions for an event: which apps to update, one generated picture, existing photos and where they go. */
+function eventExtras(ev) {
+    const out = []; const PL = Object.fromEntries(EVENT_PLACES);
+    if ((ev.outputs || []).includes('app') && (ev.apps || []).length) { const apps = withBuiltinApps(library().apps); out.push(`APP UPDATES: update ONLY these apps (an "apps" entry each, for the phones involved): ${ev.apps.map(id => { const a = apps.find(x => slug(x.id) === slug(id)) || {}; return `${a.label || id} (app id "${slug(id)}")`; }).join(', ')}.`); }
+    if (ev.media && ev.media.generate) out.push(`NEW PICTURE: include exactly ONE new picture for this event${ev.media.where && ev.media.where !== 'ai' ? `, placed as: ${PL[ev.media.where]}` : ' where it fits best'}. Give it a new short descriptive id (as [SOCIAL:id] in a text, or "img":"id" on a post, forum post or news item)${ev.media.prompt ? `. It shows: ${ev.media.prompt}` : ''}. Only one.`);
+    const photos = (ev.photos || []).filter(p => p && p.id);
+    if (photos.length) out.push(`USE THESE EXISTING PHOTOS (exact id; do not invent others for them):\n${photos.map(p => `- ${p.id}${p.desc ? ' | shows: ' + p.desc : ''} | put it in: ${PL[p.where] || PL.ai}`).join('\n')}\nIn texts write [SOCIAL:id] as its own line; on posts, forum posts and news items use "img":"id".`);
+    return out.length ? '\n\n' + out.join('\n\n') : '';
 }
 /** One event call. Saves phone screens, public feed items and a Story Queue item; logs everything so it can be undone. */
 export async function fireEvent(ev, { prompt, env, quiet = false, preview = false } = {}) {
@@ -1212,17 +1300,18 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
     const e = E();
     const t = quiet ? null : toastr.info(`${ev.name}…`, '📣 Phone Sim event', { timeOut: 0 });
     try {
-        const targets = (ev.targets || []).map(id => `${e.charById(id).name} (${id})`).join(', ');
+        const tg = expandTargets(ev.targets || []); const targets = tg.text;
         const sys = P.fillTemplate(P.EVENT_SYSTEM, { dsl: P.PHONE_DSL });
         const user = P.fillTemplate(P.EVENT_USER, {
-            context: storyContext(s.ai.contextMessages), clock: clockText(), world: worldFor('events'), scene: sceneSheet(), cast: relevantCastSheet(storyContext(4) + ' ' + targets),
+            context: storyContext(s.ai.contextMessages), clock: clockText(), world: worldFor('events'), scene: sceneSheet(), cast: relevantCastSheet(storyContext(4) + ' ' + targets, { ids: tg.ids }),
             groups: groupsSheet(scene().top), notes: (m.notes || []).slice(-8).map(n => '- ' + n).join('\n') || '(none)',
             name: ev.name, type: ev.type, level: ev.escalate ? ` – escalation level ${(ev.state.level || 0) + 1} (make it bigger than last time)` : '',
             reach: (ev.reach || 'mixed').toUpperCase(), targets: targets ? ` – about / reaching: ${targets}` : '', outputs: (ev.outputs || []).join(', ') || 'any',
             prompt: P.fillTemplate(prompt || ev.prompt || ev.name, { target: targets, pov: nameOf(defaultPov()), user: ctx().name1, char: ctx().name2 }),
         });
         const seed = preview ? { text: '', done: () => {} } : questSeed('event');
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + seed.text }, s, { maxTokens: Number(ev.tokens) || s.events.tokens || 1200, kind: ev.outreachFrom ? 'outreach' : ev.routine ? 'rules' : 'events', label: ev.name, eventId: ev.id }));
+        const extras = eventExtras(ev);
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + extras + seed.text }, s, { maxTokens: Number(ev.tokens) || s.events.tokens || 1200, kind: ev.outreachFrom ? 'outreach' : ev.cadence ? 'cadence' : ev.routine ? 'rules' : 'events', label: ev.name, eventId: ev.id }));
         seed.done(j);
         const scripts = (j.phones || []).map(p => typeof p === 'string' ? p : p && p.script).filter(x => x && HEADER_RE.test(x));
         if (preview) return { scripts, j };
@@ -1238,7 +1327,7 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         adoptCast(scripts); rebuildEngine();
         const who = [...new Set(scripts.flatMap(sc => { const th = parseCached(sc); return th ? [th.owner.id, ...th.chat.members] : []; }))].filter(id => !e.SYSTEM_IDS.has(id));
         const knowers = Array.isArray(j.knowers) && j.knowers.includes('public') || ev.reach === 'public' ? ['public'] : (Array.isArray(j.knowers) && j.knowers.length ? j.knowers.map(slug) : who);
-        const q = queueStory({ kind: 'event', text: `${ev.name}: ${j.summary || ev.prompt}`, chars: who.length ? who : (ev.targets || []), knowers, by: who[0] || defaultPov() });
+        const q = queueStory({ kind: 'event', text: `${ev.name}: ${j.summary || ev.prompt}`, chars: who.length ? who : tg.ids, knowers, by: who[0] || defaultPov() });
         log.queueId = q ? q.id : null; log.knowers = knowers;
         m.eventLog.push(log); m.eventLog = m.eventLog.slice(-80);
         if (ev.outreachFrom) { m.outreachLog = [...(m.outreachLog || []), { at: Date.now(), turn: env.turn, from: ev.outreachFrom, to: ev.targets || [], channels: ev.channels || [], summary: j.summary || '', logId: log.id }].slice(-60); }
@@ -1949,6 +2038,7 @@ async function onPhoneMessage(d) {
         if (d.phx === 'post') return socialPost(state.pop.pov, d.app, d.text);
         if (d.phx === 'refreshfeed') { state.pop.screen = d.app; return d.kind === 'forum' ? refreshForum(state.pop.pov) : refreshNews(); }
         if (d.phx === 'forumfav') { setForumFav(state.pop.pov, d.board, !!d.on); return; }
+        if (d.phx === 'seen' && d.key) { const sn = seenOf(state.pop.pov); sn[d.key] = Math.max(Number(d.n) || 0, 0); state.memory.save(); return; }
         if (d.phx === 'homelayout') { const m = mem(); if (m) { m.homeLayout = d.layout; state.memory.save(); rebuildEngine(); } return; }
         if (d.phx === 'snap') return takePhoto(state.pop.pov, d.hint);
         if (d.phx === 'note') {
@@ -2068,7 +2158,7 @@ export async function scanCast() {
     const t = toastr.info('Reading the story for characters…', 'Phone Sim', { timeOut: 0 });
     try {
         const context = storyContext(Math.max(20, s.ai.contextMessages * 3));
-        const j = parseJsonLoose(await callPhoneAI({ system: P.SCAN_SYSTEM, user: P.fillTemplate(P.SCAN_USER, { cast: relevantCastSheet(context), context }) }, s, { maxTokens: 2500 }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.SCAN_SYSTEM, user: P.fillTemplate(P.SCAN_USER, { cast: relevantCastSheet(context, { all: true }), context }) }, s, { maxTokens: 2500 }));
         // pull library details for known names before applying
         const lib = library();
         (j.cast || []).forEach(c => { const known = (lib.characters || []).find(k => k.id === slug(c.id)); if (known && !mem().cast[known.id]) state.memory.upsertChar(Object.assign({}, known, { hasPhone: c.hasPhone !== false }), 'library'); });
@@ -2163,6 +2253,7 @@ export async function buildAppFor(id, request) {
 }
 export async function refreshAppContent(id) {
     const s = S(); if (!mem() || !id) return;
+    if (state.memory.noPhoneContent(id)) { toastr.info(`${E().charById(id).name} is an NPC or has no phone profile, so their apps get no content of their own.`, 'Phone Sim'); return; }
     const t = toastr.info(`Refreshing ${E().charById(id).name}'s apps…`, 'Phone Sim', { timeOut: 0 });
     try {
         const context = storyContext(s.ai.contextMessages); const seedA = questSeed('apps');
@@ -3043,7 +3134,7 @@ export async function fillApp(id, request = '') {
             }
             saveAppProfile(id, { data });
         } else {
-            const owners = (p.installedOn && p.installedOn.length ? p.installedOn : Object.keys(m.cast).filter(c => m.cast[c].hasPhone !== false && kindOf(m.cast[c]) !== 'entity')).slice(0, 4);
+            const owners = (p.installedOn && p.installedOn.length ? p.installedOn : Object.keys(m.cast).filter(c => m.cast[c].hasPhone !== false && kindOf(m.cast[c]) !== 'entity')).filter(c => !state.memory.noPhoneContent(c)).slice(0, 4);
             const j = parseJsonLoose(await callPhoneAI({ system: P.APP_CONTENT_SYSTEM, user: P.fillTemplate(P.APP_CONTENT_USER, { character: owners.map(charSheetFor).join('\n'), cast, context: ctxText, request: `Fill only the "${p.id}" app (${p.kind}) for owners ${owners.join(', ')}.${p.context ? ' App context: ' + p.context : ''}${request ? ' ' + request : ''}` }) }, s, { maxTokens: 2000, label: `fill ${p.label}` }));
             (j.apps || []).forEach(a => { if (a && Array.isArray(a.items) && slug(a.app) === p.id) state.memory.addFeed(slug(a.owner || owners[0]), a.app, a.items); });
             state.memory.save(); refreshPopout(); imagesPass({ j });
@@ -3140,6 +3231,7 @@ export function contextDashboard() {
         row('search', 'call', 'Web search', 'when you search', 'ai.search', null),
         row('events', 'call', 'Events', 'before your turns, when due', 'events.enabled', { path: 'events.perTurn', label: 'per turn', min: 1, max: 5, step: 1 }),
         row('outreach', 'call', 'Outreach (profiles reaching out)', 'before your turns, by each profile\'s chance', 'outreach.enabled', { path: 'outreach.perTurn', label: 'per turn', min: 1, max: 5, step: 1 }),
+        row('cadence', 'call', 'App activity (networks / groups engaging in an app every N turns)', 'every N turns per entry (Events tab → 🔁 App activity)', null),
         row('rules', 'call', 'IF/THEN rules', 'before your turns, when conditions hold', 'rules.enabled', { path: 'rules.perTurn', label: 'per turn', min: 1, max: 5, step: 1 }),
         row('watcher', 'call', 'Continuity watcher (relationships and profiles from the story)', `every ${(s.watcher || {}).every || 5} story replies (${(s.watcher || {}).mode || 'auto'})`, null, { path: 'watcher.every', label: 'every N replies', min: 1, max: 50, step: 1 }),
         row('copilot', 'call', 'Co-pilot ideas from AI', `every ${s.copilot.every} turns when on`, 'copilot.ai', null),
@@ -3728,7 +3820,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

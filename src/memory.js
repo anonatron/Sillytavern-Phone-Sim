@@ -407,10 +407,13 @@ export class PhoneMemory {
         id = slug(id); const p = this.mem.phones[id] || (this.mem.phones[id] = { apps: [], feeds: {}, appState: {} });
         p.apps = p.apps || []; p.feeds = p.feeds || {}; p.appState = p.appState || {}; return p;
     }
+    /** NPCs and people without a phone profile: no app content on their own phone (they can still text). */
+    noPhoneContent(id) { const c = this.mem && this.mem.cast && this.mem.cast[id]; return !!(c && (c.kind === 'npc' || c.kind === 'entity' || c.hasPhone === false)); }
     addFeed(owner, appId, items) {
         if (!owner || !appId || !items) return;
         let k = slug(appId) || 'notes'; if (k === 'guild') k = 'jobs';
         if (this.sharedFeeds.has(k)) return this.addPublic(k, items);
+        if (this.noPhoneContent(owner)) return; // v4.31: NPCs and people without a phone profile get no app content of their own
         const f = this.phone(owner).feeds;
         f[k] = [...(f[k] || []), ...(Array.isArray(items) ? items : [items]).map(liftPhoto)].slice(-40);
     }

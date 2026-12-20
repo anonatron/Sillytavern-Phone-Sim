@@ -464,7 +464,8 @@ export function createEngine(story, opts = {}) {
         const maxStory = ctx.interactive ? 60 : 9;
         for (const s of ctx.history) {
             if (used.has(s.ckey) || list.length >= maxStory || !s.lines || !s.lines.length) continue; used.add(s.ckey);
-            list.push({ ckey: s.ckey, name: titleFor(s), cid: dmOf(s), lines: s.lines.slice(-30), time: s.time, tag: 'earlier in story', preview: s.lines[s.lines.length - 1].text, story: true });
+            const total = s.lines.length; const unread = ctx.seen ? Math.max(0, total - (ctx.seen['c:' + s.ckey] || 0)) : 0; // v4.31: new since you last opened it
+            list.push({ ckey: s.ckey, name: titleFor(s), cid: dmOf(s), lines: s.lines.slice(-30), time: s.time, tag: 'earlier in story', preview: s.lines[s.lines.length - 1].text, story: true, total, unread });
         }
         let n = 0;
         // v4.27.1: older chats are the same on both phones: AI history comes from the shared store, canned filler is picked per pair (not per phone), and every thread is dated before the story starts
@@ -487,18 +488,18 @@ export function createEngine(story, opts = {}) {
                 lines = snip.map(([s0, t]) => ({ sid: s0 === 'm' ? first : second, text: t })); }
             lines = dated(pk, lines);
             used.add(key); n++;
-            list.push({ ckey: key, name: dmTitle(owner, other), cid: id, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: rnd() < .3 ? 1 + Math.floor(rnd() * 3) : 0, flavor: true });
+            list.push({ ckey: key, name: dmTitle(owner, other), cid: id, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true }); // older chats are not new
         }
         const mine = GROUPS.filter(g => g.set.has(owner.id) && g.real.length >= 3 && !used.has('G:' + g.key) && !hiddenKeys.has('G:' + g.key));
         const ownG = mine.find(g => ctx.backlog && ctx.backlog.groups && (ctx.backlog.groups[g.key] || []).length);
         if (ownG) {
             const gr = pairRnd('G:' + ownG.key);
             const lines = dated('G:' + ownG.key, ctx.backlog.groups[ownG.key].map(x => ({ sid: x.by && ownG.real.includes(x.by) ? x.by : pick(ownG.real, gr), text: x.text, time: x.time, daysAgo: x.daysAgo })));
-            list.push({ ckey: 'G:' + ownG.key, name: ownG.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 2 + Math.floor(rnd() * 20), flavor: true });
+            list.push({ ckey: 'G:' + ownG.key, name: ownG.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true });
         } else if (mine.length && FLAVOR.group && FLAVOR.group.length && !(ctx.backlog && S.fillerMode !== 'canned')) {
             const g = mine.slice().sort((a, b) => a.key.localeCompare(b.key))[0], gr = pairRnd('G:' + g.key);
             const lines = dated('G:' + g.key, pick(FLAVOR.group, gr).map(([, t]) => ({ sid: pick(g.real, gr), text: t })));
-            list.push({ ckey: 'G:' + g.key, name: g.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 2 + Math.floor(rnd() * 20), flavor: true });
+            list.push({ ckey: 'G:' + g.key, name: g.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true });
         }
         return list;
     }
@@ -860,8 +861,10 @@ export function createEngine(story, opts = {}) {
         const hidden = new Set(ctx.hiddenApps || []); const allApps0 = [...APPS.filter(a => !hidden.has(a.id)), ...ownerApps, ...(!APPS.some(a => a.type === 'camera') && !hidden.has('camera') && !ownerApps.some(a => a.id === 'camera') ? [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }] : []), ...(ctx.plotModel ? [{ id: 'phxplot', label: 'Plot', icon: '🎬', color: '#b45309', type: 'plot' }] : []), ...(ctx.settingsModel ? [{ id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#636366', type: 'settings' }] : [])];
         const SK = story.appSkins || {}; const allApps = allApps0.map(a => SK[a.id] ? Object.assign({}, a, Object.fromEntries(Object.entries(SK[a.id]).filter(([, v]) => v))) : a);
         const appLabel = (id, d) => { const a = allApps.find(x => x.id === id || x.type === id); return (a && a.label) || (SK[id] && SK[id].label) || d; };
-        const badge = id => id === 'chats' ? chats.reduce((s, c) => s + (c.unread || 0), 0) : id === 'gallery' ? (Array.isArray(ctx.photoRoll) ? ctx.photoRoll.filter(p => p.tag !== 'Saved').length : socials.length) : id === 'phone' ? th.messages.filter(m => m.kind === 'event' && m.ev === 'CALL' && /missed|voicemail/.test(m.state)).length : (th.feeds[id] || []).length;
-        const tileHtml = a => { const b = badge(a.id); return `<div class="qt-app" data-go="${esc(a.id)}" data-hid="a:${esc(a.id)}" data-badge="${b || 0}"><div class="qt-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge">${b}</span>` : ''}</div>`; };
+        const totalOf = id => id === 'chats' ? 0 : id === 'gallery' ? (Array.isArray(ctx.photoRoll) ? ctx.photoRoll.filter(p => p.tag !== 'Saved').length : socials.length) : id === 'phone' ? th.messages.filter(m => m.kind === 'event' && m.ev === 'CALL' && /missed|voicemail/.test(m.state)).length : ((ctx.extraFeeds || {})[id] || []).length + (ctx.seen ? 0 : (th.feeds[id] || []).length);
+        // v4.31: badges count only what is new since this phone last opened the app (ctx.seen[appId] = how many it had then)
+        const badge = id => id === 'chats' ? chats.reduce((s, c) => s + (c.unread || 0), 0) : Math.max(0, totalOf(id) - ((ctx.seen || {})[id] || 0));
+        const tileHtml = a => { const b = badge(a.id); return `<div class="qt-app" data-go="${esc(a.id)}" data-hid="a:${esc(a.id)}" data-badge="${b || 0}" data-seen="${esc(a.id)}" data-total="${a.id === 'chats' ? '' : totalOf(a.id)}"><div class="qt-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge">${b}</span>` : ''}</div>`; };
         const home = homeModel(allApps); const byId = new Map(allApps.map(a => [a.id, a]));
         const folderHtml = (f, i) => { const n = f.apps.reduce((s0, id) => s0 + (badge(id) || 0), 0); return `<div class="qt-app qt-folder" data-folder="${i}" data-hid="f:${i}"><div class="qt-app-ic qt-folder-ic">${f.apps.slice(0, 9).map(id => byId.get(id)).map(a => `<i style="background:${esc(a.color)}">${esc(a.icon)}</i>`).join('')}</div><div class="qt-app-lb">${esc(f.name)}</div>${n ? `<span class="qt-badge">${n}</span>` : ''}</div>`; };
         const appsHtml = `<div class="qt-home-time">${esc(headerTime)}</div><div class="qt-home-date">${esc(dateLabel(day))}${loc ? ' · ' + esc(loc) : ''}</div><div class="qt-grid" data-home="${esc(JSON.stringify(home))}">${home.map((x, i) => typeof x === 'string' ? tileHtml(byId.get(x)) : folderHtml(x, i)).join('')}</div><div class="qt-tiles" hidden>${allApps.map(tileHtml).join('')}</div>`;
@@ -967,22 +970,23 @@ export function createEngine(story, opts = {}) {
     }
 
     /** Character list for prompts: one compact line each. */
-    function castSheet(ids) {
+    function castSheet(ids, opt = {}) {
         const list = ids ? ids.map(id => CHAR_BY_KEY[String(id).toUpperCase()]).filter(Boolean) : CHARACTERS;
+        const only = opt.linksTo ? new Set(opt.linksTo) : null; const ok = k => !only || only.has(k); // v4.31: connections only among the people in this call
         return list.filter(c => !SYSTEM_IDS.has(c.id)).map(c => {
             const bits = [`${c.id}`, `name: ${c.name}`, `handle: ${c.handle}`];
             if (c.aliases && c.aliases.length) bits.push('aka ' + c.aliases.join('/'));
             if (c.kind === 'entity') bits.push('ENTITY (business/organisation account: no phone of its own, writes as the organisation)');
-            else if (c.kind === 'npc') bits.push('minor NPC');
+            else if (c.kind === 'npc') bits.push('minor NPC (no phone content of their own; may text a main character only about something that involves them both)');
             if (c.hasPhone === false && c.kind !== 'entity') bits.push('no phone');
             const nets = Object.entries(c.networks || {}).map(([k, v]) => k + (v && v.role ? ` (${v.role})` : '')); if (nets.length) bits.push('networks: ' + nets.join(', '));
             if (c.activity) { const a = c.activity, l = v => (v >= 80 ? 'very active' : v >= 55 ? 'active' : v >= 30 ? 'occasional' : v > 0 ? 'rare' : 'never'); bits.push(`activity – groups: ${l(a.groups)}, social: ${l(a.social)}, reactions: ${l(a.reacts)}`); }
             if (c.tags) bits.push('traits (BunnyMo tags): ' + String(c.tags).slice(0, 400));
             if (c.texting) bits.push('texts: ' + c.texting);
             const via = c.relVia || {};
-            const rel = Object.entries(c.rel || {}).filter(([k]) => !via[k]).map(([k, v]) => `${v} to ${k}`).concat((c.relNets || []).map(n => `${n.type || 'connected'} to everyone in ${n.name}${n.number ? ' (has their numbers)' : ''}`)).join(', '); if (rel) bits.push('is: ' + rel);
-            const nick = Object.entries(c.nick || {}).map(([k, v]) => `${k}→"${v}"`).join(', '); if (nick) bits.push('saved as: ' + nick);
-            const noNum = Object.keys(Object.assign({}, c.rel || {}, c.num || {})).filter(k => !via[k] && !hasNum(c, k)); if (noNum.length) bits.push('does NOT have the number of: ' + noNum.join(', ') + ' (no texts or calls between them)');
+            const rel = Object.entries(c.rel || {}).filter(([k]) => !via[k] && ok(k)).map(([k, v]) => `${v} to ${k}`).concat((c.relNets || []).map(n => `${n.type || 'connected'} to everyone in ${n.name}${n.number ? ' (has their numbers)' : ''}`)).join(', '); if (rel) bits.push('is: ' + rel);
+            const nick = Object.entries(c.nick || {}).filter(([k]) => ok(k)).map(([k, v]) => `${k}→"${v}"`).join(', '); if (nick) bits.push('saved as: ' + nick);
+            const noNum = Object.keys(Object.assign({}, c.rel || {}, c.num || {})).filter(k => !via[k] && ok(k) && !hasNum(c, k)); if (noNum.length) bits.push('does NOT have the number of: ' + noNum.join(', ') + ' (no texts or calls between them)');
             return '- ' + bits.join(' | ');
         }).join('\n');
     }
