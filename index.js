@@ -1889,6 +1889,15 @@ export async function scanCast() {
     } catch (err) { toastr.error(String(err.message || err), 'Phone Sim: scan failed'); } finally { toastr.clear(t); }
 }
 /** App code replies come as ===META=== / ===HTML=== / ===CSS=== / ===JS=== / ===END=== sections (older replies: JSON). */
+/** Does a code section look finished (balanced braces/tags, JS that parses)? */
+function sectionWhole(kind, code) {
+    const t = String(code || '').trim(); if (!t) return false;
+    const bal = (o, c) => (t.split(o).length - t.split(c).length);
+    if (kind === 'JS') { try { new Function(t); return true; } catch (e) { return e instanceof SyntaxError ? false : bal('{', '}') === 0; } }
+    if (kind === 'CSS') return bal('{', '}') === 0 && /}\s*$/.test(t);
+    if (kind === 'HTML') { const open = (t.match(/<(div|section|main|ul|form|header|footer|nav)\b/gi) || []).length; const close = (t.match(/<\/(div|section|main|ul|form|header|footer|nav)>/gi) || []).length; return open === close && />\s*$/.test(t); }
+    return false;
+}
 function parseAppReply(text, { partial = false } = {}) {
     const raw = String(text || '');
     const parts = {}; const re = /^[ \t]*===\s*(META|HTML|CSS|JS|END)\s*===[ \t]*$/gim; let mm; const marks = [];
@@ -1898,7 +1907,9 @@ function parseAppReply(text, { partial = false } = {}) {
     let meta = {}; if (parts.META) { try { meta = parseJsonLoose(parts.META); } catch (e) { /* keep going */ } }
     const out = Object.assign({}, meta, { complete: marks.some(x => x.k === 'END') });
     if (parts.HTML != null) out.html = parts.HTML; if (parts.CSS != null) out.css = parts.CSS; if (parts.JS != null) out.js = parts.JS;
-    if (!out.complete && !partial) throw new Error('The app reply was cut off before the end. Raise “Max tokens for building apps” in the Phone Sim settings, or ask for a smaller change.');
+    // Some models finish the code but forget the ===END=== line: accept the reply when its last section is whole.
+    if (!out.complete) { const last = marks.filter(x => x.k !== 'END').pop(); if (last && last.k !== 'META' && sectionWhole(last.k, parts[last.k])) out.complete = true; }
+    if (!out.complete && !partial) throw new Error(`The app reply stopped in the middle of its ${(marks.filter(x => x.k !== 'END').pop() || {}).k || 'code'} section after about ${tokGuess(raw)} tokens. If SillyTavern's console shows finish_reason "length", your API or model capped the reply below your limit (${APP_TOKENS()}); if it shows "stop", the model ended early, so ask for a smaller change or try again.`);
     return out;
 }
 const APP_TOKENS = () => Math.max(1000, Number((S().ai.tokensByKind || {}).apps) || Number(S().ai.appTokens) || 8000);
