@@ -3,8 +3,10 @@
 //
 // Sources (in priority order): PhoneSim folders, every other folder in user/images/, character card avatars,
 // persona avatars, Doom's Enhancement Suite portraits, expression sprites of matched cards.
-// Nothing on disk is moved or renamed by a scan. Your corrections are kept in user/files/phonesim-media.json.
+// Nothing on disk is moved or renamed by a scan. Your corrections are kept per chat in user/files/phonesim-pictures-<chat id>.json
+// (library pictures in phonesim-pictures-library.json); the pre-4.26 phonesim-media.json is only read once, to carry them over.
 
+import { LIB_FOLDER, CHAT_PREFIX, chatFolder, isNewFolder, tagOwner, splitKey, readJson, writeJson, indexFile, LIB_INDEX } from './vault.js';
 const ctx = () => SillyTavern.getContext();
 const EXT_RE = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
 export const MEDIA_FILE = 'phonesim-media.json';
@@ -128,16 +130,44 @@ function phoneSimLevels(file) {
 export class MediaLibrary {
     constructor() {
         this.items = []; this.byId = new Map(); this.byKey = new Map();
-        this.store = { v: 1, items: {}, tidied: {} }; this.storeLoaded = false;
-        this.suggestions = []; this.scannedAt = 0; this.loading = null; this.onChange = null; this.chatKey = '';
+        this.store = { v: 2, items: {}, tidied: {}, files: {}, redirects: {}, dismissed: {}, registry: {} }; this.storeLoaded = false; this.loadedFor = null;
+        this.suggestions = []; this.scannedAt = 0; this.loading = null; this.onChange = null; this.chatKey = ''; this.chatId = ''; this.legacyKey = '';
     }
+    /** Read this chat's picture index and the library's (first time in a chat: carry over the old global corrections). */
     async loadStore() {
-        if (this.storeLoaded) return this.store;
-        try {
-            const r = await fetch(`/user/files/${MEDIA_FILE}?t=${Date.now()}`, { cache: 'no-store', headers: ctx().getRequestHeaders() });
-            if (r.ok) { const j = await r.json(); if (j && typeof j === 'object') this.store = Object.assign({ v: 1, items: {}, tidied: {} }, j); }
-        } catch (e) { /* first run */ }
-        this.storeLoaded = true; return this.store;
+        const id = this.chatId || '';
+        if (this.storeLoaded && this.loadedFor === id) return this.store;
+        const lib = (await readJson(LIB_INDEX)) || {};
+        let chat = id ? await readJson(indexFile(id)) : null; let seeded = false;
+        if (id && !chat) {
+            const old = (await readJson(MEDIA_FILE)) || {};
+            const dis = old.dismissed && (old.dismissed[this.legacyKey] || old.dismissed[id]);
+            chat = { v: 2, items: Object.assign({}, old.items || {}), tidied: Object.assign({}, old.tidied || {}), dismissed: dis ? { [id]: dis } : {} }; seeded = !!(Object.keys(chat.items).length || dis);
+        }
+        chat = chat || {};
+        this.store = {
+            v: 2, items: Object.assign({}, lib.items || {}, chat.items || {}), files: Object.assign({}, lib.files || {}, chat.files || {}),
+            tidied: Object.assign({}, chat.tidied || {}), dismissed: chat.dismissed || {}, redirects: Object.assign({}, lib.redirects || {}, chat.redirects || {}),
+            registry: lib.registry || {}, log: chat.log || [],
+        };
+        this.storeLoaded = true; this.loadedFor = id;
+        if (seeded) await this.saveStore();
+        return this.store;
+    }
+    /** Write both indexes: library entries to the library file, everything else to this chat's file. */
+    async saveStore() {
+        const st = this.store; const inLib = k => (splitKey(k) || {}).folder === LIB_FOLDER;
+        const part = (obj, lib, by = k => k) => Object.fromEntries(Object.entries(obj || {}).filter(([k, v]) => inLib(by(k, v)) === lib));
+        const libObj = { v: 2, items: part(st.items, true), files: part(st.files, true), redirects: part(st.redirects, true, (k, v) => v), registry: st.registry || {} };
+        await writeJson(LIB_INDEX, libObj);
+        if (this.chatId) await writeJson(indexFile(this.chatId), { v: 2, chat: this.chatId, items: part(st.items, false), files: part(st.files, false), redirects: part(st.redirects, false, (k, v) => v), tidied: st.tidied || {}, dismissed: st.dismissed || {}, log: (st.log || []).slice(-50) });
+    }
+    /** Where a key's file is, for the closed circuit: 'chat' (this chat), 'library', 'other' (another chat), 'legacy', 'outside'. */
+    circuitOf(k) {
+        const p = splitKey(k); if (!p) return 'outside';
+        if (p.folder === LIB_FOLDER) return 'library';
+        if (p.folder.startsWith(CHAT_PREFIX)) return this.chatId && p.folder === chatFolder(this.chatId) ? 'chat' : 'other';
+        return /^PhoneSim_/.test(p.folder) ? 'legacy' : 'outside';
     }
     /** Names dismissed from "New characters found" in this chat. */
     dismissedNames() { const d = (this.store.dismissed || {})[this.chatKey || '_']; return Array.isArray(d) ? d : []; }
@@ -147,11 +177,6 @@ export class MediaLibrary {
         const set = new Set(restore ? [] : this.dismissedNames()); (names || []).forEach(n => n && set.add(String(n)));
         if (set.size) d[k] = [...set]; else delete d[k];
         await this.saveStore(); this.filterSuggestions();
-    }
-    async saveStore() {
-        const bytes = new TextEncoder().encode(JSON.stringify(this.store)); let bin = '';
-        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-        await fetch('/api/files/upload', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ name: MEDIA_FILE, data: btoa(bin) }) });
     }
     /** Change what the library thinks about one picture (owner, kind, desc, tags, share, eventId, chat, hidden). */
     async setOverride(key, patch) {
@@ -166,9 +191,9 @@ export class MediaLibrary {
      * Scan everything. cast: [{ id, name, handle, aliases, nicks }]. Returns the item list.
      * Re-entrant calls share one scan.
      */
-    async scan(cast, { chatKey = '' } = {}) {
+    async scan(cast, { chatKey = '', chatId = '', legacyKey = '' } = {}) {
         if (this.loading) return this.loading;
-        this.chatKey = chatKey;
+        this.chatKey = chatKey; this.chatId = chatId; this.legacyKey = legacyKey;
         this.loading = (async () => {
             try {
                 await this.loadStore();
@@ -178,6 +203,7 @@ export class MediaLibrary {
                 // 1-2. folders in user/images
                 let folders = [];
                 try { const r = await fetch('/api/images/folders', { method: 'POST', headers: h, body: '{}' }); folders = r.ok ? (await r.json()).map(String) : []; } catch (e) { /* ignore */ }
+                folders = folders.filter(f => !f.startsWith(CHAT_PREFIX) || (chatId && f === chatFolder(chatId))); // closed circuit: never list another chat's folder
                 await Promise.all(folders.slice(0, 120).map(async f => {
                     let files = [];
                     try { const x = await fetch('/api/images/list', { method: 'POST', headers: h, body: JSON.stringify({ folder: f }) }); files = x.ok ? (await x.json()).map(String) : []; } catch (e) { /* ignore */ }
@@ -226,18 +252,25 @@ export class MediaLibrary {
             const it = { key: r.url, url: r.url, src: r.src, folder: r.folder || '', file: r.file, path: r.path || '', full: r.full || r.url, label: r.label || '' };
             let owner = '', kind = '', tags = [], id = '', eventId = '', alt = null, scope = 'story', why = '', role = 'saved';
             let situation = [];
-            const sch = (r.src === 'phonesim' || r.src === 'folder') ? parseSchema(r.file, index, this.eventIds) : null;
-            if (r.src === 'phonesim' && !phoneSimFolder(r.folder, this.chatKey, castIds)) continue;
+            if (ov[it.key] && ov[it.key].redirect) continue;
+            if (this.store.redirects && this.store.redirects[it.key] && r.src === 'phonesim') continue; // moved by Reorganize; the old copy is on its way out
+            // v4.26 folders: the owner is the first level of the file name
+            const nf = r.src === 'phonesim' && isNewFolder(r.folder) ? (() => { if (r.folder !== LIB_FOLDER && r.folder !== chatFolder(this.chatId)) return null; const lv = String(r.file).split('__'); return { owner: tagOwner(lv[0].toLowerCase()), ui: lv[0].toLowerCase() === '_ui', rest: lv.slice(1).join('__') || r.file, scope: r.folder === LIB_FOLDER ? 'story' : 'chat', role: 'saved' }; })() : undefined;
+            if (nf === null) continue;
+            const fileRest = nf ? nf.rest : r.file;
+            const sch = (r.src === 'phonesim' || r.src === 'folder') ? parseSchema(fileRest, index, this.eventIds) : null;
+            if (r.src === 'phonesim' && !nf && !phoneSimFolder(r.folder, this.legacyKey || this.chatKey, castIds)) continue;
+            if (nf && nf.ui) { it.circuit = this.circuitOf(it.key); Object.assign(it, { owner: 'shared', kind: 'ignore', tags: [], id: 'ui-' + slugify(fileRest), scope: nf.scope, role: 'saved', desc: 'interface picture', share: 'public', status: 'matched', hidden: true, situation: [] }); items.push(it); continue; }
             if (sch) {
-                const pf = r.src === 'phonesim' ? phoneSimFolder(r.folder, this.chatKey, castIds) : null;
+                const pf = r.src === 'phonesim' ? (nf || phoneSimFolder(r.folder, this.legacyKey || this.chatKey, castIds)) : null;
                 kind = sch.kind; owner = sch.owner || (pf && pf.owner) || (matchName(tokens(r.folder), index) || {}).id || '';
                 if (pf) { scope = pf.scope; role = pf.role; }
                 if (!owner && ['meme', 'reaction', 'scene', 'news', 'overlay', 'wallpaper'].includes(kind)) owner = 'shared';
                 situation = sch.situation; tags = [...sch.situation, ...sch.desc]; eventId = sch.eventId; id = sch.id; why = 'file name (schema)';
                 it.schema = true; it.descWords = sch.desc;
             } else if (r.src === 'phonesim') {
-                const pf = phoneSimFolder(r.folder, this.chatKey, castIds); if (!pf) continue;
-                owner = pf.owner; scope = pf.scope; role = pf.role; const lv = phoneSimLevels(r.file);
+                const pf = nf || phoneSimFolder(r.folder, this.legacyKey || this.chatKey, castIds); if (!pf) continue;
+                owner = pf.owner; scope = pf.scope; role = pf.role; const lv = phoneSimLevels(fileRest);
                 kind = lv.kind || 'photo'; tags = lv.tags || []; id = lv.id || ''; eventId = lv.eventId || ''; why = 'PhoneSim folder';
                 if (lv.night) tags.push('night');
                 if (lv.cond && lv.cond.length) it.cond = lv.cond;
@@ -265,7 +298,7 @@ export class MediaLibrary {
             if (o.eventId != null) eventId = o.eventId;
             if (o.chat != null) scope = o.chat ? 'chat' : 'story';
             if (o.role) role = o.role;
-            if (o.chat && o.chat !== this.chatKey) continue; // pinned to another chat
+            if (o.chat && o.chat !== this.chatKey && o.chat !== this.legacyKey) continue; // pinned to another chat
             tags = [...new Set(tags)].slice(0, 10);
             const words = tags.filter(t => !PRIVATE_RE.test(t));
             if (!id) id = slugify([owner && owner !== 'shared' ? owner : '', ...(words.length ? words : owner ? [kind || 'photo'] : [])].filter(Boolean).join('-')) || slugify(String(r.file).replace(EXT_RE, ''));
@@ -275,8 +308,10 @@ export class MediaLibrary {
                 owner, kind: kind || 'photo', tags, id, eventId, alt, scope, why, situation, role,
                 desc: o.desc || (ownerName ? ownerName + ': ' : '') + ((it.descWords && it.descWords.length ? it.descWords : words.filter(w => !situation.includes(w))).join(' ') || (KIND_WORD[kind] || 'picture')) ,
                 share: o.share || defaultShare(kind, tags),
-                status: owner ? 'matched' : (r.src === 'folder' || r.src === 'phonesim') ? 'inbox' : 'other', manual: !!(o.owner != null || o.kind || o.desc), hidden: !!o.hidden || kind === 'ignore' || (o.notIn || []).includes(this.chatKey), notHere: (o.notIn || []).includes(this.chatKey),
+                status: owner ? 'matched' : (r.src === 'folder' || r.src === 'phonesim') ? 'inbox' : 'other', manual: !!(o.owner != null || o.kind || o.desc), hidden: !!o.hidden || kind === 'ignore' || (o.notIn || []).includes(this.chatKey) || (!!this.legacyKey && (o.notIn || []).includes(this.legacyKey)), notHere: (o.notIn || []).includes(this.chatKey) || (!!this.legacyKey && (o.notIn || []).includes(this.legacyKey)),
                 tidiedTo: tidied[it.key] || '',
+                holders: Array.isArray(o.holders) ? o.holders : [], released: !!o.released, notBefore: o.notBefore || null, keepOriginal: !!o.keepOriginal,
+                hash: ((this.store.files || {})[it.key] || {}).hash || '', size: ((this.store.files || {})[it.key] || {}).size || 0, circuit: this.circuitOf(it.key),
             });
             const dWords = o.desc ? wordsOf(String(o.desc).replace(/^[^:]*:\s*/, '').replace(/\(.*\)/, '')) : (it.descWords && it.descWords.length ? it.descWords : words.filter(w => !situation.includes(w)));
             it.schemaName = schemaName({ kind: it.kind, eventId, situation, owner, desc: dWords });
@@ -289,8 +324,10 @@ export class MediaLibrary {
         // one id per picture: PhoneSim copies win over the originals they were tidied from
         items.sort((a, b) => SRC_ORDER[a.src] - SRC_ORDER[b.src]);
         const seen = new Map(); const byId = new Map(); const byKey = new Map();
+        const byHash = new Map();
         for (const it of items) {
             byKey.set(it.key, it);
+            if (it.hash) { const first = byHash.get(it.hash); if (first && !first.hidden) { it.dupOf = first.key; continue; } byHash.set(it.hash, it); }
             if (it.tidiedTo && byKey.has(it.tidiedTo)) { it.dupOf = it.tidiedTo; continue; }
             if (it.src === 'sprite' || it.hidden) continue;
             let id = it.id; const prev = seen.get(id);
@@ -307,6 +344,8 @@ export class MediaLibrary {
 
     /** Pictures for one owner (live ones only: not hidden, not a tidied duplicate). */
     of(owner, kinds) { return this.items.filter(it => it.owner === owner && !it.hidden && !it.dupOf && (!kinds || kinds.includes(it.kind))); }
+    /** Pictures someone holds without owning them (shared with them by a photo rule). */
+    heldBy(id) { return this.items.filter(it => !it.hidden && !it.dupOf && it.owner !== id && (it.holders || []).some(h => h.id === id)); }
     get inbox() { return this.items.filter(it => it.status === 'inbox' && !it.hidden && !it.dupOf && it.src !== 'sprite'); }
 
     /**

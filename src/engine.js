@@ -12,23 +12,23 @@
 import { PHONE_CSS_FN } from './phone-css.js';
 import { iframeMain } from './phone-runtime.js';
 
-// Image layout inside SillyTavern's user/images/ (one folder level: ST's image API can't make deeper folders,
-// so the rest of the hierarchy is in the file name, separated by "__"):
-//   PhoneSim_shared/   meme__<id>.gif · overlay__<fx>.gif · photo__<id>.jpg · ui__typing.gif · event__<event>__<condition>__<name>.png
-//   PhoneSim_<charId>/ profile__avatar.png · profile__wallpaper-day.jpg · profile__wallpaper-night.jpg · photo__<id>.jpg
-//                      post__<id>.png · news__<id>.png · event__<event>__<condition>__<name>.png
+// Image layout inside SillyTavern's user/images/ (v4.26; one folder level: ST's image API can't make deeper folders,
+// so the rest of the hierarchy is in the file name, separated by "__", owner first):
+//   PhoneSim_chat_<chat id>/  everything one chat owns   <owner>__profile__avatar.png · <owner>__SELFIE__gym-mirror.jpg · _shared__meme__<id>.gif
+//   PhoneSim_library/         opt-in, read by every chat  (same names)
+// Lookups go through the image store (this chat's folder first, then the library); these paths are the last fallback.
 // {id} = character id (or photo/meme id), {owner} = the character the photo belongs to.
 export const DEFAULT_PATHS = {
-    avatar: 'PhoneSim_{id}/profile__avatar.png',
-    bgDay: 'PhoneSim_{id}/profile__wallpaper-day.jpg',
-    bgNight: 'PhoneSim_{id}/profile__wallpaper-night.jpg',
-    social: 'PhoneSim_{owner}/photo__{id}.jpg',
-    socialShared: 'PhoneSim_shared/photo__{id}.jpg',
-    meme: 'PhoneSim_shared/meme__{id}.gif',
-    overlay: 'PhoneSim_shared/overlay__{id}.gif',
-    typing: 'PhoneSim_shared/ui__typing.gif',
-    memeFallback: 'PhoneSim_shared/meme__default.gif',
-    memePlaceholder: 'PhoneSim_shared/ui__meme-placeholder.gif',
+    avatar: 'PhoneSim_library/{id}__profile__avatar.png',
+    bgDay: 'PhoneSim_library/{id}__profile__wallpaper-day.jpg',
+    bgNight: 'PhoneSim_library/{id}__profile__wallpaper-night.jpg',
+    social: 'PhoneSim_library/{owner}__photo__{id}.jpg',
+    socialShared: 'PhoneSim_library/_shared__photo__{id}.jpg',
+    meme: 'PhoneSim_library/_shared__meme__{id}.gif',
+    overlay: 'PhoneSim_library/_shared__overlay__{id}.gif',
+    typing: 'PhoneSim_library/_ui__typing.gif',
+    memeFallback: 'PhoneSim_library/_shared__meme__default.gif',
+    memePlaceholder: 'PhoneSim_library/_ui__meme-placeholder.gif',
 };
 /** Paths used before v4.7 (for the move guide and old saved settings). */
 export const LEGACY_PATHS = {
@@ -97,7 +97,8 @@ export function createEngine(story, opts = {}) {
     const PATH = Object.assign({}, DEFAULT_PATHS, opts.paths || {});
     const BASE = opts.baseImgPath || 'user/images/';
     const absUrl = u => { try { return u ? new URL(u, (typeof location !== 'undefined' && location.href) || 'http://localhost/').href : ''; } catch (e) { return u || ''; } };
-    const imgUrl = p => !p ? '' : /^(https?:|data:|blob:|\/)/i.test(p) ? p : BASE + p;
+    const REDIRECT = opts.redirect || (p => p); // pictures moved by Reorganize keep working under their old paths
+    const imgUrl = p0 => { const p = p0 ? REDIRECT(p0) : p0; return !p ? '' : /^(https?:|data:|blob:|\/)/i.test(p) ? p : BASE + p; };
     // generated pictures (Phase 5): photo id (lowercase) -> image path/url; wins over the Social_Images folder
     const IMAGES = opts.images || {};
     // a photo: generated picture > PhoneSim_<owner>/photo__<id> > PhoneSim_shared/photo__<id>
@@ -212,7 +213,7 @@ export function createEngine(story, opts = {}) {
         });
     }
     function reactionEmoji(k) { const t = String(k || '').trim(); return REACTIONS[t.toLowerCase()] || (/^[a-z0-9_-]+$/i.test(t) ? emojiForTrigger(t) || '👍' : t); }
-    const memePath = id => { const k = String(id).toUpperCase(); return imgUrl(fill(PATH.meme, MEME_ALIASES[k] || String(id).toLowerCase())); };
+    const memePath = id => { const k = String(id).toUpperCase(); const mid = MEME_ALIASES[k] || String(id).toLowerCase(); return FIND('shared', ['meme', mid], toks()) || imgUrl(fill(PATH.meme, mid)); };
 
     /* ---------------- D – parser ---------------- */
     const MECH_RE = /^\[MECH-([A-Z0-9_]+)(?::\s*"([^"]*)")?\]$/i;
@@ -437,7 +438,7 @@ export function createEngine(story, opts = {}) {
     }
 
     function renderTxtt(ownerKey, blk, messages) {
-        const typingSrc = imgUrl(PATH.typing);
+        const typingSrc = FIND('_ui', ['typing'], []) || FIND('shared', ['ui', 'typing'], []) || imgUrl(PATH.typing);
         let initial = CHAR_BY_KEY[blk.initialSpeakerKey] || DEFAULT_CHAR; const first = messages[blk.messageIndexes[0]]; if (first) initial = first.cfg;
         const side = initial.key === ownerKey ? 'right' : 'left';
         const parts = blk.messageIndexes.map((idx, rel) => { const msg = messages[idx]; if (!msg) return '';
@@ -748,7 +749,7 @@ export function createEngine(story, opts = {}) {
             (priorHtml ? `<div class="qt-oldwrap">${priorHtml}</div>` : '') + (topStamp || (priorHtml && !hasDayEv ? `<div class="qt-divider">${esc(dotw)} · ${esc(headerTime)}</div>` : '')) +
             chunks.map((c, k) => k < firstVisible ? `<div class="qt-oldwrap">${c.html}</div>` : k >= liveFrom ? `<div class="qt-live" data-side="${c.side || 'left'}" data-buzz="${c.buzz ? 1 : 0}">${c.html}</div>` : c.html).join('\n');
 
-        const overlayHtml = ctx.noFx ? '' : [...active].filter(m => OVERLAY_FILES[m]).map(m => `<div class="qt-overlay qt-overlay-${m.toLowerCase()}" style="background-image:url('${esc(imgUrl(fill(PATH.overlay, OVERLAY_FILES[m])))}')"></div>`).join('');
+        const overlayHtml = ctx.noFx ? '' : [...active].filter(m => OVERLAY_FILES[m]).map(m => `<div class="qt-overlay qt-overlay-${m.toLowerCase()}" style="background-image:url('${esc(FIND('shared', ['overlay', String(OVERLAY_FILES[m]).toLowerCase()], []) || imgUrl(fill(PATH.overlay, OVERLAY_FILES[m])))}')"></div>`).join('');
         const fxTokens = ctx.noFx ? '' : [...active].filter(m => FX_TAGS.includes(m)).join(' ');
 
         const chats = buildChatList(th, ctx);

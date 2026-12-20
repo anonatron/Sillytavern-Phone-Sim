@@ -219,7 +219,7 @@ function settingsHtml(s) {
     <textarea class="text_pole" rows="6" data-ui="actions">${esc((s.actions || []).map(a => a.label + ' | ' + a.prompt).join('\n'))}</textarea>
 
     <h4>Images</h4>
-    <small>Blank base = this SillyTavern's <code>user/images/</code>. Layout: <code>PhoneSim_shared/</code> for memes, overlays and shared photos, <code>PhoneSim_&lt;character id&gt;/</code> for each character (profile__avatar, profile__wallpaper-day/night, photo__…, event__…). <code>{id}</code> = character or item id, <code>{owner}</code> = whose photo it is. Without a phone portrait, the matching SillyTavern card or persona avatar is used; without a wallpaper, the current chat background. Portraits/wallpapers set per character in "Phones & cast" win over all of these.</small>
+    <small>Blank base = this SillyTavern's <code>user/images/</code>. Layout: one folder per chat, <code>PhoneSim_chat_&lt;chat id&gt;/</code>, plus <code>PhoneSim_library/</code> for what every chat shares. File names start with the owner: <code>&lt;id&gt;__profile__avatar.png</code>, <code>&lt;id&gt;__SELFIE__gym-mirror.jpg</code>, <code>_shared__meme__….gif</code>. The paths below are only the last fallback. <code>{id}</code> = character or item id, <code>{owner}</code> = whose photo it is. Without a phone portrait, the matching SillyTavern card or persona avatar is used; without a wallpaper, the current chat background. Portraits/wallpapers set per character in "Phones & cast" win over all of these.</small>
     <button class="menu_button" data-ui="resetpaths">↺ Reset paths to the standard layout</button>
     <label>Image base URL <input class="text_pole" data-s="imgBase" placeholder="(auto)" value="${esc(s.imgBase)}"></label>
     ${Object.entries(s.paths).map(([k, v]) => `<label>${esc(k)} <input class="text_pole" data-path="${esc(k)}" value="${esc(v)}"></label>`).join('')}
@@ -308,14 +308,6 @@ export async function initSettingsUi(api) {
 }
 
 /* ------------------------------------------------------------------ Phones manager */
-async function uploadImage(file, name, folder = 'PhoneSim_shared') {
-    const data = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = rej; r.readAsDataURL(file); });
-    const format = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-    const resp = await fetch('/api/images/upload', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ image: data.split(',')[1], format, filename: name, ch_name: folder }) });
-    if (!resp.ok) throw new Error('Upload failed');
-    const j = await resp.json();
-    return '/' + String(j.path || '').replace(/\\/g, '/').replace(/^\/+/, '') + '?v=' + Date.now().toString(36);
-}
 const kvToText = o => Object.entries(o || {}).map(([k, v]) => `${k} = ${v}`).join('\n');
 const textToKv = t => Object.fromEntries(String(t || '').split('\n').map(l => l.split('=')).filter(p => p.length >= 2 && p[0].trim()).map(p => [slug(p[0]), p.slice(1).join('=').trim()]));
 const hexOf = c => { const m = String(c || '').match(/#([0-9a-f]{6})/i); if (m) return '#' + m[1]; const r = String(c || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/); return r ? '#' + [r[1], r[2], r[3]].map(n => (+n).toString(16).padStart(2, '0')).join('') : '#5aa9ff'; };
@@ -363,8 +355,8 @@ export async function openManager(focusId, opts = {}) {
             <label>Secure work portal <input class="text_pole" data-f="work" value="${esc(c.work || full.work || '')}"></label>
             <label>Wallpaper (day) <span class="phx-row"><input class="text_pole" data-f="bgDay" value="${esc(c.bgDay || '')}" placeholder="${esc(api.S().paths.bgDay.replace('{id}', sel))}"><button class="menu_button" data-up="bgDay">⬆</button></span></label>
             <label>Wallpaper (night) <span class="phx-row"><input class="text_pole" data-f="bgNight" value="${esc(c.bgNight || '')}" placeholder="${esc(api.S().paths.bgNight.replace('{id}', sel))}"><button class="menu_button" data-up="bgNight">⬆</button></span></label>
-            <label class="checkbox_label phx-span2"><input type="checkbox" data-upall> ⬆ uploads apply to all chats (otherwise only this chat)</label>
-            <small class="phx-span2">Picture folders: this chat <code>${esc(api.imageFolder(sel, 'chat'))}/</code> · all chats <code>${esc(api.imageFolder(sel, 'story'))}/</code>. Variants: add <code>__night</code>, <code>__rain</code>, an app id (<code>profile__avatar__social</code>), an event id or a quest stage to a file name to use it only then.</small>
+            <label class="checkbox_label phx-span2"><input type="checkbox" data-upall> ⬆ uploads go to the library for every chat (otherwise this chat only)</label>
+            <small class="phx-span2">Pictures: this chat <code>${esc(api.imageFolder(sel, 'chat'))}/${esc(sel)}__…</code> · library (every chat) <code>PhoneSim_library/${esc(sel)}__…</code>. Variants: add <code>__night</code>, <code>__rain</code>, an app id (<code>profile__avatar__social</code>), an event id or a quest stage to a file name to use it only then.</small>
             <label>Their bubbles (others) <input type="color" data-col="l" value="${hexOf(full.palette.leftBorder)}"></label>
             <label>Own bubbles <input type="color" data-col="r" value="${hexOf(full.palette.rightBorder)}"></label>
           </div>
@@ -496,7 +488,7 @@ export async function openManager(focusId, opts = {}) {
         const up = t.closest('[data-up]');
         if (up) {
             const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*';
-            inp.onchange = async () => { try { const all = !!root.querySelector('[data-upall]')?.checked; await uploadImage(inp.files[0], { avatar: 'profile__avatar', bgDay: 'profile__wallpaper-day', bgNight: 'profile__wallpaper-night' }[up.dataset.up] || 'profile__' + up.dataset.up, api.imageFolder(sel, all ? 'story' : 'chat')); delete M.mem.cast[sel][up.dataset.up]; M.mem.cast[sel].locked = true; await api.state.store.refresh(); save(); draw(); toastr.success(all ? 'Saved for all chats.' : 'Saved for this chat.', 'Phone Sim'); } catch (err) { toastr.error(String(err.message || err)); } };
+            inp.onchange = async () => { try { const all = !!root.querySelector('[data-upall]')?.checked; await api.uploadPicture(inp.files[0], { owner: sel, name: { avatar: 'profile__avatar', bgDay: 'profile__wallpaper-day', bgNight: 'profile__wallpaper-night' }[up.dataset.up] || 'profile__' + up.dataset.up, scope: all ? 'library' : 'chat', replace: true }); delete M.mem.cast[sel][up.dataset.up]; M.mem.cast[sel].locked = true; await api.state.store.refresh(); save(); draw(); toastr.success(all ? 'Saved to the library (every chat).' : 'Saved for this chat.', 'Phone Sim'); } catch (err) { toastr.error(String(err.message || err)); } };
             inp.click(); return;
         }
         const ed = t.closest('[data-app-edit]');

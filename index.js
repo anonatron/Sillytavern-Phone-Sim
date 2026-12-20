@@ -13,6 +13,7 @@
 import { createEngine, hash32, slug, esc, HEADER_RE, DEFAULT_PATHS } from './src/engine.js';
 import { DEFAULT_LIBRARY } from './src/preset-default.js';
 import { ImageStore, chatKeyFor, folderFor } from './src/imagestore.js';
+import * as V from './src/vault.js';
 import { MediaLibrary, MEDIA_KINDS, SHAREABLE, SCHEMA_TYPES, schemaName } from './src/media.js';
 import { PhoneMemory } from './src/memory.js';
 import { STYLE_DEFAULTS, psychologyOn, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, TIER_LABEL, SETTING_LABEL } from './src/style.js';
@@ -56,7 +57,7 @@ const DEFAULTS = {
     dateStamps: 'both',           // date stamps between messages: both | day | date | off
     autoAcceptCast: false,        // new characters found by the AI or on your cards wait for your OK
     vision: { enabled: false, source: 'custom', customUrl: '', customModel: '', customKey: '', profileId: '', check: null }, // reading pictures to name them (off by default)
-    photos: { offerToAI: true, maxOffered: 15, rollLibrary: true, autoScan: true, scope: 'story', eventScope: 'chat' }, // scope: where new pictures go (chat = this chat only, story = all chats) // existing pictures offered to the phone AI; Photos app shows saved library pictures
+    photos: { offerToAI: true, maxOffered: 15, rollLibrary: true, autoScan: true, scope: 'chat', eventScope: 'chat', shrink: true, shrinkMax: 2048 }, // scope: where new pictures go (chat = this chat only, story = the library, every chat); shrink: photos over shrinkMax px are resized on import // existing pictures offered to the phone AI; Photos app shows saved library pictures
     showChip: true, autoWeather: true, autoHackFx: true, flavorChats: 4, fillerMode: 'ai', readReceipts: true, historyLines: 24,
     // narrator
     style: Object.assign({ inject: true }, STYLE_DEFAULTS),
@@ -147,6 +148,8 @@ export function S() {
     // v4.7: new image layout (PhoneSim_shared / PhoneSim_<character>) and a fresh default library
     if ((s.layoutV || 0) < 2) { s.paths = { ...DEFAULT_PATHS }; if (s.library !== 'custom') s.library = 'default'; s.layoutV = 2; }
     if (!s.paths.socialShared) s.paths.socialShared = DEFAULT_PATHS.socialShared;
+    // v4.26: one folder per chat + an opt-in library; chats are closed by default
+    if ((s.layoutV || 0) < 3) { s.paths = { ...DEFAULT_PATHS }; s.photos = Object.assign({}, s.photos, { scope: 'chat', eventScope: 'chat' }); s.layoutV = 3; }
     // v4.19: saved photos default to all chats, event photos to this chat; a shorter photo list for the phone AI
     if ((s.photosV || 0) < 1) { s.photos.scope = 'story'; s.photos.eventScope = 'chat'; if (Number(s.photos.maxOffered) === 30) s.photos.maxOffered = 15; s.photosV = 1; }
     return settingsView(s);
@@ -284,7 +287,42 @@ function storyTokens() {
     (m.quests || []).forEach(q => { if (q.enabled) t.add(`${slug(q.name)}-stage${(q.stage || 0) + 1}`); });
     return [...t];
 }
-export const imageFolder = (owner, scope = 'chat', role = '') => folderFor(scope, owner && owner !== 'public' ? slug(owner) : 'shared', state.store.chatKey) + (role === 'event' ? '_events' : '');
+/** The folder new pictures go to: this chat's own folder, or the library ('story' / 'library' scope). role is kept in the index, not in the folder. */
+export const imageFolder = (owner, scope = 'chat', role = '') => (scope === 'chat' && state.store.chatFolder) ? state.store.chatFolder : V.LIB_FOLDER; // eslint-disable-line no-unused-vars
+/** File name (no extension) for an owner: <owner>__<rest>. */
+export const imageName = (owner, rest) => `${V.ownerTag(owner && mem() && mem().cast[owner] ? owner : 'shared')}__${rest}`;
+/**
+ * Write a picture once. Checks its fingerprint against this chat's folder and the library first and reuses the file
+ * when the same bytes are already there. Big photos are shrunk unless keepOriginal. Returns { key, dedup }.
+ */
+/** The kept copy of a picture also answers to another name (it was saved again under a different role). */
+function addAlias(key, nameExt) {
+    const pk = V.splitKey(key); if (!pk || pk.file === nameExt) return;
+    const f = (state.media.store.files || {})[key]; if (!f) return;
+    f.aliases = [...new Set([...(f.aliases || []), nameExt])]; state.store.setAliases(state.media.store.files);
+}
+export async function writePicture(blob, { folder, name, format, meta = null, keepOriginal = false, replace = false, skipKey = '' } = {}) {
+    const lib = state.media; await lib.loadStore(); const s = S();
+    let fmt = String(format || (blob.type.split('/')[1]) || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg').toLowerCase();
+    if (!keepOriginal && s.photos.shrink !== false) { const sh = await V.shrinkBlob(blob, Number(s.photos.shrinkMax) || 2048).catch(() => null); if (sh) { blob = sh.blob; fmt = sh.format; } }
+    const hash = await V.sha256(blob);
+    const files = lib.store.files || (lib.store.files = {});
+    if (!replace) for (const [k, f] of Object.entries(files)) {
+        if (f.hash !== hash || k === skipKey) continue; const c = lib.circuitOf(k); if (c !== 'chat' && c !== 'library') continue;
+        const pk = V.splitKey(k); if (pk && state.store.ready && !state.store.has(pk.folder, pk.file)) { delete files[k]; continue; }
+        if (meta) await lib.setOverride(k, Object.assign({}, meta, lib.store.items[k] || {}));
+        addAlias(k, name + '.' + fmt); await lib.saveStore();
+        return { key: k, dedup: true };
+    }
+    // a different picture already has this name: add a short tag to the last level instead of overwriting it
+    let nm = name; if (!replace && state.store.has(folder, nm + '.' + fmt)) nm = `${name}-${hash.slice(0, 6)}`;
+    const key = await V.uploadBlob(blob, folder, nm, fmt);
+    state.store.add(folder, nm + '.' + fmt);
+    files[key] = { hash, size: blob.size, at: Date.now() };
+    if (meta) lib.store.items[key] = Object.assign({}, lib.store.items[key] || {}, meta, { at: Date.now() });
+    await lib.saveStore();
+    return { key, dedup: false };
+}
 function stChatBackground() {
     try {
         for (const id of ['bg_custom', 'bg1']) { const el = document.getElementById(id); if (!el) continue; const m = /url\(["']?([^"')]+)["']?\)/.exec(getComputedStyle(el).backgroundImage || ''); if (m && !/__transparent/.test(m[1])) return m[1]; }
@@ -297,7 +335,8 @@ export function rebuildEngine() {
     state.engine = createEngine(buildStory(), {
         baseImgPath: base, paths: Object.assign({}, DEFAULT_PATHS, s.paths || {}), images: imageMap(),
         stAvatar: c => stAvatarFor(c, base, s), stBackground: stChatBackground(),
-        find: (owner, need, tokens) => state.store.find(owner, need, [...tokens, ...storyTokens()]) || state.media.find(owner, need),
+        find: (owner, need, tokens) => { const k = state.store.find(owner, need, [...tokens, ...storyTokens()]) || state.media.find(owner, need); return k && pictureVisible(k) ? k : ''; },
+        redirect: p => { const red = state.media.store.redirects || {}; if (!Object.keys(red).length) return p; const pk = V.splitKey(p); if (!pk) return p; const to = red[V.keyOf(pk.folder, pk.file)]; return to || p; },
         settings: { phoneLinesVisible: s.phoneLinesVisible, historyLines: s.historyLines, liveReveal: s.liveReveal, autoWeather: s.autoWeather, autoHackFx: s.autoHackFx, flavorChats: s.flavorChats, fillerMode: s.fillerMode, readReceipts: s.readReceipts },
     });
     state.scriptCache.clear();
@@ -1400,26 +1439,26 @@ async function askImage(slot) {
         return r === 1 || r === 4 ? { go: true, prompt: text } : { go: false, later: r === 3 };
     } finally { document.removeEventListener('input', onInput, true); }
 }
-/** Where a picture is stored: user/images/PhoneSim_<owner|shared>/<kind>__<event>__<condition>__<name>.<ext> */
+/** Where a picture is stored: user/images/PhoneSim_chat_<chat id>/<owner>__<kind>__<event>__<condition>__<name>.<ext> (library when scope says so) */
 export function imageTarget(slot) {
-    const owner = slot.owner && slot.owner !== 'public' && mem() && mem().cast[slot.owner] ? fileSafe(slot.owner) : 'shared';
-    if (slot.fileName) return { folder: imageFolder(owner, slot.scope || S().photos.scope || 'story', slot.role || ''), name: slot.fileName };
+    const owner = slot.owner && slot.owner !== 'public' && mem() && mem().cast[slot.owner] ? slot.owner : 'shared';
+    if (slot.fileName) return { folder: imageFolder(owner, slot.scope || S().photos.scope || 'chat'), name: imageName(owner, slot.fileName) };
     const kind = { photos: 'photo', posts: 'post', news: 'news', portraits: 'profile', wallpapers: 'profile' }[slot.use] || 'photo';
     let name;
     if (slot.use === 'portraits') name = 'profile__avatar';
     else if (slot.use === 'wallpapers') name = 'profile__wallpaper-day';
     else if (slot.event) name = `event__${fileSafe(slot.event)}__${fileSafe(slot.cond || 'manual')}__${fileSafe(slot.id)}`;
     else name = `${kind}__${fileSafe(slot.id)}`;
-    return { folder: imageFolder(owner, 'chat'), name };
+    return { folder: imageFolder(owner, slot.scope || 'chat'), name: imageName(owner, name) };
 }
 async function saveImageB64(b64, format, slot) {
-    const c = ctx(); const t = imageTarget(slot);
-    const up = await fetch('/api/images/upload', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ image: b64, format, ch_name: t.folder, filename: t.name }) });
-    if (!up.ok) throw new Error('Could not save the picture: ' + up.status);
-    state.store.add(t.folder, t.name + '.' + format);
+    const t = imageTarget(slot);
+    const blob = await (await fetch(`data:image/${format === 'jpg' ? 'jpeg' : format};base64,${b64}`)).blob();
+    // portraits and wallpapers replace the old file; anything else gets its own name
+    const w = await writePicture(blob, { folder: t.folder, name: t.name, format, replace: slot.use === 'portraits' || slot.use === 'wallpapers' });
+    slot._key = w.key;
     // same file name on a redo: add a version so phones don't show the cached old picture
-    slot._key = `/user/images/${encodeURIComponent(t.folder)}/${encodeURIComponent(t.name + '.' + format)}`;
-    return '/' + String((await up.json()).path || '').replace(/\\/g, '/').replace(/^\/+/, '') + '?v=' + Date.now().toString(36);
+    return w.key + '?v=' + Date.now().toString(36);
 }
 async function blobToB64(blob) { return await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(blob); }); }
 async function renderImage(prompt, negative, slot) {
@@ -1495,24 +1534,30 @@ export async function generateImages(slots, { ask = false, force = false, prompt
     if (done.length) { rebuildEngine(); refreshPopout(); decorateAll(); }
     return done;
 }
-/** Copy a picture into the phone folders under its schema name (TYPE__situation-character-description). The id stays, so texts that show it keep working. */
+/** File a picture under its schema name (owner__TYPE__situation-description) in this chat's folder or the library. The id stays,
+ *  so texts that show it keep working. Pictures already in PhoneSim folders are moved (one copy); your own folders' files are
+ *  copied and remembered as tidied, so "Remove originals" can delete them after you confirm. */
 export async function applySchemaName(key, { scope = null, force = false } = {}) {
-    const lib = state.media; await lib.loadStore(); const it = lib.byKey.get(key); if (!it || (it.named && !force && it.src === 'phonesim') || it.needsDesc) return '';
-    const c = ctx(); const ext = String(it.file).split('.').pop().toLowerCase();
+    const lib = state.media; await lib.loadStore(); const it = lib.byKey.get(key); if (!it || (it.named && !force && it.src === 'phonesim' && it.circuit !== 'legacy') || (it.needsDesc && !(force && it.src === 'phonesim'))) return '';
+    // PhoneSim files keep their name when they only change folder (profile__avatar, meme__…, undescribed photos)
+    const rest0 = it.src === 'phonesim' ? (V.isNewFolder(it.folder) ? String(it.file).split('__').slice(1).join('__') : String(it.file)).replace(V.IMG_EXT_RE, '') : '';
+    const keepName = it.src === 'phonesim' && (it.needsDesc || ['profile', 'wallpaper', 'overlay', 'ignore'].includes(it.kind) || /^(profile|ui|meme|overlay|event)__/i.test(rest0));
+    const ext = String(it.file).split('.').pop().toLowerCase();
     const role = it.role === 'event' || (it.eventId && it.src !== 'phonesim') ? 'event' : 'saved';
-    const sc = scope || (it.src === 'phonesim' ? (it.scope === 'chat' ? 'chat' : 'story') : role === 'event' ? (S().photos.eventScope || 'chat') : (S().photos.scope || 'story'));
-    const folder = imageFolder(it.owner && it.owner !== 'shared' ? it.owner : 'shared', sc, role);
+    const sc = scope || (it.circuit === 'library' ? 'library' : 'chat');
+    const owner = it.owner && it.owner !== 'shared' ? it.owner : 'shared';
+    const folder = imageFolder(owner, sc); const name = imageName(owner, keepName ? rest0 : it.schemaName);
+    const newKey0 = V.keyOf(folder, name + '.' + ext);
+    if (newKey0 === key) return '';
     const blob = await (await fetch(it.url)).blob();
-    const r = await fetch('/api/images/upload', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ image: await blobToB64(blob), format: ext, ch_name: folder, filename: it.schemaName }) });
-    if (!r.ok) throw new Error('Could not save ' + it.file + ': ' + r.status);
-    const newKey = `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(it.schemaName + '.' + ext)}`;
     const old = lib.store.items[key] || {};
     const used = photoUses().has(it.id);
-    if (newKey === key) return '';
-    lib.store.items[newKey] = clean({ kind: it.kind, desc: old.desc, role: undefined, share: old.share, eventId: it.eventId || undefined, situation: old.situation, owner: old.owner, id: used ? it.id : undefined, at: Date.now() });
-    if (it.src === 'phonesim' && it.path && newKey !== key) { // our own folder: rename = copy + delete
-        await fetch('/api/images/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ path: it.path }) }).catch(() => {});
-        delete lib.store.items[key];
+    const w = await writePicture(blob, { folder, name, format: ext, keepOriginal: true, skipKey: key });
+    const newKey = w.key; if (newKey === key) return '';
+    lib.store.items[newKey] = clean(Object.assign({}, lib.store.items[newKey] || {}, { kind: it.kind, desc: old.desc, share: old.share, eventId: it.eventId || undefined, situation: old.situation, owner: old.owner, holders: old.holders, released: old.released, notBefore: old.notBefore, notIn: old.notIn, role: role === 'event' ? 'event' : undefined, id: used || old.id ? it.id : undefined, at: Date.now() }));
+    if (it.src === 'phonesim' && V.safePath(key)) { // our own folder: a move, never a second copy
+        await V.deleteFile(key).catch(() => {}); const pk = V.splitKey(key); if (pk) state.store.remove(pk.folder, pk.file);
+        delete lib.store.items[key]; delete (lib.store.files || {})[key]; lib.store.redirects[key] = newKey;
     } else lib.store.tidied[key] = newKey;
     await lib.saveStore();
     return newKey;
@@ -1574,21 +1619,19 @@ export async function applyNameProposals(rows) {
 /** Pictures tied to an event that still sit in camera-roll folders (from before v4.19). */
 export function misfiledEventPictures() { return state.media.items.filter(it => it.eventId && it.role !== 'event' && (it.src === 'phonesim' || it.src === 'folder') && !it.hidden && !it.dupOf); }
 export async function moveEventPictures() {
-    const list = misfiledEventPictures(); let n = 0; const lib = state.media; await lib.loadStore();
+    const list = misfiledEventPictures(); const lib = state.media; await lib.loadStore();
     for (const it of list) { lib.store.items[it.key] = Object.assign({}, lib.store.items[it.key] || {}, { role: 'event' }); }
-    await lib.saveStore(); lib.rebuild();
-    for (const it of list) { try { const k = await applySchemaName(it.key, { scope: S().photos.eventScope || 'chat', force: true }); if (k) n++; } catch (e) { console.warn('[Phone Sim] move', e); } }
-    await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout(); return { moved: n, left: list.length - n };
+    await lib.saveStore(); lib.rebuild(); rebuildEngine(); refreshPopout(); return { moved: list.length, left: 0 };
 }
-/** Move a PhoneSim picture to the folder its settings now call for (camera roll / event photo, this chat / all chats). */
-export async function refileMedia(key) {
+/** Move a picture between this chat's folder and the library (scope 'chat' | 'library'), or into the phone layout under its schema name. */
+export async function refileMedia(key, scope = null) {
     const lib = state.media; const it = lib.byKey.get(key); if (!it) return '';
-    if (it.needsDesc) { toastr.info('Give it a description first; it moves when it is named.', 'Phone Sim'); return ''; }
-    const k = await applySchemaName(key, { scope: it.scope === 'chat' ? 'chat' : 'story', force: true });
+    if (it.needsDesc && it.src !== 'phonesim') { toastr.info('Give it a description first; it moves when it is named.', 'Phone Sim'); return ''; }
+    const k = await applySchemaName(key, { scope: scope || (it.circuit === 'library' ? 'library' : 'chat'), force: true });
     await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout(); return k;
 }
 /** "All chats" for a picture saved in this chat's folder: move it to the story-wide folder. */
-export async function shareMediaAllChats(key) { const k = await applySchemaName(key, { scope: 'story', force: true }); await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout(); return k; }
+export async function shareMediaAllChats(key) { const k = await applySchemaName(key, { scope: 'library', force: true }); await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout(); return k; }
 /** Rename every picture whose fields you set by hand (no AI). */
 export async function applySchemaNames(keys) {
     let n = 0; for (const k of keys || []) { try { if (await applySchemaName(k)) n++; } catch (e) { console.warn('[Phone Sim] rename', e); } }
@@ -2065,10 +2108,20 @@ export async function runCustomAction(i, povOverride, requestOverride) {
 }
 
 /* ------------------------------------------------------------------ events */
+function storyNameNow() { const c = ctx(); try { if (c.groupId) { const g = (c.groups || []).find(x => x.id === c.groupId); if (g) return g.name; } } catch (e) { /* ignore */ } return c.name2 || 'chat'; }
+/** Remember which SillyTavern chat owns each picture folder, so folders of deleted chats can be found later. */
+async function registerChat() {
+    const c = ctx(); const id = state.store.chatId; if (!id) return;
+    const lib = state.media; lib.chatId = id; lib.legacyKey = state.store.chatKey; await lib.loadStore();
+    const reg = lib.store.registry || (lib.store.registry = {}); const cur = reg[id] || {};
+    const row = { file: c.getCurrentChatId(), avatar: c.groupId ? '' : ((c.characters || [])[c.characterId] || {}).avatar || '', group: c.groupId || '', name: storyNameNow() };
+    if (cur.file === row.file && cur.avatar === row.avatar && cur.group === row.group) return;
+    reg[id] = Object.assign(row, { at: Date.now() }); await lib.saveStore();
+}
 async function onChatChanged() {
     await state.memory.open();
     state.settingsScope = 'global'; try { syncSettingsUi(); } catch (e) { /* ignore */ }
-    try { state.store.setChat(chatKeyFor(ctx().getCurrentChatId())); state.store.refresh(); } catch (e) { /* ignore */ }
+    try { const cid = ctx().getCurrentChatId(); state.store.setChat(chatKeyFor(cid), cid ? V.chatIdNow(storyNameNow()) : ''); state.store.refresh(); registerChat(); } catch (e) { /* ignore */ }
     if (mem() && S().photos.autoScan) scanMedia().then(() => { rebuildEngine(); refreshPopout(); }).catch(() => {});
     state.pop = { pov: null, ckey: null, key: null };
     state.sceneCache = null; state.inflight = null; state.forceHandoff = null; state.woven = { sig: '', text: '' };
@@ -2407,6 +2460,45 @@ export async function runRule(r, { env, force = false } = {}) {
 }
 /* ---------- v4.20 photo rules: a picture you picked is shared by someone, somewhere, never to some people */
 const netMembers = id => id ? Object.values(mem().cast).filter(c => c.networks && c.networks[id]).map(c => c.id) : [];
+/**
+ * The one visibility check (v4.26) for every place a picture can show: a phone's Photos app ('roll'), the photo list the
+ * phone AI picks from ('ai'), pictures inside texts, posts and apps ('render'), and the Pictures page preview.
+ * viewer: the phone's owner (roll) or the people in the moment (ai: an array). o.eventId: an event happening right now.
+ * Checks, in order: circuit, hidden / not in this chat, held for an event, never-show list, not before a day, owner / holder / share level.
+ */
+export function pictureGate(it, viewer = null, purpose = 'render', o = {}) {
+    const no = why => ({ ok: false, why }); if (!it) return no('not found');
+    const m = mem() || {};
+    if (it.circuit === 'other') return no('belongs to another chat');
+    if (it.notHere) return no('turned off in this chat');
+    if (it.hidden && it.kind !== 'ignore') return no('hidden');
+    const ev = String(it.eventId || '').toLowerCase(); const now = String(o.eventId || '').toLowerCase();
+    if (ev && !(ev === now) && !it.released) {
+        const fired = (m.eventLog || []).some(l => String(l.eventId || '').toLowerCase() === ev);
+        if (!fired) { const e = (m.events || []).find(x => String(x.id).toLowerCase() === ev); return no(`held until “${e ? e.name : it.eventId}” happens`); }
+    } else if (it.role === 'event' && !it.released && !(ev && ev === now)) return no('held for a photo rule');
+    const viewers = (Array.isArray(viewer) ? viewer : viewer ? [viewer] : []).filter(Boolean);
+    const nv = (o.neverMap || photoNeverMap())[String(it.id).toLowerCase()] || [];
+    const blocked = viewers.filter(v => nv.includes(v)); if (blocked.length) return no(`never shown to ${blocked.map(nameOf).join(', ')}`);
+    const day = Number((m.clock || {}).day) || 0; if (it.notBefore && day && day < Number(it.notBefore)) return no(`not before Day ${it.notBefore}`);
+    const holds = id => id && (id === it.owner || (it.holders || []).some(h => h.id === id));
+    if (purpose === 'roll') return viewers.some(holds) ? { ok: true, why: it.owner === viewers[0] ? 'theirs' : 'shared with them' } : no('not theirs');
+    if (purpose === 'ai' && it.share === 'private' && it.owner !== 'shared' && viewers.length && !viewers.some(holds)) return no('private to ' + nameOf(it.owner));
+    return { ok: true, why: '' };
+}
+/** For the phone engine: may this file show at all right now (render checks only)? */
+function pictureVisible(key) {
+    if (/\/_ui__/.test(String(key))) return true;
+    const it = state.media.byKey.get(String(key).split('?')[0]); if (!it) return true;
+    return pictureGate(it, null, 'render').ok;
+}
+/** Who can see a picture right now, for the Pictures page: { roll: [names], ai: bool, why }. */
+export function pictureAccess(key) {
+    const it = state.media.byKey.get(key); const m = mem(); if (!it || !m) return null;
+    const r = pictureGate(it, null, 'render');
+    const roll = Object.keys(m.cast).filter(id => !m.cast[id].pending && pictureGate(it, id, 'roll').ok).map(nameOf);
+    return { ok: r.ok, why: r.why, roll, ai: r.ok && SHAREABLE.has(it.kind) && !!it.owner };
+}
 /** Everyone a photo rule says must never get the photo, by photo id (lower case). Read by the phone engine and the photo list. */
 export function photoNeverMap() {
     const m = mem(); const out = {}; if (!m) return out;
@@ -2418,18 +2510,18 @@ export function photoNeverMap() {
     }
     return out;
 }
-/** Copy an event photo into the sender's saved folder for this chat (keeps the same photo id), so it is part of their camera roll from now on. */
-async function savePhotoCopy(it, owner) {
-    if (!it || it.role !== 'event' || !owner || owner === 'shared') return '';
-    const c = ctx(); const folder = imageFolder(owner, 'chat', ''); const ext = String(it.file).split('.').pop().toLowerCase(); const name = String(it.file).replace(/\.[a-z0-9]+$/i, '');
-    const key = `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(name + '.' + ext)}`;
-    if (state.media.byKey.has(key)) return key;
-    const blob = await (await fetch(it.url)).blob();
-    const r = await fetch('/api/images/upload', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ image: await blobToB64(blob), format: ext, ch_name: folder, filename: name }) });
-    if (!r.ok) return '';
-    state.store.add(folder, name + '.' + ext);
-    await state.media.setOverride(key, clean({ id: it.id, owner, kind: it.kind, desc: (state.media.store.items[it.key] || {}).desc, share: it.share, situation: (it.situation || []).length ? it.situation : undefined, fromEvent: it.eventId || true }));
-    return key;
+/** A photo rule shared an event photo: the sender now holds it (it shows in their Photos app). No file is copied. */
+async function addHolder(it, owner, mesId = null) {
+    if (!it || !owner || owner === 'shared') return '';
+    const lib = state.media; await lib.loadStore(); const o = lib.store.items[it.key] || {};
+    const holders = (o.holders || []).filter(h => h.id !== owner); holders.push(clean({ id: owner, at: Date.now(), day: (mem().clock || {}).day || undefined, mes: Number.isFinite(mesId) ? mesId : undefined }));
+    await lib.setOverride(it.key, { holders, released: true });
+    return it.key;
+}
+async function removeHolder(key, owner) {
+    const lib = state.media; await lib.loadStore(); const o = lib.store.items[key]; if (!o) return;
+    o.holders = (o.holders || []).filter(h => h.id !== owner); if (!o.holders.length) { delete o.holders; delete o.released; }
+    await lib.saveStore(); lib.rebuild();
 }
 async function runPhotoRule(r, env, force) {
     const m = mem(); const s = S(); const t = r.then; const lib = state.media;
@@ -2460,9 +2552,9 @@ async function runPhotoRule(r, env, force) {
         ok = await fireEvent(ev, { prompt: ev.prompt, env, quiet: mode === 'surprise' });
     }
     if (ok) {
-        let copyKey = ''; try { copyKey = await savePhotoCopy(it, sender); } catch (e) { console.warn('[Phone Sim] photo copy', e); }
+        let holdKey = ''; try { holdKey = await addHolder(it, sender, (ctx().chat || []).length - 1); } catch (e) { console.warn('[Phone Sim] photo holder', e); }
         const lastLog = (m.eventLog || []).length ? m.eventLog[m.eventLog.length - 1].id : null;
-        (m.activityLog = m.activityLog || []).push({ id: 'ac' + Date.now().toString(36), at: Date.now(), turn: env.turn, kind: "photo", rule: r.id, logId: lastLog !== logBefore ? lastLog : null, copyKey, roll: where === 'roll' ? { owner: sender, img: it.id } : null, text: `${nameOf(sender)} shared “${desc}” ${(PHOTO_WHERE.find(x => x[0] === where) || [])[2] || ''}${to.length && ['dm', 'group', 'email'].includes(where) ? ' to ' + to.map(nameOf).join(', ') : ''}` }); m.activityLog = m.activityLog.slice(-100);
+        (m.activityLog = m.activityLog || []).push({ id: 'ac' + Date.now().toString(36), at: Date.now(), turn: env.turn, kind: "photo", rule: r.id, logId: lastLog !== logBefore ? lastLog : null, holdKey, holder: sender, roll: where === 'roll' ? { owner: sender, img: it.id } : null, text: `${nameOf(sender)} shared “${desc}” ${(PHOTO_WHERE.find(x => x[0] === where) || [])[2] || ''}${to.length && ['dm', 'group', 'email'].includes(where) ? ' to ' + to.map(nameOf).join(', ') : ''}` }); m.activityLog = m.activityLog.slice(-100);
         await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
     }
     return ok;
@@ -2472,7 +2564,8 @@ export async function undoActivity(id) {
     const m = mem(); const a = (m.activityLog || []).find(x => x.id === id); if (!a) return;
     if (a.logId) undoEvent(a.logId);
     if (a.roll) { const f = state.memory.phone(a.roll.owner).feeds; f.camera = (f.camera || []).filter(x => x.img !== a.roll.img); }
-    if (a.copyKey) { const it = state.media.byKey.get(a.copyKey); if (it && it.path) await fetch('/api/images/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path: it.path }) }).catch(() => {}); }
+    if (a.holdKey) await removeHolder(a.holdKey, a.holder);
+    if (a.copyKey) { const it = state.media.byKey.get(a.copyKey); if (it && V.safePath(it.key)) await V.deleteFile(it.key).catch(() => {}); } // pre-4.26 copies
     const r = (m.rules || []).find(x => x.id === a.rule); if (r && r.state && r.state.runs) r.state.runs--;
     m.activityLog = m.activityLog.filter(x => x.id !== id);
     state.memory.save(); await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
@@ -2903,7 +2996,8 @@ let _mediaSig = '';
 /** Re-read every image source and match pictures to characters. */
 export async function scanMedia() {
     state.media.eventIds = ((mem() && mem().events) || []).map(e => e.id);
-    await state.media.scan(castForMedia(), { chatKey: state.store.chatKey });
+    await state.media.scan(castForMedia(), { chatKey: state.store.chatId || state.store.chatKey, chatId: state.store.chatId, legacyKey: state.store.chatKey });
+    state.store.setAliases(state.media.store.files);
     _mediaSig = castSig();
     return state.media.items;
 }
@@ -2951,13 +3045,15 @@ export function photoRoll(pov) {
         const first = mine.slice().sort((a, b) => a.order - b.order)[0];
         const tag = mine.some(u => u.by === pov && u.how === 'posted') ? 'Posted' : mine.some(u => u.by === pov) ? 'Taken' : 'Received';
         const it = state.media.byId.get(id);
+        if (it && !pictureGate(it, null, 'render').ok) continue;
         out.push({ img: id, by: first.by, caption: it ? it.desc : idToWords(id), stamp: first.stamp, order: first.order, tag, where: [...new Set(mine.filter(u => u.how !== 'taken').map(u => whereText(u, pov)))] });
         seen.add(id);
     }
     out.sort((a, b) => b.order - a.order);
     if (S().photos.rollLibrary) {
-        state.media.of(pov, ['photo', 'selfie']).filter(it => !seen.has(it.id) && !it.eventId).slice(0, 40)
-            .forEach(it => out.push({ img: it.id, by: pov, caption: it.desc, stamp: '', order: -1, tag: 'Saved', where: [] }));
+        const nm = photoNeverMap();
+        [...state.media.of(pov, ['photo', 'selfie', 'post', 'scene']), ...state.media.heldBy(pov)].filter(it => !seen.has(it.id) && pictureGate(it, pov, 'roll', { neverMap: nm }).ok).slice(0, 40)
+            .forEach(it => { seen.add(it.id); out.push({ img: it.id, by: it.owner, caption: it.desc, stamp: '', order: -1, tag: it.owner === pov ? 'Saved' : 'Shared with them', where: [] }); });
     }
     return out;
 }
@@ -2988,27 +3084,29 @@ function photoSheet(o = {}) {
     const named = (state.media.cast || []).filter(c => [c.name, c.handle, c.id, ...(c.aliases || [])].some(n => n && String(n).length > 2 && text.includes(String(n).toLowerCase()))).map(c => c.id);
     const near = new Set([...(o.ids || []), ...top, ...named, ...Object.keys(m.cast).filter(id => !m.cast[id].pending)].slice(0, 16));
     const list = [...lib.byId.values()].filter(it => SHAREABLE.has(it.kind) && !it.hidden && it.owner && (near.has(it.owner) || it.owner === 'shared' || it.eventId))
-        .filter(it => { const nv = neverMap[String(it.id).toLowerCase()]; return !nv || !(o.ids || []).some(id => nv.includes(id)); })
-        .filter(it => it.role === 'event' ? !!(evId && it.eventId && it.eventId.toLowerCase() === evId) : (!it.eventId || fired.has(it.eventId.toLowerCase()) || (evId && it.eventId.toLowerCase() === evId)))
+        .filter(it => pictureGate(it, o.ids || [], 'ai', { eventId: evId, neverMap }).ok)
         .map(it => ({ it, used: (uses.get(it.id) || []).length, ev: evId && it.eventId && it.eventId.toLowerCase() === evId ? 1 : 0, rank: top.indexOf(it.owner) < 0 ? 99 : top.indexOf(it.owner), fit: (it.tags || []).filter(t => t.length > 2 && sceneWords.has(t)).length }))
         .sort((a, b) => (b.ev - a.ev) || ((a.it.share === 'private') - (b.it.share === 'private')) || (b.fit - a.fit) || (a.used - b.used) || (a.rank - b.rank));
     const lines = list.slice(0, Number(s.photos.maxOffered) || 30).map(({ it, used, ev }) => `- ${it.id} | ${it.owner === 'shared' ? 'anyone' : nameOf(it.owner)} | ${it.kind} | ${it.desc}${it.situation && it.situation.length ? ' | when/where: ' + it.situation.join(', ') : ''} | ${it.share}${used ? ` | used ${used}x` : ''}${ev ? ' | FOR THIS EVENT' : it.eventId ? ` | from event ${it.eventId}` : ''}`);
     if (!lines.length) return '';
     return `\n\nPHOTOS THAT ALREADY EXIST (id | whose | kind | what it shows | who may see it). When someone sends, posts or saves a photo that fits the moment, use its id exactly: [SOCIAL:id] as its own line in texts, "img":"id" on posts and news items (never write [SOCIAL:…] inside a post's text). Prefer ones not used yet. "private" = stays in the owner's camera roll unless the story shows them sending it; "friends" = DMs and close group chats only, never public posts. Pictures marked FOR THIS EVENT belong in this event's news or messages. If nothing fits, invent a new short descriptive id as usual.\n${lines.join('\n')}`;
 }
-/** Save an uploaded file into the phone layout. name: file name without extension (e.g. "photo__rooftop-selfie"). */
-export async function uploadPicture(file, { owner = 'shared', name = '', scope = '', desc = '', kind = '', role = '', eventId = '', situation = [] } = {}) {
-    const c = ctx();
+/** Save an uploaded file into the phone layout (this chat's folder unless scope is 'library'). name: file name without owner or extension. */
+export async function uploadPicture(file, { owner = 'shared', name = '', scope = '', desc = '', kind = '', role = '', eventId = '', situation = [], keepOriginal = false, replace = false } = {}) {
     const fmt = (String(file.type || '').split('/')[1] || String(file.name || '').split('.').pop() || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg').toLowerCase();
     role = role === 'event' || eventId ? 'event' : '';
-    const folder = owner === '' ? 'Phone_inbox' : imageFolder(owner || 'shared', scope || (role ? S().photos.eventScope || 'chat' : S().photos.scope || 'story'), role);
     const words = String(desc || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
     const base = name || (words.length ? schemaName({ kind: kind || 'photo', eventId, situation, owner, desc: words }) : `photo__${fileSafe(String(file.name || 'picture').replace(/\.[a-z0-9]+$/i, '')).toLowerCase()}`);
-    const r = await fetch('/api/images/upload', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ image: await blobToB64(file), format: fmt, ch_name: folder, filename: base }) });
-    if (!r.ok) throw new Error('Upload failed: ' + r.status);
-    state.store.add(folder, base + '.' + fmt);
-    const key = `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(base + '.' + fmt)}`;
-    if (desc || kind || eventId) await state.media.setOverride(key, clean({ desc: desc || undefined, kind: kind || undefined, eventId: eventId || undefined, situation: (situation || []).length ? situation : undefined }));
+    const meta = clean({ desc: desc || undefined, kind: kind || undefined, eventId: eventId || undefined, situation: (situation || []).length ? situation : undefined, role: role || undefined, keepOriginal: keepOriginal || undefined });
+    let key;
+    if (owner === '') { // the inbox: your own upload folder, outside the phone layout
+        const r = await fetch('/api/images/upload', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ image: await blobToB64(file), format: fmt, ch_name: 'Phone_inbox', filename: base }) });
+        if (!r.ok) throw new Error('Upload failed: ' + r.status); key = V.keyOf('Phone_inbox', base + '.' + fmt);
+        if (Object.keys(meta).length) await state.media.setOverride(key, meta);
+    } else {
+        const w = await writePicture(file, { folder: imageFolder(owner || 'shared', scope === 'story' || scope === 'library' ? 'library' : scope === 'chat' ? 'chat' : (S().photos.scope === 'story' ? 'library' : 'chat')), name: imageName(owner || 'shared', base), format: fmt, meta: Object.keys(meta).length ? meta : null, keepOriginal, replace });
+        key = w.key; if (w.dedup) toastr.info('That picture is already saved, so it was reused instead of stored twice.', 'Phone Sim', { timeOut: 3000 });
+    }
     await scanMedia(); rebuildEngine(); refreshPopout();
     return key;
 }
@@ -3016,9 +3114,10 @@ export async function uploadPicture(file, { owner = 'shared', name = '', scope =
 export async function deleteMediaFile(key) {
     const lib = state.media; const it = lib.byKey.get(key);
     if (!it || !it.path || !/^user\/images\//.test(String(it.path).replace(/^\//, ''))) throw new Error('Only files in user/images can be deleted here.');
-    const r = await fetch('/api/images/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path: String(it.path).replace(/^\//, '') }) });
-    if (!r.ok) throw new Error('Could not delete ' + it.file + ': ' + r.status);
-    await lib.loadStore(); delete lib.store.items[key];
+    if (V.safePath(key)) await V.deleteFile(key);
+    else { const r = await fetch('/api/images/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path: String(it.path).replace(/^\//, '') }) }); if (!r.ok) throw new Error('Could not delete ' + it.file + ': ' + r.status); }
+    { const pk = V.splitKey(key); if (pk) state.store.remove(pk.folder, pk.file); }
+    await lib.loadStore(); delete lib.store.items[key]; delete (lib.store.files || {})[key];
     for (const [k, v] of Object.entries(lib.store.tidied || {})) if (k === key || v === key) delete lib.store.tidied[k];
     await lib.saveStore();
     const m = state.memory.mem; let rules = 0;
@@ -3027,27 +3126,25 @@ export async function deleteMediaFile(key) {
     await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
     return { rules };
 }
-/** Tidy: copy matched pictures from your own folders into PhoneSim_<character>/ with phone names. Originals stay. */
-export async function tidyMedia({ dry = false } = {}) {
+/** Move matched pictures from your own folders into this chat's folder with phone names (step 1: a checked copy; the
+ *  originals are deleted by removeTidiedOriginals once you confirm, so in the end each picture exists once). */
+export async function tidyMedia({ dry = false, scope = 'chat' } = {}) {
     const lib = state.media; await lib.loadStore();
     const todo = lib.items.filter(it => it.src === 'folder' && it.owner && !it.hidden && !it.dupOf && !it.tidiedTo && it.kind !== 'expression');
     if (dry) return todo;
-    const c = ctx(); let n = 0; const hasProfile = new Set(), hasWall = new Set();
-    lib.items.filter(it => it.src === 'phonesim').forEach(it => { if (it.kind === 'profile') hasProfile.add(it.owner); if (it.kind === 'wallpaper') hasWall.add(it.owner); });
+    let n = 0; const hasProfile = new Set(), hasWall = new Set();
+    lib.items.filter(it => it.src === 'phonesim' && it.circuit !== 'legacy').forEach(it => { if (it.kind === 'profile') hasProfile.add(it.owner); if (it.kind === 'wallpaper') hasWall.add(it.owner); });
     for (const it of todo) {
         try {
             let name;
             if (it.kind === 'profile' && !hasProfile.has(it.owner)) { name = 'profile__avatar'; hasProfile.add(it.owner); }
             else if (it.kind === 'wallpaper' && !hasWall.has(it.owner)) { name = it.tags.includes('night') ? 'profile__wallpaper-night' : 'profile__wallpaper-day'; hasWall.add(it.owner); }
-            else name = `${{ news: 'news', meme: 'meme', overlay: 'overlay', post: 'post' }[it.kind] || 'photo'}__${it.id}`;
+            else name = it.needsDesc ? `${{ news: 'news', meme: 'meme', overlay: 'overlay', post: 'post' }[it.kind] || 'photo'}__${it.id}` : it.schemaName;
             const blob = await (await fetch(it.url)).blob();
             const ext = String(it.file).split('.').pop().toLowerCase();
-            const folder = imageFolder(it.owner, 'story');
-            const r = await fetch('/api/images/upload', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ image: await blobToB64(blob), format: ext, ch_name: folder, filename: name }) });
-            if (!r.ok) continue;
-            const newKey = `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(name + '.' + ext)}`;
-            lib.store.tidied[it.key] = newKey;
-            lib.store.items[newKey] = Object.assign({}, lib.store.items[newKey] || {}, { kind: it.kind, desc: it.desc, tags: it.tags, share: it.share, eventId: it.eventId || undefined, from: it.path, at: Date.now() });
+            const w = await writePicture(blob, { folder: imageFolder(it.owner, scope), name: imageName(it.owner, name), format: ext });
+            lib.store.tidied[it.key] = w.key;
+            lib.store.items[w.key] = Object.assign({}, lib.store.items[w.key] || {}, clean({ kind: it.kind, desc: it.desc, tags: it.tags, share: it.share, eventId: it.eventId || undefined, id: it.id, from: it.path, at: Date.now() }));
             n++;
         } catch (e) { console.warn('[Phone Sim] tidy', it.path, e); }
     }
@@ -3064,6 +3161,176 @@ export async function removeTidiedOriginals() {
     }
     await lib.saveStore(); await scanMedia(); rebuildEngine(); refreshPopout();
     return n;
+}
+/* ---------- v4.26 picture storage: Reorganize, storage meter, clean-up, split */
+async function pool(list, n, fn) { const out = []; let i = 0; await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => { while (i < list.length) { const k = i++; try { out[k] = await fn(list[k], k); } catch (e) { out[k] = { error: String(e.message || e) }; } } })); return out; }
+async function fingerprint(key) { const r = await fetch(key.split('?')[0], { cache: 'no-store' }); if (!r.ok) throw new Error(r.status + ' ' + key); const b = await r.blob(); return { blob: b, hash: await V.sha256(b), size: b.size }; }
+const fmtBytes = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : (n || 0) + ' B';
+/** Make sure every file in this chat's folder and the library has a fingerprint in the index. */
+async function trackNewFolders() {
+    const lib = state.media; await lib.loadStore(); const files = lib.store.files || (lib.store.files = {});
+    const todo = state.store.mine().filter(f => V.IMG_EXT_RE.test(f.file) && !(files[f.key] && files[f.key].hash));
+    await pool(todo, 4, async f => { const fp = await fingerprint(f.key); files[f.key] = { hash: fp.hash, size: fp.size, at: Date.now() }; });
+    for (const k of Object.keys(files)) { const pk = V.splitKey(k); if (pk && V.isNewFolder(pk.folder) && (pk.folder === V.LIB_FOLDER || pk.folder === state.store.chatFolder) && !state.store.has(pk.folder, pk.file)) delete files[k]; }
+    if (todo.length) await lib.saveStore();
+    return todo.length;
+}
+/** What Reorganize would do in this chat. Nothing changes. */
+export async function reorganizePlan() {
+    if (!state.store.chatFolder) throw new Error('Open a chat first.');
+    await state.store.refresh(); const lib = state.media; await lib.loadStore(); await trackNewFolders();
+    const m = mem(); const castIds = new Set(Object.keys((m && m.cast) || {})); const oldKey = state.store.chatKey;
+    const moves = []; const skipped = []; const idFixes = new Set(); const noOwner = new Set();
+    for (const [folder, list] of state.store.files) {
+        if (!V.isLegacyFolder(folder)) continue;
+        const t = V.legacyTarget(folder, oldKey, castIds);
+        if (!t) { skipped.push({ folder, files: list.length }); continue; }
+        let owner = t.owner === 'shared' ? 'shared' : (state.memory.resolveId(t.owner) || t.owner);
+        if (owner !== t.owner && t.owner !== 'shared') idFixes.add(`${t.owner} → ${owner}`);
+        if (owner !== 'shared' && !castIds.has(owner)) noOwner.add(t.owner);
+        const toFolder = t.scope === 'chat' ? state.store.chatFolder : V.LIB_FOLDER;
+        for (const file of list) {
+            if (!V.IMG_EXT_RE.test(file)) continue;
+            const ext = file.split('.').pop().toLowerCase();
+            moves.push({ from: V.keyOf(folder, file), folder, file, toFolder, toName: V.legacyName(owner, file).replace(V.IMG_EXT_RE, ''), ext, role: t.role, owner, scope: t.scope });
+        }
+    }
+    // fingerprints: the same bytes are kept once (a library copy wins, because every chat reads it)
+    await pool(moves, 4, async mv => { const fp = await fingerprint(mv.from); mv.hash = fp.hash; mv.size = fp.size; });
+    const keep = new Map(); // hash -> key that stays
+    for (const [k, f] of Object.entries(lib.store.files || {})) { const c = lib.circuitOf(k); if ((c === 'chat' || c === 'library') && f.hash && (!keep.has(f.hash) || c === 'library')) keep.set(f.hash, k); }
+    const ok = moves.filter(mv => mv.hash);
+    ok.sort((a, b) => (a.scope === 'library' ? 0 : 1) - (b.scope === 'library' ? 0 : 1));
+    const firstOf = new Map();
+    for (const mv of ok) {
+        if (keep.has(mv.hash)) { mv.mergeInto = keep.get(mv.hash); continue; }
+        if (firstOf.has(mv.hash)) { mv.mergeWith = firstOf.get(mv.hash); continue; }
+        firstOf.set(mv.hash, mv);
+    }
+    const merged = ok.filter(mv => mv.mergeInto || mv.mergeWith);
+    const refs = (() => { const str = JSON.stringify(m || {}); return ok.filter(mv => str.includes(`${mv.folder}/${mv.file}`) || str.includes(`${encodeURIComponent(mv.folder)}/${encodeURIComponent(mv.file)}`)).length; })();
+    return {
+        moves: ok, failed: moves.filter(mv => !mv.hash).map(mv => mv.from), toChat: ok.filter(mv => mv.scope === 'chat' && !mv.mergeInto && !mv.mergeWith).length, toLibrary: ok.filter(mv => mv.scope === 'library' && !mv.mergeInto && !mv.mergeWith).length,
+        duplicates: merged.length, saved: merged.reduce((a, mv) => a + (mv.size || 0), 0), total: ok.reduce((a, mv) => a + (mv.size || 0), 0),
+        skipped, idFixes: [...idFixes], noOwner: [...noOwner], refs, chatFolder: state.store.chatFolder,
+    };
+}
+/** Point every saved reference (phone memory, picture index) from old keys to new ones. */
+function rewriteRefs(map) {
+    const m = state.memory.mem; if (!m || !map.size) return 0;
+    let str = JSON.stringify(m); const before = str;
+    for (const [from, to] of map) {
+        const a = V.splitKey(from), b = V.splitKey(to); if (!a || !b) continue;
+        str = str.split(`${encodeURIComponent(a.folder)}/${encodeURIComponent(a.file)}`).join(`${encodeURIComponent(b.folder)}/${encodeURIComponent(b.file)}`);
+        str = str.split(`${a.folder}/${a.file}`).join(`${b.folder}/${b.file}`);
+    }
+    if (str === before) return 0;
+    const neu = JSON.parse(str); for (const k of Object.keys(m)) delete m[k]; Object.assign(m, neu);
+    return 1;
+}
+/** Run the plan: write each file into the new layout, read it back, then remove the old copy. Duplicates become one file. */
+export async function reorganizeApply(plan, onStep = null) {
+    const lib = state.media; await lib.loadStore(); const st = lib.store; const files = st.files || (st.files = {});
+    const map = new Map(); const errors = []; let moved = 0, merged = 0, freed = 0;
+    const live = new Map(); // first move of a hash -> its new key
+    const finish = async (mv, to) => {
+        const old = st.items[mv.from] || {}; const it = lib.byKey.get(mv.from);
+        st.items[to] = clean(Object.assign({}, st.items[to] || {}, old, { id: old.id || (it && it.id) || undefined, role: old.role || (mv.role === 'event' ? 'event' : undefined), at: Date.now() }));
+        delete st.items[mv.from];
+        for (const [k, v] of Object.entries(st.tidied || {})) if (v === mv.from) st.tidied[k] = to;
+        st.redirects[mv.from] = to; map.set(mv.from, to);
+        await V.deleteFile(mv.from); state.store.remove(mv.folder, mv.file);
+    };
+    for (let i = 0; i < plan.moves.length; i++) {
+        const mv = plan.moves[i]; if (onStep) onStep(i + 1, plan.moves.length);
+        try {
+            const into = mv.mergeInto || (mv.mergeWith && live.get(mv.hash));
+            if (into) { if (mv.toName) addAlias(into, mv.toName + '.' + mv.ext); await finish(mv, into); merged++; freed += mv.size || 0; continue; }
+            const fp = await fingerprint(mv.from); if (fp.hash !== mv.hash) throw new Error('changed since the preview');
+            let name = mv.toName; const tf = name + '.' + mv.ext;
+            if (state.store.has(mv.toFolder, tf)) { const k0 = V.keyOf(mv.toFolder, tf); if ((files[k0] || {}).hash !== mv.hash) name = `${mv.toName}-${mv.hash.slice(0, 6)}`; }
+            const to = await V.uploadBlob(fp.blob, mv.toFolder, name, mv.ext);
+            const check = await fingerprint(to); if (check.hash !== mv.hash) throw new Error('the new copy did not read back the same');
+            state.store.add(mv.toFolder, name + '.' + mv.ext); files[to] = { hash: mv.hash, size: mv.size, at: Date.now() }; live.set(mv.hash, to);
+            await finish(mv, to); moved++;
+        } catch (e) { errors.push(`${mv.folder}/${mv.file}: ${e.message || e}`); }
+    }
+    rewriteRefs(map); state.memory.save();
+    const entry = { at: Date.now(), moved, merged, freed, errors: errors.slice(0, 50) };
+    (st.log = st.log || []).push(entry); await lib.saveStore();
+    try { const name = `phonesim-reorganize-${state.store.chatId}.json`; const prev = (await V.readJson(name)) || { runs: [] }; prev.runs.push(Object.assign({ map: [...map] }, entry)); await V.writeJson(name, prev); } catch (e) { /* the index keeps the summary */ }
+    await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout(); decorateAll();
+    return entry;
+}
+async function chatExists(row) {
+    const c = ctx();
+    try {
+        if (row.group) { const g = (c.groups || []).find(x => x.id === row.group); return !!(g && (g.chats || []).includes(row.file)); }
+        if (!row.avatar) return null;
+        const r = await fetch('/api/characters/chats', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ avatar_url: row.avatar }) });
+        if (!r.ok) return null; const j = await r.json(); const list = Array.isArray(j) ? j : Object.values(j || {});
+        return list.some(x => String(x.file_name || '').replace(/\.jsonl$/, '') === row.file);
+    } catch (e) { return null; }
+}
+/** Sizes and housekeeping for the Pictures page. */
+export async function storageReport() {
+    await state.store.refresh(); const lib = state.media; await lib.loadStore(); await trackNewFolders();
+    const files = lib.store.files || {}; const row = f => ({ key: V.keyOf(f.folder, f.file), file: f.file, size: (files[V.keyOf(f.folder, f.file)] || {}).size || 0, hash: (files[V.keyOf(f.folder, f.file)] || {}).hash || '' });
+    const list = folder => (state.store.files.get(folder) || []).filter(f => V.IMG_EXT_RE.test(f)).map(file => row({ folder, file }));
+    const chat = state.store.chatFolder ? list(state.store.chatFolder) : []; const libr = list(V.LIB_FOLDER);
+    const sum = l => l.reduce((a, x) => a + x.size, 0);
+    const groups = new Map(); [...chat, ...libr].forEach(x => { if (x.hash) groups.set(x.hash, [...(groups.get(x.hash) || []), x]); });
+    const dups = [...groups.values()].filter(g => g.length > 1);
+    const legacy = [...state.store.files].filter(([f]) => V.isLegacyFolder(f)).map(([folder, l]) => ({ folder, files: l.length })).filter(x => x.files);
+    const reg = lib.store.registry || {};
+    const others = await Promise.all([...state.store.files].filter(([f]) => f.startsWith(V.CHAT_PREFIX) && f !== state.store.chatFolder).map(async ([folder, l]) => {
+        const id = folder.slice(V.CHAT_PREFIX.length); const r = reg[id];
+        return { folder, id, files: l.length, name: r ? `${r.name} · ${r.file}` : 'unknown chat', exists: r ? await chatExists(r) : null };
+    }));
+    return {
+        chatFolder: state.store.chatFolder, chat: { files: chat.length, size: sum(chat) }, library: { files: libr.length, size: sum(libr) },
+        largest: [...chat, ...libr].sort((a, b) => b.size - a.size).slice(0, 5), duplicates: dups.length, dupBytes: dups.reduce((a, g) => a + g.slice(1).reduce((b, x) => b + x.size, 0), 0),
+        legacy, legacyFiles: legacy.reduce((a, x) => a + x.files, 0), others, fmt: fmtBytes,
+    };
+}
+/** Merge exact duplicates in this chat's folder and the library into one file (the library copy wins). */
+export async function mergeDuplicates() {
+    const lib = state.media; await lib.loadStore(); await trackNewFolders(); const files = lib.store.files;
+    const groups = new Map();
+    for (const [k, f] of Object.entries(files)) { const c = lib.circuitOf(k); if ((c === 'chat' || c === 'library') && f.hash) groups.set(f.hash, [...(groups.get(f.hash) || []), k]); }
+    const moves = [];
+    for (const g of groups.values()) {
+        if (g.length < 2) continue; g.sort((a, b) => (lib.circuitOf(a) === 'library' ? 0 : 1) - (lib.circuitOf(b) === 'library' ? 0 : 1));
+        g.slice(1).forEach(k => { const pk = V.splitKey(k); moves.push({ from: k, folder: pk.folder, file: pk.file, mergeInto: g[0], hash: files[k].hash, size: files[k].size, toName: pk.file.replace(V.IMG_EXT_RE, ''), ext: pk.file.split('.').pop().toLowerCase() }); delete files[k]; });
+    }
+    if (!moves.length) return { merged: 0, freed: 0 };
+    const r = await reorganizeApply({ moves });
+    return { merged: r.merged, freed: r.freed, errors: r.errors };
+}
+/** Delete the picture folder (and index) of a chat that no longer exists. Never the open chat's. */
+export async function deleteChatFolder(folder) {
+    if (!String(folder).startsWith(V.CHAT_PREFIX) || folder === state.store.chatFolder) throw new Error('Only another chat\'s folder can be removed here.');
+    const list = state.store.files.get(folder) || []; let n = 0;
+    for (const f of list) { try { await V.deleteFile(V.keyOf(folder, f)); n++; } catch (e) { console.warn('[Phone Sim] delete', f, e); } }
+    const id = folder.slice(V.CHAT_PREFIX.length);
+    try { await fetch('/api/files/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path: `user/files/${V.indexFile(id)}` }) }); } catch (e) { /* ignore */ }
+    const lib = state.media; await lib.loadStore(); if (lib.store.registry) delete lib.store.registry[id]; await lib.saveStore();
+    await state.store.refresh(); return n;
+}
+/** Give this chat (usually a branch) its own copy of the pictures it shares with the chat it was branched from. */
+export async function splitPictures() {
+    const c = ctx(); const from = state.store.chatFolder; if (!from) throw new Error('Open a chat first.');
+    const oldId = state.store.chatId; const newId = V.newChatId(storyNameNow()); const to = V.chatFolder(newId);
+    const list = (state.store.files.get(from) || []).filter(f => V.IMG_EXT_RE.test(f));
+    const lib = state.media; await lib.loadStore(); const files = {};
+    await pool(list, 3, async f => { const fp = await fingerprint(V.keyOf(from, f)); const ext = f.split('.').pop().toLowerCase(); const k = await V.uploadBlob(fp.blob, to, f.replace(V.IMG_EXT_RE, ''), ext); files[k] = { hash: fp.hash, size: fp.size, at: Date.now() }; });
+    const idx = (await V.readJson(V.indexFile(oldId))) || {}; const re = x => JSON.parse(JSON.stringify(x || {}).split(encodeURIComponent(from)).join(encodeURIComponent(to)).split(from + '/').join(to + '/'));
+    await V.writeJson(V.indexFile(newId), Object.assign({}, idx, { chat: newId, items: re(idx.items), files: Object.assign(re(idx.files), files), redirects: re(idx.redirects) }));
+    c.chatMetadata.phonesim_pictures = newId; await (c.saveMetadata || c.saveMetadataDebounced)();
+    const m = state.memory.mem; rewriteRefs(new Map(list.map(f => [V.keyOf(from, f), V.keyOf(to, f)]))); state.memory.save(); void m;
+    state.store.setChat(state.store.chatKey, newId); lib.chatId = newId; lib.storeLoaded = false; await registerChat();
+    await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
+    return list.length;
 }
 /** Let the phone AI guess owner / kind / description for pictures nothing matched (from folder and file names). */
 export async function aiMatchInbox(listIn = null, { dry = false } = {}) {
@@ -3104,7 +3371,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S())), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

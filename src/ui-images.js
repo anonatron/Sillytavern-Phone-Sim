@@ -29,17 +29,19 @@ export function renderImagesTab(host, api, ui) {
           <div class="phx-mcard-body">
             ${ownerFirst ? ownerSel : ''}
             <input class="text_pole" data-mf="desc" value="${esc(it.needsDesc ? '' : it.desc)}" placeholder="${it.needsDesc ? 'What does it show? (2-4 words)' : ''}" title="What it shows (the phone AI reads this)">
-            <select class="text_pole" data-mf="role" title="Camera roll: in their Photos app and offered to the AI. Event photo: kept in the _events folder until its event or rule uses it.">${opt('saved', it.role === 'event' ? '' : 'saved', '📁 Camera roll (saved)')}${opt('event', it.role === 'event' ? 'event' : '', '⏳ Event photo (waits for its event)')}</select>
+            <select class="text_pole" data-mf="role" title="Camera roll: in their Photos app and offered to the AI. Event photo: held (never shown or offered) until its event fires or its photo rule shares it.">${opt('saved', it.role === 'event' ? '' : 'saved', '📁 Camera roll (saved)')}${opt('event', it.role === 'event' ? 'event' : '', '⏳ Event photo (waits for its event)')}</select>
             <div class="phx-row">${ownerFirst ? '' : ownerSel}<select class="text_pole" data-mf="kind" title="Kind">${MEDIA_KINDS.map(([k, l]) => opt(k, it.kind, l)).join('')}</select></div>
             <div class="phx-row"><select class="text_pole" data-mf="share" title="Who may see it">${SHARE_LEVELS.map(([k, l]) => opt(k, it.share, l.split(' (')[0])).join('')}</select>
               <select class="text_pole" data-mf="eventId" title="Belongs to an event (hidden until it fires)">${opt('', it.eventId, 'no event')}${evs.map(e => opt(e.id, it.eventId, '📣 ' + e.name)).join('')}</select></div>
             <input class="text_pole" data-mf="situation" value="${esc((it.situation || []).join(', '))}" placeholder="when / where: night, school, rain" title="Situation: place, time, condition (helps the AI pick it for the right moment)">
-            <select class="text_pole" data-mf="chat" title="Which chats can use it">${opt('', it.scope === 'chat' ? 'x' : '', 'All chats')}${opt(lib.chatKey, it.scope === 'chat' ? lib.chatKey : 'x', 'This chat only')}</select>
+            ${it.src === 'phonesim' && it.circuit !== 'legacy' ? `<select class="text_pole" data-mwhere title="Where the file lives: this chat's own folder, or the library every chat reads. Moving never makes a second copy.">${opt('chat', it.circuit, '📁 This chat only')}${opt('library', it.circuit, '📚 Library (every chat)')}</select>` : ''}
+            <label class="phx-inline" title="Never shown or offered before this story day">Not before day <input class="text_pole" type="number" min="1" style="width:5em" data-mf="notBefore" value="${esc(it.notBefore || '')}"></label>
+            ${(() => { const a = api.pictureAccess(it.key); if (!a) return ''; return `<small class="${a.ok ? '' : 'phx-warn'}" title="The same check the phones use">👁 ${a.ok ? (a.roll.length ? 'In the Photos app of ' + esc(a.roll.join(', ')) : 'In nobody\'s Photos app yet') + (a.ai ? ' · the phone AI may use it' : '') : 'Shown nowhere right now: ' + esc(a.why)}</small>`; })()}
             <div class="phx-schema">${it.needsDesc ? '<small class="phx-warn">Needs a description before it can be named</small>' : `<code title="File name by the naming schema">${esc(it.schemaName)}</code>`}${it.named ? ' ✓' : it.needsDesc ? `<button class="menu_button phx-mini" data-mi="ainame" title="Describe it (reads the picture if Images in AI calls is on)">✨</button>` : `<button class="menu_button phx-mini" data-mi="rename" title="Save a copy under this name in the phone folders">Rename</button><button class="menu_button phx-mini" data-mi="ainame" title="Let the phone AI describe and name it">✨</button>`}</div>
             ${it.role === 'event' ? (() => { const r = (m.rules || []).find(x => x.then && x.then.action === 'photo' && x.then.photo === it.key); const nm = Object.fromEntries([...Object.values(m.cast).map(c => [c.id, c.name || c.id]), ...(m.networks || []).map(n => [n.id, n.name])]); return `<div class="phx-prule">${r ? `<small>⚡ ${esc(ruleSummary(r, nm))}</small>` : '<small class="phx-warn">No rule yet: it is never sent.</small>'}<button class="menu_button phx-mini" data-mi="photorule">${r ? 'Edit rule' : '⚡ Add rule'}</button>${r ? '<button class="menu_button phx-mini" data-mi="unrule" title="Take this photo out of its rule (the rule is turned off)">Remove from rule</button>' : ''}</div>`; })() : ''}
             <small title="${esc(it.path || it.url)}">${esc(it.id)} · ${esc(usesText(uses, it.id))}</small>
             <small class="phx-dim">${esc(it.src === 'folder' ? it.folder + '/' + it.file : it.src === 'phonesim' ? it.folder + '/' + it.file : ({ card: 'Character card', persona: 'Persona', des: 'DES portrait', sprite: 'Sprite' })[it.src] + ': ' + (it.label || it.file))}${it.why ? ' · matched by ' + esc(it.why) : ''}${it.alt ? ' · could also be ' + esc(nameOf(it.alt)) : ''}${it.tidiedTo ? ' · copied by Tidy' : ''}</small>
-            <div class="phx-row phx-rmrow">${ownerFirst ? `<label class="checkbox_label" title="Tick to give several at once"><input type="checkbox" data-pick="${esc(it.key)}" ${ui.picked && ui.picked.has(it.key) ? 'checked' : ''}> pick</label>` : ''}${(it.hidden && it.kind !== 'ignore') || it.notHere ? '<button class="menu_button phx-mini" data-mi="unhide" title="Use it on the phones again">↩ Show again</button>' : `<button class="menu_button phx-mini" data-mi="hide" title="Hidden in every chat. The file stays.">🚫 Hide</button>${it.scope === 'chat' ? '' : '<button class="menu_button phx-mini" data-mi="nothere" title="Not offered in this chat. Other chats keep it. The file stays.">⊘ Not in this chat</button>'}`}${it.src === 'folder' || it.src === 'phonesim' ? '<button class="menu_button phx-mini phx-danger" data-mi="delfile" title="Delete the file from user/images">🗑 Delete file</button>' : ''}${it.manual ? '<button class="menu_button phx-mini" data-mi="reset" title="Forget your changes to this picture">↺ Reset</button>' : ''}</div>
+            <div class="phx-row phx-rmrow">${ownerFirst ? `<label class="checkbox_label" title="Tick to give several at once"><input type="checkbox" data-pick="${esc(it.key)}" ${ui.picked && ui.picked.has(it.key) ? 'checked' : ''}> pick</label>` : ''}${(it.hidden && it.kind !== 'ignore') || it.notHere ? '<button class="menu_button phx-mini" data-mi="unhide" title="Use it on the phones again">↩ Show again</button>' : `<button class="menu_button phx-mini" data-mi="hide" title="Hidden in every chat. The file stays.">🚫 Hide</button>${it.circuit === 'chat' ? '' : '<button class="menu_button phx-mini" data-mi="nothere" title="Not offered in this chat. Other chats keep it. The file stays.">⊘ Not in this chat</button>'}`}${it.src === 'folder' || it.src === 'phonesim' ? '<button class="menu_button phx-mini phx-danger" data-mi="delfile" title="Delete the file from user/images">🗑 Delete file</button>' : ''}${it.manual ? '<button class="menu_button phx-mini" data-mi="reset" title="Forget your changes to this picture">↺ Reset</button>' : ''}</div>
           </div></div>`;
     };
 
@@ -162,20 +164,22 @@ export function renderImagesTab(host, api, ui) {
         const tabs = [['people', `👤 People`], ['inbox', `📥 Inbox (${inbox})`], ['needed', `📷 Needed (${needed})`], ['events', '📣 Event pictures'], ['generated', '🎨 Generated']];
         host.innerHTML = `
           <div class="phx-note"><b>${live.length} pictures found</b>, ${matched.length} matched to ${owners.size} characters${inbox ? `, ${inbox} in the Inbox` : ''}${needed ? `, ${needed} photos still need a picture` : ''}.
-            <small>Scanned: PhoneSim folders, every folder in user/images, character cards, personas, DES portraits and sprites. Files are never moved by a scan. Each character has <code>PhoneSim_&lt;id&gt;</code> (camera roll) and <code>PhoneSim_&lt;id&gt;_events</code> (photos waiting for an event).</small>${busy ? `<div><small>⏳ ${esc(busy)}</small></div>` : ''}</div>
-          ${(() => { const mis = api.misfiledEventPictures().length; return mis ? `<div class="phx-note">⏳ ${mis} picture${mis === 1 ? '' : 's'} belong${mis === 1 ? 's' : ''} to an event but sit${mis === 1 ? 's' : ''} in a camera-roll folder, so the phone AI could offer ${mis === 1 ? 'it' : 'them'} early. <button class="menu_button phx-mini" data-mi="moveev">Move to _events folders</button></div>` : ''; })()}
+            <small>Scanned: PhoneSim folders, every folder in user/images, character cards, personas, DES portraits and sprites. Files are never moved by a scan. This chat's pictures live in <code>${esc(api.state.store.chatFolder || '(open a chat)')}</code>; <code>PhoneSim_library</code> holds only what you share with every chat. Each file is stored once.</small>${busy ? `<div><small>⏳ ${esc(busy)}</small></div>` : ''}</div>
+          ${(() => { const mis = 0; return mis ? `<div class="phx-note">⏳ ${mis} picture${mis === 1 ? '' : 's'} belong${mis === 1 ? 's' : ''} to an event but sit${mis === 1 ? 's' : ''} in a camera-roll folder, so the phone AI could offer ${mis === 1 ? 'it' : 'them'} early. <button class="menu_button phx-mini" data-mi="moveev">Move to _events folders</button></div>` : ''; })()}
           <div class="phx-row">
             <button class="menu_button" data-mi="rescan">🔄 Rescan</button>
             <button class="menu_button" data-mi="create" title="Describe a picture; the phone AI writes the prompt and name, then it is generated and installed">＋ Create with AI</button>
             ${unnamed ? `<button class="menu_button" data-mi="ainameall" title="The phone AI describes each picture and renames it to the naming schema (copies; originals stay until you remove them)">✨ Name ${unnamed} with AI</button>` : ''}
-            <label title="Where new camera-roll pictures (uploads, generated, created) are saved">New camera-roll pictures: <select class="text_pole" data-mi="scope">${opt('chat', s.photos.scope, 'this chat only')}${opt('story', s.photos.scope, 'all chats')}</select></label>
-            <label title="Where new event photos are saved">New event photos: <select class="text_pole" data-mi="evscope">${opt('chat', s.photos.eventScope, 'this chat only')}${opt('story', s.photos.eventScope, 'all chats')}</select></label>
-            <button class="menu_button" data-mi="tidy" ${tidyable ? '' : 'disabled'} title="Copy matched pictures into PhoneSim_<character> folders with phone names. Originals stay.">🧹 Tidy (${tidyable})</button>
-            ${originals ? `<button class="menu_button" data-mi="rmorig" title="Delete the originals that Tidy copied">🗑 Remove ${originals} originals</button>` : ''}
+            <label title="Where new camera-roll pictures (uploads, generated, created) are saved">New camera-roll pictures: <select class="text_pole" data-mi="scope">${opt('chat', s.photos.scope, 'this chat only')}${opt('story', s.photos.scope, 'the library (every chat)')}</select></label>
+
+            <button class="menu_button" data-mi="tidy" ${tidyable ? '' : 'disabled'} title="Move matched pictures from your own folders into this chat's folder with phone names (each ends up stored once)">🧹 Move into this chat (${tidyable})</button>
+            ${originals ? `<button class="menu_button" data-mi="rmorig" title="Delete the originals that were already copied into the phone folders">🗑 Remove ${originals} originals</button>` : ''}
+            <button class="menu_button" data-mi="storage" title="Sizes, duplicates, old-layout folders, folders of deleted chats">🗄 Storage & clean-up</button>
             <label class="checkbox_label" title="The phone AI sees a short list of existing photos and picks one when someone shares a picture"><input type="checkbox" data-mi="offer" ${s.photos.offerToAI ? 'checked' : ''}> Offer these photos to the phone AI</label>
             <label class="checkbox_label" title="Each phone's Photos app also shows that character's own photos and selfies from your folders"><input type="checkbox" data-mi="roll" ${s.photos.rollLibrary ? 'checked' : ''}> Photos app shows saved pictures</label>
           </div>
           ${ui.picCreate ? createForm() : ''}
+          ${ui.storage ? storagePanel(ui.storage, s) : ''}
           <details class="phx-guide"><summary>📛 Naming guide: name files so the phone AI finds the right one</summary>
             <p><code>TYPE__event-situation-character-short_description.ext</code>, for example <code>GIF__school-maya-happy_dance.gif</code>, <code>SOCIAL__rooftop-night-jordan-city_view.png</code>, <code>NEWS__blackout-downtown-police_cordon.jpg</code>.</p>
             <small>TYPE: SOCIAL (a photo someone sends), SELFIE, POST, MEME, GIF (reaction GIF, emoji, sticker), SCENE (a place), NEWS, PROFILE, WALLPAPER, OVERLAY. Event id and situation words (place, time, weather, mood) are optional. The character is found by name, nickname or id anywhere in the name; the words after it describe the picture. Case does not matter, and _ or - both work between words. Files can sit in any folder of user/images; put them in <code>PhoneSim_&lt;character&gt;</code> for all chats or use "This chat only" on the card.</small>
@@ -191,6 +195,33 @@ export function renderImagesTab(host, api, ui) {
           <div class="phx-mtabs phx-subtabs">${tabs.map(([k, l]) => `<button class="menu_button phx-mini ${v === k ? 'is-on' : ''}" data-pv="${k}">${l}</button>`).join('')}</div>
           <div class="phx-picbody">${v === 'inbox' ? viewInbox(uses) : v === 'needed' ? viewNeeded() : v === 'events' ? viewEvents(uses) : v === 'generated' ? viewGenerated() : viewPeople(uses)}</div>`;
     };
+    function storagePanel(st, s) {
+        if (st.loading) return '<div class="phx-note phx-storage"><small>⏳ Measuring…</small></div>';
+        if (st.error) return `<div class="phx-note phx-storage phx-warn">${esc(st.error)}</div>`;
+        const r = st.report; const f = r.fmt; const p = st.plan;
+        return `<div class="phx-note phx-storage"><b>🗄 Picture storage</b>
+          <div class="phx-grid2"><div>📁 This chat <code>${esc(r.chatFolder || '–')}</code><br><b>${r.chat.files}</b> files · ${f(r.chat.size)}</div><div>📚 Library <code>PhoneSim_library</code><br><b>${r.library.files}</b> files · ${f(r.library.size)}</div></div>
+          ${r.largest.length ? `<small>Largest: ${r.largest.map(x => `${esc(x.file)} (${f(x.size)})`).join(', ')}</small>` : ''}
+          <div class="phx-row"><label class="checkbox_label" title="Resize big photos when they are uploaded, generated or moved in. GIFs and transparent pictures keep their format."><input type="checkbox" data-mi="shrink" ${s.photos.shrink !== false ? 'checked' : ''}> Shrink photos over</label><input class="text_pole" type="number" min="512" max="8192" step="256" style="flex:0 0 6.5em;width:6.5em" data-mi="shrinkmax" value="${esc(s.photos.shrinkMax || 2048)}"><small>px on the long side</small></div>
+          ${r.duplicates ? `<div class="phx-row">⚠ ${r.duplicates} picture${r.duplicates === 1 ? ' is' : 's are'} stored more than once (${f(r.dupBytes)}). <button class="menu_button phx-mini" data-mi="dedupe">Merge duplicates</button></div>` : '<div><small>✓ No duplicates.</small></div>'}
+          ${r.legacyFiles ? `<h4>Old layout: ${r.legacyFiles} files in ${r.legacy.length} folders</h4>
+            <small>Before 4.26 each character had up to four folders. Reorganize moves this chat's files into its own folder and the files every chat used into the library, merges duplicates, updates everything that points at them, and deletes each old copy only after the new one reads back the same. Other chats' old folders are moved when you open those chats.</small>
+            ${p ? `<div class="phx-plan"><b>Preview</b><ul>
+                <li>${p.toChat} files → <code>${esc(p.chatFolder)}</code></li><li>${p.toLibrary} files → <code>PhoneSim_library</code></li>
+                <li>${p.duplicates} duplicates merged (${f(p.saved)} freed of ${f(p.total)})</li>
+                ${p.idFixes.length ? `<li>Id spellings unified: ${esc(p.idFixes.join(', '))}</li>` : ''}
+                ${p.noOwner.length ? `<li>No matching character (kept under that name): ${esc(p.noOwner.join(', '))}</li>` : ''}
+                ${p.refs ? `<li>${p.refs} files are referenced by this chat's phones; those references are updated</li>` : ''}
+                ${p.skipped.length ? `<li>Left for later (other chats): ${p.skipped.map(x => esc(x.folder)).join(', ')}</li>` : ''}
+                ${p.failed.length ? `<li class="phx-warn">${p.failed.length} files could not be read and stay where they are</li>` : ''}
+              </ul>${p.moves.length ? '<button class="menu_button" data-mi="reorgapply">✓ Reorganize now</button>' : '<small>Nothing to move for this chat.</small>'}</div>`
+            : '<button class="menu_button" data-mi="reorgplan">🔍 Preview Reorganize</button>'}` : '<div><small>✓ No files left in the old layout.</small></div>'}
+          ${st.last && st.last.errors && st.last.errors.length ? `<details><summary class="phx-warn">${st.last.errors.length} files could not be moved</summary><small>${st.last.errors.map(esc).join('<br>')}</small></details>` : ''}
+          ${(r.others || []).length ? `<h4>Other chats' folders</h4>${r.others.map(o => `<div class="phx-row"><span style="flex:1"><code>${esc(o.folder)}</code> · ${o.files} files · ${esc(o.name)}${o.exists === false ? ' · <b class="phx-warn">chat not found</b>' : o.exists ? ' · chat exists' : ''}</span>${o.exists === true ? '' : `<button class="menu_button phx-mini phx-danger" data-mi="delchatfolder" data-folder="${esc(o.folder)}">🗑 Delete</button>`}</div>`).join('')}` : ''}
+          <div class="phx-row"><button class="menu_button phx-mini" data-mi="split" title="For a branch: copy the shared pictures into a folder for this chat only">✂ Split this chat's pictures from its branch family</button></div>
+          ${st.busy ? `<div class="phx-stbusy">⏳ ${esc(st.busy)}</div>` : ''}
+        </div>`;
+    }
     function createForm() {
         const c = ui.cf;
         return `<div class="phx-note phx-create"><b>＋ Create a picture with AI</b> <small>One phone AI call writes the prompt and the file name, one image call paints it. It is saved under the naming schema.</small>
@@ -228,12 +259,16 @@ export function renderImagesTab(host, api, ui) {
     host.addEventListener('change', async ev => {
         const t = ev.target;
         const cardEl = t.closest('[data-key]');
+        if (t.dataset.mwhere !== undefined && cardEl) { busy = t.value === 'library' ? 'Moving it to the library…' : 'Moving it into this chat…'; draw(); try { await api.refileMedia(cardEl.dataset.key, t.value); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } busy = ''; return after(); }
+        if (t.dataset.mi === 'shrink') { s.photos.shrink = t.checked; api.saveSettings(); return; }
+        if (t.dataset.mi === 'shrinkmax') { s.photos.shrinkMax = Math.max(512, Math.min(8192, Number(t.value) || 2048)); api.saveSettings(); return; }
         if (t.dataset.mf && cardEl) {
             const f = t.dataset.mf; let val = t.value;
             if (f === 'tags' || f === 'situation') val = val.split(/[,]+/).map(x => x.trim().toLowerCase()).filter(Boolean);
+            if (f === 'notBefore') val = Number(val) > 0 ? Math.round(Number(val)) : null;
             const cur = lib.byKey.get(cardEl.dataset.key);
             await lib.setOverride(cardEl.dataset.key, { [f]: val });
-            if ((f === 'chat' || f === 'role') && cur && cur.src === 'phonesim') { busy = 'Moving it to the right folder…'; draw(); try { await api.refileMedia(cardEl.dataset.key); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } busy = ''; }
+            if (f === 'chat' && cur && cur.src === 'phonesim') { busy = 'Moving it to the right folder…'; draw(); try { await api.refileMedia(cardEl.dataset.key); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } busy = ''; }
             if (f === 'desc' || f === 'tags') { api.rebuildEngine(); return; } // keep focus while typing through cards
             return after();
         }
@@ -346,10 +381,27 @@ export function renderImagesTab(host, api, ui) {
             }
             if (a === 'tidy') {
                 const list = await api.tidyMedia({ dry: true });
-                const ok = await ctx().callGenericPopup(`<h3>🧹 Tidy ${list.length} pictures?</h3><p>Copies each matched picture into <code>user/images/PhoneSim_&lt;character&gt;/</code> with a phone name (profile__avatar, photo__…). Your descriptions, tags and share settings carry over. <b>The originals stay where they are.</b> You can delete them afterwards with "Remove originals".</p>`, ctx().POPUP_TYPE.CONFIRM);
+                const ok = await ctx().callGenericPopup(`<h3>🧹 Move ${list.length} pictures into this chat?</h3><p>Each matched picture is written into <code>user/images/${esc(api.state.store.chatFolder)}/</code> with a phone name, read back to check it, and then <b>the original in your own folder is deleted</b>, so every picture exists once. Pictures already saved there are reused. Your descriptions, tags and share settings carry over.</p>`, ctx().POPUP_TYPE.CONFIRM);
                 if (!ok) return;
-                busy = `Copying ${list.length} pictures…`; draw();
-                const n = await api.tidyMedia(); busy = ''; toastr.success(`${n} pictures copied into PhoneSim folders.`, 'Phone Sim'); return after();
+                busy = `Moving ${list.length} pictures…`; draw();
+                const n = await api.tidyMedia(); const d = await api.removeTidiedOriginals(); busy = ''; toastr.success(`${n} pictures moved into this chat; ${d} originals removed.`, 'Phone Sim'); return after();
+            }
+            if (a === 'storage') { ui.storage = ui.storage ? null : { loading: true }; draw(); if (ui.storage) { try { ui.storage = { report: await api.storageReport() }; } catch (e) { ui.storage = { error: String(e.message || e) }; } draw(); } return; }
+            if (a === 'reorgplan') { ui.storage.busy = 'Checking every old file (fingerprints)…'; draw(); try { ui.storage.plan = await api.reorganizePlan(); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } ui.storage.busy = ''; return draw(); }
+            if (a === 'reorgapply' && ui.storage.plan) {
+                ui.storage.busy = 'Reorganizing…'; draw();
+                try { const r = await api.reorganizeApply(ui.storage.plan, (i, n) => { const el = host.querySelector('.phx-stbusy'); if (el) el.textContent = `⏳ Reorganizing ${i} of ${n}…`; }); toastr.success(`${r.moved} moved, ${r.merged} duplicates merged, ${ui.storage.report.fmt(r.freed)} freed.${r.errors.length ? ` ${r.errors.length} could not be moved (see the list).` : ''}`, 'Phone Sim'); ui.storage = { report: await api.storageReport(), last: r }; } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); ui.storage.busy = ''; }
+                return after();
+            }
+            if (a === 'dedupe') { ui.storage.busy = 'Merging duplicates…'; draw(); try { const r = await api.mergeDuplicates(); toastr.success(`${r.merged} duplicates merged, ${ui.storage.report.fmt(r.freed)} freed.`, 'Phone Sim'); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } ui.storage = { report: await api.storageReport() }; return after(); }
+            if (a === 'delchatfolder') {
+                const f = mi.dataset.folder; const row = (ui.storage.report.others || []).find(x => x.folder === f); if (!row) return;
+                const ok = await ctx().callGenericPopup(`<h3>Delete ${row.files} pictures of “${esc(row.name)}”?</h3><p>This removes <code>${esc(f)}</code> and its picture index. ${row.exists === false ? 'That chat was not found in SillyTavern.' : 'Make sure that chat is really gone: its phones lose these pictures.'} It can't be undone.</p>`, ctx().POPUP_TYPE.CONFIRM);
+                if (!ok) return; const n = await api.deleteChatFolder(f); toastr.success(`${n} files deleted.`, 'Phone Sim'); ui.storage = { report: await api.storageReport() }; return draw();
+            }
+            if (a === 'split') {
+                const ok = await ctx().callGenericPopup(`<h3>Give this chat its own copy of its pictures?</h3><p>Branches share the folder of the chat they came from, so nothing is stored twice. Splitting copies the ${ui.storage.report.chat.files} pictures (${ui.storage.report.fmt(ui.storage.report.chat.size)}) into a new folder for this chat only, so the two timelines are fully separate. It uses that much more disk.</p>`, ctx().POPUP_TYPE.CONFIRM);
+                if (!ok) return; ui.storage.busy = 'Copying…'; draw(); try { const n = await api.splitPictures(); toastr.success(`${n} pictures copied; this chat now has its own folder.`, 'Phone Sim'); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } ui.storage = { report: await api.storageReport() }; return after();
             }
             if (a === 'rmorig') {
                 const n0 = Object.keys(lib.store.tidied || {}).length;

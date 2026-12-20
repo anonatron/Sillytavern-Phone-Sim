@@ -1,13 +1,13 @@
 // Image store: knows which files exist in the PhoneSim folders and picks the best one for a request.
 //
-// Folders (SillyTavern's image API allows one level, so the scope is in the folder name):
-//   PhoneSim_<chatKey>_<owner>/   this chat (owner = character id or "shared")
-//   PhoneSim_<owner>/             the story / all chats
-//   PhoneSim_shared/              global (memes, overlays, ui)
-// File names are levels joined by "__". A request names the levels it needs (e.g. ["profile", "avatar"]);
+// Folders (v4.26, see vault.js): PhoneSim_chat_<chat id>/ (this chat) and PhoneSim_library/ (opt-in, every chat).
+// File names start with the owner: <owner>__<levels>. Pre-4.26 folders (PhoneSim_<chatKey>_<owner>, PhoneSim_<owner>)
+// are still read, after the new ones, until Reorganize moves their files.
+// Levels are joined by "__". A request names the levels it needs (e.g. ["profile", "avatar"]);
 // any extra level in a file name is a condition (app id, day/night, screen effect, event id, quest stage…)
 // that must be active for the file to be used. The file with the most matching conditions wins.
 
+import { chatFolder, LIB_FOLDER, isNewFolder, ownerTag, keyOf } from './vault.js';
 const ctx = () => SillyTavern.getContext();
 const EXT_RE = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
 
@@ -21,8 +21,12 @@ export function chatKeyFor(chatId) {
 export const folderFor = (scope, owner, chatKey) => scope === 'chat' ? `PhoneSim_${chatKey}_${owner || 'shared'}` : `PhoneSim_${owner || 'shared'}`;
 
 export class ImageStore {
-    constructor() { this.folders = null; this.files = new Map(); this.loading = null; this.chatKey = ''; this.onChange = null; }
-    setChat(chatKey) { if (chatKey !== this.chatKey) { this.chatKey = chatKey; } }
+    constructor() { this.folders = null; this.files = new Map(); this.loading = null; this.chatKey = ''; this.chatId = ''; this.onChange = null; this.aliases = new Map(); }
+    /** Other names a stored file answers to (one file, several roles: e.g. a photo that is also someone's avatar). files index: { key: { aliases: [name.ext] } } */
+    setAliases(filesIndex) { const a = new Map(); for (const [k, f] of Object.entries(filesIndex || {})) { if (!f || !Array.isArray(f.aliases) || !f.aliases.length) continue; let s = String(k).replace(/^\/user\/images\//, ''); try { s = decodeURIComponent(s); } catch (e) { /* keep */ } const i = s.indexOf('/'); if (i < 0) continue; const folder = s.slice(0, i), real = s.slice(i + 1); const m = a.get(folder) || new Map(); f.aliases.forEach(n => m.set(n, real)); a.set(folder, m); } this.aliases = a; }
+    /** chatKey: the pre-4.26 key (old folders); chatId: the picture id kept in the chat's metadata. */
+    setChat(chatKey, chatId = '') { this.chatKey = chatKey; this.chatId = chatId; }
+    get chatFolder() { return this.chatId ? chatFolder(this.chatId) : ''; }
     /** Read which PhoneSim folders exist and their files (one request per existing folder). */
     async refresh() {
         if (this.loading) return this.loading;
@@ -53,23 +57,35 @@ export class ImageStore {
         if (!this.folders) return '';
         const want = need.map(x => String(x).toLowerCase());
         const act = new Set(tokens.map(t => String(t).toLowerCase()));
-        const order = [folderFor('chat', owner, this.chatKey), folderFor('story', owner)];
-        if (owner !== 'shared') order.push(folderFor('chat', 'shared', this.chatKey), folderFor('story', 'shared'));
-        // the file with the most matching conditions wins; on a tie, the more specific folder (this chat first)
+        const tag = ownerTag(owner);
+        // [folder, owner level the file name must start with ('' = none: pre-4.26 folders)]
+        const order = [];
+        if (this.chatFolder) order.push([this.chatFolder, tag]);
+        order.push([LIB_FOLDER, tag]);
+        if (tag !== '_shared') { if (this.chatFolder) order.push([this.chatFolder, '_shared']); order.push([LIB_FOLDER, '_shared']); }
+        const lo = owner && owner !== 'shared' ? owner : 'shared';
+        order.push([folderFor('chat', lo, this.chatKey), ''], [folderFor('story', lo), '']);
+        if (lo !== 'shared') order.push([folderFor('chat', 'shared', this.chatKey), ''], [folderFor('story', 'shared'), '']);
+        // the file with the most matching conditions wins; on a tie, the earlier folder (this chat, then library, then old folders)
         let win = null, winScore = -1;
-        for (const f of order) {
-            const list = this.files.get(f); if (!list || !list.length) continue;
+        for (const [f, own] of order) {
+            const al = this.aliases.get(f); const list = al ? [...(this.files.get(f) || []), ...[...al.keys()].filter(n => (this.files.get(f) || []).includes(al.get(n)))] : this.files.get(f); if (!list || !list.length) continue;
             let best = null, bestScore = -1;
             for (const file of list) {
-                const parts = file.replace(EXT_RE, '').toLowerCase().split('__');
+                let parts = file.replace(EXT_RE, '').toLowerCase().split('__');
+                if (own) { if (parts[0] !== own) continue; parts = parts.slice(1); }
                 const pool = [...parts]; let ok = true;
                 for (const w of want) { const i = pool.indexOf(w); if (i < 0) { ok = false; break; } pool.splice(i, 1); }
                 if (!ok) continue;
                 if (pool.some(p => !act.has(p))) continue; // a condition that isn't active
                 if (pool.length > bestScore) { best = file; bestScore = pool.length; }
             }
-            if (best && bestScore > winScore) { win = `/user/images/${encodeURIComponent(f)}/${encodeURIComponent(best)}`; winScore = bestScore; }
+            if (best && bestScore > winScore) { win = keyOf(f, (al && al.get(best)) || best); winScore = bestScore; }
         }
         return win || '';
     }
+    /** Every file in the new-layout folders this chat reads: [{ folder, file, key }]. */
+    mine() { const out = []; for (const f of [this.chatFolder, LIB_FOLDER]) if (f) (this.files.get(f) || []).forEach(file => out.push({ folder: f, file, key: keyOf(f, file) })); return out; }
+    has(folder, file) { return (this.files.get(folder) || []).includes(file); }
+    remove(folder, file) { const l = this.files.get(folder); if (l) this.files.set(folder, l.filter(x => x !== file)); }
 }
