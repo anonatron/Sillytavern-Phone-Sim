@@ -1,0 +1,881 @@
+/**
+ * Phone Sim engine: the v3 Tampermonkey script's parser + renderer, turned into a factory.
+ *
+ *   const eng = createEngine(story, { baseImgPath, settings });
+ *   const th  = eng.parseThread(rawPhoneScript, narrationText);
+ *   const html = eng.renderPhone(th, { prior, history, live, interactive });
+ *   iframe.srcdoc = eng.buildSrcdoc('PHONE', html);
+ *
+ * `story` has the same shape as a library (see preset-default.js: characters, groups, apps, emoji banks ...).
+ * Nothing in here touches SillyTavern: history comes in through ctx, so it can come from the memory file.
+ */
+import { PHONE_CSS_FN } from './phone-css.js';
+import { iframeMain } from './phone-runtime.js';
+
+// Image layout inside SillyTavern's user/images/ (one folder level: ST's image API can't make deeper folders,
+// so the rest of the hierarchy is in the file name, separated by "__"):
+//   PhoneSim_shared/   meme__<id>.gif · overlay__<fx>.gif · photo__<id>.jpg · ui__typing.gif · event__<event>__<condition>__<name>.png
+//   PhoneSim_<charId>/ profile__avatar.png · profile__wallpaper-day.jpg · profile__wallpaper-night.jpg · photo__<id>.jpg
+//                      post__<id>.png · news__<id>.png · event__<event>__<condition>__<name>.png
+// {id} = character id (or photo/meme id), {owner} = the character the photo belongs to.
+export const DEFAULT_PATHS = {
+    avatar: 'PhoneSim_{id}/profile__avatar.png',
+    bgDay: 'PhoneSim_{id}/profile__wallpaper-day.jpg',
+    bgNight: 'PhoneSim_{id}/profile__wallpaper-night.jpg',
+    social: 'PhoneSim_{owner}/photo__{id}.jpg',
+    socialShared: 'PhoneSim_shared/photo__{id}.jpg',
+    meme: 'PhoneSim_shared/meme__{id}.gif',
+    overlay: 'PhoneSim_shared/overlay__{id}.gif',
+    typing: 'PhoneSim_shared/ui__typing.gif',
+    memeFallback: 'PhoneSim_shared/meme__default.gif',
+    memePlaceholder: 'PhoneSim_shared/ui__meme-placeholder.gif',
+};
+/** Paths used before v4.7 (for the move guide and old saved settings). */
+export const LEGACY_PATHS = {
+    avatar: 'Avatars/phone-avatar-{id}-social.png', bgDay: 'PhoneTextBackground/phone-bg-{id}-day.jpg', bgNight: 'PhoneTextBackground/phone-bg-{id}-night.jpg',
+    meme: 'Social/Meme/meme-{id}.gif', social: 'Social/Social_Images/social-{id}.jpg', overlay: 'Overlays/phone-overlay-{id}.gif',
+    typing: 'Special-Content/Special-Chat/phone-text-typing.gif', memeFallback: 'Social/Meme/meme-default.gif', memePlaceholder: 'Special-Content/Special-Chat/meme-placeholder.gif',
+};
+
+export const DEFAULT_ENGINE_SETTINGS = {
+    phoneLinesVisible: 5,
+    historyLines: 24,
+    liveReveal: true,
+    liveRevealCount: 3,
+    autoWeather: true,
+    autoHackFx: true,
+    flavorChats: 4, fillerMode: 'ai',
+    readReceipts: true,
+};
+
+export const GROUP_VIBES = [['friends', 'Friends'], ['work', 'Work'], ['family', 'Family'], ['team', 'Class / team'], ['open', 'Open group (strangers)'], ['interest', 'Interest forum'], ['fandom', 'Fandom'], ['secret', 'Secret / burner'], ['custom', 'Custom']];
+const VIBE_LABEL = v => (GROUP_VIBES.find(x => x[0] === v) || [v, v])[1];
+export const FX_TAGS = ['RAIN', 'TEARS', 'SNOW', 'BROKEN', 'LOWBATT', 'DEAD', 'NOSIGNAL', 'HACK', 'GLITCH', 'LOCK'];
+export const TAG_ALIASES = {
+    STORM: 'RAIN', CRACK: 'BROKEN', CRACKED: 'BROKEN', SMASHED: 'BROKEN',
+    CRY: 'TEARS', CRYING: 'TEARS', LOCKED: 'LOCK', BUZZ: 'LOCK', DIED: 'DEAD', NOSERVICE: 'NOSIGNAL', OFFLINE: 'NOSIGNAL', HACKED: 'HACK',
+};
+
+/* ---------------- B – helpers (pure) ---------------- */
+export const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+export const norm = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]+/g, '');
+/** An app item whose text carries a photo tag ("… [SOCIAL:beach-selfie]"): move the photo into its img field. */
+const PHOTO_TAG_RE = /\s*\[(?:SOCIAL|PHOTO|IMG|IMAGE)\s*:\s*([^\]]+)\]\s*/gi;
+export function liftPhoto(it) {
+    if (!it || typeof it !== 'object' || Array.isArray(it)) return it;
+    for (const k of ['text', 'body', 'caption', 'snippet']) {
+        if (typeof it[k] !== 'string' || !/\[(?:SOCIAL|PHOTO|IMG|IMAGE)\s*:/i.test(it[k])) continue;
+        it[k] = it[k].replace(PHOTO_TAG_RE, (m0, id) => { if (!it.img) it.img = id.trim().replace(/^"|"$/g, ''); return ' '; }).replace(/\s{2,}/g, ' ').trim();
+    }
+    return it;
+}
+export const slug = s => String(s || '').toLowerCase().replace(/['"]/g, '').replace(/[^a-z0-9]+/g, '').slice(0, 40);
+const pad2 = n => String(n).padStart(2, '0');
+const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
+const uniq = arr => [...new Set(arr)];
+const stripQuotes = s => String(s || '').trim().replace(/^["“”']+|["“”']+$/g, '');
+export function hash32(str) {
+    str = String(str || ''); let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0; }
+    return ('00000000' + h.toString(16)).slice(-8);
+}
+export function seeded(seedStr) { // deterministic random so background content does not reshuffle every re-render
+    let a = parseInt(hash32(seedStr), 16) >>> 0;
+    return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+const pick = (arr, rnd) => arr[Math.floor((rnd ? rnd() : Math.random()) * arr.length)];
+const shuffled = (arr, rnd) => arr.map(v => [rnd(), v]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+export const sanitizeRawText = raw => String(raw || '').replace(/<font[^>]*>/gi, '').replace(/<\/font>/gi, '').replace(/<br\s*\/?>/gi, '\n').trim();
+export const HEADER_RE = /\[\[\s*PHONE\s*:([^\]]+)\]\]|\[phone:([^\]]+)\]/i;
+const fill = (tpl, id, owner) => String(tpl).replace(/\{id\}/g, id).replace(/\{owner\}/g, owner || 'shared');
+const DEFAULT_PALETTE = { leftBg: 'rgba(49,187,255,.4)', leftBorder: '#7ce7ff', leftText: '#fafdff', rightBg: 'rgba(240,112,210,.4)', rightBorder: '#ff9ff5', rightText: '#fff5ff' };
+
+export function createEngine(story, opts = {}) {
+    story = story || {};
+    const W = Object.assign({ networkName: 'Net', startWeekday: 0, defaultWork: 'Work Portal', locations: [{ fromDay: 1, label: '' }], dayStartHour: 7, nightStartHour: 18, chatAppName: 'Messages', socialAppName: 'Social' }, story.world || {});
+    const S = Object.assign({}, DEFAULT_ENGINE_SETTINGS, opts.settings || {});
+    const PATH = Object.assign({}, DEFAULT_PATHS, opts.paths || {});
+    const BASE = opts.baseImgPath || 'user/images/';
+    const imgUrl = p => !p ? '' : /^(https?:|data:|blob:|\/)/i.test(p) ? p : BASE + p;
+    // generated pictures (Phase 5): photo id (lowercase) -> image path/url; wins over the Social_Images folder
+    const IMAGES = opts.images || {};
+    // a photo: generated picture > PhoneSim_<owner>/photo__<id> > PhoneSim_shared/photo__<id>
+    const photoUrls = (id, owner) => { const k = String(id || '').trim().toLowerCase(); const g = IMAGES[k]; if (g) return [imgUrl(g)]; if (/[/.]/.test(k)) return [imgUrl(id)]; const st = FIND(owner || 'shared', ['photo', k], toks()); if (st) return [st]; return [...new Set([owner ? imgUrl(fill(PATH.social, k, owner)) : null, imgUrl(fill(PATH.socialShared || PATH.social, k, 'shared'))].filter(Boolean))]; };
+    const photoUrl = (id, owner) => photoUrls(id, owner)[0];
+    const ST_AVATAR = opts.stAvatar || (() => '');
+    // image store lookup (per-chat folder > story folder > shared), with the conditions active while rendering
+    const FIND = opts.find || (() => '');
+    let CUR_TOKENS = [], CUR_APP = '';
+    const toks = () => CUR_APP ? [...CUR_TOKENS, ...CUR_APP.split(' ')] : CUR_TOKENS;
+    const ST_BG = opts.stBackground || '';
+    const TAG_ALIASES_ALL = Object.assign({}, TAG_ALIASES, story.tagAliases || {}); // a library can add its own, e.g. { FEATHER: 'MYFX' }
+    const TXTT = Object.assign({ typingMs: 180000, messageMs: 180000, interMs: 30000 }, story.txtt || {});
+    const EMOJI_BANK = story.emojiBank || {};
+    const EMOJI_TRIGGERS = Object.assign({}, story.emojiTriggers || {});
+    Object.keys(EMOJI_BANK).forEach(k => { if (!EMOJI_TRIGGERS[k]) EMOJI_TRIGGERS[k] = k; });
+    const REACTIONS = story.reactions || {};
+    const MEME_ALIASES = story.memeAliases || {};
+    const OVERLAY_FILES = story.overlayFiles || {};
+    const APPS = (story.apps || []).filter(a => !a.disabled);
+    const APP_SHORTCUTS = Object.assign({ NEWS: 'news', SEARCH: 'browser', WORK: 'work', NOTE: 'notes', POST: 'social', JOBS: 'jobs', GUILD: 'jobs' }, story.appShortcuts || {});
+    const FLAVOR = story.flavor || {};
+    const FLAVOR_PAIRS = story.flavorPairs || {};
+    const SYSTEM_IDS = new Set(story.systemIds || ['notification']);
+    const INTRUDER_IDS = new Set(story.intruderIds || ['unknown']);
+    const DAY_START_HOUR = W.dayStartHour, NIGHT_START_HOUR = W.nightStartHour, MIXED_FALLBACK = 'NIGHT';
+    const timeOfDayFromHour = h => (h >= DAY_START_HOUR && h < NIGHT_START_HOUR) ? 'DAY' : 'NIGHT';
+
+    /* ---------------- C – character lookup + chat resolver ---------------- */
+    const CHARACTERS = (story.characters || []).map(c => Object.assign({ aliases: [], rel: {}, nick: {}, overlays: [] }, JSON.parse(JSON.stringify(c))));
+    const CHAR_BY_KEY = {}, ALIAS = {};
+    CHARACTERS.forEach(c => { c.id = slug(c.id) || slug(c.name); if (!c.name) c.name = c.id.charAt(0).toUpperCase() + c.id.slice(1); if (!c.handle) c.handle = c.name; c.key = c.id.toUpperCase(); c.palette = Object.assign({}, DEFAULT_PALETTE, c.colors || {}); CHAR_BY_KEY[c.key] = c; });
+    const addAlias = (a, c) => { const n = norm(a); if (n && !ALIAS[n]) ALIAS[n] = c.key; };
+    CHARACTERS.forEach(c => [c.id, c.name, c.handle, ...(c.aliases || [])].forEach(a => addAlias(a, c)));
+    CHARACTERS.forEach(c => String(c.name || '').split(/\s+/).forEach(w => { if (w.length >= 4) addAlias(w, c); }));
+    const DEFAULT_CHAR = { key: 'DEFAULT', id: 'unknown', name: 'Chat', handle: 'Chat', aliases: [], rel: {}, nick: {}, overlays: [], palette: DEFAULT_PALETTE };
+
+    function getCharKnown(raw) { const k = ALIAS[norm(raw)]; return k ? CHAR_BY_KEY[k] : null; }
+    function getChar(raw) { // known character, or an on-the-fly one so new names never break a thread
+        const known = getCharKnown(raw); if (known) return known;
+        const display = String(raw || '').trim(); if (!display) return DEFAULT_CHAR;
+        const id = slug(display) || 'unknown';
+        const vKey = 'V_' + id.toUpperCase();
+        if (!CHAR_BY_KEY[vKey]) CHAR_BY_KEY[vKey] = { key: vKey, id, name: display, handle: display, aliases: [], rel: {}, nick: {}, overlays: [], palette: DEFAULT_PALETTE, virtual: true };
+        ALIAS[norm(display)] = ALIAS[norm(display)] || vKey;
+        return CHAR_BY_KEY[vKey];
+    }
+    const charById = id => CHAR_BY_KEY[String(id).toUpperCase()] || getChar(id);
+    // portrait: set in Phones & cast > the SillyTavern card/persona avatar (when the phone folder has none) > PhoneSim_<id>/profile__avatar
+    const avatarUrl = c => (c && c.avatar) ? imgUrl(c.avatar) : ((c && c.id && FIND(c.id, ['profile', 'avatar'], toks())) || ST_AVATAR(c) || imgUrl(fill(PATH.avatar, (c && (c.avatarId || c.id)) || 'unknown')));
+    function bgUrls(c) {
+        const id = (c && (c.avatarId || c.id)) || 'unknown';
+        // wallpaper layers: set/phone-folder wallpaper over the current SillyTavern chat background
+        const tail = ST_BG ? `'),url('${ST_BG}` : '';
+        const fd = c && c.id && !c.bgDay ? FIND(c.id, ['profile', 'wallpaper-day'], toks()) : '';
+        const fn = c && c.id && !c.bgNight && !c.bgDay ? (FIND(c.id, ['profile', 'wallpaper-night'], toks()) || fd) : '';
+        return { day: (fd || imgUrl((c && c.bgDay) || fill(PATH.bgDay, id))) + tail, night: (fn || imgUrl((c && (c.bgNight || c.bgDay)) || fill(PATH.bgNight, id))) + tail };
+    }
+    const REL_FLIP = { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' };
+    const hasNum = (c, id) => c && c.num && Object.prototype.hasOwnProperty.call(c.num, id) ? !!c.num[id] : !!(c && ((c.nick || {})[id] || (c.rel || {})[id]));
+    const dmTitle = (owner, other) => (owner.nick && owner.nick[other.id]) || other.handle || other.name;
+
+    const TEAMS = story.teams || {};
+    const GROUPS = (story.groups || []).map(g => ({ name: g.name, members: [...(g.members || [])] }));
+    GROUPS.forEach(g => {
+        g.members = uniq(g.members.flatMap(m => String(m).startsWith('@') ? (TEAMS[m.slice(1)] || []) : [slug(m)]));
+        g.real = g.members.filter(m => !SYSTEM_IDS.has(m)); g.set = new Set(g.real); g.key = norm(g.name);
+    });
+    const findGroup = name => GROUPS.find(g => g.key === norm(name)) || null;
+    function autoGroupName(ids, owner) {
+        const first = id => { const c = charById(id); return String(c.handle || c.name).split(/\s+/)[0]; };
+        const others = ids.filter(id => id !== owner.id);
+        return others.slice(0, 3).map(first).join(', ') + (others.length > 3 ? ' +' + (others.length - 3) : '');
+    }
+    // -> { kind:'group'|'dm'|'self', title, members, contact, ckey }
+    function resolveChat(owner, senderIds, override) {
+        let people = uniq([owner.id, ...senderIds]).filter(id => id && !SYSTEM_IDS.has(id));
+        const regulars = people.filter(id => !INTRUDER_IDS.has(id));
+        if (regulars.length >= 2) people = regulars; // sam + alex + unknown -> still the Sam/Alex chat
+        let g = null;
+        if (override) g = findGroup(override) || { name: override, real: people, auto: true, forced: true };
+        else if (people.length >= 2) {
+            let exact = null, best = null;
+            for (const gr of GROUPS) {
+                if (!people.every(p => gr.set.has(p))) continue;
+                if (gr.real.length === people.length) { exact = exact || gr; continue; }
+                if (people.length > 2 && (!best || gr.real.length < best.real.length)) best = gr;
+            }
+            g = exact || best || (people.length > 2 ? { name: autoGroupName(people, owner), real: people, auto: true } : null);
+        }
+        const members = g ? uniq([owner.id, ...g.real, ...people]) : people; // owner ALWAYS in the chat
+        if (members.length === 1) return { kind: 'self', title: 'Notes to self', members, contact: owner, ckey: 'D:' + owner.id };
+        if (members.length === 2 && !(g && g.forced)) {
+            const contact = charById(members.find(id => id !== owner.id));
+            return { kind: 'dm', title: g && !g.auto ? g.name : dmTitle(owner, contact), pairName: g && !g.auto ? g.name : null, members, contact,
+                ckey: 'D:' + [owner.id, contact.id].sort().join('+') };
+        }
+        return { kind: 'group', title: g.name, members, contact: null, ckey: 'G:' + norm(g.name), vibe: g.vibe || '' };
+    }
+
+    /* ---------------- emoji ---------------- */
+    function emojiForTrigger(key, rnd) {
+        const bank = EMOJI_BANK[EMOJI_TRIGGERS[String(key || '').trim().toLowerCase()]];
+        return bank && bank.length ? pick(bank, rnd) : '';
+    }
+    function applyEmoji(text, rnd) { // [angry] -> kaomoji. Leaves command tags and character names alone.
+        return String(text || '').replace(/\[([^\]]+)\]/g, (full, inner) => {
+            const k = inner.trim(), u = k.toUpperCase();
+            if (/^(MEME-|MECH-|SOCIAL[:-]|\+)/.test(u) || ['TXTT', 'TYPING', 'SOCEVT'].includes(u)) return full;
+            if (getCharKnown(k)) return full;
+            return emojiForTrigger(k, rnd) || full;
+        });
+    }
+    function reactionEmoji(k) { const t = String(k || '').trim(); return REACTIONS[t.toLowerCase()] || (/^[a-z0-9_-]+$/i.test(t) ? emojiForTrigger(t) || '👍' : t); }
+    const memePath = id => { const k = String(id).toUpperCase(); return imgUrl(fill(PATH.meme, MEME_ALIASES[k] || String(id).toLowerCase())); };
+
+    /* ---------------- D – parser ---------------- */
+    const MECH_RE = /^\[MECH-([A-Z0-9_]+)(?::\s*"([^"]*)")?\]$/i;
+    function detectMech(text) {
+        const t = String(text || '').trim(); let m = t.match(MECH_RE);
+        if (m) return { code: m[1].toUpperCase(), label: m[2] || '' };
+        m = t.match(/^\[(STATUS|EVENT)(?::\s*"([^"]*)")?\]$/i);
+        return m ? { code: m[1].toUpperCase(), label: m[2] || '' } : null;
+    }
+    function detectMeme(text) {
+        const s = String(text || '').trim(), Q = '["“”]', CAP = '([^"“”]*)';
+        let m = s.match(new RegExp('\\[MEME-([A-Za-z0-9_-]+)\\]\\s*' + Q + CAP + Q + '(?:\\s*' + Q + CAP + Q + ')?', 'i'));
+        if (m) return { template: m[1].toUpperCase(), top: m[2] || '', bottom: m[3] || '' };
+        m = s.match(/^\[MEME-([A-Za-z0-9_-]+)\]$/i);
+        return m ? { template: m[1].toUpperCase(), top: '', bottom: '' } : null;
+    }
+    function detectSocial(text) {
+        const s = String(text || '').trim(); const m = s.match(/^\[SOCIAL[:\-]\s*([^\]]+)\]$/i);
+        if (m && m[1].trim()) return { type: 'IMAGE', trigger: m[1].trim().replace(/\s+/g, '-') };
+        return /^\[SocEVT\]$/i.test(s) ? { type: 'EVENT' } : null;
+    }
+    const EVENT_RE = /^\[(DAY|CALL|ALERT|BLOCK|BLOCKED|UNSENT|DRAFT|LOC|CRACK|WEATHER|FX|APP|NEWS|SEARCH|WORK|NOTE|POST|JOBS|GUILD)(?::\s*([\s\S]*))?\]$/i;
+    function detectEvent(text) {
+        const m = String(text || '').trim().match(EVENT_RE); if (!m) return null;
+        const args = (m[2] || '').split('|').map(stripQuotes);
+        return { type: m[1].toUpperCase(), arg: args[0] || '', args };
+    }
+    function parseTimePrefix(body) { // "HH:MM(:SS)** rest" ; SS = reveal delay seconds for [TXTT]
+        const m = String(body || '').trim().match(/^(\d{1,2}):(\d{2})(?::(\d{1,3}))?\s*\*\*\s*([\s\S]*)$/);
+        if (!m) return null;
+        const h = clamp(parseInt(m[1], 10) || 0, 0, 23), mi = clamp(parseInt(m[2], 10) || 0, 0, 59);
+        const d = m[3] != null ? parseInt(m[3], 10) : null;
+        return { time: pad2(h) + ':' + pad2(mi), hour: h, delayMs: d != null && d >= 0 ? d * 1000 : null, rest: (m[4] || '').trim() };
+    }
+    function parseHeader(headerRaw) {
+        let h = String(headerRaw || '');
+        if (h.indexOf(':') === -1 && h.indexOf('-') !== -1) h = h.split('-').map(s => s.trim()).filter(Boolean).join(':');
+        const parts = h.split(':').map(s => s.trim()).filter(Boolean);
+        const owner = getChar(parts[0] || ''); let mode = null; const moods = []; const flags = {};
+        parts.slice(1).forEach(t => {
+            const eq = t.indexOf('=');
+            if (eq > 0) { flags[t.slice(0, eq).trim().toUpperCase()] = t.slice(eq + 1).trim(); return; }
+            let u = t.toUpperCase().replace(/[^A-Z_]/g, ''); u = TAG_ALIASES_ALL[u] || u;
+            if (!mode && (u === 'DAY' || u === 'NIGHT')) mode = u; else if (u) moods.push(u);
+        });
+        return { owner, mode, moods, flags };
+    }
+    function extractStoryDay(text) {
+        const t = String(text || ''); const m = t.match(/\[[^\]]*?\bDay\s+(\d+)\b[^\]]*\]/i) || t.match(/\bDay\s+(\d+)\b/i);
+        const n = m ? parseInt(m[1], 10) : NaN; return n > 0 ? n : null;
+    }
+
+    // ctxText = the whole chat message (narration) – used for "Day 12" and auto-weather.
+    function parseThread(rawIn, ctxText, popts) {
+        popts = popts || {};
+        const raw = sanitizeRawText(rawIn); if (!raw) return null;
+        const hm = raw.match(HEADER_RE); if (!hm) return null;
+        const head = parseHeader(hm[1] || hm[2]); const owner = head.owner;
+        const rnd = seeded(raw);
+        let after = raw.slice(hm.index + hm[0].length);
+        after = after.replace(/[ \t]*(\[[^\[\]\n]{1,40}\]\s*\d{1,2}:\d{2}(?::\d{1,3})?\s*\*\*)/g, '\n$1');
+
+        const messages = [], txBlocks = [], alerts = [], feeds = {};
+        const moods = new Set(head.moods); const senders = [];
+        let activeTx = null, lastSpeaker = owner, draft = null;
+        const feed = (id, item) => (feeds[id] || (feeds[id] = [])).push(item);
+        const lastMsg = () => { for (let i = messages.length - 1; i >= 0; i--) if (messages[i].kind !== 'event') return messages[i]; return null; };
+        const addReaction = (speaker, k) => { const t = lastMsg(); if (t) (t.reacts || (t.reacts = [])).push({ e: reactionEmoji(k), by: speaker.handle }); };
+        const newBlock = (speaker, typingMs) => {
+            activeTx = { id: 'tx-' + hash32(raw + txBlocks.length), initialSpeakerKey: speaker.key, typingMs: typingMs != null ? typingMs : TXTT.typingMs,
+                messageMs: TXTT.messageMs, interMs: TXTT.interMs, anchorIndex: messages.length, messageIndexes: [] };
+            txBlocks.push(activeTx);
+        };
+        const pushMsg = msg => { if (activeTx) { msg.txBlockId = activeTx.id; activeTx.messageIndexes.push(messages.length); } messages.push(msg); };
+
+        function handleEvent(ev, speaker, time) {
+            const base = { cfg: speaker, time: time || null, kind: 'event', ev: ev.type };
+            switch (ev.type) {
+                case 'CALL': {
+                    const [who, st] = ev.arg.split(':').map(s => s.trim()); let other = who ? getChar(who) : speaker; let state = (st || 'ring').toLowerCase();
+                    if (other.key === owner.key) { state = state === 'ring' ? 'outgoing' : state; other = speaker.key !== owner.key ? speaker : (charById(senders.find(id => id !== owner.id) || owner.id)); }
+                    if (!SYSTEM_IDS.has(other.id) && other.key !== owner.key) senders.push(other.id);
+                    messages.push(Object.assign(base, { other, state: /voice/.test(state) ? 'voicemail' : /miss/.test(state) ? 'missed' : /out|dial/.test(state) ? 'outgoing' : /decl|reject/.test(state) ? 'declined' : 'ring',
+                        transcript: ev.args[1] || '' }));
+                    break; }
+                case 'DAY': messages.push(Object.assign(base, { label: ev.args.join(' · ') })); break;
+                case 'ALERT': { const two = ev.args.length > 1; const a = { app: two ? ev.args[0] : 'Notification', text: two ? ev.args[1] : ev.args[0] }; alerts.push(a); messages.push(Object.assign(base, { alert: a })); break; }
+                case 'BLOCK': messages.push(Object.assign(base, { who: getChar(ev.arg || speaker.id) })); break;
+                case 'BLOCKED': messages.push(base); break;
+                case 'UNSENT': if (speaker.id && !SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id); pushMsg({ cfg: speaker, time, kind: 'unsent', ghost: ev.arg }); break;
+                case 'LOC': if (speaker.id && !SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id); pushMsg({ cfg: speaker, time, kind: 'loc', place: ev.arg || 'Shared location' }); break;
+                case 'DRAFT': draft = ev.arg; break;
+                case 'CRACK': moods.add('BROKEN'); break;
+                case 'WEATHER': case 'FX': ev.args.join(':').split(/[:,\s]+/).forEach(t => { let u = t.toUpperCase(); u = TAG_ALIASES_ALL[u] || u; if (u) moods.add(u); }); break;
+                case 'APP': feed(String(ev.args[0] || 'notes').toLowerCase(), ev.args.length > 2 ? ev.args.slice(1) : ev.args[1] || ''); break;
+                case 'SEARCH': feed('browser', [ev.args[0], ev.args[1] || '']); break;
+                case 'POST': feed('social', ev.args.length > 1 ? [ev.args[0], ev.args[1]] : [speaker.id, ev.args[0]]); break;
+                default: feed(APP_SHORTCUTS[ev.type] || 'notes', ev.arg);
+            }
+        }
+
+        for (const lineRaw of after.split(/\r?\n/)) {
+            const line = lineRaw.trim(); if (!line || /^```/.test(line)) continue;
+            const ev0 = detectEvent(line); if (ev0) { handleEvent(ev0, lastSpeaker, null); continue; }
+            const r0 = line.match(/^\[\+\s*([^\]]+)\]$/); if (r0) { addReaction(lastSpeaker, r0[1]); continue; }
+            const soc0 = detectSocial(line); if (soc0) { pushMsg({ cfg: lastSpeaker, time: null, kind: 'social', social: soc0 }); continue; }
+
+            const m = line.match(/^\[([^\]]+)\]\s*([\s\S]*)$/);
+            if (!m) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') last.text += '\n' + line; continue; }
+            const speakerRaw = m[1].trim(), body = m[2].trim(); const tp = parseTimePrefix(body);
+            if (speakerRaw.toUpperCase() === 'TXTT') { newBlock(lastSpeaker, tp && tp.delayMs); continue; }
+            if (!tp && !getCharKnown(speakerRaw)) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') last.text += '\n' + line; continue; }
+
+            const speaker = getChar(speakerRaw); lastSpeaker = speaker; if (!SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id);
+            const time = tp ? tp.time : null; let text = tp ? tp.rest : body;
+            if (/^\[TXTT\]$/i.test(text)) { newBlock(speaker, tp && tp.delayMs); continue; }
+            const ev = detectEvent(text); if (ev) { handleEvent(ev, speaker, time); continue; }
+            const r1 = text.match(/^\[\+\s*([^\]]+)\]$/); if (r1) { addReaction(speaker, r1[1]); continue; }
+            const r2 = text.match(/^([\s\S]*?)\s*\[\+\s*([^\]]+)\]\s*$/);
+            if (r2 && r2[1]) { addReaction(speaker, r2[2]); text = r2[1]; }
+
+            const msg = { cfg: speaker, time, hour: tp ? tp.hour : null, kind: 'text', text, src: text, delayMs: tp ? tp.delayMs : null };
+            if (/^\[TYPING\]$/i.test(text)) { msg.kind = 'typing'; msg.text = ''; }
+            else if ((msg.meme = detectMeme(text))) msg.kind = 'meme';
+            else if ((msg.mech = detectMech(text))) msg.kind = 'mech';
+            else if ((msg.social = detectSocial(text))) msg.kind = 'social';
+            else msg.text = applyEmoji(text, rnd);
+            pushMsg(msg);
+        }
+        if (!messages.length && !txBlocks.length && !draft && !Object.keys(feeds).length && !popts.allowEmpty) return null;
+        const withIds = String(head.flags.WITH || '').split(/[,+]/).map(x => x.trim()).filter(Boolean).map(x => getChar(x).id);
+
+        const hours = messages.filter(x => typeof x.hour === 'number').map(x => x.hour);
+        let mode = head.mode || 'DAY';
+        if (hours.length) { const a = timeOfDayFromHour(Math.min(...hours)), b = timeOfDayFromHour(Math.max(...hours)); mode = a === b ? a : MIXED_FALLBACK; }
+
+        const narr = String(ctxText || '').replace(raw, ' ');
+        if (S.autoWeather && !['RAIN', 'SNOW'].some(t => moods.has(t))) {
+            if (/\b(rain(ing|s|y|drops?)?|downpour|drizzl\w*|thunderstorm|storm(ing|y)?)\b/i.test(narr)) moods.add('RAIN');
+            else if (/\b(snow(ing|fall|flakes?)?|blizzard)\b/i.test(narr)) moods.add('SNOW');
+        }
+        if (S.autoHackFx && senders.some(id => INTRUDER_IDS.has(id))) moods.add('HACK');
+
+        const chat = resolveChat(owner, [...senders, ...withIds], head.flags.GROUP || head.flags.CHAT);
+        // a photo rule's "never share with": a picture never shows in a chat that has one of those people in it
+        const NEVER = story.photoNever || {};
+        if (Object.keys(NEVER).length) messages.forEach(mm => { if (mm.kind === 'social' && mm.social && mm.social.trigger) { const nv = NEVER[String(mm.social.trigger).toLowerCase()]; if (nv && nv.some(id => (chat.members || []).includes(id))) mm.social = { type: 'EVENT', trigger: '' }; } });
+        const day = head.flags.DAY ? parseInt(head.flags.DAY, 10) : extractStoryDay(ctxText || raw);
+        const lastTimed = [...messages].reverse().find(x => x.time);
+        return { owner, mode, moods: [...moods], flags: head.flags, chat, ckey: chat.ckey, alerts, feeds, txBlocks, messages, draft, raw,
+            day: Number.isFinite(day) ? day : null, headerTime: lastTimed ? lastTimed.time : null, seed: hash32(raw),
+            battery: moods.has('DEAD') ? 1 : moods.has('LOWBATT') ? 2 + Math.floor(rnd() * 8) : (head.flags.BATTERY ? clamp(parseInt(head.flags.BATTERY, 10) || 50, 1, 100) : 18 + Math.floor(rnd() * 80)) };
+    }
+
+    /* ---------------- E – summaries for the memory file ---------------- */
+    function summarize(th) {
+        const lines = th.messages.filter(m => ['text', 'meme', 'social', 'loc', 'unsent'].includes(m.kind) || (m.kind === 'event' && m.ev === 'CALL')).map(m => ({
+            sid: m.cfg.id, time: m.time || '',
+            text: m.kind === 'meme' ? `[meme: ${[m.meme.top, m.meme.bottom].filter(Boolean).join(' / ') || m.meme.template.toLowerCase()}]`
+                : m.kind === 'social' ? '📷 Photo' : m.kind === 'loc' ? '📍 ' + m.place
+                    : m.kind === 'unsent' ? '(unsent a message)'
+                        : m.kind === 'event' ? `📞 ${m.state} call${m.transcript ? ': “' + m.transcript + '”' : ''}` : m.text,
+        }));
+        return { ckey: th.ckey, kind: th.chat.kind, title: th.chat.title, pairName: th.chat.pairName || null, members: th.chat.members, owner: th.owner.id, lines, time: th.headerTime || '', day: th.day };
+    }
+
+    /* ---------------- F – renderer ---------------- */
+    const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    function locationForDay(d) { const L = W.locations && W.locations.length ? W.locations : [{ fromDay: 1, label: '' }]; let label = L[0].label; if (d) L.forEach(l => { if (d >= l.fromDay) label = l.label; }); return label; }
+    const imgFallbackAttr = `onerror="var s=this.dataset;if(!s.a){s.a=1;this.src='${esc(imgUrl(PATH.memeFallback))}'}else if(!s.b){s.b=1;this.src='${esc(imgUrl(PATH.memePlaceholder))}'}else{this.onerror=null}"`;
+    const hideImg = 'onerror="this.style.visibility=\'hidden\'"';
+    const ava = (c, cls) => `<div class="${cls}"><img src="${esc(avatarUrl(c))}" alt="" ${hideImg}><b>${esc(c.emoji || String(c.handle || c.name || '?').trim().charAt(0).toUpperCase())}</b></div>`;
+
+    const innerMeme = m => `<div class="qt-meme-card"><img class="qt-meme-img" src="${esc(memePath(m.template))}" alt="" ${imgFallbackAttr}><div class="qt-meme-caption-top">${esc(m.top)}</div><div class="qt-meme-caption-bottom">${esc(m.bottom)}</div></div>`;
+    function innerMech(mech) {
+        const c = mech.code; const desc = mech.label || (c === 'D20' ? 'Roll a D20 check.' : c === 'D100' ? 'Roll a D100 check.' : c === 'STATUS' ? 'Status updated.' : c === 'EVENT' ? 'Event hook active.' : 'Custom mech.');
+        return `<div class="qt-mech-chip" data-mech-code="${esc(c)}" data-mech-roll="pending"><span class="qt-mech-code">${esc(c)}</span><span class="qt-mech-text">${esc(desc)}</span></div>`;
+    }
+    const innerSocial = (trigger, owner) => { const u = photoUrls(trigger, owner); return `<figure class="qt-social-card"><img class="qt-social-img" src="${esc(u[0])}" data-fb="${esc(u[1] || '')}" alt="${esc(trigger)}" onerror="if(this.dataset.fb){this.src=this.dataset.fb;this.dataset.fb=''}else{this.closest('.qt-bubble').classList.add('qt-photo-missing');this.remove()}"><figcaption>📷 ${esc(String(trigger).replace(/[-_]+/g, ' '))}</figcaption></figure>`; };
+    const innerLoc = place => `<div class="qt-map"><div class="qt-map-grid"></div><div class="qt-map-pin">📍</div></div><div class="qt-map-label">${esc(place)}<small>Shared location · Live</small></div>`;
+
+    function bubbleRow(ownerKey, msg, inner, cls, meta) {
+        const own = msg.cfg.key === ownerKey, side = own ? 'right' : 'left';
+        const reacts = msg.reacts && msg.reacts.length ? `<div class="qt-reacts" title="${esc(msg.reacts.map(r => r.by).join(', '))}">${msg.reacts.map(r => esc(r.e)).join('')}</div>` : '';
+        const metaTxt = [msg.time, meta].filter(Boolean).join(' · ');
+        const raw = msg.kind === 'text' ? (msg.src != null ? msg.src : msg.text) : msg.kind === 'social' && msg.social ? '[SOCIAL:' + msg.social.trigger + ']' : null;
+        const editable = raw != null && msg.cfg && msg.cfg.id ? ` data-who="${esc(msg.cfg.id)}" data-raw="${esc(raw)}"` : '';
+        return `<div class="qt-row qt-row--${side}">${own ? '' : ava(msg.cfg, 'qt-avatar-bubble')}<div class="qt-bubble ${cls || ''}"${editable}><div class="qt-author">${esc(msg.cfg.handle)}</div>${inner}${reacts}</div></div>` +
+            (metaTxt ? `<div class="qt-row-meta qt-row-meta--${side}${/Not delivered/.test(meta || '') ? ' is-fail' : ''}">${esc(metaTxt)}</div>` : '');
+    }
+    const sysRow = (html, cls) => `<div class="qt-row qt-row--system"><div class="qt-bubble qt-bubble--system ${cls || ''}">${html}</div></div>`;
+
+    function callRow(msg, ownerKey, owner) {
+        const o = msg.other, t = msg.time ? ' · ' + esc(msg.time) : '', nm = owner ? dmTitle(owner, o) : o.handle;
+        const data = `data-name="${esc(nm)}" data-ava="${esc(avatarUrl(o))}" data-transcript="${esc(msg.transcript || '')}"`;
+        if (msg.state === 'outgoing') return sysRow(`📞 Outgoing call to ${esc(o.handle)}${t}${msg.transcript ? `<div class="qt-vm-text">“${esc(msg.transcript)}”</div>` : ''}`);
+        if (msg.state === 'missed') return sysRow(`<span class="qt-red">📵 Missed call</span> from ${esc(o.handle)}${t}`, 'qt-call-log');
+        if (msg.state === 'declined') return sysRow(`📵 Declined call from ${esc(o.handle)}${t}`);
+        if (msg.state === 'voicemail') return sysRow(`<details><summary>📼 Voicemail from ${esc(o.handle)}${t} ▸</summary><div class="qt-vm-text">“${esc(msg.transcript || '…')}”</div></details>`, 'qt-call-log');
+        return `<div class="qt-row qt-row--system"><div class="qt-call glass" data-state="ring" ${data}>${ava(o, 'qt-call-ava')}<div class="qt-call-info"><div class="qt-call-name">${esc(o.handle)}</div><div class="qt-call-status">Incoming call…${t}</div></div><button class="qt-btn qt-btn--green" data-act="opencall">✆</button></div></div>`;
+    }
+
+    function renderMessage(ownerKey, msg, meta) {
+        if (msg.kind === 'event') {
+            if (msg.ev === 'DAY') return msg.label ? `<div class="qt-divider qt-daystamp">${esc(msg.label)}</div>` : '';
+            if (msg.ev === 'CALL') return callRow(msg, ownerKey, CHAR_BY_KEY[ownerKey]);
+            if (msg.ev === 'ALERT') return sysRow('🔔 ' + esc(msg.alert.app) + ' · ' + esc(msg.alert.text));
+            if (msg.ev === 'BLOCK') return sysRow('🚫 ' + (msg.cfg.key === ownerKey ? 'You' : esc(msg.cfg.handle)) + ' blocked ' + esc(msg.who.handle), 'qt-bubble--danger');
+            if (msg.ev === 'BLOCKED') return sysRow('⚠️ This contact is no longer receiving your messages.', 'qt-bubble--danger');
+            return '';
+        }
+        switch (msg.kind) {
+            case 'meme': return bubbleRow(ownerKey, msg, innerMeme(msg.meme), 'qt-bubble--meme', meta);
+            case 'mech': return bubbleRow(ownerKey, msg, innerMech(msg.mech), 'qt-bubble--mech');
+            case 'loc': return bubbleRow(ownerKey, msg, innerLoc(msg.place), 'qt-bubble--loc', meta);
+            case 'unsent': return sysRow(`<span class="qt-unsent" data-ghost="${esc(msg.ghost || '')}">${msg.cfg.key === ownerKey ? 'You unsent a message' + (msg.ghost ? ' <u>· tap</u>' : '') : esc(msg.cfg.handle) + ' unsent a message' + (msg.ghost ? ' <u>· you saw it</u>' : '')}</span>`);
+            case 'social': return msg.social.type === 'EVENT' ? sysRow('📷 (photo moment)') : bubbleRow(ownerKey, msg, innerSocial(msg.social.trigger, msg.cfg && msg.cfg.id), 'qt-bubble--social', meta);
+            case 'typing': return bubbleRow(ownerKey, msg, '<div class="qt-dots"><i></i><i></i><i></i></div>', 'qt-bubble--typing');
+            default: return bubbleRow(ownerKey, msg, `<div class="qt-text">${esc(msg.text)}</div>`, '', meta);
+        }
+    }
+
+    function renderTxtt(ownerKey, blk, messages) {
+        const typingSrc = imgUrl(PATH.typing);
+        let initial = CHAR_BY_KEY[blk.initialSpeakerKey] || DEFAULT_CHAR; const first = messages[blk.messageIndexes[0]]; if (first) initial = first.cfg;
+        const side = initial.key === ownerKey ? 'right' : 'left';
+        const parts = blk.messageIndexes.map((idx, rel) => { const msg = messages[idx]; if (!msg) return '';
+            return `<div class="qt-txtt-message" data-role="txtt-message" data-message-index="${rel}" data-speaker-key="${esc(msg.cfg.key)}" data-avatar-src="${esc(avatarUrl(msg.cfg))}" ${msg.delayMs != null ? `data-delay-ms="${msg.delayMs}"` : ''} style="display:none;">${renderMessage(ownerKey, msg, '')}</div>`; }).join('');
+        return `<div class="qt-txtt-block" data-txtt-id="${esc(blk.id)}" data-typing-ms="${blk.typingMs}" data-inter-message-ms="${blk.interMs}" data-message-ms="${blk.messageMs}" data-initial-speaker-key="${esc(initial.key)}" data-initial-avatar-src="${esc(avatarUrl(initial))}">
+    <div class="qt-txtt-anchor" data-role="txtt-anchor"></div>
+    <div class="qt-row qt-txtt-typing-row qt-row--${side}" data-role="txtt-typing-row"><div class="qt-avatar-bubble"><img class="qt-avatar-img" data-role="txtt-typing-avatar" src="${esc(avatarUrl(initial))}" alt=""></div>
+    <div class="qt-bubble qt-bubble--typing"><img class="qt-typing-img" data-role="txtt-typing-img" src="${esc(typingSrc)}" alt="typing" onerror="this.outerHTML='<div class=qt-dots><i></i><i></i><i></i></div>'"></div></div>
+    <div class="qt-txtt-messages">${parts}</div></div>`;
+    }
+
+    const REL_LABEL = { close: '❤ Close', friend: 'Friend', family: 'Family', work: 'Work', rival: 'Rival', teacher: 'Teacher', partner: '💍 Partner', ex: 'Ex', crush: '💘 Crush', enemy: 'Enemy', unknown: 'Unknown' };
+    // Messages list: current chat, every earlier chat from the memory file, then seeded background flavor
+    function buildChatList(th, ctx) {
+        const rnd = seeded(ctx.seed + 'chats'), owner = th.owner, list = []; const hiddenKeys = new Set(ctx.hiddenChats || []); // chats deleted on this phone: no filler stand-ins either
+        const titleFor = s => s.kind === 'group' ? s.title : s.kind === 'self' ? 'Notes to self' : (s.pairName || dmTitle(owner, charById(s.members.find(id => id !== owner.id))));
+        const dmOf = s => s.kind === 'dm' ? s.members.find(id => id !== owner.id) : null;
+        const lastTxt = [...th.messages].reverse().find(m => ['text', 'meme', 'social', 'loc'].includes(m.kind));
+        list.push({ cur: true, ckey: th.ckey, name: th.chat.title, cid: th.chat.kind === 'dm' ? th.chat.contact.id : null, time: th.headerTime || 'now', unread: 0,
+            preview: lastTxt ? (lastTxt.kind === 'text' ? lastTxt.text : lastTxt.kind === 'meme' ? '[meme]' : lastTxt.kind === 'loc' ? '📍 Location' : '📷 Photo') : '' });
+        const used = new Set([th.ckey]);
+        const maxStory = ctx.interactive ? 60 : 9;
+        for (const s of ctx.history) {
+            if (used.has(s.ckey) || list.length >= maxStory || !s.lines || !s.lines.length) continue; used.add(s.ckey);
+            list.push({ ckey: s.ckey, name: titleFor(s), cid: dmOf(s), lines: s.lines.slice(-30), time: s.time, tag: 'earlier in story', preview: s.lines[s.lines.length - 1].text, story: true });
+        }
+        const stamps = ['Yesterday', 'Mon', 'Sun', 'Fri', '2d', 'Last week'];
+        let n = 0; const usedSnips = new Set();
+        const relIds = shuffled(uniq([...Object.keys(owner.rel || {}), ...Object.keys(owner.num || {})]), rnd); const blIds = Object.keys((ctx.backlog && ctx.backlog.dms) || {});
+        for (const id of uniq([...blIds, ...relIds])) {
+            if (n >= S.flavorChats || list.length >= maxStory + 1) break;
+            const key = 'D:' + [owner.id, id].sort().join('+'); if (used.has(key) || hiddenKeys.has(key) || th.chat.members.includes(id) || !hasNum(owner, id)) continue;
+            const other = CHAR_BY_KEY[id.toUpperCase()]; if (!other) continue;
+            const pairPool = FLAVOR_PAIRS[[owner.id, id].sort().join('+')];
+            const own = ctx.backlog && ctx.backlog.dms && ctx.backlog.dms[id];
+            let lines;
+            if (own && own.length) lines = own.map(x => ({ sid: x.from === 'me' ? owner.id : id, text: x.text }));
+            else if (ctx.backlog && S.fillerMode !== 'canned') continue; // this phone has its own history: no canned stand-ins
+            else if (pairPool) lines = pick(pairPool, rnd).map(([who, t]) => ({ sid: who, text: t }));
+            else { const pool = FLAVOR[owner.rel[id]] || FLAVOR.friend; if (!pool || !pool.length) continue; const fresh = pool.filter(x => !usedSnips.has(x)); const snip = pick(fresh.length ? fresh : pool, rnd); usedSnips.add(snip);
+                lines = snip.map(([s, t]) => ({ sid: s === 'm' ? owner.id : id, text: t })); }
+            used.add(key); n++;
+            list.push({ ckey: key, name: dmTitle(owner, other), cid: id, lines, preview: lines[lines.length - 1].text, time: pick(stamps, rnd), unread: rnd() < .3 ? 1 + Math.floor(rnd() * 3) : 0, flavor: true });
+        }
+        const mine = GROUPS.filter(g => g.set.has(owner.id) && g.real.length >= 3 && !used.has('G:' + g.key) && !hiddenKeys.has('G:' + g.key));
+        const ownG = mine.find(g => ctx.backlog && ctx.backlog.groups && (ctx.backlog.groups[g.key] || []).length);
+        if (ownG) {
+            const others = ownG.real.filter(x => x !== owner.id);
+            const lines = ctx.backlog.groups[ownG.key].map(x => ({ sid: x.by && ownG.real.includes(x.by) ? x.by : pick(others, rnd), text: x.text }));
+            list.push({ ckey: 'G:' + ownG.key, name: ownG.name, lines, preview: lines[lines.length - 1].text, time: pick(stamps, rnd), unread: 2 + Math.floor(rnd() * 20), flavor: true });
+        } else if (mine.length && FLAVOR.group && FLAVOR.group.length && !(ctx.backlog && S.fillerMode !== 'canned')) {
+            const g = pick(mine, rnd), others = g.real.filter(x => x !== owner.id);
+            const lines = pick(FLAVOR.group, rnd).map(([, t]) => ({ sid: pick(others, rnd), text: t }));
+            list.push({ ckey: 'G:' + g.key, name: g.name, lines, preview: lines[lines.length - 1].text, time: pick(stamps, rnd), unread: 2 + Math.floor(rnd() * 20), flavor: true });
+        }
+        return list;
+    }
+    function buildContacts(th, chats) {
+        const owner = th.owner, ids = uniq([...[...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})].filter(id => hasNum(owner, id)), ...th.chat.members, ...chats.filter(c => c.cid).map(c => c.cid)])
+            .filter(id => id !== owner.id && !SYSTEM_IDS.has(id));
+        return ids.map(id => charById(id)).sort((a, b) => dmTitle(owner, a).localeCompare(dmTitle(owner, b)))
+            .map(c => { const r = ((c.rel || {})[owner.id]) || REL_FLIP[(owner.rel || {})[c.id]] || (owner.rel || {})[c.id] || ''; return { c, name: dmTitle(owner, c), rel: REL_LABEL[r] || r, chatIdx: chats.findIndex(x => x.cid === c.id) }; });
+    }
+
+    function feedItems(app, th, rnd, extraFeeds) {
+        const pushed = [...((extraFeeds && extraFeeds[app.id]) || []), ...(th.feeds[app.id] || [])];
+        if (pushed.length) return { items: pushed.slice(-20).reverse(), fresh: (th.feeds[app.id] || []).length };
+        return { items: app.pool ? shuffled(app.pool, rnd).slice(0, 4) : [], fresh: 0 };
+    }
+    // AI-built apps run in their own sandboxed frame (no access to SillyTavern). They can save state with
+    //   parent.postMessage({ phxApp: 'save', state: {...} }, '*')   and read it back from window.PHX.state
+    function customAppDoc(app, owner, state) {
+        const boot = { owner: { id: owner.id, name: owner.name, handle: owner.handle }, app: { id: app.id, label: app.label }, state: state || {}, data: app.data || {}, levers: app.levers || {}, names: app.data ? Object.fromEntries(CHARACTERS.map(c => [c.id, c.name])) : {} };
+        const helper = `window.PHX=${JSON.stringify(boot).replace(/</g, '\\u003c')};PHX.save=function(st){PHX.state=st;parent.postMessage({phxApp:'save',appId:PHX.app.id,state:st},'*')};PHX.act=function(text){parent.postMessage({phxApp:'act',appId:PHX.app.id,text:String(text)},'*')};PHX.send=function(kind,data){parent.postMessage({phxApp:String(kind),appId:PHX.app.id,data:JSON.parse(JSON.stringify(data||{}))},'*')};`;
+        return `<!doctype html><html><head><meta charset="utf-8"><style>:root{--accent:${app.color || '#8b5cf6'}}html,body{margin:0;padding:0;background:transparent;color:#f5f5ff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px}*{box-sizing:border-box}${app.css || ''}</style><script>${helper}<\/script></head><body>${app.html || ''}${app.js ? `<script>${String(app.js).replace(/<\/script/gi, '<\\/script')}<\/script>` : ''}</body></html>`;
+    }
+    const asObj = (it, keys) => {
+        if (it && typeof it === 'object' && !Array.isArray(it)) return liftPhoto(it);
+        const arr = Array.isArray(it) ? it : [it]; const o = {}; keys.forEach((k, i) => { if (arr[i] != null) o[k] = arr[i]; }); return o;
+    };
+    const hueOf = s => parseInt(hash32(s).slice(0, 4), 16) % 360;
+    const grad = s => { const h = hueOf(s); return `background-image:linear-gradient(135deg,hsl(${h},70%,45%),hsl(${(h + 50) % 360},70%,30%))`; };
+    const imgStyle = (img, seed, owner) => img ? `background-image:${photoUrls(img, owner).map(u => `url('${esc(u)}')`).join(',')},linear-gradient(135deg,#334,#556)` : grad(seed);
+    const AGO = ['just now', '12m', '1h', '3h', 'Today', 'Yesterday', '2d', 'Last week'];
+    const detailScreen = (id, title, body) => `<div class="qt-screen" data-screen="${esc(id)}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(title)}</b></div><div class="qt-pane">${body}</div></div>`;
+
+    function renderApp(app, th, rnd, socials, extraFeeds, ctx) {
+        const owner = th.owner, A = app.id, accent = `--qa-accent:${app.color || '#4aa3ff'}`;
+        const bar = `<div class="qt-appbar glass" style="${accent}"><span data-go="back">‹</span><b>${esc(app.label)}</b>${app.custom ? '<small>✨</small>' : ''}</div>`;
+        const wrap = (body, extra) => `<div class="qt-screen" data-screen="${esc(A)}" style="${accent}">${bar}<div class="qt-pane" style="padding:0">${body}</div></div>${extra || ''}`;
+        if (app.custom) return `<div class="qt-screen" data-screen="${esc(A)}">${bar}<div class="qt-pane qt-pane--app"><iframe class="qt-appframe" sandbox="allow-scripts" srcdoc="${esc(customAppDoc(app, owner, (ctx.appState || {})[app.id]))}"></iframe></div></div>`;
+        const { items, fresh } = feedItems(app, th, rnd, extraFeeds);
+        const hint = t => `<div class="qt-hint">${t}</div>`;
+        const isNew = i => i < fresh ? '<span class="qa-chip is-new">new</span>' : '';
+        let extra = '';
+        switch (app.type) {
+            case 'feed': case 'news': {
+                const arts = items.map(it => asObj(it, ['title', 'body']));
+                const tags = uniq(arts.map(a => a.tag).filter(Boolean)).slice(0, 5);
+                const top = arts[0];
+                const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>${esc(locationForDay(th.day) || 'Top stories')} · ${esc(WEEKDAYS[(((th.day || 1) - 1) + W.startWeekday) % 7])}</small></div>
+          ${tags.length ? `<div class="qa-tabs"><span class="qa-tab is-on">Top</span>${tags.map(t => `<span class="qa-tab">${esc(t)}</span>`).join('')}</div>` : ''}
+          ${top ? `<div class="qa-list"><div class="qa-banner" style="${imgStyle(top.img, top.title)}" data-go="${esc(A)}-0">${top.img ? '' : esc(app.icon || '📰')}</div></div>` : ''}
+          <div class="qa-list">${arts.length ? arts.map((a, i) => `<div class="qa-item" data-go="${esc(A)}-${i}"><div class="qa-thumb" style="${imgStyle(a.img, a.title || i)}">${a.img ? '' : esc(app.icon || '📰')}</div><div class="qa-main"><div class="qa-title">${isNew(i)}${esc(a.title || a.text || '')}</div><div class="qa-sub">${esc(a.source || app.label)} · ${esc(a.time || AGO[(i + 1) % AGO.length])}</div>${a.body ? `<div class="qa-snip">${esc(a.body)}</div>` : ''}</div></div>`).join('') : hint('Nothing here yet.')}</div></div>`;
+                extra = arts.map((a, i) => detailScreen(`${A}-${i}`, app.label, `<div class="qa-detail"><div class="qa-banner" style="${imgStyle(a.img, a.title || i)}">${a.img ? '' : esc(app.icon || '📰')}</div>${a.tag ? `<span class="qa-chip">${esc(a.tag)}</span>` : ''}<h3>${esc(a.title || a.text || '')}</h3><div class="qa-sub">${esc(a.source || app.label)} · ${esc(a.time || AGO[(i + 1) % AGO.length])}</div><div class="qa-body">${esc(a.body || 'Developing story. More details to follow as they come in.')}</div><button class="qa-btn is-ghost" data-act="share" data-text="${esc(a.title || '')}">↗ Share</button></div>`)).join('');
+                return wrap(body, extra);
+            }
+            case 'board': {
+                const qs = items.map(it => { const o = asObj(it, ['title', 'body']); if (!o.rank) { const m = String(o.title || '').match(/\b([SABCDE])-rank\b/i); o.rank = m ? m[1].toUpperCase() : 'C'; } return o; });
+                const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>${qs.length} open postings</small></div><div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-open">Open</span><span class="qa-tab" data-tab="${esc(A)}-mine">Accepted</span></div>
+          <div class="qa-tabpane is-on" data-pane="${esc(A)}-open"><div class="qa-list">${qs.length ? qs.map((q, i) => `<div class="qa-item" data-go="${esc(A)}-${i}"><div class="qa-rank qa-rank-${esc(String(q.rank).charAt(0).toUpperCase())}">${esc(String(q.rank).charAt(0).toUpperCase())}</div><div class="qa-main"><div class="qa-title">${isNew(i)}${esc(q.title || '')}</div><div class="qa-sub">${esc([q.where, q.reward && '💰 ' + q.reward].filter(Boolean).join(' · ') || AGO[(i + 2) % AGO.length])}</div>${q.body ? `<div class="qa-snip">${esc(q.body)}</div>` : ''}</div></div>`).join('') : hint('No postings.')}</div></div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-mine"><div class="qa-list" data-accepted>${hint('Nothing accepted yet.')}</div></div></div>`;
+                extra = qs.map((q, i) => detailScreen(`${A}-${i}`, app.label, `<div class="qa-detail"><div style="display:flex;gap:10px;align-items:center"><div class="qa-rank qa-rank-${esc(String(q.rank).charAt(0).toUpperCase())}">${esc(String(q.rank).charAt(0).toUpperCase())}</div><h3>${esc(q.title || '')}</h3></div><div class="qa-sub">${esc([q.where, q.reward && '💰 ' + q.reward].filter(Boolean).join(' · '))}</div><div class="qa-body">${esc(q.body || 'Full details are shared with applicants. Apply to get in touch with the poster.')}</div><button class="qa-btn" data-act="accept" data-text="${esc(q.title || '')}">Accept posting</button><button class="qa-btn is-ghost" data-act="share" data-text="${esc(q.title || '')}">↗ Share</button></div>`)).join('');
+                return wrap(body, extra);
+            }
+            case 'social': {
+                const posts = items.map(it => { const o = asObj(it, ['by', 'text']); o.by = o.by || o.who || owner.id; return o; });
+                const people = uniq(posts.map(p => p.by)).slice(0, 8).map(getChar);
+                const body = `<div class="qa"><div class="qa-hero" style="display:flex;align-items:center"><h2 style="font-family:Georgia,serif;font-style:italic">${esc(app.label)}</h2><small style="margin-left:auto">♡ ✉</small></div>
+          <div class="qs-stories"><div class="qs-story">${ava(owner, 'qt-li-ava')}Your story</div>${people.filter(c => c.id !== owner.id).map(c => `<div class="qs-story">${ava(c, 'qt-li-ava')}${esc(String(c.handle).slice(0, 9))}</div>`).join('')}</div>
+          ${ctx.interactive ? `<div class="qs-compose">${ava(owner, 'qt-li-ava').replace('qt-li-ava', 'qt-li-ava" style="width:24px;height:24px')}<input data-compose="${esc(A)}" placeholder="Post something as ${esc(owner.handle)}…"><button class="qt-send" data-act="post" data-app="${esc(A)}">➤</button></div>` : ''}
+          ${posts.length ? posts.map((p, i) => { const c = getChar(p.by); const likes = p.likes != null ? p.likes : 12 + Math.floor(rnd() * 4000); const coms = (p.comments || []).map(x => asObj(x, ['by', 'text']));
+            return `<div class="qs-post"><div class="qs-head">${ava(c, 'qt-li-ava')}<b>${esc(c.handle)}</b><small>${esc(p.time || AGO[(i + 1) % AGO.length])}</small></div>
+            <div class="qs-media${p.img ? '' : ' is-text'}" style="position:relative;${imgStyle(p.img, (p.text || '') + i, p.by)}" data-act="dbl">${p.img ? '' : esc(applyEmoji(p.text || '', rnd))}<div class="qs-heart">❤️</div></div>
+            <div class="qs-acts"><span data-act="like" data-n="${likes}">♡</span><span data-act="comments">💬</span><span data-act="share" data-text="${esc(p.text || '')}">↗</span></div>
+            <div class="qs-likes" data-likes>${likes.toLocaleString()} likes</div>${p.img ? `<div class="qs-cap"><b>${esc(c.handle)}</b>${esc(applyEmoji(p.text || '', rnd))}</div>` : ''}
+            ${coms.length ? `<div class="qs-more" data-act="comments">View all ${coms.length} comments</div><div class="qs-comments">${coms.map(x => `<div><b>${esc(getChar(x.by).handle)}</b> ${esc(applyEmoji(x.text || '', rnd))}</div>`).join('')}</div>` : ''}</div>`; }).join('') : hint('Your feed is quiet.')}</div>`;
+                return wrap(body);
+            }
+            case 'mail': {
+                const ms = items.map(it => { const o = asObj(it, ['subject', 'body']); o.from = o.from || o.by || 'notification'; o.subject = o.subject || o.title || '(no subject)'; return o; });
+                const isNl = m => /newsletter|digest|weekly|bulletin/i.test((m.kind || '') + ' ' + (m.tag || ''));
+                const row = (m, i) => { const c = getChar(m.from); return `<div class="qa-item" data-go="${esc(A)}-${i}">${ava(c, 'qt-li-ava')}<div class="qa-main"><div class="qa-title">${isNew(i)}<b>${esc(c.name || m.from)}</b></div><div class="qa-sub" style="font-weight:600">${esc(m.subject)}</div><div class="qa-snip">${esc(String(m.body || '').slice(0, 90))}</div></div><small class="qa-sub">${esc(m.time || AGO[(i + 1) % AGO.length])}</small></div>`; };
+                const inbox = ms.map((m, i) => [m, i]).filter(([m]) => !isNl(m)), nls = ms.map((m, i) => [m, i]).filter(([m]) => isNl(m));
+                const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>${ms.length} messages${fresh ? ` · ${fresh} unread` : ''}</small></div>
+          <div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-in">Inbox</span><span class="qa-tab" data-tab="${esc(A)}-nl">Newsletters${nls.length ? ' · ' + nls.length : ''}</span></div>
+          <div class="qa-tabpane is-on" data-pane="${esc(A)}-in"><div class="qa-list">${inbox.length ? inbox.map(([m, i]) => row(m, i)).join('') : hint('Inbox zero.')}</div></div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-nl"><div class="qa-list">${nls.length ? nls.map(([m, i]) => row(m, i)).join('') : hint('No newsletters.')}</div></div></div>`;
+                extra = ms.map((m, i) => { const c = getChar(m.from); return detailScreen(`${A}-${i}`, app.label, `<div class="qa-detail"><h3>${esc(m.subject)}</h3><div class="qa-row" style="display:flex;gap:8px;align-items:center">${ava(c, 'qt-li-ava')}<div><b>${esc(c.name || m.from)}</b><div class="qa-sub">to ${esc(owner.handle)} · ${esc(m.time || AGO[(i + 1) % AGO.length])}</div></div></div><div class="qa-body" style="white-space:pre-wrap">${esc(m.body || '')}</div><button class="qa-btn is-ghost" data-act="share" data-text="${esc(m.subject)}">↗ Forward</button></div>`); }).join('');
+                return wrap(body, extra);
+            }
+            case 'browser': {
+                const ss = items.map(it => { const o = asObj(it, ['q', 'answer']); return o; });
+                const body = `<div class="qa"><div class="qa-search">🔎<input data-search="${esc(A)}" placeholder="Search or type URL"></div><div data-results="${esc(A)}"></div>
+          <small class="qt-sub" style="margin:6px 10px 4px">Recent searches</small><div class="qb-chiprow">${ss.map((s, i) => `<span data-go="${esc(A)}-${i}">🕘 ${esc(s.q || '')}</span>`).join('') || '<span>No history</span>'}</div></div>`;
+                extra = ss.map((s, i) => { const res = (s.results && s.results.length ? s.results : [{ title: s.q, snippet: s.answer || 'No cached result.' }]).map(r => asObj(r, ['title', 'snippet']));
+                    return detailScreen(`${A}-${i}`, s.q || 'Search', `<div class="qa-search">🔎<input value="${esc(s.q || '')}" data-search="${esc(A)}"></div>${s.answer && s.results ? `<div class="qb-result" style="background:rgba(232,240,254,.95)"><div>${esc(s.answer)}</div></div>` : ''}${res.map(r => `<div class="qb-result"><small>${esc(r.url || ('www.' + slug(r.title || 'result').slice(0, 18) + '.jp'))}</small><b>${esc(r.title || '')}</b><div>${esc(r.snippet || '')}</div></div>`).join('')}`); }).join('');
+                return wrap(body, extra);
+            }
+            case 'notes': {
+                const ns = items.map(it => { const o = asObj(it, ['title', 'body']); if (!o.body && o.title && o.title.length > 28) { o.body = o.title; o.title = o.title.slice(0, 26) + '…'; } return o; });
+                const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>${ns.length} notes</small></div>${ctx.interactive ? `<div class="qa-list"><button class="qa-btn is-ghost" data-act="newnote" data-app="${esc(A)}">＋ New note</button></div>` : ''}<div class="qn-grid">${ns.map((n, i) => `<div class="qn-card" data-go="${esc(A)}-${i}"><b>${esc(n.title || 'Note')}</b>${esc(String(n.body || '').slice(0, 90))}</div>`).join('') || hint('No notes.')}</div></div>`;
+                extra = ns.map((n, i) => detailScreen(`${A}-${i}`, n.title || 'Note', `<div style="padding:8px"><div class="qn-edit" ${ctx.interactive ? `contenteditable="true" data-note="${esc(A)}" data-idx="${i}" data-key="${hash32((n.title || '') + '|' + (n.body || ''))}" data-title="${esc(n.title || '')}"` : ''}>${esc(n.body || n.title || '')}</div></div>`)).join('');
+                return wrap(body, extra);
+            }
+            case 'camera': { // the owner's own camera: the shutter asks the phone AI what they would photograph right now
+                const shots = ((extraFeeds && extraFeeds[A]) || []).filter(x => x && typeof x === 'object' && x.img).slice().reverse();
+                const last = shots[0];
+                const view = last ? `<div class="qc-view" style="${imgStyle(last.img, last.caption || 'shot', owner.id)}" data-act="view" data-src="${esc(photoUrl(last.img, owner.id))}" data-cap="${esc([last.caption, last.stamp].filter(Boolean).join(' · '))}"></div>` : `<div class="qc-view qc-empty"><span>${ctx.interactive ? 'Point and shoot.<br><small>' + esc(owner.name) + ' decides what to photograph.</small>' : 'Open the pop-out phone to take photos.'}</span></div>`;
+                const body = `<div class="qc">${view}
+          ${ctx.interactive ? `<input class="qc-hint" data-camhint placeholder="Optional: what to shoot (or let ${esc(owner.name)} decide)">` : ''}
+          <div class="qc-bar"><div class="qc-thumb" ${last ? `style="${imgStyle(last.img, 'thumb', owner.id)}" data-go="gallery"` : ''}></div>${ctx.interactive ? '<button class="qc-shutter" data-act="snap" title="Take a photo"></button>' : '<div class="qc-shutter is-off"></div>'}<div class="qc-count">${shots.length ? shots.length + ' 📷' : ''}</div></div></div>`;
+                return wrap(body);
+            }
+            case 'gallery': {
+                if (Array.isArray(ctx.photoRoll)) { // photos this character took, received, posted or saved, grouped by story day
+                    const roll = [...ctx.photoRoll, ...items.map(it => Object.assign({ tag: 'Saved', where: [] }, asObj(it, ['img', 'caption'])))];
+                    const groups = []; roll.forEach(p => { const k = p.stamp || (p.tag === 'Saved' ? 'Saved' : 'Earlier'); let g = groups.find(x => x.k === k); if (!g) groups.push(g = { k, list: [] }); g.list.push(p); });
+                    const TAGI = { Taken: '📷', Received: '📥', Posted: '🌐', Saved: '🗂' };
+                    const cell = (p, i) => `<div class="qg-cell" style="${imgStyle(p.img, (p.caption || '') + i, p.by || (th.owner && th.owner.id))}" data-act="view" data-src="${esc(p.img ? photoUrl(p.img, p.by || (th.owner && th.owner.id)) : '')}" data-cap="${esc([p.caption, p.tag, (p.where || []).length ? 'in ' + p.where.join(', ') : '', p.stamp].filter(Boolean).join(' · '))}">${p.img ? '' : esc(p.caption || '')}<span class="qg-tag" title="${esc(p.tag || '')}">${TAGI[p.tag] || ''}</span></div>`;
+                    let n = 0;
+                    const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>Recents · ${roll.length}</small></div>${groups.map(g => `<div class="qg-day">${esc(g.k)}</div><div class="qg-grid">${g.list.map(p => cell(p, n++)).join('')}</div>`).join('') || hint('No photos yet.')}</div>`;
+                    return wrap(body);
+                }
+                const pics = [...socials.map(t => ({ img: t, caption: String(t).replace(/[-_]+/g, ' ') })), ...items.map(it => asObj(it, ['img', 'caption']))];
+                const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>Recents · ${pics.length}</small></div><div class="qg-grid">${pics.map((p, i) => `<div class="qg-cell" style="${imgStyle(p.img, (p.caption || '') + i, th.owner && th.owner.id)}" data-act="view" data-src="${esc(p.img ? photoUrl(p.img, th.owner && th.owner.id) : '')}" data-cap="${esc(p.caption || '')}">${p.img ? '' : esc(p.caption || '')}</div>`).join('') || hint('No photos.')}</div></div>`;
+                return wrap(body);
+            }
+            case 'login': {
+                const work = app.portal || owner.work || W.defaultWork;
+                const ns = items.map(it => asObj(it, ['title', 'body']));
+                const body = `<div class="qt-card glass qt-work" style="margin:8px"><div class="qt-work-form"><div class="qt-lock">🔐</div><div class="qt-work-name">${esc(work)}</div><div class="qt-field">${esc(owner.handle)}</div><div class="qt-field">••••••••••</div><button class="qt-signin" data-act="signin">Sign in</button></div>
+        <div class="qw-dash"><div class="qt-work-name">✔ ${esc(work)}</div><div class="qw-kpis"><div class="qw-kpi"><b>${ns.length}</b>Notices</div><div class="qw-kpi"><b>${1 + Math.floor(rnd() * 5)}</b>Tasks</div><div class="qw-kpi"><b>${['Lv.2', 'Lv.3', 'Lv.4', 'Lv.5'][Math.floor(rnd() * 4)]}</b>Clearance</div></div>
+        ${ns.length ? ns.map((n, i) => `<div class="qw-row" data-act="expand">📄 ${esc(n.title || n.text || '')}<i class="${i < fresh ? '' : 'is-low'}">${i < fresh ? 'NEW' : 'READ'}</i></div><div class="qw-open">${esc(n.body || 'Classified attachment. Access logged.')}</div>`).join('') : '<div class="qt-notice">No new notices.</div>'}</div></div>`;
+                return wrap(body);
+            }
+            case 'phone': {
+                const calls = [];
+                (ctx.history || []).forEach(s => (s.lines || []).forEach(l => { if (/^📞/.test(l.text)) calls.push({ who: s.members.find(m => m !== owner.id), text: l.text, time: l.time }); }));
+                th.messages.forEach(m => { if (m.kind === 'event' && m.ev === 'CALL') calls.push({ who: m.other.id, text: m.state, time: m.time }); });
+                const rows = calls.reverse().slice(0, 25).map(c => { const ch = charById(c.who || 'unknown'); const miss = /miss|declin/.test(c.text);
+                    return `<div class="qp-row">${ava(ch, 'qt-li-ava')}<div><span class="${miss ? 'is-miss' : ''}">${esc(dmTitle(owner, ch))}</span><small>${esc(/voicemail/.test(c.text) ? '📼 voicemail' : miss ? '↙ missed' : /outgoing/.test(c.text) ? '↗ outgoing' : '↙ incoming')} · ${esc(c.time || '')}</small></div><span class="qp-call" data-act="dial" data-cid="${esc(ch.id)}" data-name="${esc(dmTitle(owner, ch))}" data-ava="${esc(avatarUrl(ch))}">📞</span></div>`; }).join('');
+                const body = `<div class="qa"><div class="qa-tabs" style="padding-top:8px"><span class="qa-tab is-on" data-tab="${esc(A)}-rec">Recents</span><span class="qa-tab" data-tab="${esc(A)}-pad">Keypad</span></div>
+          <div class="qa-tabpane is-on" data-pane="${esc(A)}-rec">${rows || hint('No recent calls.')}</div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-pad"><div class="qp-num" data-num></div><div class="qp-pad">${[1, 2, 3, 4, 5, 6, 7, 8, 9, '*', 0, '#'].map(k => `<div class="qp-key" data-act="key" data-k="${k}">${k}</div>`).join('')}</div><div style="text-align:center"><button class="qt-btn qt-btn--green" style="width:48px;height:48px" data-act="dial" data-name="Unknown number" data-ava="">✆</button></div></div></div>`;
+                return wrap(body);
+            }
+            case 'plot': {
+                const pm = ctx.plotModel; if (!pm) return wrap(hint('The Plot app works in the pop-out phone.'));
+                const tabs = [['dir', '🎬 Direct'], ['ev', `📣 Events${pm.events.length ? ' ' + pm.events.length : ''}`], ['sg', `💡 Ideas${pm.suggestions.length ? ' ' + pm.suggestions.length : ''}`], ['cal', '📅 Calendar'], ['log', '🗂 Log']];
+                const evRow = ev => `<div class="qy-card${ev.enabled ? '' : ' is-off'}"><div class="qy-top"><b>${esc(ev.name)}</b><small>${esc(ev.type)} · ${esc(ev.mode === 'surprise' ? 'surprise' : ev.mode === 'suggest' ? 'suggest' : 'ask first')}${ev.recurring ? ' · recurring' : ''}${ev.runs ? ' · fired ' + ev.runs + '×' : ''}</small><small class="qy-st">${esc(ev.status)}</small></div>
+                  <div class="qy-btns"><span data-act="plot" data-a="toggle" data-id="${esc(ev.id)}">${ev.enabled ? '⏸ Off' : '▶ On'}</span><span data-act="plot" data-a="fire" data-id="${esc(ev.id)}">⚡ Fire now</span><span data-act="plot" data-a="edit" data-id="${esc(ev.id)}">✎ Edit</span></div></div>`;
+                const body = `<div class="qa qy"><div class="qa-tabs" style="padding-top:8px">${tabs.map(([k, l], i) => `<span class="qa-tab${i ? '' : ' is-on'}" data-tab="${esc(A)}-${k}">${esc(l)}</span>`).join('')}</div>
+          <div class="qa-tabpane is-on" data-pane="${esc(A)}-${'dir'}"><div class="qy-pad">
+            <div class="qy-h">Prompt a moment</div>
+            <textarea class="qy-in" data-plot="text" rows="3" placeholder="e.g. Alex sends a voice memo from the station"></textarea>
+            <div class="qy-row"><select class="qy-in" data-plot="pov">${pm.povs.map(([id, n]) => `<option value="${esc(id)}" ${id === pm.pov ? 'selected' : ''}>${esc(n)}'s phone</option>`).join('')}</select>
+            <select class="qy-in" data-plot="target">${[['text', 'Texts'], ['call', 'Call / voicemail'], ['news', 'News'], ['post', 'Social post'], ['app', 'App update'], ['storm', 'Notification storm']].map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
+            <button class="qy-go" data-act="plot" data-a="direct">🎬 Make it happen</button>
+            <div class="qy-note">Goes to the phone and to the 📖 Story Queue (uncheck it there to keep it off the record).</div>
+            ${pm.actions.length ? `<div class="qy-h">Quick actions</div><div class="qy-chips">${pm.actions.map(([i, l]) => `<span data-act="plot" data-a="action" data-i="${i}">${esc(l)}</span>`).join('')}</div>` : ''}
+            <div class="qy-h">Story</div><div class="qy-kv"><span>Clock</span><b>${esc(pm.clock)}</b></div><div class="qy-kv"><span>Turn</span><b>${pm.turn}</b></div><div class="qy-kv" data-act="plot" data-a="queue"><span>Story Queue</span><b>${pm.queue} checked ›</b></div>
+          </div></div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-ev"><div class="qy-pad">${pm.events.map(evRow).join('') || hint('No events yet. Create them in Phones & cast → Events (templates and AI ideas are there).')}<div class="qy-chips"><span data-act="plot" data-a="edit" data-id="">＋ New / manage events</span></div></div></div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-sg"><div class="qy-pad">${pm.suggestions.map(sg => `<div class="qy-card"><div class="qy-top"><b>💡 ${esc(sg.name)}</b><small>${esc(sg.prompt)}</small></div><div class="qy-btns"><span data-act="plot" data-a="sugg-run" data-id="${esc(sg.id)}">⚡ Run it</span><span data-act="plot" data-a="sugg-drop" data-id="${esc(sg.id)}">✕ Dismiss</span></div></div>`).join('') || hint('Events set to "Suggest only" leave their ideas here.')}</div></div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-cal"><div class="qy-pad">${pm.calendar ? pm.calendar.days.map(d => `<div class="qy-day${d.today ? ' is-today' : ''}${d.items.length ? '' : ' is-empty'}"><div class="qy-dlab"><b>${esc(d.label)}</b>${d.date ? `<small>Day ${d.day}</small>` : ''}${d.today ? '<small>today</small>' : ''}</div><div class="qy-ditems">${d.items.map(it => `<span class="qy-di qy-di--${esc(it.k)}">${esc(it.t)}</span>`).join('')}</div></div>`).join('') + (pm.calendar.recurring.length ? `<div class="qy-note">Repeating: ${esc(pm.calendar.recurring.join(', '))}</div>` : '') + (pm.calendar.note ? `<div class="qy-note">${esc(pm.calendar.note)}</div>` : '') : ''}${pm.usage ? `<div class="qy-note">📊 This chat: ${esc(pm.usage)}</div>` : ''}</div></div>
+          <div class="qa-tabpane" data-pane="${esc(A)}-log"><div class="qy-pad">${pm.log.map(l => `<div class="qy-card"><div class="qy-top"><b>${esc(l.name)}</b><small>turn ${l.turn} · ${esc(l.summary)}</small></div><div class="qy-btns"><span data-act="plot" data-a="undo" data-id="${esc(l.id)}">↶ Undo</span></div></div>`).join('') || hint('Fired events show up here.')}</div></div></div>`;
+                return wrap(body);
+            }
+            case 'settings': {
+                // iOS-style settings built from ctx.settingsModel: [{ title, note, rows:[{ key, label, type:'toggle'|'select'|'number'|'text'|'action'|'info', value, options:[[v,label]], danger, sub }] }]
+                const row = r => {
+                    const lab = `<div class="qz-lab">${esc(r.label)}${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</div>`;
+                    if (r.type === 'toggle') return `<label class="qz-row">${lab}<input type="checkbox" class="qz-tg" data-set="${esc(r.key)}" ${r.value ? 'checked' : ''}><span class="qz-sw"></span></label>`;
+                    if (r.type === 'select') return `<div class="qz-row">${lab}<select class="qz-in" data-set="${esc(r.key)}">${(r.options || []).map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(r.value) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>`;
+                    if (r.type === 'number') return `<div class="qz-row">${lab}<input type="number" class="qz-in qz-num" data-set="${esc(r.key)}" value="${esc(r.value)}" min="${r.min ?? 0}" max="${r.max ?? 99}"></div>`;
+                    if (r.type === 'text') return `<div class="qz-row qz-col">${lab}<input type="text" class="qz-in" data-set="${esc(r.key)}" value="${esc(r.value || '')}" placeholder="${esc(r.placeholder || '')}"></div>`;
+                    if (r.type === 'action') return `<div class="qz-row qz-btn${r.danger ? ' is-danger' : ''}" data-act="setaction" data-a="${esc(r.key)}">${lab}<span class="qz-chev">›</span></div>`;
+                    return `<div class="qz-row">${lab}<span class="qz-val">${esc(r.value ?? '')}</span></div>`;
+                };
+                const secs = (ctx.settingsModel || []).map(sec => `<div class="qz-sec"><div class="qz-h">${esc(sec.title)}</div><div class="qz-group">${sec.rows.map(row).join('')}</div>${sec.note ? `<div class="qz-note">${esc(sec.note)}</div>` : ''}</div>`).join('');
+                return wrap(`<div class="qz">${ctx.settingsModel ? `<div class="qz-me">${ava(owner, 'qt-li-ava')}<div><b>${esc(owner.name)}</b><small>${esc(owner.handle)} · Phone Sim</small></div></div>` + secs : hint('Settings are available in the pop-out phone.')}</div>`);
+            }
+            default: {
+                const body = items.length ? items.map((n, i) => { const o = asObj(n, ['title', 'body']); return `<div class="qa-item"><div class="qa-main"><div class="qa-title">${isNew(i)}${esc(o.title || o.text || '')}</div>${o.body ? `<div class="qa-snip">${esc(o.body)}</div>` : ''}</div></div>`; }).join('') : hint('Nothing here yet.');
+                return wrap(`<div class="qa-list">${body}</div>`);
+            }
+        }
+    }
+
+    // ctx = { seed, prior:[lines], history:[chat summaries], live, interactive, extraFeeds:{appId:[items]}, customApps:[...] }
+    function renderPhone(th, ctx) {
+        ctx = Object.assign({ seed: th.seed, prior: [], history: [], live: false, interactive: false, extraFeeds: {}, customApps: [], appState: {} }, ctx || {});
+        const owner = th.owner, ownerKey = owner.key, isNight = th.mode === 'NIGHT', rnd = seeded(ctx.seed + 'feeds');
+        const active0 = new Set(th.moods); (owner.overlays || []).forEach(o => active0.add(String(o).toUpperCase()));
+        CUR_APP = ''; CUR_TOKENS = [isNight ? 'night' : 'day', ...[...active0].map(x => String(x).toLowerCase()), ...(ctx.tokens || []).map(x => String(x).toLowerCase())];
+        const pal = owner.palette || DEFAULT_PALETTE, bg = bgUrls(owner);
+        const style = [`--bg-image-day:url('${bg.day}')`, `--bg-image-night:url('${bg.night}')`, `--bubble-left-bg:${pal.leftBg}`, `--bubble-left-border:${pal.leftBorder}`,
+            `--bubble-left-text:${pal.leftText}`, `--bubble-right-bg:${pal.rightBg}`, `--bubble-right-border:${pal.rightBorder}`, `--bubble-right-text:${pal.rightText}`].join(';');
+        const day = th.day, dotw = WEEKDAYS[(((day || 1) - 1) + W.startWeekday) % 7];
+        const loc = th.flags.LOC || locationForDay(day);
+        const headerTime = th.headerTime || (isNight ? '20:00' : '08:23');
+        const active = new Set(th.moods); (owner.overlays || []).forEach(o => active.add(String(o).toUpperCase()));
+        const chat = th.chat;
+
+        let hSub, leftAva = '', strip = '';
+        const circ = c => ava(c, 'qt-header-avatar-circle');
+        if (chat.kind === 'group') { hSub = `${chat.vibe ? VIBE_LABEL(chat.vibe) + ' · ' : ''}${chat.members.length} members`; strip = chat.members.slice(0, 8).map(id => circ(charById(id))).join('') + (chat.members.length > 8 ? `<div class="qt-header-avatar-circle qt-more">+${chat.members.length - 8}</div>` : ''); }
+        else if (chat.kind === 'self') { hSub = 'Only you can see this'; leftAva = ava(owner, 'qt-header-avatar-main'); }
+        else { hSub = active.has('NOSIGNAL') ? 'Waiting for network…' : (chat.pairName ? chat.contact.handle + ' · ' : '') + W.chatAppName + ' · Encrypted'; leftAva = ava(chat.contact, 'qt-header-avatar-main'); }
+
+        const msgs = th.messages; const fail = new Set();
+        const blockedAt = msgs.findIndex(m => m.kind === 'event' && m.ev === 'BLOCKED');
+        if (blockedAt >= 0) msgs.forEach((m, i) => { if (i > blockedAt && m.cfg.key === ownerKey && m.kind !== 'event') fail.add(i); });
+        if (active.has('NOSIGNAL')) { for (let i = msgs.length - 1; i >= 0; i--) { const m = msgs[i]; if (m.kind === 'event') continue; if (m.cfg.key !== ownerKey) break; fail.add(i); } }
+        const member = new Set(); const anchor = new Map();
+        th.txBlocks.forEach(b => { anchor.set(b.anchorIndex, b); b.messageIndexes.forEach(i => member.add(i)); });
+        let lastOwn = -1, lastAny = -1;
+        msgs.forEach((m, i) => { if (member.has(i) || m.kind === 'event') return; lastAny = i; if (m.cfg.key === ownerKey && !fail.has(i)) lastOwn = i; });
+        const metaFor = i => fail.has(i) ? '⚠ Not delivered' : (S.readReceipts && i === lastOwn ? (i === lastAny ? 'Delivered' : (chat.kind === 'group' ? 'Seen by ' + Math.max(1, chat.members.length - 1) : 'Read')) : '');
+
+        const chunks = [], rendered = new Set();
+        const sideOf = m => m.kind === 'event' || m.kind === 'unsent' ? 'center' : (m.cfg.key === ownerKey ? 'right' : 'left');
+        for (let i = 0; i < msgs.length; i++) {
+            const b = anchor.get(i);
+            if (b) { chunks.push({ html: renderTxtt(ownerKey, b, msgs), txtt: true }); rendered.add(b.id); }
+            if (member.has(i)) continue;
+            chunks.push({ html: renderMessage(ownerKey, msgs[i], metaFor(i)), side: sideOf(msgs[i]), buzz: msgs[i].cfg.key !== ownerKey });
+        }
+        th.txBlocks.forEach(b => { if (!rendered.has(b.id)) chunks.push({ html: renderTxtt(ownerKey, b, msgs), txtt: true }); });
+
+        const vis = th.flags.SHOW ? (/all/i.test(th.flags.SHOW) ? 999 : clamp(parseInt(th.flags.SHOW, 10) || 4, 2, 99)) : (ctx.interactive ? 999 : clamp(parseInt(S.phoneLinesVisible, 10) || 5, 2, 99));
+        const firstVisible = Math.max(0, chunks.length - vis);
+        let lastStamp = null;
+        const stampRow = st => { if (!st || st === lastStamp) return ''; lastStamp = st; return `<div class="qt-divider qt-daystamp">${esc(st)}</div>`; };
+        const priorHtml = ctx.prior.map(l => stampRow(l.stamp) + bubbleRow(ownerKey, { cfg: charById(l.sid), time: l.time }, `<div class="qt-text">${esc(l.text)}</div>`, 'qt-bubble--old')).join('');
+        const hasDayEv = msgs.some(m => m.kind === 'event' && m.ev === 'DAY');
+        const topStamp = !hasDayEv && ctx.stamp && ctx.stamp !== lastStamp ? `<div class="qt-divider qt-daystamp">${esc(ctx.stamp)}</div>` : '';
+        const hiddenCount = ctx.prior.length + firstVisible;
+        const live = ctx.live && S.liveReveal && !th.txBlocks.length;
+        const liveFrom = live ? Math.max(firstVisible, chunks.length - S.liveRevealCount) : chunks.length;
+        const threadHtml = (hiddenCount ? `<button class="qt-older" data-act="older">▲ Show ${hiddenCount} earlier message${hiddenCount > 1 ? 's' : ''}</button>` : '') +
+            (priorHtml ? `<div class="qt-oldwrap">${priorHtml}</div>` : '') + (topStamp || (priorHtml && !hasDayEv ? `<div class="qt-divider">${esc(dotw)} · ${esc(headerTime)}</div>` : '')) +
+            chunks.map((c, k) => k < firstVisible ? `<div class="qt-oldwrap">${c.html}</div>` : k >= liveFrom ? `<div class="qt-live" data-side="${c.side || 'left'}" data-buzz="${c.buzz ? 1 : 0}">${c.html}</div>` : c.html).join('\n');
+
+        const overlayHtml = ctx.noFx ? '' : [...active].filter(m => OVERLAY_FILES[m]).map(m => `<div class="qt-overlay qt-overlay-${m.toLowerCase()}" style="background-image:url('${esc(imgUrl(fill(PATH.overlay, OVERLAY_FILES[m])))}')"></div>`).join('');
+        const fxTokens = ctx.noFx ? '' : [...active].filter(m => FX_TAGS.includes(m)).join(' ');
+
+        const chats = buildChatList(th, ctx);
+        const liHtml = chats.map((c, i) => { const ch = c.cid ? charById(c.cid) : null;
+            const go = c.cur ? 'chat' : (ctx.interactive && c.story ? '' : 'convo-' + i);
+            return `<div class="qt-li glass" ${go ? `data-go="${go}" data-ckey="${esc(c.ckey || '')}"` : `data-act="openchat" data-ckey="${esc(c.ckey)}"`} data-chatname="${esc(c.name)}" ${c.cid ? `data-cid="${esc(c.cid)}"` : ''}>${ch ? ava(ch, 'qt-li-ava') : '<div class="qt-li-ava">👥</div>'}
+    <div class="qt-li-main"><div class="qt-li-name">${esc(c.name)}</div><div class="qt-li-prev">${esc(c.preview)}</div></div><div class="qt-li-time">${esc(c.time || '')}${c.cur ? '<span class="qt-dot"></span>' : c.unread ? `<span class="qt-unread">${c.unread}</span>` : ''}</div></div>`; }).join('');
+        const convoHtml = chats.map((c, i) => c.cur ? '' : `<div class="qt-screen" data-screen="convo-${i}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(c.name)}</b><small>${esc(c.tag || '')}</small></div>
+    <div class="qt-pane qt-pane--chat">${(() => { let ls = null; return c.lines.map(l => { const me = l.sid === owner.id, who = charById(l.sid); const sep = l.stamp && l.stamp !== ls ? (ls = l.stamp, `<div class="qt-divider qt-daystamp">${esc(l.stamp)}</div>`) : ''; return sep + `<div class="qt-mini qt-mini--${me ? 'me' : 'them'}">${me || c.cid ? '' : `<small>${esc(who.handle)}</small>`}${esc(l.text)}</div>`; }).join(''); })()}<div class="qt-hint">— older messages archived —</div></div></div>`).join('');
+        const contacts = buildContacts(th, chats);
+        const contactList = contacts.map((x, i) => `<div class="qt-li glass" data-go="contact-${i}">${ava(x.c, 'qt-li-ava')}<div class="qt-li-main"><div class="qt-li-name">${esc(x.name)}</div><div class="qt-li-prev">${esc(x.rel || x.c.name)}</div></div></div>`).join('');
+        const contactScreens = contacts.map((x, i) => `<div class="qt-screen" data-screen="contact-${i}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>Contact</b></div><div class="qt-pane qt-ccard">
+    ${ava(x.c, 'qt-ccard-ava')}<div class="qt-ccard-name">${esc(x.name)}</div><div class="qt-ccard-sub">${esc(x.c.name)}${x.rel ? ' · ' + esc(x.rel) : ''}</div>${x.c.bio ? `<div class="qt-ccard-bio">${esc(x.c.bio)}</div>` : ''}
+    <div class="qt-ccard-btns"><button ${x.chatIdx >= 0 ? `data-go="${chats[x.chatIdx].cur ? 'chat' : (ctx.interactive && chats[x.chatIdx].story ? '' : 'convo-' + x.chatIdx)}"` + (ctx.interactive && chats[x.chatIdx].story ? ` data-act="openchat" data-ckey="${esc(chats[x.chatIdx].ckey)}"` : '') : (ctx.interactive ? `data-act="newchat" data-cid="${esc(x.c.id)}"` : 'disabled')}>💬<small>Message</small></button><button data-act="dial" data-cid="${esc(x.c.id)}" data-name="${esc(x.name)}" data-ava="${esc(avatarUrl(x.c))}">📞<small>Call</small></button><button data-act="block" data-cid="${esc(x.c.id)}">🚫<small>Block</small></button></div></div></div>`).join('');
+        const socials = th.messages.filter(m => m.kind === 'social' && m.social && m.social.type === 'IMAGE').map(m => m.social.trigger);
+        const ownerApps = (ctx.customApps || []).filter(a => a && a.id).map(a => (a.html || a.js) ? Object.assign({ icon: '✨', color: '#8b5cf6' }, a, { custom: true, id: 'x-' + slug(a.id) }) : Object.assign({ icon: '📱', color: '#64748b', type: 'feed' }, a, { id: slug(a.id) })).filter(a => !APPS.some(b => b.id === a.id));
+        const hidden = new Set(ctx.hiddenApps || []); const allApps = [...APPS.filter(a => !hidden.has(a.id)), ...ownerApps, ...(!APPS.some(a => a.type === 'camera') && !hidden.has('camera') && !ownerApps.some(a => a.id === 'camera') ? [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }] : []), ...(ctx.plotModel ? [{ id: 'phxplot', label: 'Plot', icon: '🎬', color: '#b45309', type: 'plot' }] : []), ...(ctx.settingsModel ? [{ id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#636366', type: 'settings' }] : [])];
+        const badge = id => id === 'chats' ? chats.reduce((s, c) => s + (c.unread || 0), 0) : id === 'gallery' ? (Array.isArray(ctx.photoRoll) ? ctx.photoRoll.filter(p => p.tag !== 'Saved').length : socials.length) : id === 'phone' ? th.messages.filter(m => m.kind === 'event' && m.ev === 'CALL' && /missed|voicemail/.test(m.state)).length : (th.feeds[id] || []).length;
+        const appsHtml = `<div class="qt-home-time">${esc(headerTime)}</div><div class="qt-home-date">${esc(dotw)} · ${esc(loc)}</div><div class="qt-grid">${allApps.map(a => { const b = badge(a.id);
+            return `<div class="qt-app" data-go="${esc(a.id)}"><div class="qt-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge">${b}</span>` : ''}</div>`; }).join('')}</div>`;
+        const appScreens = allApps.filter(a => !['chats', 'contacts'].includes(a.type)).map(a => { CUR_APP = [a.id, a.type].filter(Boolean).join(' ').toLowerCase(); try { return renderApp(a, th, rnd, socials, ctx.extraFeeds, ctx); } finally { CUR_APP = ''; } }).join('');
+
+        let lockHtml = '';
+        const notes = [];
+        {
+            msgs.forEach(m => {
+                if (m.kind === 'event' && m.ev === 'ALERT' && m.alert) notes.push({ app: m.alert.app, title: m.alert.app, text: m.alert.text, icon: '🔔' });
+                else if (m.kind === 'event' && m.ev === 'CALL' && m.other && m.other.key !== ownerKey) notes.push({ app: 'Phone', title: m.other.handle, text: m.state === 'voicemail' ? 'New voicemail' : 'Missed call', icon: '📞' });
+                else if (m.kind !== 'event' && m.kind !== 'typing' && m.cfg && m.cfg.key !== ownerKey) notes.push({ app: 'Messages', title: chat.kind === 'group' ? chat.title : m.cfg.handle, text: (chat.kind === 'group' ? m.cfg.handle + ': ' : '') + (m.kind === 'text' ? m.text : m.kind === 'meme' ? 'sent a meme' : m.kind === 'loc' ? 'shared a location' : m.kind === 'unsent' ? 'unsent a message' : 'sent a photo'), icon: '💬', time: m.time });
+            });
+        }
+        if (active.has('LOCK')) {
+            const shown = notes.slice(-4), more = notes.length - shown.length;
+            const d = day || 1;
+            lockHtml = `<div class="qt-screen qt-lock-screen is-active" data-screen="lock"><div class="qt-lock-ic">🔒</div><div class="qt-lock-date">${esc(WEEKDAYS[(d - 1 + W.startWeekday) % 7])}, ${esc(MONTHS[(3 + Math.floor((d - 1) / 30)) % 12])} ${((d - 1) % 30) + 1}</div><div class="qt-lock-time">${esc(headerTime)}</div>
+      <div class="qt-lock-notes">${shown.map(n => `<div class="qt-lock-note glass"><small>${n.icon} ${esc(n.app)}${n.time ? ' · ' + esc(n.time) : ''}</small><b>${esc(n.title)}</b><div>${esc(n.text)}</div></div>`).join('')}${more > 0 ? `<div class="qt-hint">+${more} more notification${more > 1 ? 's' : ''}</div>` : ''}</div>
+      <div class="qt-lock-hint" data-act="unlock">Tap to unlock</div></div>`;
+        }
+
+        // notification center: tap the status bar (interactive phones)
+        const ncHtml = ctx.interactive ? `<div class="qt-nc" data-nc><div class="qt-nc-head"><b>Notifications</b><span data-act="nc">✕</span></div><div class="qt-nc-list">${notes.slice().reverse().slice(0, 60).map(n => `<div class="qt-lock-note glass"><small>${n.icon} ${esc(n.app)}${n.time ? ' · ' + esc(n.time) : ''}</small><b>${esc(n.title)}</b><div>${esc(n.text)}</div></div>`).join('') || '<div class="qt-hint">No notifications</div>'}</div></div>` : '';
+        const banners = th.alerts.map(a => `<div class="qt-banner glass"><small>🔔 ${esc(a.app)}</small><div>${esc(a.text)}</div></div>`).join('');
+        const bat = th.battery, low = bat <= 15, noSig = active.has('NOSIGNAL');
+        const ringCall = ctx.noAutoRing ? null : [...msgs].reverse().find(m => m.kind === 'event' && m.ev === 'CALL' && m.state === 'ring');
+        const inputHtml = ctx.interactive
+            ? `<input class="qt-input-real" type="text" placeholder="Text ${esc(chat.title)}…" maxlength="500"><button class="qt-send" data-act="send" title="Send">➤</button>`
+            : '<span class="qt-input-placeholder">Message</span><span class="qt-input-typed"></span>';
+
+        return `<div class="qt-phone-frame${ctx.interactive ? ' is-interactive' : ''}${ctx.actAs ? ' is-actas' : ''}" data-nofx="${ctx.noFx ? 1 : 0}" data-owner="${esc(ownerKey)}" data-ckey="${esc(th.ckey)}" data-start="${esc(ctx.startScreen || '')}" data-mode="${esc(th.mode)}" data-fx="${esc(fxTokens)}" data-live="${live ? 1 : 0}" style="${esc(style)}">
+  <div class="qt-phone-shell qt-phone-shell--${isNight ? 'night' : 'day'}">
+    <div class="qt-notch"></div>
+    <div class="qt-status-bar"${ctx.interactive ? ' data-act="nc" title="Notifications"' : ''}><div class="qt-status-side"><div class="qt-signal${noSig ? ' is-off' : ''}"><span></span><span></span><span></span><span></span></div><span>${noSig ? 'No Service' : esc(W.networkName)}</span></div>
+      <div>${esc(headerTime)}</div>
+      <div class="qt-status-side"><div class="qt-battery"><div class="qt-battery-body"><div class="qt-battery-level${low ? ' is-low' : ''}" style="width:${bat}%;"></div></div><div class="qt-battery-tip"></div><div class="qt-battery-text${low ? ' is-low' : ''}">${bat}%</div></div></div></div>
+    <div class="qt-banners">${banners}</div>${ncHtml}
+    <div class="qt-screens">
+      ${lockHtml}
+      <div class="qt-screen${lockHtml || (ctx.startScreen && ctx.startScreen !== 'chat') ? '' : ' is-active'}" data-screen="chat">
+        <div class="qt-header glass"><div class="qt-header-mainbar"><div class="qt-header-left"><div class="qt-header-back" data-go="chats">‹</div><div class="qt-header-left-body">${leftAva}<div class="qt-header-text"><div class="qt-header-main">${esc(chat.title)}</div><div class="qt-header-sub">${esc(hSub)}</div></div></div></div>
+          <div class="qt-header-right">${chat.kind === 'group' && ctx.interactive ? `<span class="qt-hbtn" data-act="editgroup" data-title="${esc(chat.title)}" title="Group info">ⓘ</span>` : ''}${chat.kind === 'dm' ? `<span class="qt-hbtn" data-act="dial" data-cid="${esc(chat.contact.id)}" data-name="${esc(chat.title)}" data-ava="${esc(avatarUrl(chat.contact))}">📞</span>` : ''}<div class="qt-header-owner glass">${ava(owner, 'qt-header-owner-avatar')}<div class="qt-header-owner-name">${esc(owner.name)}</div></div></div></div>
+          ${strip ? `<div class="qt-header-participants">${strip}</div>` : ''}</div>
+        <div class="qt-timestamp glass">${esc([dotw, headerTime, loc].filter(Boolean).join(' · '))}</div>
+        <div class="qt-thread-scroll">${threadHtml}</div>
+        <div class="qt-input-bar"><div class="qt-input-plus">+</div><div class="qt-input-field"${th.draft ? ` data-draft="${esc(th.draft)}"` : ''}>${inputHtml}</div>${ava(owner, 'qt-input-avatar')}</div>
+      </div>
+      <div class="qt-screen${!lockHtml && ctx.startScreen === 'chats' ? ' is-active' : ''}" data-screen="chats"><div class="qt-appbar glass"><span data-go="back">‹</span><b>Messages</b><small>${esc(owner.handle)}</small></div><div class="qt-pane">${liHtml}</div></div>
+      <div class="qt-screen" data-screen="contacts"><div class="qt-appbar glass"><span data-go="back">‹</span><b>Contacts</b><small>${contacts.length}</small></div><div class="qt-pane">${contactList || '<div class="qt-hint">No contacts.</div>'}</div></div>
+      <div class="qt-screen${!lockHtml && ctx.startScreen === 'apps' ? ' is-active' : ''}" data-screen="apps"><div class="qt-pane">${appsHtml}</div></div>
+      ${convoHtml}${contactScreens}${appScreens}
+    </div>
+    <div class="qt-nav"><span data-go="back">‹</span><span data-go="apps">⬤</span><span data-go="chats">💬</span></div>
+    <div class="qt-callscreen" data-state="off"${ringCall ? ` data-autoring="1" data-name="${esc(dmTitle(owner, ringCall.other))}" data-ava="${esc(avatarUrl(ringCall.other))}" data-transcript="${esc(ringCall.transcript || '')}"` : ''}>
+      <div class="qt-cs-top"><div class="qt-cs-ava"><b></b><img alt="" ${hideImg}></div><div class="qt-cs-name"></div><div class="qt-cs-status"></div></div>
+      <div class="qt-cs-caption"></div>
+      <div class="qt-cs-btns"><button class="qt-btn qt-btn--red" data-act="decline">✕<small>Decline</small></button><button class="qt-btn qt-btn--green" data-act="answer">✆<small>Accept</small></button><button class="qt-btn qt-btn--red qt-cs-hang" data-act="hangup">✕<small>End</small></button></div></div>
+    <div class="qt-fx"></div>${overlayHtml}
+    <div class="qt-dead"><div>🔋</div><small>Battery empty</small></div>
+  </div></div>`;
+    }
+
+    /* ---------------- H – INTERNAL "mind dossier" cards ---------------- */
+    const INTERNAL_MOODS = { NEUTRAL: '160,170,190', HAPPY: '255,209,102', SAD: '120,170,255', WORRY: '255,180,90', TENSE: '139,233,255', RAGE: '255,90,90', HUMOR: '170,255,140', ATTRACTION: '255,140,220', FEAR: '190,120,255', NUMB: '170,180,195' };
+    const INTERNAL_ALIASES = { CALM: 'NEUTRAL', OK: 'NEUTRAL', FINE: 'NEUTRAL', ANXIOUS: 'WORRY', PANIC: 'FEAR', DREAD: 'FEAR', ANGRY: 'RAGE', FUNNY: 'HUMOR', FLIRT: 'ATTRACTION', LUST: 'ATTRACTION', DISSOCIATE: 'NUMB', DISSOCIATED: 'NUMB' };
+    function normalizeInternalMood(m) { const u = String(m || '').trim().toUpperCase(); return INTERNAL_MOODS[u] ? u : (INTERNAL_ALIASES[u] || 'NEUTRAL'); }
+    function expandInternal(raw) {
+        const m = sanitizeRawText(raw).match(/^\s*\[\[\s*INTERNAL\s*:(.+?)\s*\]\]\s*([\s\S]*)$/i); if (!m) return null;
+        const parts = m[1].split(':').map(s => s.trim()).filter(Boolean);
+        const cfg = getChar(parts[0] || ''), mood = normalizeInternalMood(parts[1]); const overlays = [], flags = {};
+        parts.slice(2).forEach(t => { const eq = t.indexOf('='); if (eq > 0) flags[t.slice(0, eq).trim().toUpperCase()] = t.slice(eq + 1).trim(); else overlays.push(t.toUpperCase()); });
+        const fields = []; let cur = null;
+        m[2].split(/\r?\n/).forEach(line => {
+            if (/^```/.test(line.trim())) return;
+            const t = line.match(/^\s*\[([^\]]+)\]\s*(.*)$/);
+            if (t) { cur = { tag: t[1].trim().toUpperCase(), lines: t[2] ? [t[2]] : [] }; fields.push(cur); }
+            else { if (!cur) { cur = { tag: 'NOTE', lines: [] }; fields.push(cur); } cur.lines.push(line); }
+        });
+        const lineHtml = l => {
+            const meme = detectMeme(l); if (meme) return `<div class="ms-embed">${innerMeme(meme)}</div>`;
+            const mech = detectMech(l); if (mech) return `<div class="ms-embed">${innerMech(mech)}</div>`;
+            const soc = detectSocial(l); if (soc && soc.type === 'IMAGE') return `<div class="ms-embed">${innerSocial(soc.trigger)}</div>`;
+            return l.trim() ? `<div class="ms-line">${esc(applyEmoji(l))}</div>` : '';
+        };
+        const secs = fields.map(f => `<section class="ms-sec"><div class="ms-sec-h">${esc(f.tag)}</div>${f.lines.map(lineHtml).join('')}</section>`).join('');
+        const ac = INTERNAL_MOODS[mood];
+        return `<style>.ms-frame{color:#eee;width:min(520px,100%);margin:6px auto 10px;border-radius:22px;border:1px solid rgba(${ac},.55);overflow:hidden;background:linear-gradient(180deg,rgba(18,18,22,.78),rgba(18,18,22,.94));box-shadow:0 18px 60px rgba(0,0,0,.55),0 0 0 1px rgba(${ac},.18) inset}
+.ms-header{display:flex;gap:12px;padding:14px 14px 10px;border-bottom:1px solid rgba(255,255,255,.1)}.ms-avatar{width:42px;height:42px;border-radius:14px;overflow:hidden;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);position:relative;flex:0 0 auto}.ms-avatar img{width:100%;height:100%;object-fit:cover;display:block;position:relative}.ms-avatar b{position:absolute;inset:0;display:grid;place-items:center;color:rgba(255,255,255,.8)}
+.ms-title{font-weight:800}.ms-sub{margin-top:4px;font-size:12px;opacity:.7}.ms-badges{margin-top:8px;display:flex;gap:6px;flex-wrap:wrap}.ms-badge{font-size:11px;font-weight:800;letter-spacing:.7px;padding:5px 9px;border-radius:99px;border:1px solid rgba(${ac},.7);background:rgba(255,255,255,.06)}
+.ms-body{padding:12px 14px 14px}.ms-sec{margin:10px 0;padding:10px 12px;border-radius:16px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);box-shadow:0 0 0 1px rgba(${ac},.15) inset}.ms-sec-h{font-size:12px;font-weight:900;letter-spacing:.8px;margin-bottom:6px;opacity:.9}.ms-line{font-size:14px;line-height:1.35;margin:6px 0;white-space:pre-wrap}.ms-embed{margin:10px 0}
+.qt-meme-card,.qt-social-card{position:relative;border-radius:14px;overflow:hidden;background:#000;margin:0}.qt-meme-img,.qt-social-img{display:block;width:100%}.qt-social-card figcaption{display:none}.qt-meme-caption-top,.qt-meme-caption-bottom{position:absolute;left:50%;transform:translateX(-50%);width:92%;text-align:center;font-family:Impact,sans-serif;text-transform:uppercase;color:#fff;text-shadow:0 0 4px #000,0 0 10px #000}.qt-meme-caption-top{top:6%}.qt-meme-caption-bottom{bottom:5%}.qt-mech-chip{display:inline-flex;gap:6px;padding:2px 8px;border-radius:99px;border:1px solid rgba(255,255,255,.25);font-size:12px}</style>
+<div class="ms-frame"><div class="ms-header"><div class="ms-avatar"><b>◈</b><img src="${esc(avatarUrl(cfg))}" alt="" onerror="this.style.display='none'"></div><div><div class="ms-title">${esc(flags.TITLE || 'Internal Snapshot')}</div><div class="ms-sub">${esc(cfg.name)} • ${esc(mood)}</div>
+<div class="ms-badges"><span class="ms-badge">${esc(mood)}</span>${overlays.map(o => `<span class="ms-badge">${esc(o)}</span>`).join('')}</div></div></div><div class="ms-body">${secs}</div></div>`;
+    }
+
+    const IFRAME_READY_EVENT = 'phx_iframe_ready';
+    const BASE_CSS = '*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent!important}body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:rgba(250,250,255,.96);-webkit-font-smoothing:antialiased}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.3);border-radius:99px}';
+    function buildSrcdoc(type, html, frameId) {
+        if (type === 'INTERNAL') return `<!doctype html><html><head><meta charset="utf-8"><style>${BASE_CSS}</style></head><body>${html}<script>try{parent.postMessage({type:${JSON.stringify(IFRAME_READY_EVENT)},id:${JSON.stringify(frameId || '')},h:document.body.scrollHeight},'*')}catch(e){}<\/script></body></html>`;
+        return `<!doctype html><html><head><meta charset="utf-8"><style>${BASE_CSS}${PHONE_CSS_FN()}</style></head><body>${html}<script>window.__PHX__=${JSON.stringify({ ready: IFRAME_READY_EVENT, id: frameId || '' })};(${iframeMain.toString()})();<\/script></body></html>`;
+    }
+
+    /** Character list for prompts: one compact line each. */
+    function castSheet(ids) {
+        const list = ids ? ids.map(id => CHAR_BY_KEY[String(id).toUpperCase()]).filter(Boolean) : CHARACTERS;
+        return list.filter(c => !SYSTEM_IDS.has(c.id)).map(c => {
+            const bits = [`${c.id}`, `name: ${c.name}`, `handle: ${c.handle}`];
+            if (c.aliases && c.aliases.length) bits.push('aka ' + c.aliases.join('/'));
+            if (c.kind === 'entity') bits.push('ENTITY (business/organisation account: no phone of its own, writes as the organisation)');
+            else if (c.kind === 'npc') bits.push('minor NPC');
+            if (c.hasPhone === false && c.kind !== 'entity') bits.push('no phone');
+            const nets = Object.entries(c.networks || {}).map(([k, v]) => k + (v && v.role ? ` (${v.role})` : '')); if (nets.length) bits.push('networks: ' + nets.join(', '));
+            if (c.activity) { const a = c.activity, l = v => (v >= 80 ? 'very active' : v >= 55 ? 'active' : v >= 30 ? 'occasional' : v > 0 ? 'rare' : 'never'); bits.push(`activity – groups: ${l(a.groups)}, social: ${l(a.social)}, reactions: ${l(a.reacts)}`); }
+            if (c.tags) bits.push('traits (BunnyMo tags): ' + String(c.tags).slice(0, 400));
+            if (c.texting) bits.push('texts: ' + c.texting);
+            const rel = Object.entries(c.rel || {}).map(([k, v]) => `${v} to ${k}`).join(', '); if (rel) bits.push('is: ' + rel);
+            const nick = Object.entries(c.nick || {}).map(([k, v]) => `${k}→"${v}"`).join(', '); if (nick) bits.push('saved as: ' + nick);
+            const noNum = Object.keys(Object.assign({}, c.rel || {}, c.num || {})).filter(k => !hasNum(c, k)); if (noNum.length) bits.push('does NOT have the number of: ' + noNum.join(', ') + ' (no texts or calls between them)');
+            return '- ' + bits.join(' | ');
+        }).join('\n');
+    }
+
+    return {
+        story, settings: S, parseThread, renderPhone, buildSrcdoc, expandInternal, summarize, resolveChat, getChar, getCharKnown, charById,
+        avatarUrl, bgUrls, dmTitle, castSheet, applyEmoji, CHARACTERS, GROUPS, CHAR_BY_KEY, IFRAME_READY_EVENT, SYSTEM_IDS, INTRUDER_IDS,
+        emojiKeys: () => Object.keys(EMOJI_TRIGGERS), reactionKeys: () => Object.keys(REACTIONS), imgUrl,
+    };
+}

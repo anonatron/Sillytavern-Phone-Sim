@@ -1,0 +1,206 @@
+// Phones manager, v4.9: profile kind, networks, activity, outreach, AI fill, the contact generator and the Networks tab.
+import { esc } from './engine.js';
+import { KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks, hexColor, bubblesOf } from './profiles.js';
+
+const ctx = () => SillyTavern.getContext();
+const chip = (attr, val, on, label) => `<label><input type="checkbox" ${attr}="${esc(val)}" ${on ? 'checked' : ''}>${label}</label>`;
+
+/** Extra blocks for one profile in the Characters tab. */
+export function profileSection(c, m, api) {
+    const id = c.id; const kind = kindOf(c); const nets = m.networks || [];
+    const act = Object.assign(defaultActivity(), c.activity || {});
+    const o = Object.assign(defaultOutreach(), c.outreach || {});
+    const others = Object.values(m.cast).filter(x => x.id !== id && x.hasPhone !== false && kindOf(x) !== 'entity');
+    const shared = sharedNetworks(m.cast, id);
+    const quests = m.quests || [], events = m.events || [];
+    const slider = (k, label) => `<label>${label} <input type="range" min="0" max="100" step="5" data-actlvl="${k}" value="${act[k]}"> <small data-actval="${k}">${act[k]}%</small></label>`;
+    return `
+    <div class="phx-prof">
+      <div class="phx-row"><label>Kind <select class="text_pole" data-f="kind">${KINDS.map(([k, l]) => `<option value="${k}" ${kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        <small style="flex:1">${esc((KINDS.find(k => k[0] === kind) || [])[2] || '')}</small>
+        <button class="menu_button" data-act="aifill" title="Fill or update this profile from the story, card, lorebooks and more">✨ AI fill / update</button></div>
+      ${(() => { const gs = (api.buildStory().groups || []); const mine = gs.filter(g => (g.members || []).includes(id)); return `<details class="phx-sec" ${mine.length ? 'open' : ''}><summary><b>👥 Group chats</b> <small>in ${mine.length} of ${gs.length}</small></summary>
+        <small>Tick the group chats ${esc(c.name || id)} is in. This is the same list as the Group chats tab, so changes show there too. Ticking a network below adds them to every group chat linked to it; you can still untick single groups here.</small>
+        <div class="phx-netlist">${gs.map(g => { const n = (M => M ? M.netsOfGroup(g.name)[0] : null)(api.state && api.state.memory); return `<div class="phx-netrow"><label class="checkbox_label"><input type="checkbox" data-ingroup="${esc(g.name)}" ${(g.members || []).includes(id) ? 'checked' : ''}><span>${esc(g.icon || '👥')} ${esc(g.name)}</span></label><small>${(g.members || []).length} members${n ? ' · from network ' + esc(n.name) : ''}</small></div>`; }).join('') || '<small>No group chats yet. Make one in the Group chats tab, or from a network.</small>'}</div>
+      </details>`; })()}
+      <details class="phx-sec" ${nets.length ? 'open' : ''}><summary><b>🕸 Networks</b> <small>${Object.keys(c.networks || {}).length} · shares a network with ${shared.length}</small></summary>
+        <small>Tick the networks ${esc(c.name || id)} belongs to. Members are linked to each other automatically, get the network's group texts, emails and newsletters, and the phone AI sees who belongs together.</small>
+        <div class="phx-netlist">${nets.map(n => { const on = !!(c.networks || {})[n.id]; return `<div class="phx-netrow"><label class="checkbox_label"><input type="checkbox" data-net="${esc(n.id)}" ${on ? 'checked' : ''}><span class="phx-netdot" style="background:${esc(n.color)}"></span>${esc(n.name)} <small>${esc(n.type)}</small></label>${on ? `<input class="text_pole" data-netrole="${esc(n.id)}" placeholder="role (optional)" value="${esc((c.networks[n.id] || {}).role || '')}">` : ''}</div>`; }).join('') || '<small>No networks yet.</small>'}</div>
+        <div class="phx-row"><input class="text_pole" data-newnet placeholder="New network (e.g. Riverside Book Club)"><select class="text_pole" data-newnettype>${NETWORK_TYPES.map(t => `<option>${t}</option>`).join('')}</select><button class="menu_button" data-act="addnet">＋ Add and join</button></div>
+        ${shared.length ? `<small>Linked through networks: ${shared.map(x => `${esc((m.cast[x.id] || {}).name || x.id)} (${x.nets.join(', ')})`).join(' · ')}</small>` : ''}
+      </details>
+      <details class="phx-sec"><summary><b>📶 Activity</b> <small>how often they show up in shared spaces</small></summary>
+        <div class="phx-grid2">${slider('groups', 'Joins group chats')}${slider('social', 'Posts and comments on social')}${slider('reacts', 'Reacts to texts and posts')}</div>
+        <small>Used as hints for the phone AI. Rules with exact conditions come in the Rules tab.</small>
+      </details>
+      <details class="phx-sec" ${o.enabled ? 'open' : ''}><summary><b>📤 Outreach</b> <small>${o.enabled ? `on · ${o.chance}% per turn · ${esc(api.outreachStatus(id))}` : 'off'}</small></summary>
+        <label class="checkbox_label"><input type="checkbox" data-o="enabled" ${o.enabled ? 'checked' : ''}> ${esc(c.name || id)} reaches out on their own</label>
+        <div class="phx-grid2">
+          <label>Chance per turn (%) <input class="text_pole" type="number" min="0" max="100" data-o="chance" value="${esc(o.chance)}"></label>
+          <label>At most per story day (0 = no limit) <input class="text_pole" type="number" min="0" max="20" data-o="perDay" value="${esc(o.perDay)}"></label>
+          <label>Wait at least (turns) <input class="text_pole" type="number" min="0" max="100" data-o="cooldownTurns" value="${esc(o.cooldownTurns)}"></label>
+          <label>Quiet hours <span class="phx-row"><input class="text_pole" data-o="quietFrom" value="${esc(o.quietFrom)}" style="width:70px"> to <input class="text_pole" data-o="quietTo" value="${esc(o.quietTo)}" style="width:70px"></span></label>
+        </div>
+        <label>Channels <span class="phx-chips">${CHANNELS.map(([k, l]) => chip('data-och', k, (o.channels || []).includes(k), l)).join('')}</span></label>
+        <label>Sends to <select class="text_pole" data-o="target">${TARGET_MODES.map(([k, l]) => `<option value="${k}" ${o.target === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        ${o.target === 'networks' ? `<label>Which networks <small>(none ticked = all of theirs)</small><span class="phx-chips">${Object.keys(c.networks || {}).map(n => chip('data-onet', n, (o.nets || []).includes(n), esc((nets.find(x => x.id === n) || {}).name || n))).join('') || '<small>Join a network first.</small>'}</span></label>` : ''}
+        ${o.target === 'picked' ? `<label>People <span class="phx-chips">${others.map(x => chip('data-opick', x.id, (o.picked || []).includes(x.id), esc(x.name || x.id))).join('') || '<small>No one with a phone yet.</small>'}</span></label>` : ''}
+        <label>What they send <textarea class="text_pole" rows="2" data-o="prompt" placeholder="Blank = routine outreach that fits who they are. E.g. Monthly club newsletter with upcoming meetups and new postings; reminders before events.">${esc(o.prompt || '')}</textarea></label>
+        <details><summary>Conditions and links</summary>
+          <div class="phx-grid2">
+            <label>Only when the scene mentions <small>(comma, /regex/)</small><input class="text_pole" data-o="requireKeywords" value="${esc(o.requireKeywords)}"></label>
+            <label>Only while flag is set <input class="text_pole" data-o="requireFlag" value="${esc(o.requireFlag)}"></label>
+            <label>Only while quest is active <select class="text_pole" data-o="requireQuest"><option value="">(any)</option>${quests.map(q => `<option value="${esc(q.id)}" ${o.requireQuest === q.id ? 'selected' : ''}>${esc(q.name)}</option>`).join('')}</select></label>
+            <label>Only after event fired <select class="text_pole" data-o="requireEvent"><option value="">(any)</option>${events.map(e => `<option value="${esc(e.id)}" ${o.requireEvent === e.id ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></label>
+            <label>Ask first? <select class="text_pole" data-o="mode">${[['', 'Use the global setting'], ['surprise', 'No, send silently'], ['approve', 'Yes, ask before sending']].map(([k, l]) => `<option value="${k}" ${o.mode === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          </div>
+        </details>
+        <div class="phx-row"><button class="menu_button" data-act="outnow">📤 Send one now</button><small>Sent ${o.state && o.state.runs ? o.state.runs : 0} so far in this chat.</small></div>
+      </details>
+    </div>`;
+}
+
+/** change events for the blocks above. Returns true when handled. */
+export function profileChange(t, c, M, api) {
+    if (t.dataset.ingroup !== undefined) { const g = ((api && api.buildStory().groups) || []).find(x => x.name === t.dataset.ingroup) || (M.mem.groups || []).find(x => x.name === t.dataset.ingroup); if (g) M.setInGroup(c.id, g, t.checked); return 'redraw'; }
+    if (t.dataset.net !== undefined) { if (t.checked) M.join(c.id, t.dataset.net, ''); else M.leave(c.id, t.dataset.net); return 'redraw'; }
+    if (t.dataset.netrole !== undefined) { M.join(c.id, t.dataset.netrole, t.value.trim()); return true; }
+    if (t.dataset.actlvl !== undefined) { c.activity = Object.assign(defaultActivity(), c.activity || {}, { [t.dataset.actlvl]: Number(t.value) }); const v = t.closest('label').querySelector('[data-actval]'); if (v) v.textContent = t.value + '%'; return true; }
+    const o = () => (c.outreach = Object.assign(defaultOutreach(), c.outreach || {}));
+    if (t.dataset.o !== undefined) { const k = t.dataset.o; o()[k] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; return ['enabled', 'target'].includes(k) ? 'redraw' : true; }
+    if (t.dataset.och !== undefined) { const set = new Set(o().channels || []); t.checked ? set.add(t.dataset.och) : set.delete(t.dataset.och); c.outreach.channels = [...set]; return true; }
+    if (t.dataset.onet !== undefined) { const set = new Set(o().nets || []); t.checked ? set.add(t.dataset.onet) : set.delete(t.dataset.onet); c.outreach.nets = [...set]; return true; }
+    if (t.dataset.opick !== undefined) { const set = new Set(o().picked || []); t.checked ? set.add(t.dataset.opick) : set.delete(t.dataset.opick); c.outreach.picked = [...set]; return true; }
+    if (t.dataset.f === 'kind') { c.kind = t.value; if (t.value === 'entity') c.hasPhone = false; return 'redraw'; }
+    return false;
+}
+
+/** click actions for the blocks above. Returns true when handled. */
+export async function profileClick(a, root, sel, M, api, redraw) {
+    if (a === 'addnet') {
+        const name = root.querySelector('[data-newnet]').value.trim(); if (!name) return true;
+        const n = M.setNetwork({ name, type: root.querySelector('[data-newnettype]').value }); if (n && sel) M.join(sel, n.id, '');
+        M.save(); api.rebuildEngine(); redraw(); return true;
+    }
+    if (a === 'outnow' && sel) { await api.sendOutreach(sel); redraw(); return true; }
+    if (a === 'aifill' && sel) { await openFillPopup(sel, api); redraw(); return true; }
+    if (a === 'gencontacts') { await openContactsPopup(api); redraw(); return true; }
+    return false;
+}
+
+/* ------------------------------------------------------------------ AI fill popup */
+const show = v => (v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v));
+export async function openFillPopup(id, api) {
+    const M = api.state.memory; const c = M.mem.cast[id]; if (!c) return;
+    const box = document.createElement('div'); box.className = 'phx-fill';
+    const kind = kindOf(c);
+    box.innerHTML = `<h3>✨ AI fill / update: ${esc(c.name || id)}</h3>
+      <b>Read from</b><div class="phx-chips">${FILL_SOURCES.map(([k, l]) => chip('data-src', k, ['messages', 'card', 'lore', 'phone', 'tags'].includes(k), l)).join('')}</div>
+      <b>Fields</b> <small>(only these are proposed; you choose what to keep next)</small><div class="phx-chips">${FILL_FIELDS.map(([k, l]) => chip('data-fld', k, !(k === 'outreach' && kind === 'character') && !['name'].includes(k), l)).join('')}</div>
+      <label>Your direction (optional) <textarea class="text_pole" rows="2" data-fp placeholder="e.g. She's the café's cheerful manager; make her texts formal."></textarea></label>`;
+    const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Ask the AI', cancelButton: 'Cancel', wide: true });
+    if (!ok) return;
+    const sources = Object.fromEntries([...box.querySelectorAll('[data-src]')].map(x => [x.dataset.src, x.checked]));
+    const fields = [...box.querySelectorAll('[data-fld]:checked')].map(x => x.dataset.fld);
+    const res = await api.fillProfile(id, { sources, fields, prompt: box.querySelector('[data-fp]').value.trim() });
+    if (!res) return;
+    await reviewFill(id, res, api);
+}
+async function reviewFill(id, res, api) {
+    const c = api.state.memory.mem.cast[id];
+    const keys = Object.keys(res.fields || {});
+    if (!keys.length) { toastr.info('The AI had nothing to add.', 'Phone Sim'); return; }
+    const box = document.createElement('div'); box.className = 'phx-fill';
+    box.innerHTML = `<h3>Keep which values?</h3>${res.why ? `<small>${esc(res.why)}</small>` : ''}
+      ${keys.map(k => { const v = res.fields[k]; const guess = (res.unsure || []).includes(k); const big = typeof v === 'object' || String(v).length > 60;
+        return `<div class="phx-fillrow"><label class="checkbox_label"><input type="checkbox" data-keep="${esc(k)}" ${guess ? '' : 'checked'}><b>${esc((FILL_FIELDS.find(f => f[0] === k) || [k, k])[1])}</b>${guess ? ' <small>(a guess)</small>' : ''}</label>
+          ${(() => { const now = k === 'bubbles' ? bubblesOf(c) : c[k]; return now != null && now !== '' ? `<small>now: ${esc(show(now).slice(0, 140))}</small>` : ''; })()}
+          ${['rel', 'nick', 'num'].includes(k) && v && typeof v === 'object' ? `<div class="phx-kvrows" data-val="${esc(k)}">${Object.entries(v).map(([oid, x]) => { const id = api.state.memory.resolveId(oid); return id ? `<label class="phx-row"><span style="min-width:9em">${esc(api.E().charById(id).name)}</span>${k === 'num' ? `<input type="checkbox" data-kvid="${esc(id)}" ${x === true || /^(y|yes|true|1)$/i.test(String(x)) ? 'checked' : ''}> has their number` : `<input class="text_pole" data-kvid="${esc(id)}" value="${esc(String(x))}">`}</label>` : `<small>skipped “${esc(oid)}”: not in the cast</small>`; }).join('')}</div>` : k === 'bubbles' ? `<div class="phx-row" data-val="bubbles"><label>Own <input type="color" data-bub="own" value="${esc(hexColor(v && v.own) || '#3b82f6')}"></label><label>Theirs <input type="color" data-bub="theirs" value="${esc(hexColor(v && v.theirs) || '#64748b')}"></label>${v && v.why ? `<small>${esc(v.why)}</small>` : ''}</div>` : big ? `<textarea class="text_pole phx-mono" rows="3" data-val="${esc(k)}">${esc(typeof v === 'object' ? JSON.stringify(v, null, 1) : v)}</textarea>` : `<input class="text_pole" data-val="${esc(k)}" value="${esc(show(v))}">`}</div>`; }).join('')}`;
+    const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Apply ticked', cancelButton: 'Discard', wide: true, allowVerticalScrolling: true });
+    if (!ok) return;
+    const vals = {};
+    box.querySelectorAll('[data-keep]:checked').forEach(x => {
+        const k = x.dataset.keep;
+        if (['rel', 'nick', 'num'].includes(k) && box.querySelector(`.phx-kvrows[data-val="${k}"]`)) { vals[k] = Object.fromEntries([...box.querySelectorAll(`.phx-kvrows[data-val="${k}"] [data-kvid]`)].map(i => [i.dataset.kvid, k === 'num' ? i.checked : i.value.trim()]).filter(([, x]) => x !== '')); return; }
+        if (k === 'bubbles') { vals.bubbles = { own: box.querySelector('[data-bub="own"]').value, theirs: box.querySelector('[data-bub="theirs"]').value }; return; }
+        const raw = box.querySelector(`[data-val="${k}"]`).value;
+        try { vals[k] = typeof res.fields[k] === 'object' ? JSON.parse(raw) : raw; } catch (e) { toastr.warning(`${k}: not valid JSON, skipped.`); }
+    });
+    api.applyProfile(id, vals); toastr.success(`${Object.keys(vals).length} fields updated.`, 'Phone Sim');
+}
+
+/* ------------------------------------------------------------------ contact generator */
+export async function openContactsPopup(api) {
+    const M = api.state.memory; const s = api.S();
+    const box = document.createElement('div'); box.className = 'phx-fill';
+    box.innerHTML = `<h3>🎲 Generate contacts</h3><small>Businesses, organisations, admin accounts and minor NPCs that text, email, post and send newsletters. Each becomes a profile you can edit.</small>
+      <div class="phx-grid2">
+        <label>Kind <select class="text_pole" data-gc="kind"><option value="mix">Mix</option><option value="entity">Entities (businesses, groups)</option><option value="npc">Minor NPCs</option></select></label>
+        <label>How many <input class="text_pole" type="number" min="1" max="15" data-gc="count" value="${esc(s.outreach.contactsCount || 5)}"></label>
+        <label>For network <select class="text_pole" data-gc="network"><option value="">(any / let the AI decide)</option>${(M.mem.networks || []).map(n => `<option value="${esc(n.id)}">${esc(n.name)}</option>`).join('')}</select></label>
+        <label>How <select class="text_pole" data-gc="mode"><option value="suggest">✨ Suggest: show me a list to pick from</option><option value="generate">⚡ Generate: add them all now</option></select></label>
+      </div>
+      <label>Direction (optional) <textarea class="text_pole" rows="2" data-gc="prompt" placeholder="e.g. the club's admin account, a ramen delivery app, two nosy neighbours"></textarea></label>`;
+    const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Go', cancelButton: 'Cancel', wide: true });
+    if (!ok) return [];
+    const v = k => box.querySelector(`[data-gc="${k}"]`).value;
+    const list = await api.generateContacts({ kind: v('kind'), count: Number(v('count')) || 5, network: v('network'), prompt: v('prompt').trim() });
+    if (!list.length) { toastr.info('No contacts came back.', 'Phone Sim'); return []; }
+    let keep = list;
+    if (v('mode') === 'suggest') {
+        const pick = document.createElement('div'); pick.className = 'phx-fill';
+        pick.innerHTML = `<h3>Keep which contacts?</h3>${list.map((x, i) => `<div class="phx-fillrow"><label class="checkbox_label"><input type="checkbox" data-gk="${i}" checked>${x.kind === 'entity' ? '🏢' : '🧍'} <b>${esc(x.name || x.id)}</b> <small>@${esc(x.handle || x.id)}</small></label>
+          <small>${esc(x.bio || '')}${x.why ? ' · ' + esc(x.why) : ''}</small>
+          <small>${(x.networks || []).map(n => esc(n.name || n.id || n)).join(', ')}${x.outreach && x.outreach.enabled ? ` · reaches out: ${esc((x.outreach.channels || []).join('/'))} – ${esc(x.outreach.prompt || '')}` : ''}</small>
+          <label class="checkbox_label"><input type="checkbox" data-gko="${i}" ${x.outreach && x.outreach.enabled ? 'checked' : ''}> switch outreach on</label></div>`).join('')}`;
+        const ok2 = await ctx().callGenericPopup(pick, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Add ticked', cancelButton: 'Discard', wide: true, allowVerticalScrolling: true });
+        if (!ok2) return [];
+        keep = list.filter((x, i) => pick.querySelector(`[data-gk="${i}"]`).checked).map(x => { const i = list.indexOf(x); x.outreach = Object.assign({}, x.outreach || {}, { enabled: pick.querySelector(`[data-gko="${i}"]`).checked }); return x; });
+    } else keep = list.map(x => Object.assign(x, { outreach: Object.assign({}, x.outreach || {}, { enabled: false }) }));
+    const ids = api.addContacts(keep);
+    toastr.success(`${ids.length} contacts added${v('mode') === 'generate' ? ' (outreach off until you switch it on)' : ''}.`, 'Phone Sim');
+    return ids;
+}
+
+/* ------------------------------------------------------------------ Networks tab */
+export function renderNetworksTab(host, api, ui) {
+    const M = api.state.memory; const m = M.mem;
+    const draw = () => {
+        const nets = m.networks || []; const people = Object.values(m.cast).sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
+        host.innerHTML = `<small>Networks group people and entities that belong together: a family, a club, a company, a class, a fandom. Ticking someone here is the same as ticking the network on their profile. Members get the network's outreach (an entity's texts, emails, newsletters) and the phone AI knows who belongs together.</small>
+        <div class="phx-row"><input class="text_pole" data-nn placeholder="New network name"><select class="text_pole" data-nt>${NETWORK_TYPES.map(t => `<option>${t}</option>`).join('')}</select><button class="menu_button" data-na="new">＋ Add network</button><button class="menu_button" data-na="gen">🎲 Generate contacts</button></div>
+        ${nets.map(n => { const mem = people.filter(c => c.networks && c.networks[n.id]);
+            return `<details class="phx-sec" ${ui.openNet === n.id ? 'open' : ''} data-nid="${esc(n.id)}"><summary><span class="phx-netdot" style="background:${esc(n.color)}"></span><b>${esc(n.name)}</b> <small>${esc(n.type)} · ${mem.length} members${M.netGroups(n).length ? ' · group chats: ' + esc(M.netGroups(n).join(', ')) : ''}</small></summary>
+            <div class="phx-grid2"><label>Name <input class="text_pole" data-nf="name" value="${esc(n.name)}"></label><label>Type <select class="text_pole" data-nf="type">${NETWORK_TYPES.map(t => `<option ${n.type === t ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+              <label class="phx-span2">About (one line for the phone AI) <input class="text_pole" data-nf="about" value="${esc(n.about || '')}"></label><label>Colour <input type="color" data-nf="color" value="${esc(n.color || '#8b5cf6')}"></label></div>
+            <b>Members</b><div class="phx-chips">${people.map(c => chip('data-nm', c.id, !!(c.networks || {})[n.id], `${kindIcon(c)} ${esc(c.name || c.id)}`)).join('') || '<small>No one in this chat yet.</small>'}</div>
+            <b>Group chats for members</b> <small>(ticking links the group: everyone in the network joins it, and anyone who joins the network later too. Take single people out on their profile or in the Group chats tab.)</small>
+            <div class="phx-chips">${(M.mem.groups || []).map(g => chip('data-nlink', g.name, M.netGroups(n).some(x => String(x).toLowerCase() === String(g.name).toLowerCase()), `👥 ${esc(g.name)}`)).join('') || '<small>No group chats yet.</small>'}</div>
+            <div class="phx-row"><input class="text_pole" data-nglnew placeholder="New group chat for ${esc(n.name)}"><button class="menu_button" data-na="newgroup">＋ Make and link</button><button class="menu_button" data-na="contacts">🎲 Generate contacts for it</button><button class="menu_button phx-red" data-na="del">Delete network</button></div>
+            </details>`; }).join('') || '<small>No networks yet. Add one here or on a profile.</small>'}`;
+    };
+    const net = el => { const d = el.closest('[data-nid]'); return d && (m.networks || []).find(n => n.id === d.dataset.nid); };
+    host.addEventListener('change', e => {
+        const t = e.target; const n = net(t); e.stopPropagation();
+        if (n && t.dataset.nlink) { M.linkGroup(n.id, t.dataset.nlink, t.checked); ui.openNet = n.id; M.save(); api.rebuildEngine(); draw(); return; }
+        if (n && t.dataset.nf) { n[t.dataset.nf] = t.value; ui.openNet = n.id; M.save(); api.rebuildEngine(); draw(); return; }
+        if (n && t.dataset.nm) { if (t.checked) M.join(t.dataset.nm, n.id, ''); else M.leave(t.dataset.nm, n.id); ui.openNet = n.id; M.save(); api.rebuildEngine(); api.updateInjection(); draw(); }
+    });
+    host.addEventListener('click', async e => {
+        const b = e.target.closest('[data-na]'); if (!b) return; e.stopPropagation(); const n = net(b);
+        if (b.dataset.na === 'new') { const name = host.querySelector('[data-nn]').value.trim(); if (!name) return; const x = M.setNetwork({ name, type: host.querySelector('[data-nt]').value }); ui.openNet = x.id; M.save(); draw(); return; }
+        if (b.dataset.na === 'gen') { await openContactsPopup(api); draw(); return; }
+        if (!n) return; ui.openNet = n.id;
+        if (b.dataset.na === 'newgroup') { const inp = b.closest('[data-nid]').querySelector('[data-nglnew]'); const name = (inp.value || '').trim() || n.name; const members = M.netMembers(n.id); if (!M.mem.groups.some(g => String(g.name).toLowerCase() === name.toLowerCase())) M.setGroup({ name, members, vibe: 'open', desc: n.about || '', _fromNet: true }); M.linkGroup(n.id, name, true); M.save(); api.rebuildEngine(); toastr.success(`“${name}” linked to ${n.name}.`, 'Phone Sim'); draw(); return; }
+        if (b.dataset.na === 'group') { const g = api.networkGroup(n.id); if (g) toastr.success(`Group chat “${g.name}” has ${g.members.length} members.`, 'Phone Sim'); draw(); }
+        if (b.dataset.na === 'contacts') { await openContactsPopupFor(api, n.id); draw(); }
+        if (b.dataset.na === 'del' && await ctx().callGenericPopup(`Delete the network “${n.name}”? Members stay; they just stop being linked through it.`, ctx().POPUP_TYPE.CONFIRM)) { M.removeNetwork(n.id); M.save(); api.rebuildEngine(); draw(); }
+    });
+    draw();
+}
+async function openContactsPopupFor(api, netId) {
+    // same popup, with the network pre-selected
+    const p = openContactsPopup(api);
+    setTimeout(() => { const sel = document.querySelector('.phx-fill [data-gc="network"]'); if (sel) sel.value = netId; }, 50);
+    return p;
+}

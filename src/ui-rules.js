@@ -1,0 +1,111 @@
+// Phones manager, v4.10: the ⚡ Rules tab (IF … THEN … HOW OFTEN).
+import { esc } from './engine.js';
+import { newRule, ruleSummary, RULE_ACTIONS, OFTEN_MODES, SCOPES, WEEKDAYS, PHOTO_WHERE } from './rules.js';
+
+const ctx = () => SillyTavern.getContext();
+
+export function renderRulesTab(host, api, ui) {
+    const M = api.state.memory; const m = M.mem; m.rules = m.rules || [];
+    if (ui.ruleScope) { const r = newRule({ name: 'New rule', scope: ui.ruleScope }); m.rules.push(r); ui.openRule = r.id; ui.ruleScope = null; M.save(); }
+    const names = () => Object.fromEntries([...Object.values(m.cast).map(c => [c.id, c.name || c.id]), ...(m.networks || []).map(n => [n.id, n.name])]);
+    const sel = (attr, opts, cur) => `<select class="text_pole" ${attr}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+    const people = () => Object.values(m.cast).sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
+    const apps = () => { const s = api.buildStory(); return (s.apps || []).filter(a => !['chats', 'contacts', 'settings'].includes(a.type)).map(a => [a.id, a.label]); };
+    const editor = r => {
+        const w = r.when, t = r.then, o = r.often;
+        const scopeTargets = r.scope.kind === 'profile' ? people().map(c => [c.id, c.name || c.id]) : r.scope.kind === 'network' ? (m.networks || []).map(n => [n.id, n.name]) : r.scope.kind === 'app' ? apps() : [];
+        return `<div class="phx-rule-ed" data-rid="${esc(r.id)}">
+        <div class="phx-grid2"><label>Name <input class="text_pole" data-r="name" value="${esc(r.name)}"></label>
+          <label>Belongs to <span class="phx-row">${sel('data-r="scope.kind"', SCOPES, r.scope.kind)}${scopeTargets.length ? sel('data-r="scope.id"', [['', '(pick)'], ...scopeTargets], r.scope.id) : ''}</span></label></div>
+        <h4>IF <small>(all filled conditions must hold; blank = ignored)</small></h4>
+        <div class="phx-grid2">
+          <label>The scene mentions <small>(comma, /regex/)</small><span class="phx-row"><input class="text_pole" data-r="when.keywords" value="${esc(w.keywords)}">${sel('data-r="when.keywordMode"', [['any', 'any'], ['all', 'all']], w.keywordMode)}</span></label>
+          <label>In the scene <span class="phx-row">${sel('data-r="when.presentMode"', [['any', 'any of'], ['all', 'all of']], w.presentMode)}</span><span class="phx-chips">${people().map(c => `<label><input type="checkbox" data-rpresent="${esc(c.id)}" ${(w.present || []).includes(c.id) ? 'checked' : ''}>${esc(c.name || c.id)}</label>`).join('')}</span></label>
+          <label>A member of this network is in the scene ${sel('data-r="when.network"', [['', '(any)'], ...(m.networks || []).map(n => [n.id, n.name])], w.network)}</label>
+          <label>Someone of this kind is in the scene ${sel('data-r="when.kind"', [['', '(any)'], ['character', 'Character'], ['npc', 'NPC'], ['entity', 'Entity']], w.kind)}</label>
+          <label>Story time <span class="phx-row"><input class="text_pole" data-r="when.timeFrom" value="${esc(w.timeFrom)}" placeholder="18:00" style="width:70px"> to <input class="text_pole" data-r="when.timeTo" value="${esc(w.timeTo)}" placeholder="23:00" style="width:70px"></span></label>
+          <label>Weekdays <span class="phx-chips">${WEEKDAYS.map(d => `<label><input type="checkbox" data-rwd="${d}" ${(w.weekdays || []).includes(d) ? 'checked' : ''}>${d}</label>`).join('')}</span></label>
+          <label>Date <small>(Day 3, 02-14, Nov 22)</small><input class="text_pole" data-r="when.date" value="${esc(w.date)}"></label>
+          <label>Location mentions <input class="text_pole" data-r="when.location" value="${esc(w.location)}"></label>
+          <label>Weather <input class="text_pole" data-r="when.weather" value="${esc(w.weather)}" placeholder="rain, storm"></label>
+          <label>Flag is set <input class="text_pole" data-r="when.flag" value="${esc(w.flag)}"></label>
+          <label>Flag is NOT set <input class="text_pole" data-r="when.notFlag" value="${esc(w.notFlag)}"></label>
+          <label>Quest is active ${sel('data-r="when.quest"', [['', '(any)'], ...(m.quests || []).map(q => [q.id, q.name])], w.quest)}</label>
+          <label>After event fired ${sel('data-r="when.event"', [['', '(any)'], ...(m.events || []).map(e => [e.id, e.name])], w.event)}</label>
+          <label>App open on the phone ${sel('data-r="when.app"', [['', '(any)'], ...apps()], w.app)}</label>
+          <label>Chance (%) <input class="text_pole" type="number" min="1" max="100" data-r="when.chance" value="${esc(w.chance)}"></label>
+        </div>
+        <h4>THEN</h4>
+        <div class="phx-grid2">
+          <label>Do ${sel('data-r="then.action"', RULE_ACTIONS.map(a => [a[0], a[1]]), t.action)}</label>
+          ${['group', 'social', 'outreach', 'react'].includes(t.action) ? `<label>Who ${sel('data-r="then.who"', [['scope', r.scope.kind === 'chat' ? 'Whoever fits in the scene' : 'The profile / network members above'], ['scene', 'Someone in the scene'], ['picked', 'People I pick']], t.who)}</label>` : ''}
+          ${t.who === 'picked' && ['group', 'social', 'outreach', 'react'].includes(t.action) ? `<label class="phx-span2">People <span class="phx-chips">${people().map(c => `<label><input type="checkbox" data-rwho="${esc(c.id)}" ${(t.whoIds || []).includes(c.id) ? 'checked' : ''}>${esc(c.name || c.id)}</label>`).join('')}</span></label>` : ''}
+          ${t.action === 'group' ? `<label>Group chat ${sel('data-r="then.group"', [['', '(a fitting one)'], ...api.buildStory().groups.map(g => [g.name, g.name])], t.group)}</label>` : ''}
+          ${t.action === 'photo' ? (() => {
+            const lib = api.state.media; const pics = (lib.items || []).filter(it => !it.hidden && !it.dupOf && !['profile', 'wallpaper', 'expression', 'overlay'].includes(it.kind)).sort((a, b) => (b.role === 'event') - (a.role === 'event'));
+            const chips = (attr, list) => `<span class="phx-chips">${people().map(c => `<label><input type="checkbox" ${attr}="${esc(c.id)}" ${(list || []).includes(c.id) ? 'checked' : ''}>${esc(c.name || c.id)}</label>`).join('')}</span>`;
+            const nets = [['', '(no network)'], ...(m.networks || []).map(n => [n.id, n.name])];
+            const cur = lib.byKey && lib.byKey.get(t.photo);
+            return `<label class="phx-span2">Photo ${sel('data-r="then.photo"', [['', '(pick a picture)'], ...pics.map(it => [it.key, `${it.role === 'event' ? '⏳ ' : '📁 '}${it.owner && it.owner !== 'shared' ? (m.cast[it.owner] || {}).name || it.owner : 'shared'}: ${String(it.desc).replace(/^[^:]*:\s*/, '')}`])], t.photo)}${cur ? `<img class="phx-rpic" src="${esc(cur.url)}" alt="">` : ''}</label>
+            <label>Sent by ${sel('data-r="then.who"', [['owner', 'The photo\'s owner'], ['picked', 'People I pick'], ['scene', 'Someone in the scene']], t.who === 'scope' ? 'owner' : t.who)}</label>
+            <label>Where ${sel('data-r="then.where"', PHOTO_WHERE.map(x => [x[0], x[1]]), t.where || 'dm')}</label>
+            ${t.who === 'picked' ? `<label class="phx-span2">Sender ${chips('data-rwho', t.whoIds)}</label>` : ''}
+            ${t.where === 'group' ? `<label>Group chat ${sel('data-r="then.group"', [['', '(one the sender shares with them)'], ...api.buildStory().groups.map(g => [g.name, g.name])], t.group)}</label>` : ''}
+            ${['dm', 'group', 'email'].includes(t.where || 'dm') ? `<label class="phx-span2">Send to <small>(blank = the main character)</small>${chips('data-rto', t.sendTo)}</label><label>…or a network ${sel('data-r="then.sendToNet"', nets, t.sendToNet)}</label>` : ''}
+            <label class="phx-span2">Never share with <small>(they never receive it or see the post; enforced by the extension)</small>${chips('data-rnever', t.never)}</label><label>…or a network ${sel('data-r="then.neverNet"', nets, t.neverNet)}</label>`;
+          })() : ''}
+          ${t.action === 'event' ? `<label>Event ${sel('data-r="then.eventId"', [['', '(pick)'], ...(m.events || []).map(e => [e.id, e.name])], t.eventId)}</label>` : ''}
+          ${t.action === 'flag' ? `<label>Flag <input class="text_pole" data-r="then.flag" value="${esc(t.flag)}"></label><label class="checkbox_label"><input type="checkbox" data-r="then.unset" ${t.unset ? 'checked' : ''}> clear it instead</label>` : ''}
+          ${t.action === 'notify' ? `<label>App name <input class="text_pole" data-r="then.app" value="${esc(t.app)}"></label><label>Text <input class="text_pole" data-r="then.text" value="${esc(t.text)}"></label>` : ''}
+          ${!['flag', 'notify'].includes(t.action) ? `<label class="phx-span2">${t.action === 'photo' ? 'Caption / mood <small>(optional; blank = the phone AI writes it in the sender\'s voice)</small>' : 'What happens <small>(optional direction)</small>'}<textarea class="text_pole" rows="2" data-r="then.prompt">${esc(t.prompt)}</textarea></label>` : ''}
+        </div>
+        <h4>HOW OFTEN</h4>
+        <div class="phx-grid2"><label>${sel('data-r="often.mode"', OFTEN_MODES, o.mode)}</label>${['everyN', 'perDay'].includes(o.mode) ? `<label>N <input class="text_pole" type="number" min="1" max="100" data-r="often.n" value="${esc(o.n)}"></label>` : ''}
+          <label>Ask first? ${sel('data-r="mode"', [['', 'Use the global setting'], ['surprise', 'No'], ['approve', 'Yes']], r.mode)}</label></div>
+        <div class="phx-row"><button class="menu_button" data-ra="test">▶ Run now</button><button class="menu_button" data-ra="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ra="del">Delete</button><small>Ran ${r.state.runs || 0}× · ${esc(api.ruleStatus(r))}</small></div>
+      </div>`;
+    };
+    const draw = () => {
+        const nm = names();
+        host.innerHTML = `<small>Rules say <b>when</b>, <b>how</b> and <b>how often</b> people, entities, networks and apps show up in shared phone spaces, and when non-character content (ads, system alerts, app updates) appears. They run before your turns, after events and outreach.</small>
+      <div class="phx-row"><button class="menu_button" data-ra="new">＋ New rule</button><input class="text_pole" data-rsp placeholder="Direction for ideas (optional)"><button class="menu_button" data-ra="suggest">✨ Suggest rules</button></div>
+      ${(m.activityLog || []).length ? `<details class="phx-sec"><summary>📷 Recent photo shares (${m.activityLog.length})</summary>${m.activityLog.slice(-15).reverse().map(a => `<div class="phx-row"><small>${esc(a.text)}</small><button class="menu_button phx-mini" data-ra="undoac" data-ac="${esc(a.id)}">↶ Undo</button></div>`).join('')}</details>` : ''}
+      ${m.rules.map(r => `<details class="phx-sec" data-rid="${esc(r.id)}" ${ui.openRule === r.id ? 'open' : ''}><summary><label class="checkbox_label" style="display:inline-flex"><input type="checkbox" data-ron="${esc(r.id)}" ${r.enabled ? 'checked' : ''}></label> <b>${esc(r.name)}</b> <small>${esc(ruleSummary(r, nm))}${r.scope.kind !== 'chat' ? ` · on ${esc(r.scope.kind)} ${esc(nm[r.scope.id] || r.scope.id || '?')}` : ''}</small></summary>${ui.openRule === r.id ? editor(r) : ''}</details>`).join('') || '<small>No rules yet. Add one, or let the AI suggest some from the story.</small>'}`;
+    };
+    const rule = el => { const d = el.closest('[data-rid]'); return d && m.rules.find(r => r.id === d.dataset.rid); };
+    const set = (r, path, v) => { const ks = path.split('.'); let o = r; while (ks.length > 1) o = o[ks.shift()]; o[ks[0]] = v; };
+    host.addEventListener('toggle', e => { const d = e.target; if (!d.matches || !d.matches('details[data-rid]')) return; if (d.open && ui.openRule !== d.dataset.rid) { ui.openRule = d.dataset.rid; draw(); } }, true);
+    host.addEventListener('change', e => {
+        e.stopPropagation(); const t = e.target; const r = rule(t); if (!r) return;
+        if (t.dataset.ron) r.enabled = t.checked;
+        else if (t.dataset.r) { const p = t.dataset.r; set(r, p, t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value); if (p === 'scope.kind') r.scope.id = ''; if (p === 'then.photo') { const it = api.state.media.byKey.get(t.value); r.then.photoLabel = it ? String(it.desc).replace(/^[^:]*:\s*/, '') : ''; } if (p === 'then.action' && t.value === 'photo' && r.then.who === 'scope') r.then.who = 'owner'; }
+        else if (t.dataset.rpresent) { const s = new Set(r.when.present || []); t.checked ? s.add(t.dataset.rpresent) : s.delete(t.dataset.rpresent); r.when.present = [...s]; }
+        else if (t.dataset.rwd) { const s = new Set(r.when.weekdays || []); t.checked ? s.add(t.dataset.rwd) : s.delete(t.dataset.rwd); r.when.weekdays = WEEKDAYS.filter(d => s.has(d)); }
+        else if (t.dataset.rto) { const s = new Set(r.then.sendTo || []); t.checked ? s.add(t.dataset.rto) : s.delete(t.dataset.rto); r.then.sendTo = [...s]; }
+        else if (t.dataset.rnever) { const s = new Set(r.then.never || []); t.checked ? s.add(t.dataset.rnever) : s.delete(t.dataset.rnever); r.then.never = [...s]; }
+        else if (t.dataset.rwho) { const s = new Set(r.then.whoIds || []); t.checked ? s.add(t.dataset.rwho) : s.delete(t.dataset.rwho); r.then.whoIds = [...s]; }
+        M.save();
+        if (t.tagName === 'SELECT' || t.type === 'checkbox') { const y = host.scrollTop; draw(); host.scrollTop = y; }
+    });
+    host.addEventListener('click', async e => {
+        const b = e.target.closest('[data-ra]'); if (!b) return; e.stopPropagation(); e.preventDefault(); const r = rule(b);
+        const a = b.dataset.ra;
+        if (a === 'undoac') { await api.undoActivity(b.dataset.ac); draw(); return; }
+        if (a === 'new') { const x = newRule(); m.rules.push(x); ui.openRule = x.id; M.save(); draw(); return; }
+        if (a === 'suggest') {
+            const list = await api.suggestRules(host.querySelector('[data-rsp]').value.trim()); if (!list.length) return;
+            const nm = names(); const box = document.createElement('div'); box.className = 'phx-fill';
+            box.innerHTML = `<h3>Keep which rules?</h3>${list.map((x, i) => `<div class="phx-fillrow"><label class="checkbox_label"><input type="checkbox" data-k="${i}" checked><b>${esc(x.name)}</b></label><small>${esc(ruleSummary(x, nm))}</small>${x.why ? `<small><i>${esc(x.why)}</i></small>` : ''}</div>`).join('')}<small>Kept rules start switched on; open one to edit it.</small>`;
+            if (await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Add ticked', cancelButton: 'Discard', wide: true, allowVerticalScrolling: true })) {
+                const keep = list.filter((x, i) => box.querySelector(`[data-k="${i}"]`).checked); keep.forEach(x => delete x.why); m.rules.push(...keep); M.save(); draw();
+                toastr.success(`${keep.length} rules added.`, 'Phone Sim');
+            }
+            return;
+        }
+        if (!r) return;
+        if (a === 'test') { await api.runRule(r, { force: true }); draw(); }
+        if (a === 'dup') { const x = newRule(Object.assign(JSON.parse(JSON.stringify(r)), { id: undefined, name: r.name + ' (copy)', state: {} })); x.id = 'ru' + Date.now().toString(36); m.rules.push(x); ui.openRule = x.id; M.save(); draw(); }
+        if (a === 'del' && await ctx().callGenericPopup(`Delete the rule “${r.name}”?`, ctx().POPUP_TYPE.CONFIRM)) { m.rules = m.rules.filter(x => x !== r); M.save(); draw(); }
+    });
+    draw();
+}

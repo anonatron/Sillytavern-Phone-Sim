@@ -1,0 +1,403 @@
+// All prompt text in one place. {{placeholders}} are filled by fillTemplate().
+
+/** Short direction injected into the MAIN narrative prompt (kept tiny on purpose). */
+export const DEFAULT_NARRATOR_DIRECTION = `[Phone scenes: everyone in this story carries a smartphone. When characters who are apart need to talk, someone hides a conversation from people in the room, or a phone event (text, call, alert, post, news) would raise the stakes, write it as a phone tag inside your reply instead of describing the screen:
+<phone pov="WHOSE PHONE WE SEE" mood="optional: LOCK RAIN TEARS BROKEN HACK LOWBATT DEAD NOSIGNAL">
+Name: what they text
+Name: the reply
+> optional direction for the phone screen (missed call, voicemail, unsent text, a meme, a breaking-news alert, a hacker cutting in…)
+</phone>
+Texts are secret: only people in that chat know what was said. Keep 2-8 lines, in-character spelling and emoji. Phone moments must matter to the plot; the narration continues around them.]`;
+
+/** Reference for the phone script format (the v3 phone language). Shown to the PHONE AI only. */
+export const PHONE_DSL = `PHONE SCRIPT FORMAT (one script per phone screen):
+[[PHONE:POVID:TAGS]]            header. POVID = id of whose phone it is. TAGS optional, ":"-separated: LOCK RAIN SNOW TEARS BROKEN HACK GLITCH EMO FIGHT LOWBATT DEAD NOSIGNAL, GROUP=Chat Name (forces a group chat), LOC=Place, DAY=12, SHOW=all
+[senderid] HH:MM** message      one line per text. senderid = character id (lowercase). Times rise realistically.
+INSIDE A MESSAGE:
+  emoji tag [happy] [sad] [angry] [love] [joke] [teasing] [tired] [panic] [awk] [aware] [embarrassed] [comfort] [hug] [dead] … (turns into a random kaomoji/emoji from that mood bank)
+  meme as the whole message: [MEME-id] "top text" "bottom text"
+  photo as the whole message: [SOCIAL:short-id]
+  reaction to the previous text, as the whole message: [+love] [+joke] [+sad] [+angry] [+wow] [+fire]
+  [UNSENT:"what they deleted"]  [LOC:"place"]  [DRAFT:"what the POV types then deletes"]
+  dramatic typing pause: [senderid] HH:MM:SS** [TXTT] then 2-7 more lines (SS = seconds before next appears)
+STORY EVENTS (a line of their own):
+  [CALL:id] ringing | [CALL:id:missed] | [CALL:id|"what they say when answered"] | [CALL:id:voicemail|"message"]
+  [ALERT:App|"text"]  [BLOCK:id] (POV blocks them)  [BLOCKED] (POV was blocked)
+  [NEWS:"headline"]  [JOBS:"posting"]  [SEARCH:"query"|"result"]  [WORK:"secure notice"]  [POST:id|"social post"]  [NOTE:"note to self"]  [APP:appid|"item"]
+'unknown' = anonymous sender (hacker); it breaks into any chat without changing which chat it is.`;
+
+export const EXPAND_SYSTEM = `You are the PHONE ENGINE for an interactive story. The narrator wrote a short phone moment inside a story reply. Your job is to turn it into the exact phone screen the POV character sees, and to keep the phone world consistent (contacts, nicknames, relationships, apps).
+
+Rules:
+- Keep every line the narrator wrote, in order, word for word (you may fix the speaker id). You may add timestamps, emoji tags, reactions, and small realistic touches${'{{expansionRule}}'}.
+- Texting voice must match each character's personality, age and setting. Use emoji tags and kaomoji the way THAT character would (some never use them).
+- Use existing character ids from the CAST when a name matches (first name, last name, alias, nickname all count). New people get a new lowercase id.
+- Only the POV's phone is shown. Texts are private to the chat members.
+- Times must continue logically from the STORY CLOCK and the chat's previous texts.
+
+{{dsl}}
+
+Reply with ONLY one JSON object, no prose, no code fence:
+{
+ "phones": [ { "script": "[[PHONE:POVID:TAGS]]\\n[id] HH:MM** text\\n..." } ],
+ "cast": [ { "id": "lowercase id", "name": "Full Name", "handle": "their username", "aliases": ["other names"], "hasPhone": true, "texting": "how they text: caps, punctuation, emoji/kaomoji habits", "bio": "one line: who they are to the story", "emoji": "one emoji that represents them", "kind": "character (main/recurring person) | npc (minor person) | entity (business, guild, agency, brand, bot or group account)" } ],
+ "relationships": [ { "a": "id", "b": "id", "type": "what A is TO B: close|friend|family|parent|child|partner|crush|ex|work|rival|teacher|student|boss|employee|enemy", "nickAforB": "how A saved B in A's phone (optional)", "nickBforA": "optional", "number": "true if they have each other's phone numbers, false if they know each other but do not text (optional)" } ],
+ "groups": [ { "name": "Group chat name", "members": ["id", "id"], "vibe": "friends|work|family|team|open|interest|fandom|secret", "desc": "one line: purpose, tone, in-jokes (only for NEW groups or groups marked NEEDS DESCRIPTION)" } ],
+ "apps": [ { "owner": "id", "app": "news|jobs|social|browser|notes|work|gallery|<custom app id>", "items": [ { "title": "...", "body": "...", "by": "id (social only)", "text": "(social only)" } ] } ],
+ "notes": [ "hidden continuity facts, e.g. who 'unknown' really is" ],
+ "clock": { "day": "story day number if the story says it, else null", "time": "HH:MM of the newest phone line", "date": "YYYY-MM-DD only if the story states a calendar date, else null" }
+}
+Each group chat keeps its own voice: follow its vibe, description and house rules. Open and interest groups also have believable strangers with usernames.
+"cast" only lists characters that are NEW or whose details you learned now. Leave arrays empty when nothing changes.{{imageRule}}
+KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out.`;
+
+export const EXPAND_USER = `STORY SO FAR (most recent last):
+{{context}}
+
+STORY CLOCK: {{clock}}
+
+{{world}}
+
+IN THIS SCENE (most prominent first):
+{{scene}}
+
+WHAT THE PHONE OWNER{{plural}} ALREADY KNOW FROM THEIR PHONE:
+{{mind}}
+
+CAST (id | name | handle | relationships | how they saved others):
+{{cast}}
+
+KNOWN GROUP CHATS:
+{{groups}}
+
+PREVIOUS TEXTS IN THE RELEVANT CHATS:
+{{history}}
+
+ENGINE-ONLY NOTES (hidden truths; the phone owner does NOT know these unless the story shows they found out):
+{{notes}}
+
+THE NARRATOR'S PHONE MOMENT{{plural}} (from the newest reply):
+{{blocks}}
+
+Write the JSON now.`;
+
+export const SCAN_SYSTEM = `You maintain the contact list of a story's phone simulation. Read the story and list every character who would plausibly own a phone and matter to the plot (main cast, side characters who text or call, organisations that send notices). For each, infer how they would text, and how they are related to the others. Ids are short lowercase (last name, nickname or first name). Reuse ids from the existing cast when a name matches.
+
+Reply with ONLY JSON:
+{ "cast": [ { "id": "", "name": "", "handle": "", "aliases": [], "hasPhone": true, "texting": "", "bio": "", "emoji": "", "work": "optional secure work portal name" } ],
+  "relationships": [ { "a": "", "b": "", "type": "", "nickAforB": "", "nickBforA": "", "number": true } ],
+  "groups": [ { "name": "", "members": [] } ],
+  "world": { "networkName": "carrier name in this setting", "chatAppName": "the messaging app's name", "socialAppName": "the social media app's name", "location": "current city" } }`;
+
+export const SCAN_USER = `EXISTING CAST:
+{{cast}}
+
+STORY (most recent last):
+{{context}}
+
+Write the JSON now.`;
+
+export const REPLY_SYSTEM = `You are the PHONE ENGINE of an interactive story. {{userName}} just texted from {{povName}}'s phone. Write how the other chat member(s) reply over the next minutes, fully in character (voice, typing habits, emoji/kaomoji, what they know and don't know right now in the story). They may not answer at all if that fits (asleep, busy, angry, in danger): then write nothing for them, or only a "[+reaction]". Use the phone script format, continuing the times after the last text.
+
+{{dsl}}
+
+Reply with ONLY JSON: { "script": "[[PHONE:POVID]]\\n[id] HH:MM** text ...", "summary": "one sentence for the narrator about what was said", "notes": [] }
+The script must NOT repeat the texts already sent; start with the reply lines.
+KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out.`;
+
+export const REPLY_USER = `STORY SO FAR (most recent last):
+{{context}}
+
+{{world}}
+
+CAST:
+{{cast}}
+
+CHAT "{{chatTitle}}" ({{members}}), latest texts:
+{{history}}
+
+{{povName}} just sent: {{sent}}
+
+Write the JSON now.`;
+
+export const CALL_SYSTEM = `You are the PHONE ENGINE of an interactive story. {{povName}} is calling {{calleeName}}. Decide in character whether they pick up (based on the story right now) and, if they do, write what they say in the first few seconds (1-4 short spoken sentences, no stage directions).
+Reply with ONLY JSON: { "answered": true, "transcript": "what they say", "summary": "one sentence for the narrator" }`;
+
+export const SEARCH_SYSTEM = `You are a search engine inside a story's phone. The setting: {{setting}}. Return results that exist IN the story world (in-world sites, news, forums), consistent with the story so far. Reply with ONLY JSON: { "answer": "one-line summary box, optional", "results": [ { "title": "", "url": "in-world domain/path", "snippet": "" } ] } with 3-5 results.`;
+
+export const APP_SYSTEM = `You design a phone app that belongs on a specific story character's phone. It must look and behave like a REAL mobile app (not a chat log): proper header, tabs or sections, cards, buttons, inputs, small animations, believable data from the story world. Personalise it to the character's personality, job, secrets and current plot.
+
+Technical rules:
+- Output HTML body content, CSS and vanilla JS. No external resources, no fetch, no images from the internet (use emoji, CSS gradients, inline SVG).
+- It renders in a 327x560 px sandboxed frame. Dark, glassy, mobile UI. Root font 13px. Scroll inside your own containers.
+- window.PHX gives { owner:{id,name,handle}, app:{id,label}, state }. Persist user changes with PHX.save(stateObject). Report a story-relevant user action with PHX.act("short description"), e.g. PHX.act("transferred $500 to Alex").
+- Keep it under ~9 KB total.
+
+Reply with ONLY JSON: { "id": "short-id", "label": "App Name", "icon": "one emoji", "color": "#hex", "html": "...", "css": "...", "js": "...", "about": "one line" }`;
+
+export const APP_USER = `CHARACTER:
+{{character}}
+
+STORY SO FAR (most recent last):
+{{context}}
+
+REQUEST: {{request}}
+
+Write the JSON now.`;
+
+export const APP_CONTENT_SYSTEM = `You fill a story character's phone apps with fresh, story-relevant content (as of right now in the story). Each built-in app gets 2-5 items. Content must fit the setting, the character's job/interests and current plot threads; mix big plot hints with mundane everyday items.
+Apps and item shapes:
+- news: { "title", "body", "source", "tag" }
+- jobs (job board / postings): { "title", "rank": "S|A|B|C|D|E", "where", "reward", "body" }
+- social: { "by": "character id", "text", "comments": [ { "by", "text" } ] }
+- browser (their search history): { "q", "answer" }
+- notes: { "title", "body" }
+- work (secure portal notices): { "title", "body" }
+Reply with ONLY JSON: { "apps": [ { "owner": "id", "app": "news", "items": [ ... ] } ] }`;
+
+export const APP_CONTENT_USER = `CHARACTER:
+{{character}}
+
+CAST:
+{{cast}}
+
+STORY SO FAR (most recent last):
+{{context}}
+
+{{request}}
+Write the JSON now.`;
+
+export const ACTION_SYSTEM = `You are the PHONE ENGINE of an interactive story. The user asked for a phone event on {{povName}}'s phone. Produce it in the phone script format, in character and consistent with the story. You may also update apps.
+
+{{dsl}}
+
+Reply with ONLY JSON: { "phones": [ { "script": "..." } ], "apps": [ { "owner": "id", "app": "id", "items": [] } ], "summary": "one sentence for the narrator", "notes": [] }
+KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out.`;
+
+export const ACTION_USER = `STORY SO FAR (most recent last):
+{{context}}
+
+{{world}}
+
+IN THIS SCENE (most prominent first):
+{{scene}}
+
+WHAT {{povName}} ALREADY KNOWS FROM THEIR PHONE:
+{{mind}}
+
+ENGINE-ONLY NOTES (hidden truths, never reveal on screen):
+{{notes}}
+
+CAST:
+{{cast}}
+
+RECENT TEXTS ON {{povName}}'S PHONE:
+{{history}}
+
+EVENT TO CREATE: {{request}}
+
+Write the JSON now.`;
+
+export const WEAVE_SYSTEM = `You write short background-continuity notes for a story narrator. Turn the list of phone happenings into 2-4 plain sentences of past-tense prose (no quotes longer than a few words, no headings, no bullet points). Keep every "known only to" limit explicit in the prose so the narrator knows who is aware of what. Do not add anything that is not in the list.`;
+export const WEAVE_USER = `LATEST STORY CONTEXT:
+{{context}}
+
+PHONE HAPPENINGS TO WEAVE:
+{{items}}
+
+Write the prose now.`;
+
+export const WORLD_SYSTEM = `You build a WORLD SHEET for a story's phone simulation from the sources given (character card, persona, lorebook entries, recent story, author's note, existing phone memory). Extract only what the sources support; do not invent canon. Be concrete and compact (names, places, outlets, slang words, prices), semicolon-separated facts, at most ~60 words per section.
+
+Reply with ONLY JSON:
+{ "setting": "", "places": "", "factions": "", "tech": "", "media": "", "slang": "", "rules": "", "economy": "", "calendar": "", "current": "", "offlimits": "", "hidden": ["section keys whose facts are true but unknown to the characters, e.g. a secret villain plan"] }
+Leave a section "" when the sources say nothing about it.`;
+export const WORLD_USER = `SOURCES:
+{{sources}}
+
+{{focus}}Write the JSON now.`;
+
+export const EVENT_SYSTEM = `You are the EVENT ENGINE of an interactive story's phone simulation. An event is happening now. Show it ONLY through phones: alerts, news articles, search history, social posts, group chat commentary, private DMs, missed calls, app updates. Do not narrate.
+
+Rules:
+- Reach: PUBLIC events appear on everyone's phone (news/alerts/trending). PRIVATE events only reach the phones of the characters involved. MIXED = a public headline plus private reactions only in the chats that would care.
+- Each group chat reacts in its own vibe, description and house rules; a 2-person DM is fine when two people would plausibly talk about it.
+- KNOWLEDGE BOUNDARIES (strict): characters only react to what they could know. Never reveal ENGINE-ONLY facts on screen.
+- Keep it proportionate: a few strong beats, not a flood. Respect the story clock (timestamps continue from it).
+- Only use the requested outputs.
+
+{{dsl}}
+
+Reply with ONLY JSON:
+{ "phones": [ { "script": "[[PHONE:OWNERID:...]]\n[id] HH:MM** text ..." } ],
+  "public": [ { "app": "news|alert|social|browser", "items": [ { "title": "", "body": "", "source": "", "tag": "", "by": "id (social)", "text": "(social)" } ] } ],
+  "apps": [ { "owner": "id", "app": "news|jobs|social|browser|notes|work|mail|<custom id>", "items": [] } ],
+  "groups": [ { "name": "", "members": [], "vibe": "", "desc": "" } ],
+  "knowers": ["ids who know about the event now, or \"public\""],
+  "summary": "one sentence for the narrator about what happened on the phones",
+  "notes": [] }
+Emails and newsletters: an "apps" entry per recipient with "app": "mail" and items { "from": "sender id", "subject": "", "body": "the full email, line breaks allowed", "kind": "email|newsletter" }.`;
+export const EVENT_USER = `STORY SO FAR (most recent last):
+{{context}}
+
+STORY CLOCK: {{clock}}
+
+{{world}}
+
+IN THIS SCENE (most prominent first):
+{{scene}}
+
+CAST:
+{{cast}}
+
+GROUP CHATS:
+{{groups}}
+
+ENGINE-ONLY NOTES:
+{{notes}}
+
+EVENT: {{name}} ({{type}}){{level}}
+REACH: {{reach}}{{targets}}
+OUTPUTS ALLOWED: {{outputs}}
+WHAT HAPPENS: {{prompt}}
+
+Write the JSON now.`;
+export const SUGGEST_EVENTS_SYSTEM = `You suggest story events for a phone simulation: things that would plausibly happen in this story world and show up on phones (news, alerts, group chat drama, viral posts, mysterious texts, holidays, rankings). They should open opportunities for the plot without forcing reveals.
+Reply with ONLY JSON: { "events": [ { "name": "", "type": "character|location|weather|time|world|social|random", "reach": "public|private|mixed", "outputs": ["alert","news","search","social","group","dm","call","app"], "prompt": "what happens, 1-2 sentences", "keywords": "comma-separated story words that should trigger it (optional)", "chance": 10-100 } ] } with 3-5 events.`;
+
+export const LORE_SYSTEM = `You write SillyTavern lorebook (World Info) entries from confirmed story facts, for the story's narrator.
+Write one entry per distinct subject (merge facts about the same subject). Content: concise, factual, third person, at most ~80 words, and say plainly who knows it if it is not public ("Only Sam and Alex know…").
+
+Entry settings: follow the USER DEFAULTS exactly where they give a value. Where a setting is AUTO, choose by the kind of lore:
+- strategy: "constant" only for core, always-true world rules; "keyword" for places, people, organisations and events; "vector" for mood, themes and loose associations.
+- position: "before" for world facts; "atDepth" (depth 4) for recent events; "atDepth" (depth 2) for character secrets; "after" for character relationships.
+- order: world 100, events 200, characters 300. recursion: "prevent" for secrets, "allow" for world and places. sticky 2-4 for fresh events, 0 for world facts. probability 100 (lower only for flavour). wholeWords/caseSensitive true/false or null.
+KEYWORDS (for every non-constant entry): names, nicknames, handles AND natural phrases that would appear in story prose when this is relevant ("the bridge on 5th", "her old phone", "after the ranking"). Use regex for spelling variants or inflections, written as "/pattern/i" strings (e.g. "/\\\\bgat(e|es|ed)\\\\b.*\\\\b(5th|fifth)\\\\b/i" - in JSON, double every backslash).
+SECONDARY KEYWORDS only when the defaults say ON. Then pick the logic unless the user set one: AND_ANY (needs one of these too), AND_ALL (needs all), NOT_ANY (blocked by any, e.g. "flashback", "years ago"), NOT_ALL.
+
+Reply with ONLY JSON:
+{ "entries": [ { "comment": "short title", "content": "", "keys": [], "secondary": [], "logic": "AND_ANY|AND_ALL|NOT_ANY|NOT_ALL", "strategy": "keyword|constant|vector", "position": "before|after|ANTop|ANBottom|atDepth", "depth": 4, "order": 100, "recursion": "allow|prevent|exclude|delay", "sticky": 0, "cooldown": 0, "delay": 0, "probability": 100, "scanDepth": null, "wholeWords": null, "caseSensitive": null } ] }`;
+export const LORE_USER = `KIND OF LORE: {{kind}}
+WHO KNOWS IT: {{knowers}}
+
+USER DEFAULTS:
+{{defaults}}
+
+CONFIRMED FACTS:
+{{facts}}
+
+Write the JSON now.`;
+export const QUEST_BRIEF_SYSTEM = `You help an author plan SUBTLE foreshadowing for a long-running story. Given a hidden premise, write 3-5 stages. Each stage has a "brief": a vague, oblique description of the kind of background detail that could hint at the premise WITHOUT revealing it (e.g. "ads for a security firm nobody has heard of", "the same anonymous handle liking old posts"). Briefs must never name the secret, the culprit or the twist. Escalate gently from faint to noticeable.
+Reply with ONLY JSON: { "stages": [ { "name": "", "brief": "", "obviousness": "faint|noticeable|pointed", "every": 6-12, "advance": "comma-separated story words that would mean the story itself has moved this thread forward" } ] }`;
+
+export function fillTemplate(tpl, vars) {
+    return String(tpl).replace(/\{\{(\w+)\}\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : ''));
+}
+
+
+/** Appended to EXPAND_SYSTEM only when picture generation is on. */
+export const EXPAND_IMAGE_RULE = `
+PICTURES ARE ON: photos you put in texts ([SOCIAL:id]) and "img" fields on social posts or news items become real generated pictures. Make each id a short descriptive slug of what is in the picture (e.g. [SOCIAL:alex-rooftop-selfie-night]), reuse an id to show the same photo again, and only add a picture when someone in the story would really send or post one. Cast entries may include "look": their appearance for pictures (hair, eyes, build, usual clothes), only from what the story says.`;
+
+export const IMAGE_SYSTEM = `You write prompts for an image generator that makes the pictures inside characters' phones in an interactive story (photos they send, social posts, news pictures, contact portraits, wallpapers).
+Rules:
+- One prompt per requested picture. Describe only what is visible: subject, framing (selfie, mirror shot, candid, screenshot-free photo), setting, lighting, mood. 25-60 words, comma-separated phrases.
+- When a known character is in the picture, use their LOOK exactly; never invent a different appearance. If no look is given, describe them vaguely (no face close-ups).
+- Match the STYLE given and the story's world and era. No text, captions, UI or watermarks in the picture.
+- KNOWLEDGE BOUNDARIES: a picture only shows what the sender could have photographed. Never reveal hidden notes, secrets or plot twists in a picture.
+Also name each picture for the media library: "type" (social, selfie, post, meme, gif, scene, news), "situation" (1-3 words for place / time / condition, e.g. ["rooftop","night"]), "desc" (1-3 words: what it shows).
+Reply with ONLY JSON: { "prompts": [ { "id": "same id as asked", "prompt": "...", "negative": "optional extra things to avoid", "people": ["character ids in the picture"], "type": "", "situation": [], "desc": "" } ] }`;
+
+export const IMAGE_USER = `STYLE: {{style}}
+
+{{world}}
+
+STORY SO FAR (most recent last):
+{{context}}
+
+CHARACTER LOOKS:
+{{looks}}
+
+PICTURES TO WRITE PROMPTS FOR:
+{{slots}}`;
+
+
+/* ------------------------------------------------------------------ v4.9 profiles: AI fill, contact generator, outreach */
+export const PROFILE_FILL_SYSTEM = `You fill in ONE profile for an interactive story's phone simulation from the sources given. Only use what the sources support or strongly imply; for anything else, make a fitting, modest choice and mark it in "unsure". Never invent secrets or reveal hidden facts.
+Reply with ONLY JSON:
+{ "fields": { only the requested fields:
+   "name": "", "handle": "chat username", "aliases": ["other names"], "kind": "character|npc|entity", "bio": "one line: who they are to the story",
+   "texting": "how they text: caps, punctuation, emoji/kaomoji habits (entities: house style)", "look": "appearance for pictures", "emoji": "one emoji",
+   "rel": { "other id": "what THIS person is TO them: close|friend|family|parent|child|partner|crush|ex|work|rival|teacher|student|mentor|boss|employee|enemy" }, "num": { "other id": true }, (true = they have that person's phone number; false = they know them but cannot text or call them)
+   "nick": { "other id": "how they saved that person in their phone (only people they have the number of)" },
+   "networks": [ { "id": "network id (reuse existing ids)", "name": "", "type": "family|friends|guild|team|school|company|agency|club|fandom|neighbourhood|online|other", "role": "their role in it" } ],
+   "activity": { "groups": 0-100, "social": 0-100, "reacts": 0-100 },
+   "outreach": { "enabled": true, "chance": 0-100, "perDay": 1, "channels": ["text|group|email|newsletter|social|call|alert"], "target": "networks|pov|scene", "prompt": "what they send and why, in one or two lines" },
+   "tags": "BunnyMo/CarrotKernel-style trait tags, e.g. <SPECIES:Human>, <GENDER:Female>, <DERE:Tsundere>, <PERSONALITY:Blunt> (reuse the tag names found in the sources)",
+   "bubbles": { "own": "#hex for the texts THEY send (their signature colour: favourite colour, aesthetic, personality, powers, team colours)", "theirs": "#hex for texts others send them, a colour that pairs with theirs and fits their taste", "why": "a few words" } },
+Bubble colours: mid-tone or darker so white text stays readable (no pastels or near-white), the two clearly different, and not the same as other cast members' when avoidable.
+  "unsure": ["field names you guessed"], "why": "one line on what you based it on" }`;
+
+export const CONTACTS_SYSTEM = `You invent background contacts for an interactive story's phone simulation: businesses, organisations, admin accounts, services, group identities and minor NPCs that would plausibly text, email, post or send newsletters to the characters. They must fit the setting and current plot, add texture, and never steal focus from the main cast. No duplicates of existing ids.
+Reply with ONLY JSON:
+{ "contacts": [ { "id": "lowercase-id", "name": "", "handle": "", "kind": "entity|npc", "emoji": "", "bio": "one line", "texting": "house style or texting voice",
+   "networks": [ { "id": "existing or new network id", "name": "", "type": "family|friends|guild|team|school|company|agency|club|fandom|neighbourhood|online|other", "role": "" } ],
+   "activity": { "groups": 0-100, "social": 0-100, "reacts": 0-100 },
+   "outreach": { "enabled": true|false, "chance": 0-100, "perDay": 1, "channels": ["text|group|email|newsletter|social|call|alert"], "target": "networks|pov|scene", "prompt": "what they send and why" },
+   "tags": "optional BunnyMo-style trait tags, e.g. <SPECIES:Human>, <PERSONALITY:Pushy>",
+   "why": "one line: why this contact fits the story" } ] }`;
+
+export const OUTREACH_DEFAULT = {
+    entity: '{{from}} sends routine, in-character outreach that fits its purpose and the current story: updates, reminders, offers, announcements or notices.',
+    npc: '{{from}} reaches out in a small, believable way that fits who they are: a question, a favour, gossip, a reply to something earlier.',
+    character: '{{from}} reaches out on their own initiative, in a way that fits their relationships and what is happening now.',
+};
+
+export const SUGGEST_RULES_SYSTEM = `You suggest IF/THEN rules for an interactive story's phone simulation. A rule says when, how and how often profiles (characters, NPCs, entities), networks or apps show up in shared phone spaces, or when non-character content appears. Suggest 3-6 rules that fit the story's people, networks, places and rhythms. Prefer small, believable, recurring texture over plot. Never use rules to reveal secrets.
+Reply with ONLY JSON:
+{ "rules": [ { "name": "", "why": "one line",
+   "scope": { "kind": "chat|profile|network|app", "id": "profile id, network id or app id ('' for chat)" },
+   "when": { "keywords": "comma list or ''", "present": ["ids that must be in the scene"], "presentMode": "any|all", "network": "", "kind": "character|npc|entity|''", "timeFrom": "HH:MM or ''", "timeTo": "HH:MM or ''", "weekdays": ["mon".."sun"], "location": "", "weather": "", "flag": "", "chance": 1-100 },
+   "then": { "action": "group|social|outreach|react|content|notify|flag", "who": "scope|scene|picked", "whoIds": [], "group": "group chat name or ''", "app": "app name for notify", "text": "notification text (notify)", "flag": "(flag action)", "prompt": "what happens, one line" },
+   "often": { "mode": "always|once|everyN|perDay", "n": 4 } } ] }`;
+
+/* ------------------------------------------------------------------ v4.11 Apps tab */
+export const KIT_PROFILE_SYSTEM = `You set up a ready-made phone app (a "kit") for an interactive story: give it a name, icon, colour and a profile that fits the story world. Kits: forum (message board), game (quick tap game with high scores), shop (catalog, cart, orders).
+Reply with ONLY JSON: { "id": "short-id", "label": "App Name (max 18 chars)", "icon": "one emoji", "color": "#hex", "about": "one line", "context": "one line the phone AI should know about this app in the story", "triggers": "when it matters (comma keywords or a phrase)", "levers": { kit-specific settings, e.g. forum: { "tone": "" }, game: { "title": "", "seconds": 15, "difficulty": "easy|normal|hard" }, shop: { "currency": "$", "delivery": "30–45 min" } } }`;
+export const KIT_FILL_SYSTEM = `You fill a ready-made story phone app with content that fits the story world, its people and the app's levers. Keep the knowledge boundaries: characters only post what they could know. Use existing character ids for authors when they fit; minor posters can be new lowercase handles.
+Reply with ONLY JSON for the app's kit:
+- forum: { "boards": [ { "id": "", "name": "", "about": "", "threads": [ { "id": "", "title": "", "by": "id", "pinned": false, "posts": [ { "by": "id", "text": "", "time": "e.g. 2d, 3h, Day 2 21:10" } ] } ] } ]  (new threads or new posts in existing threads; older history is fine)
+- shop: { "catalog": [ { "name": "", "price": 12.5, "desc": "", "emoji": "", "cat": "" } ] }
+- game: { "scores": [ { "by": "character id", "score": 0, "when": "" } ] }  (believable scores for characters who'd play it)`;
+export const APP_EDIT_SYSTEM = `You edit an existing phone app for an interactive story. Apply the requested change and keep everything else working. Same technical rules as before: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame, window.PHX { owner, app, state }, PHX.save(state), PHX.act("text"). Keep it under ~9 KB.
+Reply with ONLY JSON: { "label": "", "icon": "", "color": "#hex", "about": "", "html": "...", "css": "...", "js": "..." }`;
+
+/* ------------------------------------------------------------------ v4.12 assist + co-pilot */
+export const ASSIST_SYSTEM = `You help fill one field of a settings form for an interactive story's phone simulation. Fit the story, the other fields of the form and the user's direction. Be concrete and short; match the field's format (a line, a list, keywords, a prompt…). Never reveal hidden facts.
+MODE suggest: 3-5 distinct options. MODE generate: one best value. MODE merge: combine the chosen ideas into one value.
+Reply with ONLY JSON: { "options": ["…"] } for suggest, or { "value": "…" } for generate and merge.`;
+export const COPILOT_SYSTEM = `You are the phone co-pilot for an interactive story. Propose up to 3 small phone moves that would make the story feel alive right now: someone texting, a group chat stirring, a notification, a missed call. Respect relationships, the story clock and knowledge boundaries. Never rush the plot or reveal secrets; prefer texture and character.
+Reply with ONLY JSON: { "moves": [ { "text": "one line shown to the user", "pov": "whose phone it lands on (id)", "prompt": "direction for the phone AI" } ] }`;
+
+export const MEDIA_MATCH_SYSTEM = `You sort a story's picture files for a phone simulation. For each picture, guess from its folder and file name only: whose picture it is (a cast id, "shared" for memes/backgrounds/anything not tied to one person, or "" if you cannot tell), its kind, a short description of what it likely shows, a few tags, and who may see it.
+Kinds: profile (contact photo), wallpaper, photo (a picture someone would send), selfie, post (social media post), news (news/event picture), meme, reaction (reaction GIF, emoji, sticker), scene (a place or setting), overlay (screen effect), ignore (not for a phone).
+Share: private (stays in the owner's camera roll), friends (DMs and close group chats), public (posts, anyone).
+Also give "situation": 0-3 words for place / time / condition (e.g. ["school","night"]), and "event": an event id from EVENTS if the picture clearly belongs to one, else "".
+"desc" is 1-4 plain words (e.g. "happy dance") taken ONLY from words in the file or folder name that say what the picture shows. You cannot see the picture: if the name does not describe it (IMG_2231, image (3), 1699990), leave "desc" "" and do not invent one. Do not guess an owner from vague words. Reply with ONLY JSON:
+{ "pictures": [ { "n": 0, "owner": "", "kind": "", "desc": "", "situation": [], "event": "", "tags": [], "share": "" } ] }`;
+
+export const MEDIA_CREATE_SYSTEM = `You design one new picture for a story's phone simulation: something a character would send, post, or react with. Write an image-generator prompt and name it for the media library.
+Rules: describe only what is visible (subject, framing, setting, lighting, mood), 25-60 words. Use a character's LOOK exactly when given. Match the STYLE and the story's world. No text, captions, UI or watermarks. Never reveal hidden notes or secrets.
+Reply with ONLY JSON: { "prompt": "", "negative": "", "type": "social|selfie|post|meme|gif|scene|news", "owner": "character id or shared", "event": "event id or ''", "situation": ["1-3 words: place / time / condition"], "desc": "1-3 words", "share": "private|friends|public" }`;
+
+export const BACKLOG_SYSTEM = `You write the OLDER text history already sitting on one character's phone in an interactive story: the everyday chats from the days before the story's current moment, so their Messages app feels lived in.
+Rules:
+- One short thread per listed contact (2-6 lines), plus one group thread if a group is listed. Each thread must sound like THESE two people: their relationship, the owner's texting style and the contact's texting style, their jobs, hobbies and running jokes. Different contacts get clearly different topics, lengths and tones; never reuse a line or a topic.
+- Mundane and in-world: plans, errands, memes, check-ins, teasing, small favours, work or school logistics. Use what the owner plausibly knows (their profile and the facts listed); invent small harmless everyday details only.
+- Never mention current plot events, secrets, twists, hidden facts, future events or anything the owner does not know. Never mention the user's character unless they are listed as a contact.
+- Lines are plain text messages (emoji fine), no narration, no timestamps.
+Reply with ONLY JSON: { "dms": { "<contact id>": [ { "from": "me|them", "text": "" } ] }, "groups": { "<group key>": [ { "by": "<member id>", "text": "" } ] } }`;
+
+export const VISION_NAME_SYSTEM = `You are looking at one picture from a story's phone simulation. Say what it actually shows so it can be filed and named. Match people only to the CAST when the picture clearly shows them (use their LOOK notes); otherwise leave owner "" (or "shared" for memes, reaction GIFs, places and news pictures that belong to nobody). Never guess from the file name alone.
+Kinds: photo (a picture someone would send), selfie, post (social media post), news, meme, reaction (reaction GIF, emoji, sticker), scene (a place), profile (head-and-shoulders contact photo), wallpaper, overlay, ignore.
+Reply with ONLY JSON: { "owner": "cast id, shared or ''", "kind": "", "desc": "1-4 plain words for what is in it, e.g. peace sign selfie", "situation": ["0-3 words: place / time / weather / mood seen in it"], "share": "private|friends|public", "tags": ["a few words"] }`;

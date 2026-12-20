@@ -1,0 +1,95 @@
+# 📱 Phone Sim for SillyTavern
+
+**A living smartphone for every character in your story.** Texts, group chats, calls, photos, news and social feeds appear as the story happens, written in each character's own voice. You can pick the phone up and use it yourself.
+
+![A phone moment rendered inside a SillyTavern reply, with the pop-out phone on the right](docs/hero.png)
+
+## Why use it
+
+- **Phones feel real.** The narrator only writes a short `<phone>` note. A separate phone AI turns it into a full screen with timestamps, typing habits, emoji, reactions, missed calls and app content.
+- **Everyone has their own phone.** Each character keeps their own contacts, nicknames, chats, photos and apps, saved per chat. The phone remembers every text ever sent, not just the ones still in context.
+- **You can play on it.** Text anyone and they answer in character. Call people, post, browse, and open apps.
+- **The story notices.** What happens on the phone flows back to the narrator, and characters only know what their own phone told them.
+- **It runs itself, if you want.** Events, outreach and rules let the world text you first, from breaking news to a friend checking in. Every automation can ask before it acts.
+
+## What it looks like
+
+**Chats that read like the real thing.** DMs and group chats in each character's voice, with photos, reactions, read receipts and date stamps that follow the story clock ("Day 2 · Sun, Oct 4").
+
+![Leo's DM with a photo, the Flat 4B group chat, a DM with a day stamp, and the home screen](docs/phones.png)
+
+**Real apps.** Messages, Photos, News, Social, Browser, Notes, Jobs, Mail, Phone and Contacts all work. The Photos app collects what each character took, received or posted, grouped by story day. The AI can also build custom apps for a character, such as a forum, a shop, a game or anything else that fits the story.
+
+![Messages list, Photos app, News app and Social app](docs/apps.png)
+
+**Your pictures, found automatically.** Phone Sim scans the pictures you already have (any folder in `user/images`, character cards, personas, sprites) and matches them to characters by name and folder. When someone sends a photo, the phone AI picks one that fits the moment. It prefers unused photos and keeps private ones off public posts. If a photo is missing, it's listed so you can add one. Picture generation through SillyTavern's Image Generation is optional.
+
+![The Pictures page with matched pictures and newly found characters](docs/pictures.png)
+
+**Name pictures so the AI can find the right one.** File names like `GIF__school-maya-happy_dance.gif` or `SOCIAL__rooftop-night-jordan-city_view.png` tell the phone AI the type, the event, the place or time, whose picture it is, and what it shows (`TYPE__event-situation-character-description`, every part but the type optional). Pictures that fit the current scene and characters are offered first. Not sure about names? **✨ Name with AI** renames copies for you, and **＋ Create with AI** makes a new picture and files it under the right name. Each picture can be for this chat only or for all chats. Every character has a camera-roll folder (`PhoneSim_<id>`) and an event folder (`PhoneSim_<id>_events`) for photos that wait for their moment. Names come from your words or, with the optional **Images in AI calls** switch, from a model that actually looks at the picture, and you review every rename first.
+
+**People and contacts without ids.** Pick who's in each character's life from a list, set the relationship (add your own types), and choose whether they actually have each other's number and what they're saved as. Duplicates such as a nickname and a real name are spotted and can be merged. Each phone's older chats are written for that character, in their contacts' voices.
+
+**Photo rules.** Event photos wait in their folder until a rule says so: when (an event, words in the story, a place, time or weather), the chance, who sends it, where it goes (DM, group chat, social, news, email or just their camera roll), who gets it and who must never see it. The extension enforces the never list itself, and every share can be undone.
+
+**Pictures page.** Pick a person on the left to see their Saved, Events and Profile pictures, with counts. Drop files onto a tab to add them there. Search and filter by type, event or unused. Each picture can be hidden, left out of this chat only, or deleted for good. The Inbox lets you tick several pictures and give them to someone at once, or have them described and named.
+
+**A Camera app on every phone.** Press the shutter and the phone's owner takes a photo of the current moment: a selfie, the people they're with, or whatever they would actually point a phone at. It's saved to their Camera and Photos apps and to the picture library (needs picture generation turned on).
+
+**One place for characters.** Each character has a profile: who they are, how they text, relationships, networks (family, friends, company), outreach and apps. You can fill any field with AI or write it yourself. New characters found in the story wait for your OK.
+
+![A character profile in the Characters & phones tab](docs/characters.png)
+
+**Full control over cost and context.** A dashboard shows everything the phone adds to the narrator prompt and every phone AI call it makes, with token estimates. Light, Balanced and Rich presets get you started. The phone AI can use your chat API, a Connection Manager profile, or any OpenAI-compatible endpoint, such as a cheap fast model just for phones.
+
+![The context and calls dashboard](docs/context.png)
+
+## Features at a glance
+
+| | |
+| --- | --- |
+| **Story-driven phones** | The narrator writes `<phone>` moments and the phone AI renders them. History, contacts and app content are kept per chat in `user/files/`. |
+| **Pop-out phone** | Draggable and resizable. Text, call, post and browse yourself. Long-press a message to edit, delete or regenerate it. |
+| **Story Queue** | What you do on the phone is handed to the narrator on your next turn. You choose what counts and can retract it. |
+| **Knowledge boundaries** | Each character only knows their own chats. Hidden notes stay hidden. A lorebook gate keeps character secrets out of scenes they're not in. |
+| **Events & rules** | Breaking news, storms, birthdays and leaks, triggered by time, place, keywords or chance. IF/THEN rules make networks and apps feel alive. |
+| **Networks and group chats** | Link a network (family, club, company) to one or more group chats to add all its members at once, then take single people in or out per character. |
+| **Outreach** | Businesses, guilds, bots and NPCs text, email and post on their own, with daily limits and quiet hours. |
+| **World, quests and lorebooks** | A world sheet pulled from your card and lorebooks. Optional quest clues hidden in spam, ads and trending tags, just for you as the reader. Confirmed facts can become lorebook entries. |
+| **Co-pilot** | Suggests small phone moments that fit the scene, with ✨ Suggest and ⚡ Generate on every text field. |
+| **Date stamps** | Day and date dividers come from the story clock, or from the Doom's Enhancement Suite tracker. |
+| **Integrations** | Optional: BunnyMo tags on profiles, TunnelVision-friendly lorebook entries, and the Doom's Enhancement Suite tracker for clock, weather and location. |
+
+## Install
+
+1. SillyTavern → Extensions (🧊) → **Install extension** → paste `https://github.com/anonatron/Sillytavern-Phone-Sim` → Install.
+2. Open the Extensions panel → **📱 Phone Sim**, pick which API the phone AI should use, and start chatting.
+
+Or clone it yourself into `SillyTavern/public/scripts/extensions/third-party/`. To update, run `git pull` in that folder and reload SillyTavern.
+
+Built and tested on SillyTavern 1.19.
+
+## Quick start
+
+1. Chat as usual. When a reply includes a `<phone>` moment, the phone appears inside the message.
+2. Click ⧉ (or the 📱 button next to Send) to open the pop-out phone, then text someone.
+3. Open **Phones & cast** (⚙ in the phone header) to review characters, pictures, apps, events and rules.
+4. Put your own pictures in any folder of `user/images` (for example `Avatars/Alex.png` or `Social/alex_beach_selfie.png`), then press **Rescan** on the Pictures page.
+
+The narrator writes phone moments like this (the format is editable in settings):
+
+```
+<phone pov="Sam" mood="LOCK RAIN">
+Alex: you up?
+> news alert about a fire downtown, then a missed call from Alex
+Sam: im fine. go to sleep
+</phone>
+```
+
+If the phone AI is off or fails, the moment still shows as a plain phone, so nothing breaks.
+
+## Privacy and cost
+
+- Phone memory, pictures and settings stay in your SillyTavern data folder.
+- Phone AI calls go to the API you choose. The dashboard shows how many calls each turn makes, and every automation has caps and an "ask first" mode.
+- A custom endpoint key is stored in plain text in SillyTavern's settings file, like other SillyTavern keys.

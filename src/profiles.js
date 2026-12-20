@@ -1,0 +1,163 @@
+// Profiles (v4.9): every person or thing in the phone world is a profile with a kind, network memberships,
+// activity levels and optional outreach rules. Pure logic here; the AI calls and wiring live in index.js.
+
+export const KINDS = [
+    ['character', '👤 Character', 'A main or recurring person with their own phone.'],
+    ['npc', '🧍 NPC', 'A minor person. May have a phone; usually just texts, posts or comments.'],
+    ['entity', '🏢 Entity', 'A business, guild, agency, brand, bot or group account. No phone screen, but it can text, email, post and send newsletters.'],
+];
+export const NETWORK_TYPES = ['family', 'friends', 'guild', 'team', 'school', 'company', 'agency', 'club', 'fandom', 'neighbourhood', 'online', 'other'];
+export const CHANNELS = [['text', '💬 Texts'], ['group', '👥 Group chats'], ['email', '✉️ Email'], ['newsletter', '📨 Newsletter'], ['social', '📸 Social posts'], ['call', '📞 Calls'], ['alert', '🔔 App alerts']];
+export const TARGET_MODES = [['networks', 'Members of its networks'], ['pov', 'The POV character'], ['scene', 'Whoever is in the scene'], ['picked', 'People I pick']];
+
+export const kindOf = c => (c && KINDS.some(k => k[0] === c.kind) ? c.kind : 'character');
+export const kindIcon = c => ({ character: '👤', npc: '🧍', entity: '🏢' })[kindOf(c)];
+
+export function defaultOutreach() {
+    return {
+        enabled: false, chance: 20, cooldownTurns: 4, perDay: 2, quietFrom: '23:00', quietTo: '07:00',
+        channels: ['text'], target: 'networks', nets: [], picked: [], prompt: '',
+        requireKeywords: '', requireFlag: '', requireQuest: '', requireEvent: '', mode: '',
+        state: { lastTurn: null, day: null, today: 0, runs: 0 },
+    };
+}
+export function defaultActivity() { return { groups: 50, social: 50, reacts: 50 }; }
+
+/** Fill in missing profile fields after load (older memory files). */
+export function normalizeProfile(c) {
+    if (!c) return c;
+    if (!c.kind) c.kind = 'character';
+    if (!c.networks || typeof c.networks !== 'object' || Array.isArray(c.networks)) c.networks = {};
+    if (c.outreach) { c.outreach = Object.assign(defaultOutreach(), c.outreach); c.outreach.state = Object.assign(defaultOutreach().state, c.outreach.state || {}); }
+    if (c.activity) c.activity = Object.assign(defaultActivity(), c.activity);
+    return c;
+}
+
+export function newNetwork(p = {}) {
+    const id = slugify(p.id || p.name || 'network');
+    return Object.assign({ id, name: p.name || id, type: 'other', about: '', color: '#8b5cf6', group: '' }, p, { id });
+}
+export const slugify = t => String(t || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+
+/** ids of cast members in a network */
+export function networkMembers(cast, netId) {
+    return Object.values(cast || {}).filter(c => c.networks && c.networks[netId]).map(c => c.id);
+}
+/** People who share a network with this profile: [{ id, nets:[netId] }] */
+export function sharedNetworks(cast, id) {
+    const me = cast[id]; if (!me) return [];
+    const mine = Object.keys(me.networks || {}); const out = [];
+    for (const c of Object.values(cast)) {
+        if (c.id === id) continue;
+        const nets = mine.filter(n => c.networks && c.networks[n]);
+        if (nets.length) out.push({ id: c.id, nets });
+    }
+    return out;
+}
+
+/** One line per network for the phone AI. */
+export function networksSheet(networks, cast) {
+    return (networks || []).map(n => {
+        const mem = Object.values(cast || {}).filter(c => c.networks && c.networks[n.id]).map(c => `${c.id}${c.networks[n.id].role ? ' (' + c.networks[n.id].role + ')' : ''}`);
+        return `- ${n.id}: ${n.name} [${n.type}]${n.about ? ' – ' + n.about : ''}${mem.length ? ' · members: ' + mem.join(', ') : ''}`;
+    }).join('\n');
+}
+
+const toMin = t => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ''); return m ? +m[1] * 60 + +m[2] : null; };
+/** Is the story clock inside [from, to) (wraps past midnight)? */
+export function inQuiet(o, clock) {
+    const now = toMin(clock && clock.time), a = toMin(o.quietFrom), b = toMin(o.quietTo);
+    if (now == null || a == null || b == null || a === b) return false;
+    return a < b ? now >= a && now < b : now >= a || now < b;
+}
+
+/**
+ * Should this profile reach out this turn? env = { turn, clock, text, flags:Set, activeQuests:Set, firedEvents:Set }
+ * Returns { due, why } (why explains a no, for the UI's "test" button).
+ */
+export function outreachDue(c, env, matchKeywords) {
+    const o = c && c.outreach; if (!o || !o.enabled) return { due: false, why: 'off' };
+    const st = o.state || (o.state = defaultOutreach().state);
+    const day = env.clock && env.clock.day != null ? env.clock.day : 'real-' + new Date().toDateString();
+    if (st.day !== day) { st.day = day; st.today = 0; }
+    if (Number(o.perDay) > 0 && st.today >= Number(o.perDay)) return { due: false, why: 'daily limit reached' };
+    if (st.lastTurn != null && env.turn - st.lastTurn < (Number(o.cooldownTurns) || 0)) return { due: false, why: 'cooling down' };
+    if (inQuiet(o, env.clock)) return { due: false, why: 'quiet hours' };
+    if (o.requireKeywords && !matchKeywords(o.requireKeywords, env.text, 'any')) return { due: false, why: 'keywords not in the scene' };
+    if (o.requireFlag && !env.flags.has(o.requireFlag)) return { due: false, why: `flag "${o.requireFlag}" not set` };
+    if (o.requireQuest && !env.activeQuests.has(o.requireQuest)) return { due: false, why: 'linked quest not active' };
+    if (o.requireEvent && !env.firedEvents.has(o.requireEvent)) return { due: false, why: 'linked event has not fired' };
+    return { due: true, why: '' };
+}
+export function markOutreach(c, env) {
+    const st = c.outreach.state; st.lastTurn = env.turn; st.today = (st.today || 0) + 1; st.runs = (st.runs || 0) + 1; st.lastAt = Date.now();
+}
+
+/** Who an outreach goes to. */
+export function outreachTargets(c, cast, { pov, scene }) {
+    const o = c.outreach; let ids = [];
+    if (o.target === 'pov') ids = [pov];
+    else if (o.target === 'scene') ids = scene || [];
+    else if (o.target === 'picked') ids = o.picked || [];
+    else {
+        const nets = (o.nets && o.nets.length ? o.nets : Object.keys(c.networks || {}));
+        ids = Object.values(cast).filter(x => x.id !== c.id && nets.some(n => x.networks && x.networks[n])).map(x => x.id);
+    }
+    // only people who have a phone can receive anything
+    return [...new Set(ids)].filter(id => id && id !== c.id && cast[id] && cast[id].hasPhone !== false && kindOf(cast[id]) !== 'entity');
+}
+
+/** Short activity hint for the cast sheet. */
+export function activityHint(c) {
+    const a = c.activity; if (!a) return '';
+    const lvl = v => (v >= 80 ? 'very active' : v >= 55 ? 'active' : v >= 30 ? 'occasional' : v > 0 ? 'rare' : 'never');
+    return `group chats: ${lvl(a.groups)}, social: ${lvl(a.social)}, reactions: ${lvl(a.reacts)}`;
+}
+
+/** Fields the AI can fill per profile (key, label, kind of value) */
+export const FILL_FIELDS = [
+    ['name', 'Name'], ['handle', 'Chat handle'], ['aliases', 'Other names'], ['kind', 'Kind'], ['bio', 'Who they are'], ['texting', 'How they text'],
+    ['look', 'Look (for pictures)'], ['emoji', 'Icon emoji'], ['rel', 'Relationships (what they are to each person)'], ['num', 'Has their number'], ['nick', 'Saved in their phone as'], ['networks', 'Networks'],
+    ['activity', 'Activity levels'], ['outreach', 'Outreach (entities and NPCs)'], ['tags', 'BunnyMo tags'], ['bubbles', 'Bubble colours'],
+];
+export const FILL_SOURCES = [['messages', 'Recent story messages'], ['card', 'Character card'], ['lore', 'Active lorebooks'], ['world', 'World sheet'], ['phone', 'Phone history (their texts)'], ['tags', 'BunnyMo tags found in lore and chat']];
+
+/** Text bubble colours: "own" = this character's sent texts, "theirs" = texts others send them (on this character's phone). */
+const HEX_RE = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i;
+export function hexColor(v) { const m = HEX_RE.exec(String(v || '').trim()); if (!m) return ''; let h = m[1]; if (h.length === 3) h = h.split('').map(x => x + x).join(''); return '#' + h.toLowerCase(); }
+const rgbaOf = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
+export function paletteFrom(l, r) { return { leftBg: rgbaOf(l, .55), leftBorder: l, leftText: '#fafdff', rightBg: rgbaOf(r, .6), rightBorder: r, rightText: '#fff8fd' }; }
+export function bubblesOf(c) { return c && c.colors && c.colors.leftBorder ? { own: c.colors.rightBorder, theirs: c.colors.leftBorder } : null; }
+
+/* ---------- people & contacts (v4.18) ---------- */
+export const REL_TYPES = ['close', 'friend', 'family', 'parent', 'child', 'partner', 'crush', 'ex', 'work', 'classmate', 'neighbour', 'rival', 'teacher', 'student', 'mentor', 'mentee', 'boss', 'employee', 'enemy', 'acquaintance'];
+export const REL_REVERSE = { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' };
+/** c.rel[other] = what c is TO other ("Maya is Leo's teacher" = maya.rel.leo = 'teacher'). What other is to c: */
+export const relOf = (c, other, otherProfile) => (otherProfile && (otherProfile.rel || {})[c.id]) || (REL_REVERSE[(c.rel || {})[other]] || (c.rel || {})[other] || '');
+/** Relationship types where people usually do NOT swap numbers (new rows start with "has their number" off). */
+export const REL_NO_NUMBER = ['enemy', 'rival', 'acquaintance'];
+/** Does `c` have `otherId`'s number? Explicit switch first; older profiles (before v4.18) treated every relationship and nickname as a contact. */
+export function hasNumber(c, otherId) {
+    if (!c || !otherId) return false;
+    if (c.num && Object.prototype.hasOwnProperty.call(c.num, otherId)) return !!c.num[otherId];
+    return !!((c.nick || {})[otherId] || (c.rel || {})[otherId]);
+}
+/** Relationship types for the pickers: built-in, then this chat's custom ones, then custom ones saved for all chats. */
+export function relTypes(mem, settings) {
+    return [...new Set([...REL_TYPES, ...((mem && mem.relTypes) || []), ...((settings && settings.relTypes) || [])].map(x => String(x).trim().toLowerCase()).filter(Boolean))];
+}
+/** One row per person this character has a relationship with, a number for, or a nickname for. */
+export function peopleRows(c) {
+    const ids = [...new Set([...Object.keys(c.rel || {}), ...Object.keys(c.nick || {}), ...Object.keys(c.num || {})])];
+    return ids.map(id => ({ id, type: (c.rel || {})[id] || '', number: hasNumber(c, id), savedAs: (c.nick || {})[id] || '' }));
+}
+/** Write the rows back to rel / nick / num on the profile. */
+export function setPeopleRows(c, rows) {
+    c.rel = {}; c.nick = {}; c.num = {};
+    for (const r of rows || []) {
+        if (!r || !r.id || r.id === c.id) continue;
+        if (r.type) c.rel[r.id] = String(r.type).trim().toLowerCase();
+        c.num[r.id] = !!r.number;
+        if (r.number && r.savedAs && String(r.savedAs).trim()) c.nick[r.id] = String(r.savedAs).trim();
+    }
+}
