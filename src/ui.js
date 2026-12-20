@@ -175,6 +175,16 @@ function settingsHtml(s) {
       <label>Max tokens <input class="text_pole" type="number" min="200" max="200000" step="100" data-s="feeds.schedule.${k}.tokens"></label>
       <label>Focus <small>(optional)</small><input class="text_pole" data-s="feeds.schedule.${k}.focus" placeholder="e.g. the upcoming festival"></label></div></div>`).join('')}
 
+    <h4>🧠 Character memories</h4>
+    <small>Every N messages, characters with Memories switched on (on their profile, with their own token limit) get lorebook entries for what they remember of the scenes they were in: one per detail, in their own biased view, only what they perceived. Everyone in the scene is done in one call. Entries go into this chat's lorebook (the one Memory Books uses); titles look like "2026-04-12 21:30: Sam remembers the rooftop argument".</small>
+    <label class="checkbox_label"><input type="checkbox" data-s="memories.enabled" ${s.memories.enabled ? 'checked' : ''}> Write character memories ${rst('memories.enabled')}</label>
+    <div class="phx-grid2">
+      <label>Every N messages <input class="text_pole" type="number" min="1" max="200" data-s="memories.every"></label>
+      <label>Look back at most (messages) <input class="text_pole" type="number" min="2" max="60" data-s="memories.maxMessages"></label>
+      <label class="checkbox_label"><input type="checkbox" data-s="memories.approve"> Ask me first (they wait in Phones & cast → 🧠 Memory)</label>
+    </div>
+    <div class="phx-row"><button class="menu_button phx-mini" data-ui="memrun">▶ Write memories now</button><small data-memwho class="phx-dim"></small></div>
+
     <h4>🌒 Off-screen life</h4>
     <small>Every N messages, characters who have been away from the scene for a while (and the networks they belong to) get on with their own lives: they text each other, post, reply in their group chats. They act from their own motivations and know only what they saw, were told, or read in public news, so nothing from the scene leaks to them. Untick someone on their profile to leave them out.</small>
     <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.enabled" ${s.offscreenLife.enabled ? 'checked' : ''}> Let off-screen characters live their own lives ${rst('offscreenLife.enabled')}</label>
@@ -345,6 +355,7 @@ export async function initSettingsUi(api) {
         const ae = e.target.closest('[data-autoopen]'); if (ae) { e.preventDefault(); const [k, id] = ae.dataset.autoopen.split('|'); if (k === 'offlife') { const h = [...wrap.querySelectorAll('h4')].find(x => /Off-screen life/.test(x.textContent)); if (h) h.scrollIntoView({ behavior: 'smooth' }); return; } if (k === 'outreach') openManager(id); else openManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' }); return; }
         if (e.target.closest('[data-ui="autoedit"]')) { openManager(null, { tab: 'events' }); }
         if (e.target.closest('#phx-autos [data-ui="autorefresh"]')) autosDraw();
+        if (e.target.closest('[data-ui="memrun"]')) { e.preventDefault(); api.runMemories({ force: true }).then(n => { const w = wrap.querySelector('[data-memwho]'); if (w) w.textContent = n ? `${n} memor${n === 1 ? 'y' : 'ies'} ${api.S().memories.approve ? 'waiting for approval' : 'written'}.` : 'Nothing new to remember (switch Memories on for someone in the scene first).'; }); }
         if (e.target.closest('[data-ui="offrun"]')) { e.preventDefault(); api.runOffscreenLife({ force: true }).then(n => { const w = wrap.querySelector('[data-offwho]'); if (w) w.textContent = n ? `Ran for ${n}.` : 'Nobody is off-screen long enough yet.'; API.redrawBudget && API.redrawBudget(); }); }
     });
     const showSrc = () => { wrap.querySelectorAll('.phx-src').forEach(el => { el.style.display = el.classList.contains('phx-src-' + s.ai.source) ? '' : 'none'; }); wrap.querySelectorAll('.phx-vsrc').forEach(el => { el.style.display = el.classList.contains('phx-vsrc-' + s.vision.source) ? '' : 'none'; }); const st = wrap.querySelector('.phx-vstat'); if (st) { const v = api.visionStatus(s); st.textContent = v.text; st.style.color = v.ok === true ? '#4ade80' : v.ok === false ? '#f87171' : ''; } };
@@ -543,6 +554,8 @@ export async function openManager(focusId, opts = {}) {
         <label>Story Queue (waiting for the narrator) <small>Check/uncheck these in the tray under the pop-out phone.</small></label>
         <pre class="phx-pre">${esc((m.queue || []).filter(q => q.status === 'new').map(q => (q.checked ? '☑ ' : '☐ ') + q.text).join('\n') || '(empty)')}</pre>
         <h4>Chats</h4><div class="phx-chatlist">${sums.slice().reverse().map(su => `<details><summary>${esc(su.title)} <small>(${su.members.join(', ')}) · ${su.lines.length} texts</small></summary><pre class="phx-pre">${esc(su.lines.map(l => `[${l.sid}] ${l.time} ${l.text}`).join('\n'))}</pre></details>`).join('')}</div>
+        ${(() => { const inbox = api.memoryInbox(); const log = api.memoryLog(); const by = {}; inbox.forEach(x => (by[x.who] = by[x.who] || []).push(x));
+          return `<h4>🧠 Character memories ${inbox.length ? `<small>${inbox.length} waiting for approval</small>` : ''}</h4>${Object.keys(by).length ? Object.entries(by).map(([who, list]) => `<details open class="phx-memgrp"><summary><b>${esc((m.cast[who] || {}).name || who)}</b> <small>${list.length}</small> <button class="menu_button phx-mini" data-memall="${esc(who)}">✔ Approve all</button></summary>${list.map(x => `<div class="phx-memitem" data-memid="${esc(x.id)}"><b>${esc(x.entry.comment)}</b><textarea class="text_pole" rows="2" data-memtext>${esc(x.entry.content)}</textarea><small class="phx-dim">Keys: ${esc(x.entry.key.join(', '))} · AND ANY: ${esc(x.entry.keysecondary.join(', '))}</small><div class="phx-row"><button class="menu_button phx-mini" data-memact="ok">✔ Add to lorebook</button><button class="menu_button phx-mini" data-memact="drop">✕ Discard</button></div></div>`).join('')}</details>`).join('') : `<small>${api.S().memories.approve ? 'No memories waiting.' : 'Memories go straight into the lorebook. Tick “Ask me first” in the Extensions panel to review them here.'}${log.length ? ` ${log.length} written in this chat so far.` : ''}</small>`}`; })()}
         <div class="phx-row"><button class="menu_button" data-act="export">⬇ Export memory</button><label class="menu_button">⬆ Import<input type="file" accept=".json" data-import hidden></label><button class="menu_button" data-act="prune">🧹 Drop screens from deleted messages</button><button class="menu_button redWarningBG" data-act="wipe">Wipe this chat's phone memory</button></div>`;
         } else if (tab === 'library') {
             const s = api.S();
@@ -580,6 +593,8 @@ export async function openManager(focusId, opts = {}) {
         const t = e.target;
         if (t.closest('[data-plot-host]')) return;
         const tb = t.closest('[data-tab]'); if (tb) { tab = tb.dataset.tab; draw(); return; }
+        const ma = t.closest('[data-memact]'); if (ma) { const it = ma.closest('[data-memid]'); await api.memoryAction(it.dataset.memid, 'edit', it.querySelector('[data-memtext]').value); try { await api.memoryAction(it.dataset.memid, ma.dataset.memact); } catch (err) { toastr.error(String(err.message || err), 'Phone Sim'); } draw(); return; }
+        const mall = t.closest('[data-memall]'); if (mall) { e.preventDefault(); for (const it of [...root.querySelectorAll('.phx-memgrp')].find(g => g.contains(mall)).querySelectorAll('[data-memid]')) { await api.memoryAction(it.dataset.memid, 'edit', it.querySelector('[data-memtext]').value); try { await api.memoryAction(it.dataset.memid, 'ok'); } catch (err) { toastr.error(String(err.message || err), 'Phone Sim'); break; } } draw(); return; }
         const si = t.closest('[data-sel]'); if (si) { sel = si.dataset.sel; draw(); return; }
         if (await watcherClick(t, M, api)) { draw(); return; }
         if (await canonClick(t, M, api)) { draw(); return; }

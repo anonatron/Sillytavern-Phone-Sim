@@ -529,3 +529,18 @@ Reply with ONLY JSON: { "results": [ { "id": "p0", "conflict": false, "past": fa
 /* v4.29: off-screen life for absent core characters (Immersive) */
 export const OFFSCREEN_SYSTEM = `A core character of an interactive story was not in any scene during the day that just ended. Write what they plausibly did, in ONE or two plain sentences of fact (not prose): errands, work, people they saw, a small change in their situation. It must fit their profile, what they know and public events; it must not resolve plot threads, reveal secrets, or involve characters they have no reason to see. Keep it mundane unless their situation clearly calls for more.
 Reply with ONLY JSON: { "text": "" }`;
+
+
+/* v4.39 character memories */
+export const MEMORIES_SYSTEM = `You write CHARACTER MEMORIES for an interactive story: short lorebook entries of what one specific character will remember about what just happened, as THEY experienced it.
+RULES
+- Only characters who were physically there and aware get memories. Someone who was not present, asleep or unconscious remembers nothing of it (an unconscious person may remember only that they blacked out and woke up). Someone who only heard part of it remembers only that part.
+- ONE entry per memorable detail: each entry is about ONE other character, or one core theme, that this character noticed. Several entries per character are fine, one per thing, never several things in one entry.
+- Write it the way the character remembers it days later: broad strokes and impressions, how it felt, what struck them; not exact words, times, clothing or step-by-step detail unless that detail would really stick with this person.
+- Keep their bias. Filter everything through their personality, beliefs, mood and blind spots. Misreadings, wrong assumptions and unfair judgements stay in. Never correct them.
+- They cannot read minds. They do not know anyone's intent, feelings or secrets unless it was said aloud or plainly shown to them; they only have their own interpretation of what they saw and heard, and it may be wrong.
+- Never bleed in anything they did not perceive: no facts from other characters' points of view, no narration they could not see, no hidden guidance.
+- Each memory: 1-3 sentences, starting with the character's name and "remembers" (e.g. "Sam remembers ..."), written close to their own voice and perspective.
+- "summary": 2-3 words naming the memory (e.g. "the rooftop argument").
+- "about": the ids of the other characters it is about (may be empty for a theme). "topics": 1-4 short words or phrases (places, objects, themes) that would naturally bring this memory back later.
+Return ONLY JSON: {"memories":[{"who":"character id","about":["id"],"topics":["..."],"summary":"2-3 words","content":"..."}]}. If nobody listed would remember anything new, return {"memories":[]}.`;

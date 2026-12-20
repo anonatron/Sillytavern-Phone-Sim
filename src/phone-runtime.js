@@ -98,10 +98,12 @@ export function iframeMain() {
       const box = $('[data-accepted]'); if (box) { if (!box.dataset.has) { box.innerHTML = ''; box.dataset.has = 1; } const d = document.createElement('div'); d.className = 'qa-item'; d.innerHTML = '<div class="qa-main"><div class="qa-title">✔ ' + escH(a.dataset.text || '') + '</div><div class="qa-sub">Accepted just now</div></div>'; box.appendChild(d); }
       if (interactive) post('action', { minor: true, text: 'accepted the posting "' + (a.dataset.text || '') + '"' }); }
     if (act === 'nc') { const nc = $('.qt-nc'); if (nc) nc.classList.toggle('is-on'); return; }
-    if (act === 'view') { let v = $('.qg-viewer'); if (!v) { v = document.createElement('div'); v.className = 'qg-viewer'; v.innerHTML = '<img alt=""><div></div>'; v.addEventListener('click', () => v.classList.remove('is-on')); $('.qt-phone-shell').appendChild(v); }
-      const im = $('img', v); im.style.display = a.dataset.src ? '' : 'none'; if (a.dataset.src) im.src = a.dataset.src; $('div', v).textContent = a.dataset.cap || ''; v.classList.add('is-on'); }
+    if (act === 'album') { const pane = a.closest('.qa-tabpane') || document; const al = $('.qg-albums', pane); if (al) al.style.display = 'none'; $$('.qg-albsec', pane).forEach(x => x.classList.toggle('is-on', x.dataset.albsec === a.dataset.album)); return; }
+    if (act === 'albback') { const pane = a.closest('.qa-tabpane') || document; const al = $('.qg-albums', pane); if (al) al.style.display = ''; $$('.qg-albsec', pane).forEach(x => x.classList.remove('is-on')); return; }
+    if (act === 'view') { const scope = a.closest('.qg-albsec, .qa-tabpane') || a.closest('.qa') || document; viewer().open($$('[data-act="view"]', scope), a); }
     if (act === 'expand') { const n = a.nextElementSibling; if (n) n.classList.toggle('is-on'); const i = $('i', a); if (i) { i.textContent = 'READ'; i.classList.add('is-low'); } }
     if (act === 'key') { const n = $('[data-num]'); if (n) n.textContent = (n.textContent + a.dataset.k).slice(-14); }
+    if (act === 'postattach') { const inp = $('[data-compose="' + a.dataset.app + '"]'); post('postattach', { app: a.dataset.app, text: inp ? inp.value.trim() : '' }); if (inp) inp.value = ''; return; }
     if (act === 'post') { const inp = $('[data-compose="' + a.dataset.app + '"]'); const t = inp && inp.value.trim(); if (!t) return; inp.value = ''; toast('Posted'); post('post', { app: a.dataset.app, text: t }); }
     if (act === 'snap') { if (a.classList.contains('is-busy')) return; a.classList.add('is-busy'); const f = document.createElement('div'); f.className = 'qc-flash'; ($('.qt-phone-shell') || document.body).appendChild(f); setTimeout(() => f.remove(), 600); const h = $('[data-camhint]'); toast('📷 Developing…'); post('snap', { hint: h ? h.value.trim() : '' }); }
     if (act === 'refreshfeed') { if (a.classList.contains('is-busy')) return; a.classList.add('is-busy'); toast(a.dataset.kind === 'forum' ? 'Loading new threads…' : 'Getting the latest edition…'); post('refreshfeed', { app: a.dataset.app, kind: a.dataset.kind }); return; }
@@ -213,6 +215,21 @@ export function iframeMain() {
   document.addEventListener('click', e => { const t = e.target.closest('[data-ftag]'); if (!t) return; const scr = t.closest('.qt-screen'); const tag = t.dataset.ftag;
     $$('[data-ftag]', t.parentNode).forEach(x => x.classList.toggle('is-on', x === t));
     $$('[data-fitem]', scr).forEach(r => { r.style.display = !tag || r.dataset.tag === tag ? '' : 'none'; }); });
+  // ---- photo viewer (v4.39): arrows / keys step through the open album or day list
+  function viewer() {
+    let v = $('.qg-viewer');
+    if (!v) { v = document.createElement('div'); v.className = 'qg-viewer'; v.innerHTML = '<button class="qg-nav qg-prev" aria-label="Previous">‹</button><img alt=""><button class="qg-nav qg-next" aria-label="Next">›</button><div class="qg-cap"></div><small class="qg-count"></small>';
+      v.addEventListener('click', e => { const n = e.target.closest('.qg-nav'); if (n) { e.stopPropagation(); v.step(n.classList.contains('qg-prev') ? -1 : 1); return; } v.classList.remove('is-on'); });
+      v.show = () => { const a = v.list[v.i]; if (!a) return; const im = $('img', v); im.style.display = a.dataset.src ? '' : 'none'; if (a.dataset.src) im.src = a.dataset.src; $('.qg-cap', v).textContent = a.dataset.cap || ''; $('.qg-count', v).textContent = v.list.length > 1 ? (v.i + 1) + ' / ' + v.list.length : ''; $$('.qg-nav', v).forEach(b => { b.style.visibility = v.list.length > 1 ? '' : 'hidden'; }); };
+      v.step = d => { if (!v.list || v.list.length < 2) return; v.i = (v.i + d + v.list.length) % v.list.length; v.show(); };
+      v.open = (list, a) => { v.list = list.filter(x => x.dataset.src || x.dataset.cap); v.i = Math.max(0, v.list.indexOf(a)); if (!v.list.length) { v.list = [a]; v.i = 0; } v.show(); v.classList.add('is-on'); };
+      ($('.qt-phone-shell') || document.body).appendChild(v); }
+    return v;
+  }
+  document.addEventListener('keydown', e => {
+    const v = $('.qg-viewer.is-on'); if (!v || (e.target.closest && e.target.closest('input,textarea,[contenteditable]'))) return;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); v.step(1); } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); v.step(-1); } else if (e.key === 'Escape') v.classList.remove('is-on');
+  });
   // ---- search boxes
   document.addEventListener('keydown', e => {
     const s = e.target.closest && e.target.closest('[data-search]');
