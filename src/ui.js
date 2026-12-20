@@ -71,6 +71,11 @@ function settingsHtml(s) {
       <label>Injection depth <input class="text_pole" type="number" min="0" max="20" data-s="narrator.depth" value="${s.narrator.depth}"></label>
       <label>Recap lines <input class="text_pole" type="number" min="2" max="40" data-s="narrator.recapLines" value="${s.narrator.recapLines}"></label>
     </div>
+    <label class="checkbox_label" title="Every N story replies, the narrator sees the latest lines of a group chat that someone in the scene belongs to, so they can check it, reply or react on screen"><input type="checkbox" data-s="narrator.groupBeat" ${s.narrator.groupBeat ? 'checked' : ''}> Group chat beats in the scene</label>
+    <div class="phx-grid2">
+      <label>Every N replies <input class="text_pole" type="number" min="1" max="50" data-s="narrator.groupBeatEvery" value="${s.narrator.groupBeatEvery}"></label>
+      <label>Lines shown <input class="text_pole" type="number" min="2" max="15" data-s="narrator.groupBeatLines" value="${s.narrator.groupBeatLines}"></label>
+    </div>
     <label>Narrator direction <textarea class="text_pole" rows="7" data-s="narrator.direction">${esc(s.narrator.direction)}</textarea></label>
     <button class="menu_button" data-ui="resetdir">Reset direction</button>
 

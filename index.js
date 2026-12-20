@@ -56,7 +56,7 @@ const DEFAULTS = {
     photos: { offerToAI: true, maxOffered: 15, rollLibrary: true, autoScan: true, scope: 'story', eventScope: 'chat' }, // scope: where new pictures go (chat = this chat only, story = all chats) // existing pictures offered to the phone AI; Photos app shows saved library pictures
     showChip: true, autoWeather: true, autoHackFx: true, flavorChats: 4, fillerMode: 'ai', readReceipts: true, historyLines: 24,
     // narrator
-    narrator: { inject: true, depth: 1, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true },
+    narrator: { inject: true, depth: 1, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5 },
     // phone AI
     ai: { enabled: true, auto: true, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
     imgBase: '',                  // blank = <ST>/user/images/
@@ -626,6 +626,37 @@ function computeHandoff(extraIds = []) {
     const r = scene();
     return selectHandoff(items, r.ranked.map(x => x.id), Math.max(1, Number(S().story.queueBudget) || 6));
 }
+/**
+ * Group-chat beat: every N story replies, the most scene-relevant group chat (a member is in the scene, and it has
+ * lines the narrator hasn't been offered yet) is shown to the narrator with its last few lines, so a present member
+ * can check it, answer or react on screen. Optional for the narrator; skipped when nothing fits.
+ */
+function groupBeat() {
+    const s = S(); const m = mem(); if (!m || !s.narrator.groupBeat) return null;
+    const every = Math.max(1, Number(s.narrator.groupBeatEvery) || 10); const turn = m.turn || 0;
+    const gbs = m.groupBeat || (m.groupBeat = { lastTurn: turn, seen: {} }); // the first beat comes N replies after it is turned on
+    const replay = gbs.lastTurn === turn && gbs.lastKey; // a swipe of the reply that got it gets it again
+    if (!replay && turn - gbs.lastTurn < every) return null;
+    const r = scene(); const inScene = new Set(r.top || []);
+    if (!inScene.size) return null;
+    const sums = threadSummaries().filter(su => su.kind === 'group' && su.lines.length && su.members.some(id => inScene.has(id)));
+    const sig = su => hash32(su.lines.slice(-3).map(l => l.sid + l.text).join('|'));
+    let best = null, bestScore = 0;
+    sums.forEach((su, i) => {
+        if (replay && su.ckey !== gbs.lastKey) return;
+        const fresh = gbs.seen[su.ckey] !== sig(su);
+        if (!replay && !fresh) return;
+        const score = su.members.filter(id => inScene.has(id)).length * 2 + i / sums.length; // more people present, then more recent
+        if (score > bestScore) { best = su; bestScore = score; }
+    });
+    if (!best) return null;
+    const n = Math.max(2, Math.min(15, Number(s.narrator.groupBeatLines) || 5));
+    const present = best.members.filter(id => inScene.has(id)).map(nameOf);
+    const text = `[Optional phone beat. In the group chat "${best.title}", the members present in this scene are ${present.join(', ')}. Its latest messages (only its members know them):\n`
+        + best.lines.slice(-n).map(l => `  ${nameOf(l.sid)}: ${l.text}`).join('\n')
+        + `\nIf it fits the moment, one present member may check the chat, type a reply, or show a small reaction (a laugh, a frown, putting the phone away). People nearby who aren't in the chat see only the reaction, never the content. Skip it if a phone would intrude on the scene. Don't quote the chat back or summarise it.]`;
+    return { ckey: best.ckey, sig: sig(best), text };
+}
 const HANDOFF_HEAD = '[Background continuity: things that happened on phones since the last reply. Weave them in only where they naturally fit; do not recap them, quote them back, or make them the focus. Characters only know what they were part of.';
 export function updateInjection() {
     const c = ctx(); const s = S();
@@ -635,11 +666,14 @@ export function updateInjection() {
     state._injKey = 'direction';
     if (s.narrator.inject) parts.push(s.narrator.direction || P.DEFAULT_NARRATOR_DIRECTION);
     state._injKey = 'recap';
+    let gb = null;
     if (mem()) {
+        gb = groupBeat(); state.groupBeat = gb ? gb.ckey : null;
         if (s.narrator.recap) {
             const r = scene(); const inScene = new Set(r.top);
             let sums = threadSummaries();
             if (s.story.recapScope !== 'all' && inScene.size) sums = sums.filter(su => su.members.some(id => inScene.has(id)));
+            if (gb) sums = sums.filter(su => su.ckey !== gb.ckey); // the beat already shows that chat
             sums = sums.slice(-4); const lines = [];
             const per = Math.ceil(s.narrator.recapLines / Math.max(1, sums.length));
             sums.forEach(su => {
@@ -650,6 +684,8 @@ export function updateInjection() {
             if (lines.length) parts.push('[Recent phone texts, for continuity. Only the members of each chat know what was said in it:\n' + lines.join('\n') + ']');
             const notes = (mem().notes || []).slice(-5); if (notes.length) parts.push('[Hidden phone continuity (no character knows these unless the story shows them finding out): ' + notes.join(' | ') + ']');
         }
+        state._injKey = 'groupbeat';
+        if (gb) parts.push(gb.text);
         state._injKey = 'quests';
         const hints = questHintsForNarrator();
         if (hints.length) parts.push('[Background texture, never draw attention to it or explain it: somewhere incidental in the scene, include ONE faint detail suggesting ' + hints.map(q => `"${q.stages[q.stage].brief}"`).join(' / ') + '. No character notices its meaning.]');
@@ -698,6 +734,7 @@ function onReplyDone() {
     const ids = state.inflight; state.inflight = null; state.forceHandoff = null;
     if (ids.length) { state.memory.markSent(ids); mem().lastHandoff = { ids, at: Date.now() }; state.memory.save(); }
     (state.hintQuests || []).forEach(id => { const q = mem().quests.find(x => x.id === id); if (q) q.lastHintStage = q.stage; }); state.hintQuests = [];
+    if (state.groupBeat) { const gbs = mem().groupBeat; const su = threadSummaries().find(x => x.ckey === state.groupBeat); gbs.lastTurn = mem().turn || 0; gbs.lastKey = state.groupBeat; if (su) gbs.seen[su.ckey] = hash32(su.lines.slice(-3).map(l => l.sid + l.text).join('|')); state.memory.save(); }
     updateInjection(); refreshQueueUi();
 }
 
@@ -2386,6 +2423,7 @@ export function contextDashboard() {
     return [
         row('direction', 'inject', 'Narrator direction (how to write <phone> tags)', 'every narrator turn', 'narrator.inject', null),
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
+        row('groupbeat', 'inject', 'Group chat beat (recent lines of a group chat someone present is in)', 'every N story replies, when one fits', 'narrator.groupBeat', { path: 'narrator.groupBeatEvery', label: 'every N replies', min: 1, max: 50, step: 1 }),
         row('handoff', 'inject', 'Story Queue hand-off (what happened on phones)', 'when the queue has items', 'story.queue', { path: 'story.queueBudget', label: 'items', min: 0, max: 30, step: 1 }),
         row('quests', 'inject', 'Quest texture hints (reader-only)', 'when a quest stage allows it', null, null),
         row('expand', 'call', 'Expand <phone> tags into screens', 'each narrator reply with a phone tag', 'ai.auto', { path: 'ai.maxTokens', label: 'max tokens', min: 300, max: 8000, step: 100 }),
@@ -2778,7 +2816,7 @@ export function addSuggestedChar(name) {
     refreshPopout(); return c;
 }
 
-export const api = { deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

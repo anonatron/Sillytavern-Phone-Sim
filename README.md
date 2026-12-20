@@ -50,6 +50,7 @@
 | --- | --- |
 | **Story-driven phones** | The narrator writes `<phone>` moments and the phone AI renders them. History, contacts and app content are kept per chat in `user/files/`. |
 | **Pop-out phone** | Draggable and resizable. Text, call, post and browse yourself. Long-press a message to edit, delete or regenerate it. |
+| **Group chat beats** | Every few replies (default 10) the narrator sees the latest lines of a group chat that someone in the scene belongs to, so a character can check it, reply or react on screen. |
 | **Story Queue** | What you do on the phone is handed to the narrator on your next turn. You choose what counts and can retract it. |
 | **Knowledge boundaries** | Each character only knows their own chats. Hidden notes stay hidden. A lorebook gate keeps character secrets out of scenes they're not in. |
 | **Events & rules** | Breaking news, storms, birthdays and leaks, triggered by time, place, keywords or chance. IF/THEN rules make networks and apps feel alive. |
