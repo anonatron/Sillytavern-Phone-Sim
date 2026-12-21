@@ -3083,7 +3083,7 @@ async function refreshPrivateFeed(host, pov, kind, appId, snap = null) {
         const user = `OWNER:\n${host.charSheetFor(pov)}\n\nCLOCK: ${host.clockText()}\n\nWORLD:\n${host.worldFor('apps', { includeHidden: false })}\n\nCAST:\n${castText}\n\nCONTEXT:\n${ctxText}\n\nWrite ${spec}.`;
         const raw = await host.callPhoneAI({ system: sys, user }, s, {
             maxTokens: 900, kind: 'appfill', label: `refresh ${kind}`,
-            manual: true, isolated: absent, ids: [pov], viewer: [pov], audience: [pov], pov, noPsyche: true,
+            manual: true, isolated: absent, ids: [pov], viewer: [pov], audience: [pov], pov, noPsyche: true, voiceChannel: 'written',
         });
         if (!alive(host, epoch, m)) return { ok: false, error: 'Chat changed.' };
         const j = host.parseJsonLoose(raw);
@@ -4201,7 +4201,7 @@ async function handlePhone(host, pov, d) {
                 const raw = await host.callPhoneAI({ system: sys, user }, s, {
                     maxTokens: 350, kind: 'calls', label: `live call ${calleeName}`,
                     manual: true, isolated: absent, psycheIds: [cid], psycheOnly: true,
-                    ids: [pov, cid], audience: [pov, cid], viewer: [cid], pov: cid,
+                    ids: [pov, cid], audience: [pov, cid], viewer: [cid], pov: cid, voiceChannel: 'audio',
                 });
                 if (!alive(host, epoch, m)) return { ok: false, error: 'Chat changed.' };
                 if (!host.state.liveCalls || host.state.liveCalls[pov] !== sess) return { ok: false, error: 'Call ended.' };
@@ -4514,7 +4514,7 @@ async function generateMailReply(host, pov, recip, sentRow, mailAppId) {
     const raw = await host.callPhoneAI({ system: sys, user }, s, {
         maxTokens: 600, kind: 'replies', label: `email reply from ${rName}`,
         manual: true, isolated: absent, psycheIds: [recip], psycheOnly: true,
-        ids: ctxIds, audience: ctxIds, viewer: [recip], pov: recip,
+        ids: ctxIds, audience: ctxIds, voiceAudience: isBurner ? [] : undefined, viewer: [recip], pov: recip, voiceChannel: 'written',
     });
     if (!alive(host, epoch, m)) return { ok: false, error: 'Chat changed.' };
     const brPost = blockReason(m, pov, recip);
@@ -4556,7 +4556,7 @@ async function handleNews(host, pov, d) {
                 ? 'Write a brief public follow-up news article using ONLY public knowledge. Reply with ONLY JSON: { "title": "...", "body": "...", "source": "...", "tag": "..." }.'
                 : 'Write 2–3 short, realistic public reader comments on a news article using ONLY public knowledge. Reply with ONLY JSON: { "comments": [{ "by": "handle", "text": "..." }] }.';
             const user = `WORLD:\n${host.worldFor('news', { includeHidden: false })}\n\nARTICLE:\n${hit.item.title || ''}\n${hit.item.body || ''}\n\nWrite the JSON now.`;
-            const raw = await host.callPhoneAI({ system: sys, user }, s, { maxTokens: 500, kind: 'news', label: isFollow ? 'news follow-up' : 'news comments', manual: true, isPublic: true, noPsyche: true });
+            const raw = await host.callPhoneAI({ system: sys, user }, s, { maxTokens: 500, kind: 'news', label: isFollow ? 'news follow-up' : 'news comments', manual: true, isPublic: true, noPsyche: true, voiceChannel: isFollow ? 'none' : 'public', noVoiceGuidance: isFollow });
             if (!alive(host, epoch, m)) return { ok: false, error: 'Chat changed.' };
             const j = host.parseJsonLoose(raw) || {};
             const cm = clockMeta(m.clock);
@@ -4637,7 +4637,7 @@ async function handleSocial(host, pov, d) {
             }
             const sys = 'Write 1–3 short, natural public social media comments on the post using ONLY public knowledge. Reply with ONLY JSON: { "comments": [{ "by": "handle", "text": "..." }] }.';
             const user = `WORLD:\n${host.worldFor('social', { includeHidden: false })}\n\nPOST by ${hit.item.by || 'user'}:\n${hit.item.text || ''}\n\nCOMMENTS:\n${prev || '(none)'}\n\nWrite JSON.`;
-            const raw = await host.callPhoneAI({ system: sys, user }, s, { maxTokens: 400, kind: 'feed:social', label: 'social replies', manual: true, isPublic: true, noPsyche: true });
+            const raw = await host.callPhoneAI({ system: sys, user }, s, { maxTokens: 400, kind: 'feed:social', label: 'social replies', manual: true, isPublic: true, noPsyche: true, voiceChannel: 'public', noVoiceGuidance: !!(hit.item.burner || hit.item.anon) });
             if (!alive(host, epoch, m)) return { ok: false, error: 'Chat changed.' };
             const j = host.parseJsonLoose(raw) || {};
             const cm = clockMeta(m.clock);
@@ -4822,7 +4822,7 @@ async function handleForum(host, pov, d) {
             }
             const sys = 'Write 1–3 realistic public forum replies using ONLY public knowledge. Never guess who is behind an anonymous handle. Reply with ONLY JSON: { "comments": [{ "by": "handle", "text": "...", "parentId": "" }] }.';
             const user = `WORLD:\n${host.worldFor('news', { includeHidden: false })}\n\nTHREAD [r/${hit.item.community || 'general'}] by ${hit.item.by || 'anon'}:\n${hit.item.title || ''}\n${hit.item.body || ''}\n\nREPLIES:\n${prev || '(none)'}\n\nWrite JSON.`;
-            const raw = await host.callPhoneAI({ system: sys, user }, s, { maxTokens: 500, kind: 'forum', label: 'forum replies', manual: true, isPublic: true, noPsyche: true });
+            const raw = await host.callPhoneAI({ system: sys, user }, s, { maxTokens: 500, kind: 'forum', label: 'forum replies', manual: true, isPublic: true, noPsyche: true, voiceChannel: 'public', noVoiceGuidance: !!(hit.item.burner || hit.item.anon) });
             if (!alive(host, epoch, m)) return { ok: false, error: 'Chat changed.' };
             const j = host.parseJsonLoose(raw) || {};
             const cm = clockMeta(m.clock);
@@ -5130,7 +5130,7 @@ async function handleBrowser(host, pov, d) {
             const user = `WORLD:\n${host.worldFor('search', { includeHidden: false })}\n\nPAGE: ${title}${url ? ` (${url})` : ''}\n${d.snippet ? 'SUMMARY: ' + cleanLine(d.snippet, 240) : ''}\n\nWrite JSON.`;
             let j = {};
             try {
-                const raw = await host.callPhoneAI({ system: sys, user }, s, { maxTokens: 600, kind: 'search', label: `read: ${title.slice(0, 32)}`, manual: true, isPublic: true, noPsyche: true });
+                const raw = await host.callPhoneAI({ system: sys, user }, s, { maxTokens: 600, kind: 'search', label: `read: ${title.slice(0, 32)}`, manual: true, isPublic: true, noPsyche: true, voiceChannel: 'none', noVoiceGuidance: true });
                 if (!alive(host, epoch, m)) return { ok: false, error: 'Chat changed.' };
                 j = host.parseJsonLoose(raw) || {};
             } catch (err) {

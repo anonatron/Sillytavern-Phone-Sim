@@ -3,11 +3,15 @@ import { esc, safeColor } from './engine.js';
 import { isSafeKey, normalizeProposal } from './ai-propose.js';
 import { readProfileField } from './ai-generators.js';
 import { estBadge } from './ui-budget.js';
-import { HINT_LEVELS, defaultMystery, ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks } from './profiles.js';
+import { HINT_LEVELS, defaultMystery, ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, ALL_FILL_FIELDS, NARRATIVE_FIELD_KEYS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks } from './profiles.js';
+import { isNarrativeMasked } from './narrative-handoff.js';
 import { effectiveMysteryHints, arcsForMystery, arcStatus } from './arcs.js';
 import { captureUiState, restoreUiState } from './ui-helpers.js';
-import { hiddenMysteryIds, hostAliveGuard } from './ui-studio.js';
-import { openAiPropose, hasOverriddenApiMethod, makeAlive, cloneClean, safeText, safeToast } from './ui-propose.js';
+import { hiddenMysteryIds, isHiddenMystery, hostAliveGuard } from './ui-studio.js';
+import {
+    openAiPropose, hasOverriddenApiMethod, makeAlive, cloneClean, safeText, safeToast,
+    isHiddenProfile, defaultNarrativeFillSources, isProfileFillFieldBlocked, filterProfileFillItems,
+} from './ui-propose.js';
 
 const ctx = () => SillyTavern.getContext();
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -261,82 +265,160 @@ const FILL_FIELD_TYPE = Object.assign(Object.create(null), {
     name: 'text', handle: 'text', emoji: 'text', role: 'text', places: 'text', area: 'text',
     kind: 'select', bio: 'textarea', texting: 'textarea', look: 'textarea',
     outer: 'textarea', inner: 'textarea', secrets: 'textarea',
+    voice: 'textarea', demeanor: 'textarea', proseStyle: 'textarea', internalWorld: 'textarea',
+    blindSpots: 'textarea', selfImage: 'textarea', lens: 'textarea', quirks: 'textarea',
     aliases: 'aliases', tags: 'tags', bubbles: 'bubbles', networks: 'networks',
     activity: 'activity', outreach: 'outreach', beliefs: 'beliefs', work: 'work',
     entity: 'entity', secret: 'secret', memories: 'memories', offLifeOff: 'boolean',
     rel: 'kv', num: 'kv', nick: 'kv',
 });
-const FILL_LABEL = new Map(FILL_FIELDS);
+const NARRATIVE_KEY_SET = new Set(NARRATIVE_FIELD_KEYS);
+const FILL_LABEL = new Map(ALL_FILL_FIELDS);
 
 export async function openFillPopup(id, api, opt = {}) {
     const M = api.state.memory; const m = M && M.mem; const c = getCast(m, id); if (!c) return null;
+    const o = (opt && typeof opt === 'object') ? opt : {};
     const kind = kindOf(c);
+    const narrativeMode = o.narrativeMode === true;
+    const includeNarrative = !isNarrativeMasked(c, { id });
+    const includeTexting = !isHiddenProfile(c) && !isHiddenMystery(c) && !(narrativeMode && !includeNarrative);
     const about = hiddenMysteryIds(m, [id]);
     const safeName = safeText(m, c.name || id, { aboutIds: about, includeSecretNames: true });
-    const defaultFields = Array.isArray(opt.fields)
-        ? opt.fields.slice()
+    const rawDefault = Array.isArray(o.fields)
+        ? o.fields.slice()
         : FILL_FIELDS.map(([k]) => k).filter(k => k !== 'name' && k !== 'secret' && !(k === 'outreach' && kind === 'character') && !(k === 'entity' && kind !== 'entity'));
+    const defaultFields = rawDefault.filter(k => (includeNarrative || !NARRATIVE_KEY_SET.has(k)) && (includeTexting || k !== 'texting'));
+    if ((!includeNarrative && narrativeMode) || (Array.isArray(o.fields) && o.fields.length > 0 && !defaultFields.length)) {
+        safeToast('info', 'Narrative voice fields are unavailable for this profile.', api);
+        return null;
+    }
+    const optSources = Array.isArray(o.sources) ? o.sources.slice() : undefined;
+    const title = (typeof o.title === 'string' && o.title.trim())
+        ? safeText(m, o.title.trim(), { aboutIds: about, includeSecretNames: true })
+        : `✨ AI fill / update: ${safeName}`;
+    const hasCustomSub = typeof o.subtitle === 'string' && o.subtitle.trim().length > 0;
+    const subtitle = hasCustomSub
+        ? safeText(m, o.subtitle.trim(), { aboutIds: about, includeSecretNames: true })
+        : 'Pick sources and fields, check the live token estimate, then review typed diffs before applying.';
     const useLegacy = hasOverriddenApiMethod(api, 'fillProfile')
         || hasOverriddenApiMethod(api, 'applyProfile')
         || !(api.propose && typeof api.propose.run === 'function');
     if (!useLegacy) {
         return openAiPropose(api, 'profileFill', {
-            title: `✨ AI fill / update: ${safeName}`,
-            subtitle: 'Pick sources and fields, check the live token estimate, then review typed diffs before applying.',
+            title,
+            subtitle,
             id,
             charId: id,
             fields: defaultFields,
-            sources: Array.isArray(opt.sources) ? opt.sources : undefined,
-            direction: opt.direction || '',
+            includeNarrative,
+            narrativeMode,
+            sources: optSources,
+            direction: o.direction || '',
             aboutIds: [id],
         });
     }
     const alive = makeAlive(api);
+    const checkedSources = new Set(Array.isArray(o.sources) ? o.sources : defaultNarrativeFillSources(api));
+    const fieldList = (includeNarrative ? ALL_FILL_FIELDS : FILL_FIELDS).filter(([k]) => includeTexting || k !== 'texting');
     const box = document.createElement('div'); box.className = 'phx-fill';
-    box.innerHTML = `<h3>✨ AI fill / update: ${esc(safeName)}</h3>${estBadge(api, 'profiles')}
-      <b>Read from</b><div class="phx-chips">${FILL_SOURCES.map(([k, l]) => chip('data-src', k, ['card', 'lore', 'world', 'tags'].includes(k), l)).join('')}</div><small class="phx-dim">By default the AI reads who they are in the world (card, their lorebook entries, world sheet), not this chat. Tick the story or phone history to include this chat.</small>
-      <b>Fields</b> <small>(only these are proposed; you choose what to keep next)</small><div class="phx-chips">${FILL_FIELDS.map(([k, l]) => chip('data-fld', k, defaultFields.includes(k), l)).join('')}</div>
-      <label>Your direction (optional) <textarea class="text_pole" rows="2" data-fp data-no-assist="1" placeholder="e.g. She's the café's cheerful manager; make her texts formal."></textarea></label>`;
+    box.innerHTML = `<h3>${esc(title)}</h3>${hasCustomSub ? `<small class="phx-dim">${esc(subtitle)}</small>` : ''}${estBadge(api, 'profiles')}
+      <b>Read from</b><div class="phx-chips">${FILL_SOURCES.map(([k, l]) => chip('data-src', k, checkedSources.has(k), esc(l))).join('')}</div><small class="phx-dim">By default the AI reads who they are in the world (card, their lorebook entries, world sheet), not this chat. Tick the story or phone history to include this chat.</small>
+      <b>Fields</b> <small>(only these are proposed; you choose what to keep next)</small><div class="phx-chips">${fieldList.map(([k, l]) => chip('data-fld', k, defaultFields.includes(k), esc(l))).join('')}</div>
+      <label>Your direction (optional) <textarea class="text_pole" rows="2" data-fp data-no-assist="1" placeholder="e.g. She's the café's cheerful manager; make her texts formal.">${esc(o.direction || '')}</textarea></label>`;
     const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Ask the AI', cancelButton: 'Cancel', wide: true, allowVerticalScrolling: true });
     if (!ok || !alive()) return null;
+    const liveM = api.state && api.state.memory ? api.state.memory.mem : null;
+    const liveC = getCast(liveM, id);
+    if (!liveC) return null;
+    const liveNarrOk = !isNarrativeMasked(liveC, { id });
+    if (narrativeMode && !liveNarrOk) {
+        safeToast('info', 'Narrative voice fields are unavailable for this profile.', api);
+        return null;
+    }
+    const liveTxtOk = !isHiddenProfile(liveC) && !isHiddenMystery(liveC) && !(narrativeMode && !liveNarrOk);
     const sources = Object.fromEntries([...box.querySelectorAll('[data-src]')].map(x => [x.dataset.src, x.checked]));
-    const fields = [...box.querySelectorAll('[data-fld]:checked')].map(x => x.dataset.fld);
-    const res = await api.fillProfile(id, { sources, fields, prompt: box.querySelector('[data-fp]').value.trim() });
+    const rawPicked = [...box.querySelectorAll('[data-fld]:checked')].map(x => x.dataset.fld);
+    const fields = rawPicked.filter(k => (liveNarrOk || !NARRATIVE_KEY_SET.has(k)) && (liveTxtOk || k !== 'texting'));
+    if (!fields.length && (rawPicked.length > 0 || (Array.isArray(o.fields) && o.fields.length))) return null;
+    const fillOpts = { sources, fields, prompt: box.querySelector('[data-fp]').value.trim() };
+    if (narrativeMode) fillOpts.narrativeMode = true;
+    const res = await api.fillProfile(id, fillOpts);
     if (!res || !alive()) return null;
-    return reviewFill(id, res, api);
+    return reviewFill(id, res, api, { narrativeMode });
 }
 
 /** Review a `fillProfile` result (or pre-built proposal) using typed `openAiPropose` controls (no raw JSON). */
-export async function reviewFill(id, res, api) {
+export async function reviewFill(id, res, api, opt = {}) {
     const M = api.state.memory;
     const m = M && M.mem;
     const c = getCast(m, id);
     if (!c || !res) return null;
+    const o = (opt && typeof opt === 'object') ? opt : {};
+    const narrativeMode = o.narrativeMode === true
+        || res.narrativeMode === true
+        || !!(res.meta && typeof res.meta === 'object' && res.meta.narrativeMode === true)
+        || !!(res.proposal && res.proposal.meta && typeof res.proposal.meta === 'object' && res.proposal.meta.narrativeMode === true);
+    const narrMasked = isNarrativeMasked(c, { id });
+    const hidden = isHiddenProfile(c) || isHiddenMystery(c);
     const about = hiddenMysteryIds(m, [id]);
     const safeName = safeText(m, c.name || id, { aboutIds: about, includeSecretNames: true });
+    const warns = Array.isArray(res.warnings) ? res.warnings.filter(w => typeof w === 'string' && w.trim()) : [];
+    if (narrativeMode && narrMasked) {
+        if (warns.length) safeToast('warning', warns.join(' '), api, { aboutIds: about });
+        else safeToast('info', 'Narrative voice fields are unavailable for this profile.', api, { aboutIds: about });
+        return null;
+    }
     if (res.proposal && Array.isArray(res.proposal.items) && !hasOverriddenApiMethod(api, 'applyProfile')) {
+        const origItems = res.proposal.items;
+        const filteredItems = filterProfileFillItems(origItems, m, {
+            kind: 'profileFill',
+            targetId: id,
+            narrativeMode,
+            allowNarrative: !narrMasked,
+        });
+        const rawPropWarns = Array.isArray(res.proposal.warnings) ? res.proposal.warnings : [];
+        const propWarns = rawPropWarns.filter(w => typeof w === 'string' && w.trim());
+        const mergedWarns = [...propWarns, ...warns.filter(w => !propWarns.includes(w))];
+        if (!filteredItems.length && (origItems.length > 0 || mergedWarns.length > 0 || narrMasked || hidden)) {
+            if (mergedWarns.length) safeToast('warning', mergedWarns.join(' '), api, { aboutIds: about });
+            else safeToast('info', 'The AI had nothing to add.', api, { aboutIds: about });
+            return null;
+        }
+        const nextProposal = (filteredItems.length === origItems.length && mergedWarns.length === rawPropWarns.length)
+            ? res.proposal
+            : Object.assign({}, res.proposal, { items: filteredItems, warnings: mergedWarns });
         return openAiPropose(api, 'profileFill', {
             title: `✨ Keep which values? — ${safeName}`,
-            proposal: res.proposal,
+            proposal: nextProposal,
             noRerun: true,
             id,
             charId: id,
+            narrativeMode,
             aboutIds: [id],
         });
     }
     const rawFields = (res.fields && typeof res.fields === 'object') ? res.fields : {};
-    const keys = Object.keys(rawFields).filter(k => isSafeKey(k) && rawFields[k] != null);
-    if (!keys.length) { toastr.info('The AI had nothing to add.', 'Phone Sim', { escapeHtml: true }); return null; }
+    const keys = Object.keys(rawFields).filter(k => isSafeKey(k) && rawFields[k] != null && !isProfileFillFieldBlocked(c, id, k, { narrativeMode, allowNarrative: !narrMasked }));
+    if (!keys.length) {
+        if (warns.length) safeToast('warning', warns.join(' '), api, { aboutIds: about });
+        else toastr.info('The AI had nothing to add.', 'Phone Sim', { escapeHtml: true });
+        return null;
+    }
     const unsure = new Set(Array.isArray(res.unsure) ? res.unsure : []);
     const items = keys.map(k => {
+        const isNarr = NARRATIVE_KEY_SET.has(k);
         const type = FILL_FIELD_TYPE[k] || (typeof rawFields[k] === 'boolean' ? 'boolean' : (typeof rawFields[k] === 'number' ? 'number' : (Array.isArray(rawFields[k]) ? 'list' : (typeof rawFields[k] === 'object' ? 'record' : 'text'))));
         const meta = { charId: id };
         if (k === 'num') meta.valueType = 'boolean';
         if (k === 'rel') meta.valueType = 'rel';
         let nowVal = null;
-        try { nowVal = readProfileField(c, k); } catch (_e) { nowVal = null; }
+        if (isNarr) {
+            nowVal = (c.narrative && typeof c.narrative === 'object' && hasOwn(c.narrative, k) && typeof c.narrative[k] === 'string') ? c.narrative[k] : '';
+        } else {
+            try { nowVal = readProfileField(c, k); } catch (_e) { nowVal = null; }
+        }
         const guess = unsure.has(k);
-        return {
+        const item = {
             id: k,
             key: k,
             label: FILL_LABEL.get(k) || k,
@@ -348,27 +430,46 @@ export async function reviewFill(id, res, api) {
             options: k === 'kind' ? KINDS.map(([v, l]) => [v, l]) : [],
             meta,
         };
+        if (isNarr) item.group = 'Narrative Voice & POV';
+        return item;
     });
     const proposal = normalizeProposal({
         kind: 'profileFill',
         title: `Keep which values? — ${safeName}`,
         why: res.why || '',
+        warnings: warns,
         items,
     });
+    const applyAlive = makeAlive(api);
     return openAiPropose(api, 'profileFill', {
         title: `Keep which values? — ${safeName}`,
         proposal,
         noRerun: true,
         confirmOnOk: true,
+        id,
+        charId: id,
+        narrativeMode,
         aboutIds: [id],
         apply: async ({ items: chosen }) => {
+            if (!applyAlive()) return { ok: false, aborted: true, appliedCount: 0, undoId: '' };
+            const liveM = api.state && api.state.memory ? api.state.memory.mem : null;
+            const liveC = getCast(liveM, id);
+            if (!liveC) return { ok: false, appliedCount: 0, error: 'Profile not found.' };
+            const liveNarrOk = !isNarrativeMasked(liveC, { id });
             const vals = {};
             for (const it of chosen) {
                 if (!it || !isSafeKey(it.key)) continue;
+                if (isProfileFillFieldBlocked(liveC, id, it.key, { narrativeMode, allowNarrative: liveNarrOk })) continue;
                 vals[it.key] = cloneClean(it.proposed);
             }
-            const applied = await api.applyProfile(id, vals);
-            const appliedCount = (typeof applied === 'number' && Number.isFinite(applied)) ? applied : Object.keys(vals).length;
+            const valKeys = Object.keys(vals);
+            if (!valKeys.length) {
+                return { ok: false, appliedCount: 0, error: 'Selected fields are no longer available for this profile.' };
+            }
+            const applied = narrativeMode
+                ? await api.applyProfile(id, vals, { narrativeMode: true })
+                : await api.applyProfile(id, vals);
+            const appliedCount = (typeof applied === 'number' && Number.isFinite(applied)) ? applied : valKeys.length;
             return { ok: true, appliedCount, undoId: '' };
         },
     });

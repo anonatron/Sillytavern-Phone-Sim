@@ -23,6 +23,7 @@ const newSaveState = (metaRef = null) => ({
 });
 const feedKey = it => { const o = it && typeof it === 'object' ? it : { title: it }; const t = String(o.title || o.text || o.q || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); return t ? (o.community ? slug(o.community) + '|' : '') + t.slice(0, 80) : ''; };
 import { normalizeProfile, REL_REVERSE, mirrorRel, kindOf } from './profiles.js';
+import { normalizeNarrativeProfile, mergeNarrativeProfiles, sanitizeProposedNarrativeField, NARRATIVE_FIELD_KEYS, isNarrativeMasked } from './narrative-handoff.js';
 import { newRule } from './rules.js';
 import { normalizeArc, normalizeThread, threadParties } from './arcs.js';
 import { NOTIF_VERSION, migrateNotifications, bumpSharedSeq, bumpPrivateSeq, onShareFeedMove, mergePhoneNotif, isSafeKey } from './notifications.js';
@@ -286,6 +287,17 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
         }
     }
     if (m.currentPov === oldId) m.currentPov = newId;
+    if (merge && m.cast && has(m.cast, oldId) && has(m.cast, newId)) {
+        const kc = m.cast[newId], dc = m.cast[oldId];
+        if (kc && typeof kc === 'object' && dc && typeof dc === 'object' && (kc.narrative !== undefined || dc.narrative !== undefined)) {
+            if (kc.kind === 'entity') {
+                delete kc.narrative;
+            } else {
+                const mn = mergeNarrativeProfiles(kc.narrative, dc.narrative);
+                if (mn) kc.narrative = mn; else delete kc.narrative;
+            }
+        }
+    }
     for (const c of Object.values(m.cast || {})) {
         if (!c || typeof c !== 'object') continue;
         for (const f of ['rel', 'nick', 'num', 'feel', 'lastSeen']) swMap(c[f]);
@@ -1214,7 +1226,7 @@ export class PhoneMemory {
                 if (hasOwn(ch.feel, keep)) keepHadFeel.add(`${cid}|${keep}`);
             }
         }
-        const skip = new Set(['id', 'uid', 'mergedUids', 'rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory', 'userSet', 'netRel', 'beliefs', 'persona', 'secret', 'mystery', 'memories', 'offscreen', 'aliases', 'networks', 'pending', 'firstSeen', 'source']);
+        const skip = new Set(['id', 'uid', 'mergedUids', 'rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory', 'userSet', 'netRel', 'beliefs', 'persona', 'narrative', 'secret', 'mystery', 'memories', 'offscreen', 'aliases', 'networks', 'pending', 'firstSeen', 'source']);
         ensureCastUids(m);
         const keepUid = K.uid;
         const dropUids = [D.uid, ...(Array.isArray(D.mergedUids) ? D.mergedUids : [])].filter(u => isCharUid(u) && u !== keepUid);
@@ -1223,7 +1235,21 @@ export class PhoneMemory {
             if (merged.length) K.mergedUids = merged;
         }
         for (const [k, v] of Object.entries(D)) { if (skip.has(k)) continue; if ((K[k] == null || K[k] === '') && v != null && v !== '') K[k] = JSON.parse(JSON.stringify(v)); }
+        const keepNarr = normalizeNarrativeProfile(K.narrative);
+        const dropNarr = normalizeNarrativeProfile(D.narrative);
+        const prevKUserSet = K.userSet && typeof K.userSet === 'object' ? Object.assign({}, K.userSet) : null;
         for (const f of ['rel', 'nick', 'num', 'feel', 'lastSeen', 'userSet', 'netRel', 'networks']) if (D[f] || K[f]) K[f] = Object.assign({}, D[f] || {}, K[f] || {});
+        if (K.userSet && typeof K.userSet === 'object') {
+            for (const uk of Object.keys(K.userSet)) {
+                if (!uk.startsWith('narrative:')) continue;
+                if (K.kind === 'entity') { delete K.userSet[uk]; continue; }
+                if (prevKUserSet && Object.prototype.hasOwnProperty.call(prevKUserSet, uk)) continue;
+                const fk = uk.slice('narrative:'.length);
+                const kHad = !!(keepNarr && Object.prototype.hasOwnProperty.call(keepNarr, fk) && keepNarr[fk]);
+                const dHad = !!(dropNarr && Object.prototype.hasOwnProperty.call(dropNarr, fk) && dropNarr[fk]);
+                if (kHad || !dHad) delete K.userSet[uk];
+            }
+        }
         if (D.knows) { K.knows = K.knows || {}; for (const [k, list] of Object.entries(D.knows)) K.knows[k] = [...(K.knows[k] || []), ...(list || [])].slice(-20); }
         if (D.relHistory) { K.relHistory = K.relHistory || {}; for (const [k, list] of Object.entries(D.relHistory)) K.relHistory[k] = [...(list || []), ...(K.relHistory[k] || [])].slice(-30); }
         if (Array.isArray(D.beliefs) && D.beliefs.length) {
@@ -1231,6 +1257,14 @@ export class PhoneMemory {
             K.beliefs = [...(K.beliefs || []), ...D.beliefs.filter(b => b && !have.has(String(b.text || '').toLowerCase()))].slice(-30);
         }
         if (D.persona) { K.persona = K.persona || {}; for (const [k, v] of Object.entries(D.persona)) if (!K.persona[k] && v) K.persona[k] = v; }
+        if (K.narrative !== undefined || D.narrative !== undefined) {
+            if (K.kind === 'entity') {
+                delete K.narrative;
+            } else {
+                const mn = mergeNarrativeProfiles(K.narrative, D.narrative);
+                if (mn) K.narrative = mn; else delete K.narrative;
+            }
+        }
         if (D.secret && !K.secret) K.secret = JSON.parse(JSON.stringify(D.secret));
         else if (D.secret && K.secret) {
             const toArr = s => Array.isArray(s) ? s : String(s || '').split(',').map(x => x.trim()).filter(Boolean);
@@ -1308,6 +1342,53 @@ export class PhoneMemory {
         if (p.networks && typeof p.networks === 'object') { // AI may give ["net-id"] or { "net-id": { role } }
             const add = Array.isArray(p.networks) ? Object.fromEntries(p.networks.map(n => typeof n === 'string' ? [slug(n), {}] : [slug(n.id || n.name), { role: n.role || '' }]).filter(x => x[0])) : p.networks;
             cur.networks = Object.assign({}, add, cur.networks || {});
+        }
+        if (cur.kind === 'entity') {
+            delete cur.narrative;
+        } else if (Object.prototype.hasOwnProperty.call(p, 'narrative') && p.narrative !== undefined) {
+            const pn = p.narrative;
+            const isPlainNarr = !!pn && typeof pn === 'object' && !Array.isArray(pn)
+                && (Object.getPrototypeOf(pn) === Object.prototype || Object.getPrototypeOf(pn) === null);
+            if (pn === null) {
+                if (source === 'user') delete cur.narrative;
+            } else if (isPlainNarr) {
+                if (source === 'user') {
+                    const base = normalizeNarrativeProfile(cur.narrative, { keepEmpty: true });
+                    for (const k of Object.keys(pn)) {
+                        if (isBadKey(k)) continue;
+                        const v = pn[k];
+                        if (v === undefined) continue;
+                        if (k === 'enabled') {
+                            if (typeof v === 'boolean') base.enabled = v;
+                            continue;
+                        }
+                        if (v === null || typeof v === 'string') base[k] = v === null ? '' : v;
+                    }
+                    const nn = normalizeNarrativeProfile(base);
+                    if (nn) cur.narrative = nn; else delete cur.narrative;
+                } else if (source !== 'ai' || !isNarrativeMasked(cur, { id })) {
+                    const incoming = {};
+                    if (source !== 'ai' && Object.prototype.hasOwnProperty.call(pn, 'enabled') && typeof pn.enabled === 'boolean') {
+                        incoming.enabled = pn.enabled;
+                    }
+                    const us = cur.userSet && typeof cur.userSet === 'object' ? cur.userSet : null;
+                    for (const k of NARRATIVE_FIELD_KEYS) {
+                        if (!Object.prototype.hasOwnProperty.call(pn, k)) continue;
+                        if (us && ((Object.prototype.hasOwnProperty.call(us, `narrative:${k}`) && us[`narrative:${k}`])
+                            || (Object.prototype.hasOwnProperty.call(us, k) && us[k]))) continue;
+                        const v = pn[k];
+                        if (typeof v !== 'string' || !v.trim()) continue;
+                        if (source === 'ai') {
+                            const chk = sanitizeProposedNarrativeField(k, v, { m: this.mem });
+                            if (chk.ok && chk.text) incoming[k] = chk.text;
+                        } else {
+                            incoming[k] = v;
+                        }
+                    }
+                    const mn = mergeNarrativeProfiles(cur.narrative, incoming);
+                    if (mn) cur.narrative = mn; else delete cur.narrative;
+                }
+            }
         }
         if (p.hasPhone != null && !(userOwned && cur.hasPhone != null)) cur.hasPhone = !!p.hasPhone;
         if (cur.hasPhone == null) cur.hasPhone = cur.kind !== 'entity' && cur.kind !== 'mystery';
@@ -1520,6 +1601,17 @@ export class PhoneMemory {
             PC.resetPhotoCallbacksChar(this.mem, id, 'phone');
             forEachEventLogCallbacks(this.mem, box => PC.resetPhotoCallbacksChar(box, id, 'phone'));
             pruneKitDataForChar(this.mem, id, { clearEntries: false, clearMeters: true });
+        }
+        if (mode === 'profile') {
+            const ch = this.mem.cast && Object.prototype.hasOwnProperty.call(this.mem.cast, id) ? this.mem.cast[id] : null;
+            if (ch && typeof ch === 'object') {
+                delete ch.narrative;
+                if (ch.userSet && typeof ch.userSet === 'object') {
+                    for (const uk of Object.keys(ch.userSet)) {
+                        if (uk.startsWith('narrative:')) delete ch.userSet[uk];
+                    }
+                }
+            }
         }
         if (typeof this.onResetChar === 'function') { try { this.onResetChar(id, mode); } catch (e) { /* ignore */ } }
     }

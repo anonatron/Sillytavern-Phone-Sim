@@ -6,6 +6,7 @@ import {
     defaultTierConfig, resolveAiRoute, resolveTierPricing, calcCost, calcUsageCost,
     hasAnyTierPricing, formatTokens, formatCost,
 } from './budget.js';
+import { DEFAULT_POV_HANDOFF, POV_HANDOFF_LIMITS, normalizePovHandoffSettings } from './narrative-handoff.js';
 import { captureUiState, restoreUiState, getByPath, tip, advGroup } from './ui-helpers.js';
 import { confirmDialog, redactForAuthor, hiddenMysteryIds, arcHiddenMysteryIds, parseJump, hostAliveGuard } from './ui-studio.js';
 import { renderApiMixPanelHtml, bindApiMixPanel, makeAlive } from './ui-propose.js';
@@ -549,14 +550,21 @@ function renderInject(api, b) {
       </div>
       <div class="phx-table-wrap"><table class="phx-dash">
         <tr><th></th><th>Block</th><th>Budget</th><th>Tier</th><th>Depth</th><th>≈ tok</th></tr>
-        ${rows.map(r => `<tr class="${r.on ? '' : 'is-off'}">
-          <td>${r.toggle ? `<input type="checkbox" data-cc-set="${esc(r.toggle)}" ${r.on ? 'checked' : ''}>` : '<span title="Controlled elsewhere or always active">•</span>'}</td>
+        ${rows.map(r => {
+          const isPhToggle = r.toggle === 'narrator.povHandoff.enabled';
+          const isPhBudget = !!(r.budget && r.budget.path === 'narrator.povHandoff.maxTokens');
+          const normPh = (isPhToggle || isPhBudget) ? normalizePovHandoffSettings(s && s.narrator ? s.narrator.povHandoff : undefined) : null;
+          const rowOn = isPhToggle ? normPh.enabled : r.on;
+          const budVal = isPhBudget ? normPh.maxTokens : (r.budget ? (r.budget.value ?? '') : '');
+          return `<tr class="${rowOn ? '' : 'is-off'}">
+          <td>${r.toggle ? `<input type="checkbox" data-cc-set="${esc(r.toggle)}" ${rowOn ? 'checked' : ''}>` : '<span title="Controlled elsewhere or always active">•</span>'}</td>
           <td><b>${esc(r.label)}</b><br><small class="phx-dim">${esc(r.when || '')}${r.note ? ' · ' + esc(r.note) : ''}</small></td>
-          <td>${r.budget ? `<input class="text_pole" type="number" min="${esc(r.budget.min)}" max="${esc(r.budget.max)}" step="${esc(r.budget.step)}" data-cc-set="${esc(r.budget.path)}" value="${esc(r.budget.value ?? '')}" style="width:76px"> <small>${esc(r.budget.label)}</small>` : '—'}</td>
+          <td>${r.budget ? `<input class="text_pole" type="number" min="${esc(r.budget.min)}" max="${esc(r.budget.max)}" step="${esc(r.budget.step)}" data-cc-set="${esc(r.budget.path)}" value="${esc(budVal)}" style="width:76px"> <small>${esc(r.budget.label)}</small>` : '—'}</td>
           <td><small>${esc(r.tier || 'now')}</small></td>
           <td><small>@${esc(r.depth ?? 1)}</small></td>
           <td>≈ ${esc(fmtT(r.tokens || 0))}</td>
-        </tr>`).join('')}
+        </tr>`;
+        }).join('')}
       </table></div>`;
 }
 
@@ -576,7 +584,7 @@ function renderInspect(api, view) {
       </div>
       <small class="phx-dim">Dry-run refresh: does not advance NPC cooldowns or save memory. Prompt logs stay in memory only and clear on chat switch.</small>
       ${(inj.blocks || []).map(bl => `<details class="phx-autosec" data-dkey="cc-inj-${esc(bl.key)}">
-        <summary><b>${esc(bl.key)}</b> <small>${esc(bl.tier || 'now')} @ depth ${esc(bl.depth ?? 1)} · ${esc(bl.tokens || 0)} tok</small> ${srcBadge(bl.source)}${bl.redacted ? ' <span class="phx-badge phx-badge-warn">redacted</span>' : ''}</summary>
+        <summary><b>${esc(bl.key)}</b>${bl.key === 'narrative' ? ' <small class="phx-dim">(Narrative voice &amp; POV handoff)</small>' : ''} <small>${esc(bl.tier || 'now')} @ depth ${esc(bl.depth ?? 1)} · ${esc(bl.tokens || 0)} tok</small> ${srcBadge(bl.source)}${bl.redacted ? ' <span class="phx-badge phx-badge-warn">redacted</span>' : ''}</summary>
         <pre class="phx-inspect-pre">${esc(bl.redacted ? '[redacted — contains a hidden mystery]' : (bl.text || ''))}</pre>
       </details>`).join('') || '<p><small>No narrator blocks currently injected. Click “Count exact tokens” to refresh.</small></p>'}
       <h4>Recent phone AI calls (last ${esc(logs.length)} of 15, in memory)</h4>
@@ -811,6 +819,13 @@ export function renderCostCenterTab(host, api, ui = {}) {
         const cur = getByPath(api.S(), path);
         if (t.dataset.ccOptprice) { t.value = isBlank(cur) ? '' : String(cur); return; }
         if (t.dataset.ccOptint) { t.value = (!isBlank(cur) && Number(cur) > 0) ? String(Math.round(Number(cur))) : ''; return; }
+        if (path.startsWith('narrator.povHandoff.')) {
+            const pk = path.slice('narrator.povHandoff.'.length);
+            const sCur = api.S();
+            const norm = normalizePovHandoffSettings(sCur && sCur.narrator ? sCur.narrator.povHandoff : undefined);
+            t.value = hasOwn(norm, pk) ? norm[pk] : (getByPath(DEFAULT_POV_HANDOFF, pk) ?? '');
+            return;
+        }
         t.value = cur ?? getByPath(api.DEFAULTS || {}, path) ?? '';
     };
     const wantLog = ui.costSub === 'log';
@@ -854,7 +869,7 @@ export function renderCostCenterTab(host, api, ui = {}) {
         try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
     };
     if (ui && typeof ui === 'object') {
-        ui.redrawCosts = () => { view.plan = null; draw(); };
+        ui.redrawCosts = () => { view.plan = null; view.inj = null; draw(); };
     }
     if (typeof host.addEventListener === 'function') {
         host.addEventListener('focusout', e => {
@@ -911,11 +926,21 @@ export function renderCostCenterTab(host, api, ui = {}) {
             let val = t.type === 'checkbox' ? !!t.checked : t.type === 'number' ? Number(t.value) : t.value;
             if (/^ai\.tiers\.[^.]+\.retry429$/.test(path)) val = Math.max(0, Math.min(MAX_RETRY_429, Math.floor(Number(val) || 0)));
             else if (/^ai\.tiers\.[^.]+\.backoffMs$/.test(path)) val = Math.max(0, Math.min(MAX_BACKOFF_MS, Math.round(Number(val) || 0)));
-            else {
+            else if (path.startsWith('narrator.povHandoff.')) {
+                const pk = path.slice('narrator.povHandoff.'.length);
+                if (hasOwn(POV_HANDOFF_LIMITS, pk)) {
+                    if (badNum(t)) { restoreCcNum(t); return; }
+                    const { min, max } = POV_HANDOFF_LIMITS[pk];
+                    val = Math.max(min, Math.min(max, Math.round(Number(val))));
+                    if (val === 0) val = 0;
+                    t.value = String(val);
+                }
+            } else {
                 const fm = /^ai\.tiers\.([^.]+)\.fallbackTier$/.exec(path);
                 if (fm && (val === fm[1] || (val && !AI_TIERS.includes(val)))) val = '';
             }
             api.setDashboard(path, val);
+            if (path.startsWith('narrator.povHandoff.') || path === 'narrator.tiered') view.inj = null;
             view.plan = null;
             if (/^ai\.tiers\.[^.]+\.(customUrl|customModel|customKey|profileId)$/.test(path)) {
                 if (path === 'ai.tiers.strong.profileId' || path === 'ai.tiers.strong.customModel') updateCodingInheritNote();
@@ -967,6 +992,7 @@ export function renderCostCenterTab(host, api, ui = {}) {
             e.stopPropagation();
             const k = pr.dataset.ccPreset;
             api.applyContextPreset(k);
+            view.inj = null;
             if (api.CONTEXT_PRESETS && api.CONTEXT_PRESETS[k]) toastr.success(`${api.CONTEXT_PRESETS[k].label} preset applied.`, 'Phone Sim', { escapeHtml: true });
             draw(); return;
         }

@@ -9,7 +9,8 @@ import {
 } from './ai-propose.js';
 import { SEALED_PLACEHOLDER, APP_LABEL_MAX } from './ai-generators.js';
 import { AI_TIERS, TIER_META, formatTokens, formatCost } from './budget.js';
-import { FILL_FIELDS, HINT_LEVELS } from './profiles.js';
+import { FILL_FIELDS, ALL_FILL_FIELDS, NARRATIVE_FIELD_KEYS, HINT_LEVELS } from './profiles.js';
+import { isNarrativeMasked, NARRATIVE_FILL_DEFAULT_SOURCES } from './narrative-handoff.js';
 import { bindTooltips, bindDetailsMemory, tip } from './ui-helpers.js';
 import { confirmDialog, isHiddenMystery } from './ui-studio.js';
 import {
@@ -24,6 +25,7 @@ import {
 const stCtx = () => (typeof SillyTavern !== 'undefined' && SillyTavern.getContext ? SillyTavern.getContext() : null);
 const KEEP_PROFILE = '__keep__';
 const CORE_FILL_KEYS = new Set(['name', 'handle', 'bio', 'texting', 'look', 'emoji', 'role', 'places', 'area']);
+const NARRATIVE_FILL_SET = new Set(NARRATIVE_FIELD_KEYS);
 const ENABLE_TICKED_KINDS = new Set(['rules', 'sharedFeeds', 'arcIdeas', 'appActivity', 'setup:apps']);
 const SAFE_DATA_ATTR_RE = /^data-[a-z][a-z0-9-]*(?:="[a-zA-Z0-9_-]*")?$/;
 const RESERVED_PROVIDER_OPT_KEYS = new Set([
@@ -1371,27 +1373,98 @@ export function bindApiMixPanel(host, api, { state = null, alive = null, onAppli
 
 /* ------------------------------------------------------------------ Shared openAiPropose modal */
 
+/** True when a cast profile is hidden from the author (`hideFromMe` or `mystery.hideFromMe`). */
+export function isHiddenProfile(c) {
+    return !!(c && typeof c === 'object' && (c.hideFromMe === true || (c.mystery && c.mystery.hideFromMe === true)));
+}
+
+const getCastEntry = (m, id) => (
+    m && m.cast && typeof m.cast === 'object' && isSafeKey(id) && hasOwn(m.cast, id)
+    && m.cast[id] && typeof m.cast[id] === 'object' && !Array.isArray(m.cast[id])
+) ? m.cast[id] : null;
+
+/** Default source IDs for narrative AI fills; omits `tags` when BunnyMo is disabled or excluded from prompts. */
+export function defaultNarrativeFillSources(apiOrSettings = null) {
+    const s = (apiOrSettings && typeof apiOrSettings === 'object' && typeof apiOrSettings.S === 'function')
+        ? readSettings(apiOrSettings)
+        : (apiOrSettings && typeof apiOrSettings === 'object' ? apiOrSettings : null);
+    const bm = s && s.integrations && s.integrations.bunnymo;
+    const bmOn = !bm || (bm.enabled !== false && bm.useInPrompts !== false);
+    return bmOn
+        ? [...NARRATIVE_FILL_DEFAULT_SOURCES]
+        : NARRATIVE_FILL_DEFAULT_SOURCES.filter(k => k !== 'tags');
+}
+
+/** True when a narrative or `texting` profile-fill field must be blocked for `c` (fails closed when `c` is missing). */
+export function isProfileFillFieldBlocked(c, id, key, { narrativeMode = false, allowNarrative = true, allowEntityTexting = false } = {}) {
+    if (typeof key !== 'string' || !key) return false;
+    const isNarr = NARRATIVE_FILL_SET.has(key);
+    const isTxt = key === 'texting';
+    if (!isNarr && !isTxt) return false;
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return true;
+    if (isNarr) return !allowNarrative || isNarrativeMasked(c, { id });
+    if (isHiddenProfile(c) || isHiddenMystery(c)) return true;
+    if (narrativeMode && isNarrativeMasked(c, { id })) {
+        if (allowEntityTexting && String(c.kind || 'character').trim().toLowerCase() === 'entity') {
+            return isNarrativeMasked(Object.assign(Object.create(null), c, { kind: 'character' }), { id });
+        }
+        return true;
+    }
+    return false;
+}
+
+/** Filter masked narrative/`texting` items out of a `profileFill` or `batchProfiles` proposal item list. */
+export function filterProfileFillItems(items, m, { kind = 'profileFill', targetId = '', narrativeMode = false, allowNarrative = true, allowEntityTexting = false } = {}) {
+    if (!Array.isArray(items)) return [];
+    const tid = typeof targetId === 'string' ? targetId.trim() : '';
+    const tc = (kind === 'profileFill' && tid) ? getCastEntry(m, tid) : null;
+    const opts = { narrativeMode, allowNarrative, allowEntityTexting };
+    return items.filter(it => {
+        if (!it || typeof it !== 'object') return false;
+        const meta = isPlain(it.meta) ? it.meta : null;
+        const rawKey = typeof it.key === 'string' ? it.key : '';
+        const metaField = meta && typeof meta.field === 'string' ? meta.field : '';
+        const keys = [];
+        if (rawKey) keys.push(rawKey);
+        if (metaField && metaField !== rawKey) keys.push(metaField);
+        if (!keys.some(k => NARRATIVE_FILL_SET.has(k) || k === 'texting')) return true;
+        const itemCid = meta && typeof meta.charId === 'string' ? meta.charId.trim() : '';
+        const blockedFor = (c, id) => keys.some(k => isProfileFillFieldBlocked(c, id, k, opts));
+        if (kind === 'profileFill') {
+            if (blockedFor(tc, tid)) return false;
+            if (itemCid && itemCid !== tid && blockedFor(getCastEntry(m, itemCid), itemCid)) return false;
+            return true;
+        }
+        if (!itemCid) return false;
+        return !blockedFor(getCastEntry(m, itemCid), itemCid);
+    });
+}
+
 export function visibleCastList(api) {
     const m = readMem(api);
     if (!m || !isPlain(m.cast)) return [];
     let sys = new Set();
     try { const e = api && typeof api.E === 'function' ? api.E() : null; if (e && e.SYSTEM_IDS) sys = e.SYSTEM_IDS; } catch (_e) { /* */ }
     return Object.keys(m.cast)
-        .filter(id => isSafeKey(id) && !sys.has(id) && m.cast[id] && !isHiddenMystery(m.cast[id]))
+        .filter(id => isSafeKey(id) && !sys.has(id) && m.cast[id] && !isHiddenMystery(m.cast[id]) && !isHiddenProfile(m.cast[id]))
         .map(id => [id, safeText(m, m.cast[id].name || id)])
         .sort((a, b) => a[1].localeCompare(b[1]));
 }
 
-export function renderFillFieldsPickerHtml(selectedFields, { prefix = 'phx-ff' } = {}) {
+export function renderFillFieldsPickerHtml(selectedFields, { prefix = 'phx-ff', includeNarrative = true, includeTexting = true } = {}) {
+    const base = includeNarrative ? ALL_FILL_FIELDS : FILL_FIELDS;
+    const list = includeTexting ? base : base.filter(([k]) => k !== 'texting');
     const set = new Set(Array.isArray(selectedFields) ? selectedFields : []);
+    const selCount = list.reduce((n, [k]) => n + (set.has(k) ? 1 : 0), 0);
     return `<div class="phx-fld">
       <div class="phx-fld-head">
-        <span>Fields to propose (${set.size}/${FILL_FIELDS.length})</span>
+        <span>Fields to propose (${selCount}/${list.length})</span>
         <button type="button" class="menu_button phx-mini" data-prop-ff="all">All</button>
         <button type="button" class="menu_button phx-mini" data-prop-ff="core">Core</button>
+        ${includeNarrative ? '<button type="button" class="menu_button phx-mini" data-prop-ff="narrative">Narrative</button>' : ''}
         <button type="button" class="menu_button phx-mini" data-prop-ff="none">None</button>
       </div>
-      <div class="phx-chips phx-prop-ffgrid">${FILL_FIELDS.map(([k, l]) => {
+      <div class="phx-chips phx-prop-ffgrid">${list.map(([k, l]) => {
           const id = `${prefix}-${k}`;
           return `<label class="checkbox_label" for="${esc(id)}"><input type="checkbox" id="${esc(id)}" data-prop-field="${esc(k)}" ${set.has(k) ? 'checked' : ''}> ${esc(l)}</label>`;
       }).join('')}</div>
@@ -1400,6 +1473,14 @@ export function renderFillFieldsPickerHtml(selectedFields, { prefix = 'phx-ff' }
 
 export function coreFillFields() {
     return FILL_FIELDS.filter(([k]) => CORE_FILL_KEYS.has(k)).map(([k]) => k);
+}
+
+export function narrativeFillFields() {
+    return ['texting', ...NARRATIVE_FIELD_KEYS];
+}
+
+export function hasNarrativeFillField(fields) {
+    return Array.isArray(fields) && fields.some(k => NARRATIVE_FILL_SET.has(k));
 }
 
 /**
@@ -1448,13 +1529,71 @@ export async function openAiPropose(api, spec, opts = {}) {
 
     const rawIds = Array.isArray(cfg.ids) ? cfg.ids : (Array.isArray(params.ids) ? params.ids : null);
     const rawProvOpts = isPlain(cfg.providerOpts) ? cfg.providerOpts : params.providerOpts;
+    const isFillKind = kind === 'profileFill' || kind === 'batchProfiles';
+    const targetId = kind === 'profileFill' ? String(cfg.charId ?? cfg.id ?? params.charId ?? params.id ?? '').trim() : '';
+    const narrativeMode = isFillKind && (
+        cfg.narrativeMode === true
+        || params.narrativeMode === true
+        || !!(cfg.proposal && isPlain(cfg.proposal.meta) && cfg.proposal.meta.narrativeMode === true)
+    );
+    const readFillFlags = () => {
+        if (kind !== 'profileFill') {
+            return { includeNarrative: cfg.includeNarrative !== false, includeTexting: true, validTarget: true };
+        }
+        const tc = targetId ? getCastEntry(readMem(api), targetId) : null;
+        if (!tc) return { includeNarrative: false, includeTexting: false, validTarget: false };
+        const narrOk = cfg.includeNarrative !== false && !isNarrativeMasked(tc, { id: targetId });
+        const txtOk = !isHiddenProfile(tc) && !isHiddenMystery(tc) && !(narrativeMode && !narrOk);
+        return { includeNarrative: narrOk, includeTexting: txtOk, validTarget: true };
+    };
+    const filterAllowedFields = (fields, flags = readFillFlags()) => {
+        if (!isFillKind) return Array.isArray(fields) ? fields.slice() : [];
+        return (Array.isArray(fields) ? fields : []).filter(k => (flags.includeNarrative || !NARRATIVE_FILL_SET.has(k)) && (flags.includeTexting || k !== 'texting'));
+    };
+    const usesNarrativeSources = fields => isFillKind && Array.isArray(fields) && (
+        hasNarrativeFillField(fields)
+        || (narrativeMode && fields.length > 0 && fields.every(k => k === 'texting' || NARRATIVE_FILL_SET.has(k)))
+    );
+    const sanitizeFillProposal = (prop, extraWarnings = null) => {
+        if (!prop || typeof prop !== 'object' || !isFillKind) return prop;
+        const flags = readFillFlags();
+        const propNarrMode = narrativeMode || !!(isPlain(prop.meta) && prop.meta.narrativeMode === true);
+        const origItems = Array.isArray(prop.items) ? prop.items : [];
+        const nextItems = filterProfileFillItems(origItems, readMem(api), {
+            kind,
+            targetId,
+            narrativeMode: propNarrMode,
+            allowNarrative: flags.includeNarrative,
+            allowEntityTexting: kind === 'batchProfiles',
+        });
+        const curWarns = Array.isArray(prop.warnings) ? prop.warnings : [];
+        const addWarns = Array.isArray(extraWarnings)
+            ? extraWarnings.filter(w => typeof w === 'string' && w.trim() && !curWarns.includes(w))
+            : [];
+        const mergedWarns = addWarns.length ? [...curWarns, ...addWarns] : curWarns;
+        if (Array.isArray(prop.items) && nextItems.length === origItems.length && mergedWarns === curWarns) return prop;
+        return Object.assign({}, prop, { items: nextItems, warnings: mergedWarns });
+    };
+    const initFlags = readFillFlags();
+    if (kind === 'profileFill' && narrativeMode && !initFlags.includeNarrative) {
+        safeToast('info', 'Narrative voice fields are unavailable for this profile.', api);
+        return abortedResult(null);
+    }
+    const rawInitFields = Array.isArray(cfg.fields || params.fields)
+        ? (cfg.fields || params.fields).slice()
+        : (kind === 'batchProfiles' ? coreFillFields() : FILL_FIELDS.map(([k]) => k));
+    const initFields = isFillKind ? filterAllowedFields(rawInitFields, initFlags) : rawInitFields;
+    const explicitSources = Array.isArray(cfg.sources) ? cfg.sources.slice() : (Array.isArray(params.sources) ? params.sources.slice() : null);
+    const initProposal = cfg.proposal ? sanitizeFillProposal(cfg.proposal) : null;
     const st = {
-        phase: cfg.proposal ? 'review' : 'config',
-        proposal: cfg.proposal || null,
+        phase: initProposal ? 'review' : 'config',
+        proposal: initProposal,
         rState: null,
         sources: null,
-        selectedSources: Array.isArray(cfg.sources) ? cfg.sources.slice() : (Array.isArray(params.sources) ? params.sources.slice() : null),
-        sourcesTouched: Array.isArray(cfg.sources) || Array.isArray(params.sources),
+        selectedSources: explicitSources || (usesNarrativeSources(initFields) ? defaultNarrativeFillSources(api) : null),
+        baseSelectedSources: null,
+        sourcesTouched: explicitSources !== null,
+        fieldsTouched: false,
         estimate: null,
         estLoading: false,
         estError: '',
@@ -1462,9 +1601,7 @@ export async function openAiPropose(api, spec, opts = {}) {
         runBusy: false,
         runError: '',
         direction: String(cfg.direction ?? params.direction ?? ''),
-        fields: Array.isArray(cfg.fields || params.fields)
-            ? (cfg.fields || params.fields).slice()
-            : (kind === 'batchProfiles' ? coreFillFields() : FILL_FIELDS.map(([k]) => k)),
+        fields: initFields,
         ids: rawIds ? filterToCast(rawIds) : cast.map(([id]) => id),
         batchMode: (cfg.mode || params.mode) === 'compact' ? 'compact' : 'per-char',
         target: ((cfg.target || params.target) === 'card' && cardInfo && cardInfo.available) ? 'card' : 'chat',
@@ -1515,9 +1652,22 @@ export async function openAiPropose(api, spec, opts = {}) {
         if (st.sourcesTouched && Array.isArray(st.selectedSources)) {
             if (kind === 'secretBrief' && !st.selectedSources.length) delete o.sources;
             else o.sources = st.selectedSources.slice();
+        } else if (usesNarrativeSources(st.fields)) {
+            o.sources = defaultNarrativeFillSources(api);
         }
-        if (kind === 'profileFill') o.fields = st.fields.slice();
-        if (kind === 'batchProfiles') { o.ids = filterToCast(st.ids); o.fields = st.fields.slice(); o.mode = st.batchMode; }
+        if (kind === 'profileFill') {
+            o.fields = filterAllowedFields(st.fields);
+            if (narrativeMode && (usesNarrativeSources(o.fields) || !st.fieldsTouched)) o.narrativeMode = true;
+            else delete o.narrativeMode;
+        }
+        if (kind === 'batchProfiles') {
+            cast = visibleCastList(api);
+            o.ids = filterToCast(st.ids);
+            o.fields = filterAllowedFields(st.fields);
+            o.mode = st.batchMode;
+            if (narrativeMode && (usesNarrativeSources(o.fields) || !st.fieldsTouched)) o.narrativeMode = true;
+            else delete o.narrativeMode;
+        }
         if (kind === 'secretBrief' && Array.isArray(cfg.fields) && o.fields === undefined) o.fields = cfg.fields.slice();
         if (kind === 'appActivity' && cfg.mode !== undefined && o.mode === undefined) o.mode = cfg.mode;
         if (hasThemeTarget) {
@@ -1557,8 +1707,17 @@ export async function openAiPropose(api, spec, opts = {}) {
 
     const runBlockedReason = () => {
         if (typeof cfg.run !== 'function' && !(runFn && kind)) return 'Proposal engine is unavailable.';
-        if (kind === 'batchProfiles' && !filterToCast(st.ids).length) return 'Select at least one character.';
-        if ((kind === 'profileFill' || kind === 'batchProfiles') && !st.fields.length) return 'Select at least one field.';
+        if (kind === 'batchProfiles') {
+            cast = visibleCastList(api);
+            if (!filterToCast(st.ids).length) return 'Select at least one character.';
+        }
+        if (kind === 'profileFill') {
+            const flags = readFillFlags();
+            if (narrativeMode && !flags.includeNarrative) return 'Narrative voice fields are unavailable for this profile.';
+            if (!filterAllowedFields(st.fields, flags).length) return 'Select at least one field.';
+        } else if (kind === 'batchProfiles' && !filterAllowedFields(st.fields).length) {
+            return 'Select at least one field.';
+        }
         if (kind === 'webSeed' && !st.includeFeelings && !st.includeKnows && !st.includeThreads) {
             return 'Select at least one of feelings, knowledge, or open threads.';
         }
@@ -1606,7 +1765,11 @@ export async function openAiPropose(api, spec, opts = {}) {
             if (res && res.ok !== false) {
                 if (Array.isArray(res.sources) && res.sources.length) {
                     st.sources = res.sources;
-                    if (st.selectedSources === null) st.selectedSources = res.sources.filter(s => s && s.selected).map(s => s.id);
+                    if (st.selectedSources === null) {
+                        const picked = res.sources.filter(s => s && s.selected).map(s => s.id);
+                        st.selectedSources = picked;
+                        if (!st.sourcesTouched && !usesNarrativeSources(st.fields)) st.baseSelectedSources = picked.slice();
+                    }
                 } else if (!st.sources && (typeof api?.collectProposalSources === 'function' || typeof api?.propose?.sources === 'function')) {
                     const col = await (typeof api.collectProposalSources === 'function'
                         ? api.collectProposalSources({ selectedOnly: false })
@@ -1615,7 +1778,11 @@ export async function openAiPropose(api, spec, opts = {}) {
                     const rows = Array.isArray(col) ? col : (col && Array.isArray(col.sources) ? col.sources : null);
                     if (rows) {
                         st.sources = rows;
-                        if (st.selectedSources === null) st.selectedSources = kind === 'secretBrief' ? [] : rows.filter(s => s && s.selected).map(s => s.id);
+                        if (st.selectedSources === null) {
+                            const picked = kind === 'secretBrief' ? [] : rows.filter(s => s && s.selected).map(s => s.id);
+                            st.selectedSources = picked;
+                            if (!st.sourcesTouched && !usesNarrativeSources(st.fields)) st.baseSelectedSources = picked.slice();
+                        }
                     }
                 }
                 st.estimate = res.estimate || null;
@@ -1668,7 +1835,8 @@ export async function openAiPropose(api, spec, opts = {}) {
               </select></div>`);
         }
         if (kind === 'profileFill' || kind === 'batchProfiles') {
-            parts.push(renderFillFieldsPickerHtml(st.fields, { prefix: `${prefix}-ff` }));
+            const flags = readFillFlags();
+            parts.push(renderFillFieldsPickerHtml(st.fields, { prefix: `${prefix}-ff`, includeNarrative: flags.includeNarrative, includeTexting: flags.includeTexting }));
         }
         if (hasThemeTarget) {
             parts.push(renderThemeTargetHtml(cardInfo, st.target, { id: `${prefix}-tgt`, m: cm, settings: s, aboutIds: about }));
@@ -1728,7 +1896,14 @@ export async function openAiPropose(api, spec, opts = {}) {
             if (!alive()) return;
             if (res && res.ok && res.proposal) {
                 clearPendingEstimate();
-                st.proposal = res.proposal;
+                if (kind === 'profileFill' && narrativeMode && !readFillFlags().includeNarrative) {
+                    st.runError = 'Narrative voice fields are unavailable for this profile.';
+                    st.runBusy = false;
+                    safeToast('info', st.runError, api, { aboutIds: modalAboutIds() });
+                    if (st.phase === 'config') render();
+                    return;
+                }
+                st.proposal = sanitizeFillProposal(res.proposal, res.warnings);
                 st.rState = null;
                 st.phase = 'review';
                 st.runBusy = false;
@@ -1848,13 +2023,32 @@ export async function openAiPropose(api, spec, opts = {}) {
             const allowNoMem = !!(cfg.allowNoMem || (!cm && st.proposal && isPlain(st.proposal.meta) && st.proposal.meta.allowNoMem));
             const mergedApplyOpts = safeShallowMerge({ allowNoMem }, cfg.applyOpts);
             if (!cm && allowNoMem) mergedApplyOpts.allowNoMem = true;
+            if (narrativeMode && mergedApplyOpts.narrativeMode === undefined) mergedApplyOpts.narrativeMode = true;
+            const applyHandler = isFillKind ? async ({ proposal: p, items: chosen, opts: ao }) => {
+                const flagsNow = readFillFlags();
+                const propNarrMode = narrativeMode || !!(p && isPlain(p.meta) && p.meta.narrativeMode === true);
+                const safeItems = filterProfileFillItems(chosen, readMem(api), {
+                    kind,
+                    targetId,
+                    narrativeMode: propNarrMode,
+                    allowNarrative: flagsNow.includeNarrative,
+                    allowEntityTexting: kind === 'batchProfiles',
+                });
+                if (!safeItems.length) {
+                    return { ok: false, appliedCount: 0, error: 'Selected fields are no longer available for this profile.' };
+                }
+                if (typeof cfg.apply === 'function') return cfg.apply({ proposal: p, items: safeItems, opts: ao });
+                if (api && typeof api.applyProposal === 'function') return api.applyProposal(p, safeItems, ao);
+                if (api && api.propose && typeof api.propose.apply === 'function') return api.propose.apply(p, safeItems, ao);
+                return { ok: false, error: 'Apply API unavailable.' };
+            } : cfg.apply;
             box.innerHTML = `<div class="phx-prop-head"><h3>${esc(title)}</h3>${subtitle ? `<small class="phx-dim">${esc(subtitle)}</small>` : ''}</div><div data-prop-rev-host>${renderProposalReview(st.proposal, api, { state: rState })}</div>`;
             const rHost = box.querySelector('[data-prop-rev-host]');
             revCtrl = bindProposalReview(rHost, api, rState, {
                 alive,
                 openMap,
                 allowNoMem,
-                apply: cfg.apply,
+                apply: applyHandler,
                 applyOpts: mergedApplyOpts,
                 onEnableChange: v => { st.enableTicked = v; },
                 onTargetChange: v => { st.target = v; },
@@ -1879,6 +2073,24 @@ export async function openAiPropose(api, spec, opts = {}) {
         detailsCtrl = bindDetailsMemory(box, openMap, { apply: true });
     };
 
+    const syncNarrativeSources = (prevFields, nextFields) => {
+        if (!isFillKind || st.sourcesTouched) return;
+        const had = usesNarrativeSources(prevFields);
+        const has = usesNarrativeSources(nextFields);
+        if (had === has) return;
+        if (has) {
+            if (Array.isArray(st.selectedSources)) {
+                st.baseSelectedSources = st.selectedSources.slice();
+            } else if (Array.isArray(st.sources)) {
+                st.baseSelectedSources = st.sources.filter(r => r && r.selected).map(r => r.id);
+            }
+            st.selectedSources = defaultNarrativeFillSources(api);
+        } else {
+            st.selectedSources = Array.isArray(st.baseSelectedSources) ? st.baseSelectedSources.slice() : null;
+        }
+        const srcSlot = box.querySelector('[data-prop-sources]');
+        if (srcSlot) srcSlot.innerHTML = renderSourcePickerHtml(st.sources, st.selectedSources, { prefix: `${prefix}-s`, disabled: st.runBusy, loading: st.estLoading });
+    };
     const onCfgInput = ev => {
         const t = ev && ev.target;
         if (st.phase !== 'config' || !t || !t.dataset) return;
@@ -1888,15 +2100,30 @@ export async function openAiPropose(api, spec, opts = {}) {
         const t = ev && ev.target;
         if (st.phase !== 'config' || !t || !t.dataset) return;
         if (t.dataset.propSrc !== undefined) {
-            const set = new Set(Array.isArray(st.selectedSources) ? st.selectedSources : []);
+            let seed;
+            if (Array.isArray(st.selectedSources)) {
+                seed = st.selectedSources;
+            } else {
+                const allEls = typeof box.querySelectorAll === 'function' ? [...box.querySelectorAll('[data-prop-sources] [data-prop-src]')] : [];
+                seed = allEls.length
+                    ? allEls.filter(x => x.checked).map(x => x.dataset && x.dataset.propSrc).filter(Boolean)
+                    : (Array.isArray(st.sources) ? st.sources.filter(r => r && r.selected).map(r => r.id) : []);
+            }
+            const set = new Set(seed);
             if (t.checked) set.add(t.dataset.propSrc); else set.delete(t.dataset.propSrc);
             st.selectedSources = [...set];
             st.sourcesTouched = true;
             scheduleEstimate();
         } else if (t.dataset.propField !== undefined) {
+            const flags = readFillFlags();
+            if (!flags.includeNarrative && NARRATIVE_FILL_SET.has(t.dataset.propField)) return;
+            if (!flags.includeTexting && t.dataset.propField === 'texting') return;
+            const prev = st.fields;
             const set = new Set(st.fields);
             if (t.checked) set.add(t.dataset.propField); else set.delete(t.dataset.propField);
-            st.fields = [...set];
+            st.fields = filterAllowedFields([...set], flags);
+            st.fieldsTouched = true;
+            syncNarrativeSources(prev, st.fields);
             const sc = box.querySelector('[data-prop-scope]');
             if (sc) sc.innerHTML = scopeHtml();
             scheduleEstimate();
@@ -1936,7 +2163,18 @@ export async function openAiPropose(api, spec, opts = {}) {
         const ff = t.closest('[data-prop-ff]');
         if (ff) {
             const mode = ff.dataset.propFf;
-            st.fields = mode === 'all' ? FILL_FIELDS.map(([k]) => k) : (mode === 'core' ? coreFillFields() : []);
+            const flags = readFillFlags();
+            if (mode === 'narrative' && !flags.includeNarrative) return;
+            if (mode !== 'all' && mode !== 'core' && mode !== 'narrative' && mode !== 'none') return;
+            const prev = st.fields;
+            const allList = flags.includeNarrative ? ALL_FILL_FIELDS : FILL_FIELDS;
+            const rawNext = mode === 'all' ? allList.map(([k]) => k)
+                : mode === 'core' ? coreFillFields()
+                : mode === 'narrative' ? narrativeFillFields()
+                : [];
+            st.fields = filterAllowedFields(rawNext, flags);
+            st.fieldsTouched = true;
+            syncNarrativeSources(prev, st.fields);
             const sc = box.querySelector('[data-prop-scope]');
             if (sc) sc.innerHTML = scopeHtml();
             scheduleEstimate();

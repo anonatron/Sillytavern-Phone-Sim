@@ -1,6 +1,7 @@
 // Profiles (v4.9): every person or thing in the phone world is a profile with a kind, network memberships,
 // activity levels and optional outreach rules. Pure logic here; the AI calls and wiring live in index.js.
 import { contrastInk } from './ui-helpers.js';
+import { normalizeNarrativeProfile, NARRATIVE_FIELDS, NARRATIVE_FIELD_KEYS } from './narrative-handoff.js';
 
 export const KINDS = [
     ['character', '👤 Character', 'A main or recurring person with their own phone.'],
@@ -58,6 +59,15 @@ export function normalizeProfile(c) {
     if (c.outreach) { c.outreach = Object.assign(defaultOutreach(), c.outreach); c.outreach.state = Object.assign(defaultOutreach().state, c.outreach.state || {}); }
     if (c.activity) c.activity = Object.assign(defaultActivity(), c.activity);
     if (c.kind === 'mystery') c.mystery = Object.assign(defaultMystery(), c.mystery || {});
+    if (Object.prototype.hasOwnProperty.call(c, 'narrative') && c.narrative !== undefined) {
+        if (c.kind === 'entity') {
+            delete c.narrative;
+        } else {
+            const nn = normalizeNarrativeProfile(c.narrative);
+            if (nn) c.narrative = nn;
+            else delete c.narrative;
+        }
+    }
     return c;
 }
 
@@ -151,13 +161,16 @@ export function activityHint(c) {
 
 /** Fields the AI can fill per profile (key, label, kind of value) */
 export const FILL_FIELDS = [
-    ['name', 'Name'], ['handle', 'Chat handle'], ['aliases', 'Other names'], ['kind', 'Kind'], ['bio', 'Who they are'], ['texting', 'How they text'],
+    ['name', 'Name'], ['handle', 'Chat handle'], ['aliases', 'Other names'], ['kind', 'Kind'], ['bio', 'Who they are'], ['texting', 'Txt Voice (how they text)'],
     ['look', 'Look (for pictures)'], ['emoji', 'Icon emoji'], ['rel', 'Relationships (what each person is to them)'], ['num', 'Has their number'], ['nick', 'Saved in their phone as'], ['networks', 'Networks'],
     ['activity', 'Activity levels'], ['outreach', 'Outreach (entities and NPCs)'], ['tags', 'BunnyMo tags'], ['bubbles', 'Bubble colours'],
     ['outer', '🧠 Outer persona'], ['inner', '🧠 Inner world'], ['secrets', '🧠 Secrets'], ['beliefs', '🧠 Beliefs'],
     ['role', 'Role'], ['places', 'Hangs out at (places)'], ['area', 'Lives in / based in (area)'], ['work', 'Secure work portal'],
     ['entity', '🏢 Entity details'], ['secret', '🔒 Secret real name(s)'], ['memories', '🧠 Character memories'], ['offLifeOff', '🌒 Exclude from off-screen life'],
 ];
+export const NARRATIVE_FILL_FIELDS = NARRATIVE_FIELDS.map(f => [f.key, f.label]);
+export { NARRATIVE_FIELD_KEYS };
+export const ALL_FILL_FIELDS = [...FILL_FIELDS, ...NARRATIVE_FILL_FIELDS];
 export const PSYCH_FIELDS = ['outer', 'inner', 'secrets', 'beliefs'];
 export const FILL_SOURCES = [['messages', 'Recent story messages (this chat)'], ['card', 'Character card'], ['lore', 'Lorebook entries about them'], ['world', 'World sheet'], ['phone', 'Phone history (their texts)'], ['tags', 'BunnyMo tags found in lore and chat']];
 

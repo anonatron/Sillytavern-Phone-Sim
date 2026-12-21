@@ -5,7 +5,7 @@
 import { slug, GROUP_VIBES } from './engine.js';
 import {
     KINDS, HINT_LEVELS, NETWORK_TYPES, CHANNELS, ENTITY_TYPES, TARGET_MODES,
-    FILL_FIELDS, REL_TYPES, REL_NO_NUMBER, defaultMystery, defaultOutreach, defaultActivity,
+    FILL_FIELDS, NARRATIVE_FIELD_KEYS, ALL_FILL_FIELDS, REL_TYPES, REL_NO_NUMBER, defaultMystery, defaultOutreach, defaultActivity,
     normalizeProfile, hexColor, paletteFrom, bubblesOf, kindOf,
 } from './profiles.js';
 import { STYLE_DIALS, styleOf } from './style.js';
@@ -23,9 +23,12 @@ import * as P from './prompts.js';
 import { readJsonDetailed, enqueueFileOp, deleteThemeFile } from './vault.js';
 import { newRule, RULE_ACTIONS, OFTEN_MODES, SCOPES, WEEKDAYS as RULE_WEEKDAYS, PHOTO_WHERE, ruleSummary } from './rules.js';
 import { newEvent, EVENT_TYPES, EVENT_OUTPUTS, EVENT_MODES, TIMING_KINDS, EVERY_UNITS, TRIGGER_TYPES } from './events.js';
+import { containsArcPremise } from './phone-interactions.js';
+import * as NH from './narrative-handoff.js';
 import {
     BAD_KEYS, isSafeKey,
     flattenHiddenTags, stripHiddenTags, maskSensitiveText,
+    scrubProseCredentials, normalizeSourceSelection, stripSpoilerTags,
     sliceGraphemes, computeTextDiff, hostSnapshot,
     collectProposalSources, estimateProposalTokens,
     normalizeProposal, normalizeProposalItem, diffProposalItems,
@@ -161,7 +164,8 @@ const EVENT_OUTPUT_SET = new Set(EVENT_OUTPUTS.map(x => x[0]));
 const EVENT_MODE_SET = new Set(EVENT_MODES.map(x => x[0]));
 const TIMING_KIND_SET = new Set(TIMING_KINDS.map(x => x[0]));
 const EVERY_UNIT_SET = new Set(EVERY_UNITS.map(x => x[0]));
-const FILL_FIELD_MAP = new Map(FILL_FIELDS);
+const FILL_FIELD_MAP = new Map(ALL_FILL_FIELDS);
+const NARRATIVE_KEY_SET = new Set(NARRATIVE_FIELD_KEYS);
 const SEED_KIND_SET = new Set(ARCS.SEED_KINDS.map(x => x[0]));
 const OBVIOUS_SET = new Set(ARCS.OBVIOUSNESS.map(x => x[0]));
 const BEAT_KIND_SET = new Set(ARCS.BEAT_KINDS.map(x => x[0]));
@@ -172,7 +176,7 @@ const REL_NO_NUMBER_SET = new Set(REL_NO_NUMBER);
 const SEALED_MYSTERY_FIELDS = Object.freeze(['truth', 'linkedTo', 'motive', 'endgame', 'knows', 'nextHint']);
 const RESERVED_PROPOSAL_OPTS = new Set([
     'sources', 'defaultSources', 'collectedSources', 'caps', 'tokenCaps', 'maxSourceChars',
-    'maxSourceTokens', 'maxMessages', 'loreBooks', 'maxTokens', 'tier', 'tierOverride',
+    'maxSourceTokens', 'maxMessages', 'loreBooks', 'loreEntryCap', 'maxTokens', 'tier', 'tierOverride',
     'profileId', 'profileIdOverride', 'estimateOnly', 'dryRun', 'inspectAll', 'publicOnly',
     'redactLog', 'includeSecrets', 'includeHiddenMystery', 'signal', 'sleep', 'target',
     'includeDesign', 'direction', 'prompt', 'note', 'force', 'scope', 'enableTicked',
@@ -1250,14 +1254,103 @@ Additional optional fields (only include if requested in FIELDS TO FILL):
 - "offLifeOff": true|false (true = exclude from off-screen life; false = include)
 Never reveal hidden real names or secrets in any field except "secret" and "secrets".`;
 
+const NARRATIVE_FILL_EXTRA_SYSTEM = `
+
+Narrative Voice & POV fields (ONLY fill the ones listed in FIELDS TO FILL; skip for entities; concise, concrete, non-spoiler, single-paragraph strings):
+- "texting": Txt Voice (max ${NH.TXT_VOICE_CAP} chars) — ${NH.TXT_VOICE_SPEC.desc}
+${NH.NARRATIVE_FIELDS.map(f => `- "${f.key}": ${f.label} (max ${f.cap} chars) — ${f.desc}`).join('\n')}
+${NH.NARRATIVE_VOICE_CONTRAST_GUIDE}
+Keep every character's voice distinct from OTHER CAST VOICES when provided. Avoid vague filler adjectives; give observable, playable habits, rhythm, and concrete framing.`;
+
+const isNarrativeFieldPinned = (c, key) => {
+    if (!c || !isPlain(c.userSet)) return false;
+    if (key === 'texting') return !!(hasOwn(c.userSet, 'texting') && c.userSet.texting);
+    const pk = `narrative:${key}`;
+    return !!((hasOwn(c.userSet, pk) && c.userSet[pk]) || (hasOwn(c.userSet, key) && c.userSet[key]));
+};
+
+const isBunnyEnabled = s => {
+    const bm = s && s.integrations && s.integrations.bunnymo;
+    return !bm || (bm.enabled !== false && bm.useInPrompts !== false);
+};
+
+const isTagsExplicit = o => !!(o && o.sources != null && normalizeSourceSelection(o.sources, []).has('tags'));
+const isHideFromMeChar = c => !!(c && typeof c === 'object' && (c.hideFromMe === true || (c.mystery && c.mystery.hideFromMe === true)));
+const isHiddenForNarrTexting = c => isHideFromMeChar(c) || !!(c && kindOf(c) === 'mystery' && !(c.mystery && c.mystery.revealed === true));
+
+function makeDualScrub(host) {
+    return (txt, s) => {
+        const s1 = s || getSettings(host);
+        let out = scrubProseCredentials(txt, s1);
+        if (host && typeof host.rawSettings === 'function') {
+            try {
+                const raw = host.rawSettings();
+                if (raw && raw !== s1) out = scrubProseCredentials(out, raw);
+            } catch (e) { /* ignore */ }
+        }
+        return out;
+    };
+}
+
+function safeWarnName(c, id, m, s, scrub = null) {
+    if (!c || typeof c !== 'object') return id || 'profile';
+    if (isHideFromMeChar(c)) return '[hidden profile]';
+    for (const cand of [c.name, c.handle, id, c.id]) {
+        if (typeof cand !== 'string' || !cand.trim()) continue;
+        const r = NH.sanitizeNarrativeText(cand, { m, settings: s, cap: 50, isPublic: true, scrub });
+        if (!r.blocked && r.text) return r.text;
+    }
+    return 'profile';
+}
+
+function buildNarrativeDistinctnessCue(m, excludeIds, s, scrub = null) {
+    if (!m || !isPlain(m.cast)) return '';
+    const ex = new Set(Array.isArray(excludeIds) ? excludeIds : [excludeIds]);
+    const rows = [];
+    const cleanCue = (raw, cap) => {
+        const r = NH.sanitizeNarrativeText(raw, { m, settings: s, cap, isPublic: true, scrub });
+        if (r.blocked || !r.text) return '';
+        const mk = maskSensitiveText(r.text, m, s, { allowSecrets: false, allowHiddenMystery: false });
+        if (mk.redacted || !mk.text.trim() || containsArcPremise(m, mk.text)) return '';
+        return mk.text.trim();
+    };
+    for (const [cid, ch] of Object.entries(m.cast)) {
+        if (rows.length >= 5) break;
+        if (!isSafeKey(cid) || ex.has(cid) || !NH.isNarrativeEligible(ch, { id: cid, allowDisabled: true })) continue;
+        const n = isPlain(ch.narrative) ? ch.narrative : null;
+        if (!n) continue;
+        const bits = [];
+        if (typeof n.voice === 'string' && n.voice.trim()) {
+            const v = cleanCue(n.voice, 120);
+            if (v) bits.push(`voice: ${v}`);
+        }
+        if (typeof n.proseStyle === 'string' && n.proseStyle.trim()) {
+            const p = cleanCue(n.proseStyle, 120);
+            if (p) bits.push(`prose: ${p}`);
+        }
+        if (!bits.length) continue;
+        const nm = cleanCue(ch.name || '', 50) || cleanCue(ch.handle || '', 50) || cleanCue(cid, 50);
+        if (!nm) continue;
+        rows.push(`- ${nm}: ${bits.join(' | ')}`);
+    }
+    return rows.length ? `OTHER CAST VOICES (keep distinct — do not echo these):\n${rows.join('\n')}\n` : '';
+}
+
+const narrativeOmitWarning = (key, reason, who = '') => {
+    const lbl = FILL_FIELD_MAP.get(key) || key;
+    const why = reason === 'arc-premise' ? 'matched a hidden plot-arc premise' : (reason === 'secret-leak' ? 'matched an unrevealed secret' : 'invalid value');
+    return `${who ? who + ': ' : ''}Omitted "${lbl}" (${why}).`;
+};
+
 const ALLOWED_PROFILE_KEYS = new Set([
-    ...FILL_FIELDS.map(f => f[0]),
+    ...ALL_FILL_FIELDS.map(f => f[0]),
     'secretBrief', 'hasPhone',
 ]);
 
 export function readProfileField(c, key) {
     if (!c || !isSafeKey(key)) return null;
     if (key === 'bubbles') return bubblesOf(c);
+    if (NARRATIVE_KEY_SET.has(key)) return (isPlain(c.narrative) && typeof c.narrative[key] === 'string') ? c.narrative[key] : '';
     if (key === 'outer' || key === 'inner' || key === 'secrets' || key === 'secretBrief') return (c.persona && c.persona[key]) || '';
     if (key === 'beliefs') return Array.isArray(c.beliefs) ? c.beliefs.map(b => isPlain(b) ? { text: String(b.text || ''), about: String(b.about || ''), wrong: !!b.wrong } : { text: String(b || ''), about: '', wrong: false }) : [];
     if (key === 'entity') return isPlain(c.entity) ? Object.assign({ type: '', reach: '', style: '', topics: '' }, cloneSanitized(c.entity)) : null;
@@ -1391,11 +1484,17 @@ function normalizeBool(v) {
     return !!v;
 }
 
-/** Apply validated profile field values (all 28 `FILL_FIELDS` + `secretBrief`) to `c` in place. */
-export function applyProfileFields(M, c, vals) {
+/** Apply validated profile field values (all 36 `ALL_FILL_FIELDS` + `secretBrief`) to `c` in place. */
+export function applyProfileFields(M, c, vals, opts = {}) {
     if (!c || !isPlain(vals)) return 0;
+    const o = isPlain(opts) ? opts : {};
     const m = M && M.mem ? M.mem : null;
     const clean = cloneSanitized(vals);
+    const hasNarrInBatch = !!o.narrativeMode || Object.keys(clean).some(k => NARRATIVE_KEY_SET.has(k));
+    const warnings = Array.isArray(o.warnings) ? o.warnings : null;
+    const scrub = typeof o.scrub === 'function'
+        ? o.scrub
+        : (o.rawSettings ? (txt, s) => scrubProseCredentials(scrubProseCredentials(txt, s), o.rawSettings) : null);
     const orderRank = k => (k === 'secret' ? 0 : k === 'kind' ? 1 : k === 'rel' ? 2 : 3);
     const entries = Object.entries(clean).sort(([a], [b]) => orderRank(a) - orderRank(b));
     let applied = 0;
@@ -1465,6 +1564,7 @@ export function applyProfileFields(M, c, vals) {
             if (['character', 'npc', 'entity', 'mystery'].includes(v)) {
                 c.kind = v;
                 if (v === 'entity' || v === 'mystery') c.hasPhone = false;
+                if (v === 'entity') delete c.narrative;
                 if (v === 'mystery') c.mystery = Object.assign(defaultMystery(), c.mystery || {});
                 applied++;
             }
@@ -1514,9 +1614,45 @@ export function applyProfileFields(M, c, vals) {
             if (!val || hasAnySecretName(m && m.cast, c, v) || hasAnySecretName(m && m.cast, c, val)) continue;
             c[k] = val; applied++; continue;
         }
+        if (NARRATIVE_KEY_SET.has(k)) {
+            if (NH.isNarrativeMasked(c, { id: c.id || '' })) continue;
+            if (o.respectPins && isNarrativeFieldPinned(c, k)) continue;
+            if (typeof v !== 'string') continue;
+            const prev = (isPlain(c.narrative) && typeof c.narrative[k] === 'string') ? c.narrative[k] : '';
+            if (!v.trim()) {
+                if (prev && NH.setNarrativeField(c, k, '')) applied++;
+                continue;
+            }
+            const chk = NH.sanitizeProposedNarrativeField(k, v, { m, settings: o.settings || null, scrub });
+            if (!chk.ok) {
+                if (warnings) warnings.push(narrativeOmitWarning(k, chk.reason, safeWarnName(c, c.id || '', m, o.settings || null, scrub)));
+                continue;
+            }
+            if (!chk.text || chk.text === prev) continue;
+            if (NH.setNarrativeField(c, k, chk.text)) applied++;
+            continue;
+        }
+        if (k === 'texting' && (hasNarrInBatch || isHideFromMeChar(c))) {
+            if (isHideFromMeChar(c) || (hasNarrInBatch && isHiddenForNarrTexting(c))) continue;
+            if (o.respectPins && isNarrativeFieldPinned(c, 'texting')) continue;
+            if (typeof v !== 'string') continue;
+            const prev = typeof c.texting === 'string' ? c.texting : '';
+            if (!v.trim()) {
+                if (prev !== '') { c.texting = ''; applied++; }
+                continue;
+            }
+            const chk = NH.sanitizeProposedNarrativeField('texting', v, { m, settings: o.settings || null, isTexting: true, scrub });
+            if (!chk.ok) {
+                if (warnings) warnings.push(narrativeOmitWarning('texting', chk.reason, safeWarnName(c, c.id || '', m, o.settings || null, scrub)));
+                continue;
+            }
+            if (!chk.text || chk.text === prev) continue;
+            c.texting = chk.text; applied++; continue;
+        }
         if (k === 'bio' || k === 'texting' || k === 'look' || k === 'tags') { c[k] = str(v, 1200); applied++; continue; }
     }
     if (c.kind === 'entity' || c.kind === 'mystery') c.hasPhone = false;
+    if (c.kind === 'entity') delete c.narrative;
     NAMES.scrubAliases(c);
     normalizeProfile(c);
     return applied;
@@ -1529,6 +1665,8 @@ const PROFILE_ITEM_TYPE = {
     outer: 'textarea', inner: 'textarea', secrets: 'textarea', beliefs: 'beliefs',
     role: 'text', places: 'text', area: 'text', work: 'work', entity: 'entity',
     secret: 'secret', memories: 'memories', offLifeOff: 'boolean',
+    voice: 'textarea', demeanor: 'textarea', proseStyle: 'textarea', internalWorld: 'textarea',
+    blindSpots: 'textarea', selfImage: 'textarea', lens: 'textarea', quirks: 'textarea',
 };
 
 function normalizeProposedProfileField(key, val, { M, m, c }) {
@@ -1582,11 +1720,28 @@ function normalizeProposedProfileField(key, val, { M, m, c }) {
     return cloneSanitized(val);
 }
 
-function profileFieldToItem(c, key, val, { M, m, guess = false, prefix = '', group = '' } = {}) {
+function profileFieldToItem(c, key, val, { M, m, s = null, scrub = null, guess = false, prefix = '', group = '', hasNarrative = false, warnings = null, omitted = null } = {}) {
     if (!c || !FILL_FIELD_MAP.has(key) || val == null) return null;
     const isHiddenMy = kindOf(c) === 'mystery' && c.mystery && c.mystery.hideFromMe && !c.mystery.revealed;
     if (isHiddenMy && (key === 'secret' || key === 'secrets')) return null;
-    const proposed = normalizeProposedProfileField(key, val, { M, m, c });
+    if (key === 'texting' && (isHideFromMeChar(c) || (hasNarrative && isHiddenForNarrTexting(c)))) return null;
+    const isNarr = NARRATIVE_KEY_SET.has(key);
+    if (isNarr && NH.isNarrativeMasked(c, { id: c.id || '' })) return null;
+    let proposed;
+    if (isNarr || (key === 'texting' && hasNarrative)) {
+        const chk = NH.sanitizeProposedNarrativeField(key, val, { m, settings: s, isTexting: key === 'texting', scrub });
+        if (!chk.ok) {
+            if (chk.reason === 'secret-leak' || chk.reason === 'arc-premise') {
+                if (Array.isArray(warnings)) warnings.push(narrativeOmitWarning(key, chk.reason, prefix ? safeWarnName(c, prefix || c.id, m, s, scrub) : ''));
+                if (Array.isArray(omitted)) omitted.push({ charId: prefix || c.id, field: key, reason: chk.reason });
+            }
+            return null;
+        }
+        if (!chk.text) return null;
+        proposed = chk.text;
+    } else {
+        proposed = normalizeProposedProfileField(key, val, { M, m, c });
+    }
     if ((key === 'name' || key === 'handle') && !proposed) return null;
     if (key === 'secret' && isPlain(proposed) && !proposed.names.length && !proposed.knownBy.length) return null;
     const now = readProfileField(c, key);
@@ -1596,7 +1751,7 @@ function profileFieldToItem(c, key, val, { M, m, guess = false, prefix = '', gro
         key,
         label: FILL_FIELD_MAP.get(key) || key,
         type: PROFILE_ITEM_TYPE[key] || 'text',
-        group: group || (['outer', 'inner', 'secrets', 'beliefs'].includes(key) ? 'Psychology' : ['activity', 'outreach', 'memories', 'offLifeOff'].includes(key) ? 'Autonomy' : ['rel', 'num', 'nick', 'networks'].includes(key) ? 'Connections' : 'Identity'),
+        group: group || (isNarr ? 'Narrative Voice & POV' : ['outer', 'inner', 'secrets', 'beliefs'].includes(key) ? 'Psychology' : ['activity', 'outreach', 'memories', 'offLifeOff'].includes(key) ? 'Autonomy' : ['rel', 'num', 'nick', 'networks'].includes(key) ? 'Connections' : 'Identity'),
         now,
         proposed,
         guess,
@@ -3336,7 +3491,7 @@ export async function scanCastWith(host, opts = {}) {
     return Object.assign({}, res, { applied });
 }
 
-function buildProfileCurrentJson(c, wantSecrets, m = null, s = null) {
+function buildProfileCurrentJson(c, wantSecrets, m = null, s = null, { includeNarrative = false, includeTags = true, scrubFn = null } = {}) {
     const out = {};
     const fullCast = (m && isPlain(m.cast)) ? m.cast : (c && c.id ? { [c.id]: c } : {});
     let scrubMem = m && isPlain(m.cast) ? m : { cast: fullCast };
@@ -3352,7 +3507,19 @@ function buildProfileCurrentJson(c, wantSecrets, m = null, s = null) {
         }
         scrubMem = { cast: otherCast };
     }
-    const scrub = txt => maskSensitiveText(String(txt), scrubMem, s, { allowSecrets: false, allowHiddenMystery: false }).text;
+    const guardPremise = includeNarrative && !wantSecrets && !!m;
+    const hasPremise = txt => {
+        if (!guardPremise || typeof txt !== 'string' || !txt) return false;
+        if (containsArcPremise(m, txt)) return true;
+        const stripped = NH.stripHiddenBlocks(txt, { preserveNewlines: true });
+        return stripped !== txt && containsArcPremise(m, stripped);
+    };
+    const scrub = txt => {
+        const base = guardPremise ? NH.stripHiddenBlocks(String(txt), { preserveNewlines: true }) : String(txt);
+        let res = maskSensitiveText(base, scrubMem, s, { allowSecrets: false, allowHiddenMystery: false }).text;
+        if (typeof scrubFn === 'function') res = String(scrubFn(res, s) ?? '');
+        return res;
+    };
     const scrubVal = v => {
         if (v == null) return v;
         if (typeof v === 'string') return scrub(v);
@@ -3364,15 +3531,40 @@ function buildProfileCurrentJson(c, wantSecrets, m = null, s = null) {
         }
         return v;
     };
-    for (const [k] of FILL_FIELDS) {
+    const fieldList = includeNarrative ? ALL_FILL_FIELDS : FILL_FIELDS;
+    const maskedNarr = includeNarrative && NH.isNarrativeMasked(c, { id: c && c.id });
+    const hideTxt = isHideFromMeChar(c);
+    for (const [k] of fieldList) {
         if ((k === 'secret' || k === 'secrets') && !wantSecrets) continue;
+        if (k === 'tags' && !includeTags) continue;
+        if (k === 'texting' && hideTxt) continue;
+        if (maskedNarr && NARRATIVE_KEY_SET.has(k)) continue;
         let v = readProfileField(c, k);
         if (k === 'aliases' && !wantSecrets && Array.isArray(v)) {
             v = v.filter(a => !hasAnySecretName(fullCast, c, a));
         }
+        if (k === 'tags' && includeNarrative && !wantSecrets && typeof v === 'string') {
+            v = stripSpoilerTags(NH.stripHiddenBlocks(v));
+        }
         if (v == null || v === '' || (Array.isArray(v) && !v.length)) continue;
-        if (k === 'beliefs') out[k] = scrubVal(v.map(b => (b.wrong ? '(mistaken) ' : '') + b.text));
-        else out[k] = scrubVal(v);
+        if (k === 'beliefs') {
+            const bl = [];
+            for (const b of v) {
+                const rawB = (b.wrong ? '(mistaken) ' : '') + b.text;
+                if (hasPremise(rawB)) continue;
+                const scB = scrub(rawB);
+                if (guardPremise && containsArcPremise(m, scB)) continue;
+                bl.push(scB);
+            }
+            if (bl.length) out[k] = bl;
+        } else if (typeof v === 'string') {
+            if (hasPremise(v)) continue;
+            const scV = scrub(v);
+            if (guardPremise && containsArcPremise(m, scV)) continue;
+            if (scV !== '') out[k] = scV;
+        } else {
+            out[k] = scrubVal(v);
+        }
     }
     return JSON.stringify(out);
 }
@@ -3389,9 +3581,16 @@ async function applyProfileFill({ host, m, proposal, items, opts }) {
         byChar.get(cid)[field] = it.proposed;
     }
     let appliedCount = 0;
+    const warnings = [];
+    const s = getSettings(host);
+    const scrub = makeDualScrub(host);
+    const narrativeMode = !!(proposal?.meta?.hasNarrative || proposal?.meta?.narrativeMode || opts?.narrativeMode === true);
+    const respectPins = (opts && opts.overwritePinned === true)
+        ? false
+        : (opts && typeof opts.respectPins === 'boolean' ? opts.respectPins : !!proposal?.meta?.respectPins);
     for (const [cid, vals] of byChar.entries()) {
         const c = m.cast[cid];
-        const n = applyProfileFields(M, c, vals);
+        const n = applyProfileFields(M, c, vals, { settings: s, scrub, warnings, narrativeMode, respectPins });
         if (n > 0) { c.locked = true; appliedCount += n; }
     }
     const step = normalizeSetupStep(opts?.setupStep || proposal?.meta?.setupStep || proposal?.meta?.step);
@@ -3399,6 +3598,7 @@ async function applyProfileFill({ host, m, proposal, items, opts }) {
     finish(host, { save: true, rebuild: true, inject: true, popout: true });
     return {
         ok: true, appliedCount,
+        ...(warnings.length ? { warnings } : {}),
         undo: () => { restore(); finish(host, { save: true, rebuild: true, inject: true, popout: true }); },
         undoLabel: byChar.size === 1 ? `Profile fill: ${nameOf(host, m, [...byChar.keys()][0])}` : `Batch profile fill (${byChar.size} profiles)`,
     };
@@ -3415,52 +3615,96 @@ export function proposeProfileFill(host, opts = {}) {
     const m0 = getMem(host);
     const c0 = m0 && m0.cast && hasOwn(m0.cast, id) ? m0.cast[id] : null;
     const isHiddenMy = isHiddenMysteryChar(c0);
+    const isHiddenChar = isHiddenMy || isHideFromMeChar(c0);
+    const explicitNarrMode = o.narrativeMode === true;
+    const hasNarrative = explicitNarrMode || reqFields.some(k => NARRATIVE_KEY_SET.has(k));
+    const respectPins = hasNarrative && o.respectPins === true && o.overwritePinned !== true;
+    const filterFieldsFor = (c, hidNow) => {
+        const maskedNarr = NH.isNarrativeMasked(c, { id });
+        const hideTxt = isHideFromMeChar(c) || (hasNarrative && isHiddenForNarrTexting(c));
+        return reqFields.filter(k => {
+            if (hidNow && (k === 'secret' || k === 'secrets')) return false;
+            if (maskedNarr && NARRATIVE_KEY_SET.has(k)) return false;
+            if (k === 'texting' && hideTxt) return false;
+            if (respectPins && (NARRATIVE_KEY_SET.has(k) || k === 'texting') && isNarrativeFieldPinned(c, k)) return false;
+            return true;
+        });
+    };
+    if (c0 && !filterFieldsFor(c0, isHiddenMy).length) {
+        const err = hasNarrative && (NH.isNarrativeMasked(c0, { id }) || isHiddenForNarrTexting(c0))
+            ? 'Narrative voice fields are unavailable for this profile.'
+            : (isHiddenMy ? 'No fillable profile fields selected for this hidden mystery profile.' : 'No eligible, unpinned profile fields selected for this profile.');
+        return Promise.resolve({ ok: false, proposal: null, error: err, aborted: false });
+    }
     const wantSecrets = !isHiddenMy && (reqFields.includes('secret') || reqFields.includes('secrets'));
-    const redactLog = wantSecrets || isHiddenMy || !!o.redactLog;
+    const redactLog = wantSecrets || isHiddenChar || !!o.redactLog;
     const s0 = getSettings(host);
+    const dualScrub = makeDualScrub(host);
+    const tagsExplicit = isTagsExplicit(o);
     const fillMsgs = s0?.outreach?.fillMessages != null ? Math.max(0, Number(s0.outreach.fillMessages) || 0) : 20;
     const runOpts = isHiddenMy ? Object.assign({}, o, { includeSecrets: false, includeHiddenMystery: false }) : o;
+    const sourceOpts = { charId: id, filterLoreByChar: true, maxMessages: o.maxMessages ?? fillMsgs, worldUse: 'texts' };
+    if (o.loreEntryCap != null) sourceOpts.loreEntryCap = o.loreEntryCap;
+    else if (hasNarrative) sourceOpts.loreEntryCap = NH.NARRATIVE_LORE_ENTRY_CAP;
+    const defaultSources = (isBunnyEnabled(s0) || tagsExplicit) ? ['card', 'lore', 'world', 'tags'] : ['card', 'lore', 'world'];
 
     return runProposal(host, {
         kind: 'profileFill', callKind: 'profiles', title: `AI fill: ${(c0 && c0.name) || id}`,
-        defaultSources: ['card', 'lore', 'world', 'tags'],
-        maxTokens: 1400,
+        defaultSources,
+        maxTokens: hasNarrative ? 1800 : 1400,
         redactLog,
         includeSecrets: wantSecrets,
-        sourceOpts: { charId: id, filterLoreByChar: true, maxMessages: o.maxMessages ?? fillMsgs, worldUse: 'texts' },
+        sourceOpts,
         buildPrompt: ({ m, s, collected }) => {
             const c = m.cast && hasOwn(m.cast, id) ? m.cast[id] : null;
             if (!c) return { error: `Profile "${id}" not found.` };
             const hidNow = isHiddenMy || isHiddenMysteryChar(c);
-            const fields = hidNow ? reqFields.filter(k => k !== 'secret' && k !== 'secrets') : reqFields;
-            if (!fields.length) return { error: 'No fillable profile fields selected for this hidden mystery profile.' };
-            const cur = buildProfileCurrentJson(c, wantSecrets && !hidNow, m, s);
+            const hidAnyNow = hidNow || isHideFromMeChar(c);
+            const fields = filterFieldsFor(c, hidNow);
+            if (!fields.length) return { error: hidNow ? 'No fillable profile fields selected for this hidden mystery profile.' : 'No fillable profile fields selected for this profile.' };
+            const hasNarrNow = explicitNarrMode || fields.some(k => NARRATIVE_KEY_SET.has(k));
+            const cur = buildProfileCurrentJson(c, wantSecrets && !hidNow, m, s, {
+                includeNarrative: hasNarrNow,
+                includeTags: !hasNarrNow || isBunnyEnabled(s) || tagsExplicit,
+                scrubFn: dualScrub,
+            });
             const maskPub = txt => maskSensitiveText(txt, m, s, { allowSecrets: false, allowHiddenMystery: false }).text;
             const taken = Object.values(m.cast).filter(x => x && x.id !== id && bubblesOf(x)).map(x => `${x.id} ${bubblesOf(x).own}`).join(', ');
             const others = maskPub(Object.values(m.cast).filter(x => x && x.id !== id).map(x => `${x.id} (${x.name || x.id}, ${kindOf(x)})`).join(', ')) || 'none';
             const nets = maskPub((m.networks || []).map(n => `${n.id} (${n.name})`).join(', ')) || 'none';
+            const distinctCue = hasNarrNow ? buildNarrativeDistinctnessCue(m, [id], s, dualScrub) : '';
+            const meta = hasNarrNow
+                ? Object.assign({ charId: id, fields, hasNarrative: true }, explicitNarrMode ? { narrativeMode: true } : {}, respectPins ? { respectPins: true } : {})
+                : { charId: id, fields };
             return {
-                system: P.PROFILE_FILL_SYSTEM + PROFILE_FILL_EXTRA_SYSTEM,
-                user: `PROFILE: ${id}\nCURRENT VALUES: ${cur}\nFIELDS TO FILL: ${fields.join(', ')}\nEXISTING NETWORKS: ${nets}\nOTHER PEOPLE: ${others}\n${taken ? `OTHER PEOPLE'S BUBBLE COLOURS: ${taken}\n` : ''}${dirLine(o).trim() ? dirLine(o).trim() + '\n' : ''}\n${srcBlock(collected)}\n\nWrite the JSON now.`,
-                redactLog: redactLog || hidNow,
+                system: P.PROFILE_FILL_SYSTEM + PROFILE_FILL_EXTRA_SYSTEM + (hasNarrNow ? NARRATIVE_FILL_EXTRA_SYSTEM : ''),
+                user: `PROFILE: ${id}\nCURRENT VALUES: ${cur}\nFIELDS TO FILL: ${fields.join(', ')}\nEXISTING NETWORKS: ${nets}\nOTHER PEOPLE: ${others}\n${distinctCue}${taken ? `OTHER PEOPLE'S BUBBLE COLOURS: ${taken}\n` : ''}${dirLine(o).trim() ? dirLine(o).trim() + '\n' : ''}\n${srcBlock(collected)}\n\nWrite the JSON now.`,
+                redactLog: redactLog || hidAnyNow,
                 callOpts: { noNames: true },
-                meta: { charId: id, fields },
+                meta,
             };
         },
         parse: ({ json, m, built }) => {
             const c = m.cast && hasOwn(m.cast, id) ? m.cast[id] : null;
             if (!c) return { error: `Profile "${id}" not found.`, redacted: redactLog };
             const M = getMemoryStore(host);
+            const sNow = getSettings(host);
+            const hasNarrNow = !!built.meta.hasNarrative;
             const allowed = new Set(built.meta.fields);
             const rawF = isPlain(json.fields) ? json.fields : {};
             const unsure = new Set(Array.isArray(json.unsure) ? json.unsure.map(String) : []);
             const items = [];
+            const warnings = [];
+            const omitted = [];
             for (const [k, v] of Object.entries(rawF)) {
                 if (!allowed.has(k) || v == null) continue;
-                const it = profileFieldToItem(c, k, v, { M, m, guess: unsure.has(k) });
+                const it = profileFieldToItem(c, k, v, { M, m, s: sNow, scrub: dualScrub, guess: unsure.has(k), hasNarrative: hasNarrNow, warnings, omitted });
                 if (it) items.push(it);
             }
-            return { items, why: cleanOut(json.why, 240), meta: { charId: id, unsure: [...unsure] }, redacted: redactLog };
+            const meta = hasNarrNow
+                ? Object.assign({ charId: id, unsure: [...unsure], hasNarrative: true, omitted }, explicitNarrMode ? { narrativeMode: true } : {}, respectPins ? { respectPins: true } : {})
+                : { charId: id, unsure: [...unsure] };
+            return { items, why: cleanOut(json.why, 240), warnings, meta, redacted: redactLog || isHideFromMeChar(c) };
         },
         apply: applyProfileFill,
     }, runOpts);
@@ -3484,7 +3728,14 @@ export async function fillProfileWith(host, id, opts = {}) {
         }
         const fields = {};
         for (const it of res.proposal.items) fields[it.key] = cloneSanitized(it.proposed);
-        return { fields, unsure: res.proposal.meta?.unsure || [], why: res.proposal.why || '', proposal: res.proposal };
+        return {
+            fields,
+            unsure: res.proposal.meta?.unsure || [],
+            why: res.proposal.why || '',
+            warnings: res.proposal.warnings || [],
+            omitted: res.proposal.meta?.omitted || [],
+            proposal: res.proposal,
+        };
     } finally {
         clearToast(host, t);
     }
@@ -3545,48 +3796,93 @@ export async function proposeBatchProfiles(host, opts = {}) {
         return { ok: false, proposal: null, error: 'No fillable profile fields selected for hidden mystery profiles.', aborted: false };
     }
 
+    const explicitNarrMode = o.narrativeMode === true;
+    const hasNarrative = explicitNarrMode || effFields.some(k => NARRATIVE_KEY_SET.has(k));
+    const respectPins = hasNarrative && o.respectPins !== false && o.overwritePinned !== true;
+    const dualScrub = makeDualScrub(host);
+    const s0 = getSettings(host);
+    const tagsExplicit = isTagsExplicit(o);
+    const fieldsForChar = (c, cid) => {
+        const masked = NH.isNarrativeMasked(c, { id: cid });
+        const hid = isHiddenMysteryChar(c);
+        const hideTxt = isHideFromMeChar(c) || (hasNarrative && isHiddenForNarrTexting(c));
+        return effFields.filter(k => {
+            if (hid && (k === 'secret' || k === 'secrets')) return false;
+            if (k === 'texting' && hideTxt) return false;
+            if (hasNarrative && masked && NARRATIVE_KEY_SET.has(k)) return false;
+            if (respectPins && (NARRATIVE_KEY_SET.has(k) || k === 'texting') && isNarrativeFieldPinned(c, k)) return false;
+            return true;
+        });
+    };
+    const eligibleIds = ids.filter(id => m.cast && hasOwn(m.cast, id) && m.cast[id] && fieldsForChar(m.cast[id], id).length > 0);
+
     if (mode === 'compact') {
-        const redactLog = wantSecrets || anyHiddenMy || !!o.redactLog;
-        const runOpts = allHiddenMy ? Object.assign({}, o, { includeSecrets: false, includeHiddenMystery: false }) : o;
+        if (!eligibleIds.length) {
+            return { ok: false, proposal: null, error: hasNarrative ? 'No eligible, unpinned profile fields to fill.' : 'No fillable profile fields selected.', aborted: false };
+        }
+        const cAnyHidden = eligibleIds.some(id => isHiddenMysteryChar(m.cast[id]) || isHideFromMeChar(m.cast[id]));
+        const cAllHiddenMy = eligibleIds.every(id => isHiddenMysteryChar(m.cast[id]));
+        const cWantSecrets = !cAllHiddenMy && wantSecrets;
+        const redactLog = cWantSecrets || cAnyHidden || !!o.redactLog;
+        const runOpts = cAllHiddenMy ? Object.assign({}, o, { includeSecrets: false, includeHiddenMystery: false }) : o;
+        const compactSrcOpts = { charIds: eligibleIds };
+        if (o.loreEntryCap != null) compactSrcOpts.loreEntryCap = o.loreEntryCap;
+        else if (hasNarrative) compactSrcOpts.loreEntryCap = NH.NARRATIVE_LORE_ENTRY_CAP;
+        const narrDefaultSources = (isBunnyEnabled(s0) || tagsExplicit) ? ['card', 'lore', 'world', 'tags'] : ['card', 'lore', 'world'];
         return runProposal(host, {
-            kind: 'batchProfiles', callKind: 'profiles', title: `Batch profile fill (${ids.length})`,
-            defaultSources: ['card', 'persona', 'lore', 'world', 'messages'],
-            maxTokens: Math.min(4000, Math.max(1200, ids.length * 450)),
-            redactLog, includeSecrets: wantSecrets,
-            sourceOpts: { charIds: ids },
+            kind: 'batchProfiles', callKind: 'profiles', title: `Batch profile fill (${eligibleIds.length})`,
+            defaultSources: hasNarrative ? narrDefaultSources : ['card', 'persona', 'lore', 'world', 'messages'],
+            maxTokens: Math.min(4000, Math.max(1200, eligibleIds.length * (hasNarrative ? 700 : 450))),
+            redactLog, includeSecrets: cWantSecrets,
+            sourceOpts: compactSrcOpts,
             buildPrompt: ({ m: curM, s, collected }) => {
-                const liveIds = ids.filter(id => curM.cast && hasOwn(curM.cast, id) && curM.cast[id]);
-                if (!liveIds.length) return { error: 'No matching cast profiles found.' };
+                const liveIds = eligibleIds.filter(id => curM.cast && hasOwn(curM.cast, id) && curM.cast[id] && fieldsForChar(curM.cast[id], id).length > 0);
+                if (!liveIds.length) return { error: hasNarrative ? 'No eligible, unpinned profile fields to fill.' : 'No matching cast profiles found.' };
+                const includeTags = !hasNarrative || isBunnyEnabled(s) || tagsExplicit;
                 const rows = liveIds.map(id => {
                     const c = curM.cast[id];
                     const hid = isHiddenMysteryChar(c);
                     const safeNm = maskSensitiveText(c.name || id, curM, s, { allowSecrets: false, allowHiddenMystery: false }).text;
-                    return `- ${id} (${safeNm}, ${kindOf(c)}): ${buildProfileCurrentJson(c, wantSecrets && !hid, curM, s)}`;
+                    const cfList = fieldsForChar(c, id);
+                    const cf = (hasNarrative || cfList.length !== effFields.length) ? ` [fill: ${cfList.join(', ')}]` : '';
+                    return `- ${id} (${safeNm}, ${kindOf(c)})${cf}: ${buildProfileCurrentJson(c, cWantSecrets && !hid, curM, s, { includeNarrative: hasNarrative, includeTags, scrubFn: dualScrub })}`;
                 }).join('\n');
+                const distinctCue = hasNarrative ? `\n${buildNarrativeDistinctnessCue(curM, liveIds, s, dualScrub).trimEnd()}` : '';
                 return {
-                    system: BATCH_PROFILE_SYSTEM,
-                    user: `PROFILES:\n${rows}\nFIELDS TO FILL: ${effFields.join(', ')}${dirLine(o)}\n\n${srcBlock(collected)}\n\nWrite the JSON now.`,
-                    calls: 1, redactLog, callOpts: { noNames: true }, meta: { ids: liveIds, fields: effFields, mode },
+                    system: BATCH_PROFILE_SYSTEM + (hasNarrative ? NARRATIVE_FILL_EXTRA_SYSTEM : ''),
+                    user: `PROFILES:\n${rows}\nFIELDS TO FILL: ${effFields.join(', ')}${distinctCue}${dirLine(o)}\n\n${srcBlock(collected)}\n\nWrite the JSON now.`,
+                    calls: 1, redactLog, callOpts: { noNames: true },
+                    meta: hasNarrative
+                        ? Object.assign({ ids: liveIds, fields: effFields, mode, hasNarrative: true, respectPins }, explicitNarrMode ? { narrativeMode: true } : {})
+                        : { ids: liveIds, fields: effFields, mode },
                 };
             },
             parse: ({ json, m: curM, built }) => {
                 const M = getMemoryStore(host);
+                const sNow = getSettings(host);
                 const profs = isPlain(json.profiles) ? json.profiles : {};
                 const items = [];
-                const targetIds = Array.isArray(built.meta?.ids) ? built.meta.ids : ids;
+                const warnings = [];
+                const omitted = [];
+                const targetIds = Array.isArray(built.meta?.ids) ? built.meta.ids : eligibleIds;
                 for (const id of targetIds) {
                     const c = curM.cast && hasOwn(curM.cast, id) ? curM.cast[id] : null;
                     const rec = hasOwn(profs, id) && isPlain(profs[id]) ? profs[id] : null;
                     if (!c || !rec) continue;
                     const rf = isPlain(rec.fields) ? rec.fields : rec;
                     const unsure = new Set(Array.isArray(rec.unsure) ? rec.unsure.map(String) : []);
-                    for (const k of effFields) {
+                    const allowedForC = fieldsForChar(c, id);
+                    const grpName = hasNarrative ? safeWarnName(c, id, curM, sNow, dualScrub) : (c.name || id);
+                    for (const k of allowedForC) {
                         if (!hasOwn(rf, k) || rf[k] == null) continue;
-                        const it = profileFieldToItem(c, k, rf[k], { M, m: curM, guess: unsure.has(k), prefix: id, group: c.name || id });
+                        const it = profileFieldToItem(c, k, rf[k], { M, m: curM, s: sNow, scrub: dualScrub, guess: unsure.has(k), prefix: id, group: grpName, hasNarrative, warnings, omitted });
                         if (it) items.push(it);
                     }
                 }
-                return { items, why: cleanOut(json.why, 240), meta: { ids: targetIds, fields: effFields, mode }, redacted: redactLog };
+                const meta = hasNarrative
+                    ? Object.assign({ ids: targetIds, fields: effFields, mode, hasNarrative: true, respectPins, omitted }, explicitNarrMode ? { narrativeMode: true } : {})
+                    : { ids: targetIds, fields: effFields, mode };
+                return { items, why: cleanOut(json.why, 240), warnings, meta, redacted: redactLog };
             },
             apply: applyProfileFill,
         }, runOpts);
@@ -3596,12 +3892,14 @@ export async function proposeBatchProfiles(host, opts = {}) {
     const isPreviewOnly = !!(o.estimateOnly || o.dryRun);
     const items = [];
     const warnings = [];
+    const omitted = [];
     const prompts = [];
     const srcMap = new Map();
     const estWarnings = [];
     let totalIn = 0; let totalOut = 0; let totalCost = 0; let totalChars = 0;
     let anyOverContext = false;
-    let anyRedacted = wantSecrets || anyHiddenMy || !!o.redactLog;
+    const pAnyHidden = eligibleIds.some(id => isHiddenMysteryChar(m.cast[id]) || isHideFromMeChar(m.cast[id]));
+    let anyRedacted = wantSecrets || (hasNarrative ? pAnyHidden : (anyHiddenMy || pAnyHidden)) || !!o.redactLog;
     let lastEst = null;
     let okCount = 0;
     for (const id of ids) {
@@ -3609,12 +3907,20 @@ export async function proposeBatchProfiles(host, opts = {}) {
         if (o.signal && o.signal.aborted) return { ok: false, proposal: null, error: 'Request cancelled.', aborted: true, cancelled: true };
         const c = m.cast && hasOwn(m.cast, id) ? m.cast[id] : null;
         if (!c) continue;
-        const callOpts = Object.assign({}, o, { id, charId: id, fields: effFields });
+        const sNow = getSettings(host);
+        const wName = safeWarnName(c, id, m, sNow, dualScrub);
+        const charFields = fieldsForChar(c, id);
+        if (!charFields.length) {
+            warnings.push(`${wName}: skipped (ineligible or all requested fields are pinned).`);
+            continue;
+        }
+        const charNarrMode = hasNarrative && (explicitNarrMode || charFields.includes('texting') || charFields.some(k => NARRATIVE_KEY_SET.has(k)));
+        const callOpts = Object.assign({}, o, { id, charId: id, fields: charFields }, charNarrMode ? { narrativeMode: true } : {});
         if (isPreviewOnly) { callOpts.estimateOnly = true; callOpts.dryRun = !!o.dryRun; }
         const r = await proposeProfileFill(host, callOpts);
         if (r.aborted) return r;
         if (!snap.alive()) return { ok: false, proposal: null, error: 'Chat changed.', aborted: true };
-        if (!r.ok) { warnings.push(`${c.name || id}: ${r.error}`); continue; }
+        if (!r.ok) { warnings.push(`${hasNarrative ? wName : (c.name || id)}: ${r.error}`); continue; }
         okCount++;
         if (r.estimate) {
             totalIn += Number(r.estimate.inputTokens) || 0;
@@ -3630,8 +3936,15 @@ export async function proposeBatchProfiles(host, opts = {}) {
         if (isPreviewOnly) {
             if (o.dryRun && r.prompt) prompts.push({ id, system: r.prompt.system, user: r.prompt.user, redacted: !!r.prompt.redacted });
         } else {
+            if (Array.isArray(r.proposal.warnings)) {
+                for (const w of r.proposal.warnings) warnings.push(`${wName}: ${w}`);
+            }
+            if (Array.isArray(r.proposal.meta?.omitted)) {
+                for (const om of r.proposal.meta.omitted) omitted.push(om);
+            }
+            const grpName = hasNarrative ? wName : (c.name || id);
             for (const it of r.proposal.items) {
-                items.push(Object.assign({}, it, { id: `${id}:${it.key}`, group: c.name || id, meta: Object.assign({}, it.meta, { charId: id, field: it.key }) }));
+                items.push(Object.assign({}, it, { id: `${id}:${it.key}`, group: grpName, meta: Object.assign({}, it.meta, { charId: id, field: it.key }) }));
             }
         }
     }
@@ -3655,9 +3968,12 @@ export async function proposeBatchProfiles(host, opts = {}) {
         overContext: anyOverContext,
         warning: [...new Set(estWarnings)].join(' '),
     }) : null;
-    const meta = isPreviewOnly
-        ? { ids, fields: effFields, mode, calls: okCount, estimateOnly: true, dryRun: !!o.dryRun }
-        : { ids, fields: effFields, mode, calls: okCount };
+    const meta = Object.assign(
+        isPreviewOnly
+            ? { ids, fields: effFields, mode, calls: okCount, estimateOnly: true, dryRun: !!o.dryRun }
+            : { ids, fields: effFields, mode, calls: okCount },
+        hasNarrative ? Object.assign({ hasNarrative: true, respectPins, omitted }, explicitNarrMode ? { narrativeMode: true } : {}) : {},
+    );
     const proposal = normalizeProposal({
         kind: 'batchProfiles', callKind: 'profiles', title: `Batch profile fill (${ids.length})`,
         items, sources: [...srcMap.values()], estimate, warnings, redacted: anyRedacted,

@@ -870,11 +870,16 @@ export async function fillExtraAppWith(h, appId, opts = {}) {
             shared, hasSpoiler: spPre,
         });
         if (!prompt) return { ok: false, added: 0, error: 'This app does not support AI fill.' };
+        const voiceOpts = PEA.extraAppVoiceOpts(id, { isPublic });
         const raw = await h.callPhoneAI({ system: prompt.system, user: prompt.user }, s, {
             maxTokens: prompt.maxTokens, kind: 'appfill', label: `${id} fill`,
             manual: o.manual !== false, isPublic, noPsyche: true, noPhotos: true,
-            ids: isPublic ? [] : [castKey], viewer: isPublic ? [] : [castKey],
+            ids: id === 'music' ? undefined : (isPublic ? [] : [castKey]),
+            viewer: isPublic ? [] : [castKey],
             audience: isPublic ? [] : [castKey], pov: isPublic ? undefined : castKey,
+            psycheOnly: !isPublic && id === 'voicememos',
+            voiceChannel: voiceOpts.voiceChannel,
+            noVoiceGuidance: voiceOpts.noVoiceGuidance,
         });
         if (epoch !== state.chatEpoch || h.mem() !== m) return { ok: false, added: 0, aborted: true, error: 'Chat changed.' };
         if (PAA.isSnooping(state)) return { ok: false, added: 0, aborted: true, error: 'AI fill is unavailable while snooping.' };

@@ -3,6 +3,7 @@
 // message indices, ephemeral backlog, cross-chat private media, or API credentials.
 
 import { scrubProseCredentials, flattenHiddenTags } from './ai-propose.js';
+import { normalizeNarrativeProfile, stripHiddenBlocks } from './narrative-handoff.js';
 import {
     isCharUid,
     freshCharUid,
@@ -1233,6 +1234,26 @@ function cleanCastProfile(src, {
     }
     if (isPlain(cp.secret) && isExcluded && Array.isArray(cp.secret.knownBy)) {
         cp.secret.knownBy = cp.secret.knownBy.filter(x => typeof x === 'string' && !isExcluded(x));
+    }
+    if (hasOwn(cp, 'narrative')) {
+        if (cp.kind === 'entity' || !isPlain(cp.narrative)) {
+            delete cp.narrative;
+        } else {
+            const pre = {};
+            if (hasOwn(cp.narrative, 'enabled') && typeof cp.narrative.enabled === 'boolean') {
+                pre.enabled = cp.narrative.enabled;
+            }
+            for (const k of Object.keys(cp.narrative)) {
+                if (isBadKey(k) || k === 'enabled') continue;
+                const v = cp.narrative[k];
+                if (typeof v !== 'string') continue;
+                // Strip hidden tags and scrub credentials before capping so split tokens straddling a cap are redacted.
+                pre[k] = scrubProse(stripHiddenBlocks(v), settings);
+            }
+            const cleaned = normalizeNarrativeProfile(pre);
+            if (cleaned) cp.narrative = cleaned;
+            else delete cp.narrative;
+        }
     }
     for (const imgField of ['avatar', 'wallpaper']) {
         if (!hasOwn(cp, imgField) || cp[imgField] === undefined) continue;
@@ -4649,8 +4670,12 @@ export function applySeriesSnapshot(targetMem, raw, opts = {}) {
             if (isReplace) {
                 work.currentPov = inPov;
                 work.povLocked = sc.povLocked === true && !!inPov;
+                delete work.povFromMesId;
             } else {
-                if (inPov && (!work.currentPov || overwrite)) work.currentPov = inPov;
+                if (inPov && (!work.currentPov || overwrite)) {
+                    work.currentPov = inPov;
+                    delete work.povFromMesId;
+                }
                 if (typeof sc.povLocked === 'boolean' && (work.povLocked === undefined || overwrite)) {
                     work.povLocked = sc.povLocked && !!work.currentPov;
                 }

@@ -30,10 +30,10 @@ import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeyw
 import { newQuest, pickSeed, seedBlock, recordSeed } from './src/quests.js';
 import * as ARCS from './src/arcs.js';
 import { defaultImageSettings, findSlots, templatePrompt, underCaps, slashSafe, customEndpoint, fileSafe, idToWords } from './src/images.js';
-import { KINDS, FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf, ENTITY_TYPES, PUBLIC_CHANNELS, defaultMystery } from './src/profiles.js';
+import { KINDS, FILL_FIELDS, NARRATIVE_FILL_FIELDS, ALL_FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf, ENTITY_TYPES, PUBLIC_CHANNELS, defaultMystery } from './src/profiles.js';
 import { newRule, ruleHolds, markRule, scopeIds, ruleSummary, ruleUsesAi, PHOTO_WHERE } from './src/rules.js';
 import { KITS, KIT_LEVERS, kitDefaults, kitCode } from './src/appkits.js';
-import { defaultIntegrationSettings, parseBunnyBlocks, tagsFor, skipKeywords, tunnelVisionInstalled, desInstalled, desTracker, DES_EVENT } from './src/integrations.js';
+import { defaultIntegrationSettings, tagsFor, skipKeywords, tunnelVisionInstalled, desInstalled, desTracker, DES_EVENT } from './src/integrations.js';
 import * as NAMES from './src/names.js';
 import * as WX from './src/weather.js';
 import { defaultLoreSettings, effectiveDefaults, bookName, defaultsText, toEntry, gateEntries, applyLoreDraftPatch, readLoreDraftLevers, LORE_ROLES, LORE_LEVER_FIELDS } from './src/lore.js';
@@ -51,6 +51,7 @@ import * as PSH from './src/phone-shell.js';
 import * as PI from './src/phone-interactions.js';
 import * as PAA from './src/phone-app-actions.js';
 import * as PEH from './src/phone-extra-host.js';
+import * as NH from './src/narrative-handoff.js';
 const { PM, PEA, PC, PERF } = PEH;
 import { containsHiddenSpoiler, redactForAuthor, hiddenMysteryIds, arcHiddenMysteryIds } from './src/ui-studio.js';
 export const { BACKGROUND_KINDS, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META } = BUD;
@@ -132,7 +133,7 @@ const DEFAULTS = {
     style: Object.assign({ inject: true }, STYLE_DEFAULTS),
     watcher: { mode: 'auto', every: 5 },
     web: { hint: true, hintTokens: 150, beliefs: true, secrets: true, rawSecrets: false, psychology: 'auto' },
-    narrator: { inject: true, depth: 1, tiered: true, staticDepth: 6, worldDepth: 4, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5 },
+    narrator: { inject: true, depth: 1, tiered: true, staticDepth: 6, worldDepth: 4, direction: P.DEFAULT_NARRATOR_DIRECTION, recap: true, recapLines: 12, legacyTags: true, groupBeat: true, groupBeatEvery: 10, groupBeatLines: 5, povHandoff: NH.defaultPovHandoff() },
     // phone AI
     context: { castScope: 'scene' }, // v4.31: 'scene' = only the people a call needs; 'all' = whole cast
     ai: { appTokens: 8000, tokensByKind: {}, tierByKind: {}, tiers: BUD.defaultTiers(), enabled: true, auto: true, pauseBackground: false, maxPromptChars: 0, maxContextChars: 24000, source: 'main', profileId: '', usePreset: false, customUrl: '', customModel: '', customKey: '', maxTokens: 1600, temperature: 0.9, contextMessages: 8, expansion: 'light', replies: true, calls: true, search: true },
@@ -229,6 +230,7 @@ state.memory.onDeleteChar = id => {
 };
 state.memory.onResetChar = (id, mode) => {
     if (!id) return;
+    if (mode === 'profile') { const sn = PM.getSnoopSession(state), oid = PI.safeOwnerId(id); if (sn && oid && (PI.safeOwnerId(sn.viewerId) === oid || PI.safeOwnerId(sn.targetId) === oid)) PEH.clearTransientAndRestoreSnoop(state, mem(), id, { restoreViewer: true }); updateInjection(); return; }
     PEH.clearTransientAndRestoreSnoop(state, mem(), id, { restoreViewer: true });
     if (state.popScreens) {
         delete state.popScreens[id];
@@ -265,7 +267,7 @@ state.memory.onResetChar = (id, mode) => {
 state.memory.onClockTick = () => { PEH.checkAllDueAlarms(extraHost(), { save: true }); };
 
 /* ------------------------------------------------------------------ phone AI calls: usage meter + undo snapshots */
-const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'phoneTheme', 'phoneThemes', 'homeLayout', 'homeLayouts', 'deviceState', 'appState', 'hotlines', 'socialStories', 'appSchedule', 'appIdeas', 'appBlueprintDraft', 'networks', 'world', 'worldSheet', 'worldDesign', 'quests', 'clock', 'weather', 'loreInbox', 'loreMap', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'povLocked', 'lockedThreads', 'conflicts', 'watcher', 'photoState', 'photoSuggestions', 'blocked', 'renamedIds', 'mergedIds', 'notDupes', 'npcPromoteNo', 'relTypes', 'turn', 'images', 'scene', 'settingsOverride', 'trigPrev', 'acts', 'suggestions', 'imageSlots', 'deferred', 'sceneSeen', 'npcSeen', 'npcUsed', 'lastOffscreenShown', 'optInApps', 'phoneOptInApps', 'extraApps', 'extraShared', 'burners', 'alerts', 'clues', 'snoopLog', 'photoCallbacks'];
+const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'phoneTheme', 'phoneThemes', 'homeLayout', 'homeLayouts', 'deviceState', 'appState', 'hotlines', 'socialStories', 'appSchedule', 'appIdeas', 'appBlueprintDraft', 'networks', 'world', 'worldSheet', 'worldDesign', 'quests', 'clock', 'weather', 'loreInbox', 'loreMap', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'povLocked', 'povFromMesId', 'lockedThreads', 'conflicts', 'watcher', 'photoState', 'photoSuggestions', 'blocked', 'renamedIds', 'mergedIds', 'notDupes', 'npcPromoteNo', 'relTypes', 'turn', 'images', 'scene', 'settingsOverride', 'trigPrev', 'acts', 'suggestions', 'imageSlots', 'deferred', 'sceneSeen', 'npcSeen', 'npcUsed', 'lastOffscreenShown', 'optInApps', 'phoneOptInApps', 'extraApps', 'extraShared', 'burners', 'alerts', 'clues', 'snoopLog', 'photoCallbacks'];
 const UNDO_JSON_FIELDS = UNDO_FIELDS.filter(k => k !== 'appHistory');
 function shallowCopyAppHistory(hist) {
     if (hist === null) return null;
@@ -414,11 +416,15 @@ async function callPhoneAI(p, s, o = {}) {
     if (hardMaxTok > 0) outCap = Math.min(outCap, hardMaxTok);
     o = Object.assign({}, o, { maxTokens: outCap, route, kind }, sig ? { signal: sig } : {});
     const psycheMeta = { hasHiddenMystery: false };
+    const origUser = p.user;
     if (PHOTO_CALLS.has(kind)) {
         if (!o.noPsyche && !isPub) { try { const extra = psycheSheet(p.user, o.psycheIds || o.ids, !!(o.isolated || o.psycheOnly), psycheMeta); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] psyche', e); } }
         if (!o.noPhotos && !o.isolated && !o.noNpcs && !isPub) { try { const extra = npcSheet(o.pov); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] npc list', e); } }
         if (!o.noPhotos) { try { const extra = photoSheet({ eventId: o.eventId, eventIds: o.eventIds, text: p.user, ids: o.ids, viewer: o.viewer || o.pov, audience: o.audience, isolated: !!o.isolated, isPublic: isPub, mayPublish: !!o.mayPublish }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
         if (!o.noPhotos && !o.noCallbacks) { try { const cb = PEH.rollCallbackForCall(extraHost(), kind, o, isPub); if (cb) p = Object.assign({}, p, { user: p.user + cb }); } catch (e) { console.warn('[Phone Sim] photo callback', e); } }
+    }
+    if (!o.noVoiceGuidance && mem()) {
+        try { const vg = NH.phoneCommsForCall(mem(), s, p, origUser, kind, isPub, o, { mentionedIds: t => mentionedIds(t, { includeSecrets: false, includeNicks: false }), activeIds, scrub: scrubNarrCreds }); if (vg) p = Object.assign({}, p, { user: p.user + '\n\n' + vg }); } catch (e) { console.warn('[Phone Sim] voice guidance', e); }
     }
     if (!o.noNames) {
         try {
@@ -624,6 +630,7 @@ export function S() {
             if (!s.ai.tokensByKind.suggest && Number(s.ai.tokensByKind.assist) > 0) s.ai.tokensByKind.suggest = s.ai.tokensByKind.assist;
             delete s.ai.tokensByKind.assist; changed = true;
         }
+        if (s.narrator && !isPlain(s.narrator.povHandoff)) { s.narrator.povHandoff = NH.defaultPovHandoff(); changed = true; }
         if (changed && typeof ctx().saveSettingsDebounced === 'function') saveSettings();
     }
     return settingsView(s);
@@ -787,14 +794,14 @@ export const library = () => { const s = S(); return s.library === 'custom' && s
 const clean = o => Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v !== '' && v != null && !(Array.isArray(v) && !v.length)));
 export function buildStory() {
     const lib = library(), mem = state.memory.mem;
-    const byId = new Map((lib.characters || []).map(c => { const copy = JSON.parse(JSON.stringify(c)); delete copy.uid; delete copy.mergedUids; return [c.id, copy]; }));
+    const byId = new Map((lib.characters || []).map(c => { const copy = JSON.parse(JSON.stringify(c)); delete copy.uid; delete copy.mergedUids; delete copy.narrative; return [c.id, copy]; }));
     // renamed ids (v4.30.1): the library entry under the old id belongs to the renamed person, not to a second character
     const renamed = (mem && mem.renamedIds) || {}; const oldOf = {};
     for (const [o, n] of Object.entries(renamed)) { if (byId.has(o) && !(mem.cast || {})[o]) { const b = byId.get(o); byId.delete(o); b.aliases = (b.aliases || []).filter(a => String(a).toLowerCase().replace(/[^a-z0-9]+/g, '') !== o); if (!byId.has(n)) oldOf[n] = Object.assign(b, { id: n }); } }
     for (const c of Object.values((mem && mem.cast) || {})) {
         const base = byId.get(c.id) || oldOf[c.id] || {};
-        delete base.uid; delete base.mergedUids;
-        const cc = clean(c); delete cc.uid; delete cc.mergedUids; if (!(S().integrations.bunnymo.enabled && S().integrations.bunnymo.useInPrompts)) delete cc.tags;
+        delete base.uid; delete base.mergedUids; delete base.narrative;
+        const cc = clean(c); delete cc.uid; delete cc.mergedUids; delete cc.narrative; if (!(S().integrations.bunnymo.enabled && S().integrations.bunnymo.useInPrompts)) delete cc.tags;
         byId.set(c.id, Object.assign({}, base, cc, {
             aliases: [...new Set([...(base.aliases || []), ...(c.aliases || []), ...NAMES.revealedNames(c)])].filter(a => !NAMES.isSecretName(c, a) && !NAMES.containsSecretName(c, a)),
             ...(() => { const L = effectiveLinks(c, mem.cast); return { rel: Object.assign({}, base.rel || {}, L.rel), num: L.num, relVia: L.via, relNets: Object.entries(c.netRel || {}).map(([nid, v]) => ({ name: ((mem.networks || []).find(n => n.id === nid) || {}).name || nid, type: v.type, number: v.number })) }; })(),
@@ -1140,15 +1147,16 @@ function storyContext(n, uptoIdx, opt = {}) {
     return joined;
 }
 /** Cast ids named in this text (by id, name, handle, alias or saved-as name others gave them). */
-function mentionedIds(text) {
+function mentionedIds(text, { includeSecrets = true, includeNicks = true } = {}) {
     const m = mem(); const hay = String(text || ''); if (!m || !hay.trim()) return [];
     const cast = m.cast || {}; const allCast = Object.values(cast);
+    const isAnySec = includeSecrets ? null : v => allCast.some(o => o && (NAMES.isSecretName(o, v) || NAMES.containsSecretName(o, v)));
     return Object.keys(cast).filter(id => {
         const c = cast[id]; if (!c) return false;
-        const ch = E().charById(id) || {}; const sec = NAMES.secretOf(c);
-        const givenNicks = allCast.map(o => o && o.nick && o.nick[id]).filter(Boolean);
+        const ch = E().charById(id) || {}; const sec = includeSecrets ? NAMES.secretOf(c) : null;
+        const givenNicks = includeNicks ? allCast.map(o => o && o.nick && o.nick[id]).filter(Boolean) : [];
         return [id, c.name, ch.name, ch.handle, ...(c.aliases || ch.aliases || []), ...(sec ? sec.names : []), ...NAMES.revealedNames(c), ...givenNicks]
-            .some(n => n && String(n).trim().length > 2 && EPI.wordMatch(hay, String(n)));
+            .some(n => n && String(n).trim().length > 2 && (!isAnySec || !isAnySec(String(n).trim())) && EPI.wordMatch(hay, String(n)));
     }).slice(0, 25);
 }
 /**
@@ -1231,7 +1239,7 @@ const EXPANSION = {
 /** Apply the bookkeeping parts of any phone-AI JSON reply to memory. */
 function applyWorldUpdates(j, opts = null) {
     const M = state.memory;
-    (j.cast || []).forEach(c => M.upsertChar(c, 'ai'));
+    (j.cast || []).forEach(c => { if (isPlain(c) && hasOwnKey(c, 'narrative')) { c = Object.assign({}, c); delete c.narrative; } M.upsertChar(c, 'ai'); });
     (j.relationships || []).forEach(r => M.setRelationship(r));
     (j.groups || []).forEach(g => M.addGroup(g));
     let appsAdded = 0; const socId = sharedAppId('social'); const curTurn = (mem() && mem().turn) || 0;
@@ -1282,7 +1290,7 @@ export async function generateForMessage(mesId, { force = false, quiet = false }
         const grpAttrs = [...new Set(todo.map(b => String(b.attrs.group || b.attrs.chat || '').trim()).filter(Boolean))];
         const grpNorms = new Set(grpAttrs.map(engNorm).filter(Boolean));
         const grpIds = grpNorms.size ? (e.GROUPS || []).filter(g => grpNorms.has(engNorm(g.name || ''))).flatMap(g => g.real || [...(g.set || [])]) : [];
-        const audIds = [...new Set([...povIds, ...grpIds, ...todo.flatMap(b => String(b.attrs.with || '').split(/[,;+]/).map(v => v.trim()).filter(Boolean).map(v => e.getChar(v).id))])];
+        const audIds = [...new Set([...povIds, ...grpIds, ...todo.flatMap(b => String(b.attrs.with || '').split(/[,;+]/).map(v => v.trim()).filter(Boolean).map(v => e.getChar(v).id)), ...NH.extractPhoneBodySpeakers(todo, mem().cast)])];
         const context = storyContext(s.ai.contextMessages, mesId, { viewer: povIds, kind: 'expand' });
         const sys = P.fillTemplate(P.EXPAND_SYSTEM, { dsl: P.PHONE_DSL, expansionRule: EXPANSION[s.ai.expansion] || EXPANSION.light, imageRule: s.images.enabled ? P.EXPAND_IMAGE_RULE : '' });
         const user = P.fillTemplate(P.EXPAND_USER, {
@@ -1291,7 +1299,7 @@ export async function generateForMessage(mesId, { force = false, quiet = false }
             scene: sceneSheet(), clock: clockText(), world: worldFor('texts'), mind: povIds.map(id => `${nameOf(id)}:\n${mindSheet(id)}`).join('\n'),
         });
         seed = questSeed('expand', { targets: audIds, pov: povIds[0] || '', location: currentLocation(), mesId });
-        const text = await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'expand', label: 'expand phone', ids: povIds, pov: povIds[0], viewer: povIds, audience: audIds, callbackOpts: grpAttrs.length ? { mode: 'group', surface: PEH.groupSurfaceKey(grpAttrs[0]) } : undefined });
+        const text = await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'expand', label: 'expand phone', ids: povIds, voiceIds: audIds, voiceChannel: 'mixed', pov: povIds[0], viewer: povIds, audience: audIds, callbackOpts: grpAttrs.length ? { mode: 'group', surface: PEH.groupSurfaceKey(grpAttrs[0]) } : undefined });
         if (epoch !== state.chatEpoch || !mem()) return;
         const j = parseJsonLoose(text);
         const appsAdded = applyWorldUpdates(j);
@@ -1840,6 +1848,7 @@ export function migrateImportedMemory(imported, target = mem(), opts = {}) {
     PT.normalizeImportedPhoneState(target, imported, { origin: themeOrigin(), normalizeHomeLayout: PSH.normalizeHomeLayout, normalizeDeviceState: PSH.normalizeDeviceState });
     PI.normalizeImportedInteractions(target, imported);
     PEH.normalizeImported6C(target, imported, { library: library() });
+    NH.normalizeImportedCastNarrative(target);
     const skipStateReset = !!(opts && opts.skipStateReset === true);
     if (!skipStateReset) {
         state.appBridge = AB.resetBridgeRuntime(state.appBridge);
@@ -2146,7 +2155,8 @@ function readStyleFrom(mesId, msg) {
         if (kept.length !== prev.length) { m.narratorNotes = kept; state.memory.save(); return true; }
         return false;
     }
-    const { povs, notes } = readStyleMarks(msg.mes || '');
+    if (msg.is_user || msg.is_system) return false;
+    const { povs, notes, explicitPov } = NH.readSafeStyleMarks(msg.mes || '', readStyleMarks, m.cast, S(), { resolveId: r => state.memory.resolveId(r) });
     const before = JSON.stringify(prev);
     m.narratorNotes = prev.filter(n => n.mesId !== mesId);
     notes.forEach(text => m.narratorNotes.push({ mesId, text: text.slice(0, 1200) }));
@@ -2156,7 +2166,7 @@ function readStyleFrom(mesId, msg) {
         const raw = povs[povs.length - 1]; const id = state.memory.resolveId(raw);
         const next = id || raw;
         if (m.currentPov !== next || m.povFromMesId !== mesId) { m.currentPov = next; m.povFromMesId = mesId; changed = true; }
-        if (id && m.cast[id] && m.cast[id].hasPhone !== false && m.cast[id].kind !== 'mystery' && m.cast[id].kind !== 'entity') {
+        if ((explicitPov || !PAA.isSnooping(state)) && id && m.cast[id] && m.cast[id].hasPhone !== false && m.cast[id].kind !== 'mystery' && m.cast[id].kind !== 'entity') {
             if (state.pop.pov !== id) { PAA.switchPovTransient(state, id); state.pop.ckey = null; state.pop.screen = null; state.pop.activeScreen = null; }
             state.pop.pov = id;
         }
@@ -2173,20 +2183,20 @@ function syncStyleFromChat(fromMesId = null) {
     const start = fromMesId == null ? 0 : Math.max(0, Number(fromMesId) || 0);
     const kept = (m.narratorNotes || []).filter(n => n && n.mesId < chat.length && n.mesId < start);
     for (let i = start; i < chat.length; i++) {
-        const x = chat[i]; if (!x || x.is_system) continue;
-        const { notes } = readStyleMarks(x.mes || '');
+        const x = chat[i]; if (!x || x.is_system || x.is_user) continue;
+        const { notes } = readStyleMarks(NH.stripReasoningBlocks(x.mes || ''));
         notes.forEach(text => kept.push({ mesId: i, text: text.slice(0, 1200) }));
     }
     m.narratorNotes = kept.slice(-12);
     if (!m.povLocked) {
         let found = null;
         for (let i = chat.length - 1; i >= 0; i--) {
-            const x = chat[i]; if (!x || x.is_system) continue;
-            const { povs } = readStyleMarks(x.mes || '');
+            const x = chat[i]; if (!x || x.is_system || x.is_user) continue;
+            const { povs } = NH.readSafeStyleMarks(x.mes || '', readStyleMarks, m.cast, S(), { resolveId: r => state.memory.resolveId(r) });
             if (povs.length) { const raw = povs[povs.length - 1]; found = { id: state.memory.resolveId(raw) || raw, mesId: i }; break; }
         }
         if (m.povFromMesId == null) {
-            if (found && found.mesId >= start) { m.currentPov = found.id; m.povFromMesId = found.mesId; }
+            if (!m.currentPov && found && found.mesId >= start) { m.currentPov = found.id; m.povFromMesId = found.mesId; }
         } else if (m.povFromMesId >= start || m.povFromMesId >= chat.length || (found && found.mesId >= start)) {
             if (found) { m.currentPov = found.id; m.povFromMesId = found.mesId; }
             else { m.currentPov = ''; m.povFromMesId = null; }
@@ -2319,6 +2329,8 @@ export function updateInjection(opt = {}) {
         const body = s.story.queueStyle === 'woven' && state.woven.sig === sig && state.woven.text ? state.woven.text : compactHandoff(h.chosen, nameOf);
         add('now', 'handoff', HANDOFF_HEAD + '\n' + body + ']');
     }
+    const nh = NH.buildNarrativeInjection(m, s, { activePov: view.activePov, present: presentIds, personaId: personaIdNow(), mode, scrub: scrubNarrCreds });
+    if (nh.text) add(nh.tier, 'narrative', nh.text, false);
     const tStatic = tiers.static.join('\n'), tWorld = tiers.world.join('\n'), tNow = tiers.now.join('\n');
     const allText = [tStatic, tWorld, tNow].filter(Boolean).join('\n');
     const dNow = Math.max(0, numOr(s.narrator.depth, 1));
@@ -2395,6 +2407,7 @@ export async function onBeforeGenerate(type, _opts, dryRun) {
         const rbFrom = type === 'swipe' ? Math.max(0, lastIdx) : (last && !last.is_user && !last.is_system ? lastIdx : chat.length);
         let arcDirty = false;
         for (const q of mem().quests || []) if (ARCS.rollbackArcFrom(q, rbFrom)) arcDirty = true;
+        if (NH.rollbackPovBefore(mem(), chat, rbFrom, readStyleMarks, S(), r => state.memory.resolveId(r))) arcDirty = true;
         if (arcDirty) state.memory.save();
     }
     scene({ adopt: true });
@@ -3855,7 +3868,7 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         const evHardMax = isAppEv ? appAutoHardMax(m, s, appSrcId, combinedMax, evReqTok) : combinedMax;
         const callViewer = isAppEv ? ctxViewer : (senderIds || callIds);
         const callAudience = isPubEv ? [] : (isPrivEv ? privIds : (isAppEv ? (appOwner ? [appOwner] : []) : undefined));
-        const rawOut = await callPhoneAI({ system: sys, user: user + extras + seed.text }, s, { maxTokens: evHardMax ? Math.min(evReqTok, evHardMax) : evReqTok, hardMaxTokens: evHardMax || undefined, kind: evKind, label: ev.name, eventId: ev.id, eventIds: evIds, isolated: isIso, isPublic: isPubEv, mayPublish: allowPubFeed, noPsyche: isPubEv || isAppEv, namesOnly: isAppEv, hideKnowers: isAppEv, psycheOnly: isPrivEv && privIds.length > 0, psycheIds: senderIds || callIds, ids: callIds, viewer: callViewer, audience: callAudience, redactLog: !!ev.redactLog, noUndo: !!(preview || dryRun), preview: !!(preview || dryRun), manual, dryRun, deferredCount });
+        const rawOut = await callPhoneAI({ system: sys, user: user + extras + seed.text }, s, { maxTokens: evHardMax ? Math.min(evReqTok, evHardMax) : evReqTok, hardMaxTokens: evHardMax || undefined, kind: evKind, label: ev.name, eventId: ev.id, eventIds: evIds, isolated: isIso, isPublic: isPubEv, mayPublish: allowPubFeed, noPsyche: isPubEv || isAppEv, namesOnly: isAppEv, hideKnowers: isAppEv, psycheOnly: isPrivEv && privIds.length > 0, psycheIds: senderIds || callIds, ids: callIds, viewer: callViewer, audience: callAudience, ...NH.eventVoiceOpts(ev, { cast: m.cast, isPubEv, isPrivEv, isIso, isAppEv, senderIds, privIds, fallbackIds: () => [...activeIds(user, [])] }), redactLog: !!ev.redactLog, noUndo: !!(preview || dryRun), preview: !!(preview || dryRun), manual, dryRun, deferredCount });
         if (dryRun) return rawOut;
         const j = parseJsonLoose(rawOut);
         if (epoch !== state.chatEpoch || mem() !== m) return false;
@@ -4470,7 +4483,7 @@ const loreBookOf = k => { const s = String(k || ''); const i = s.lastIndexOf('::
 const loreChatAllowed = (m, info, curChatId) => { if (!info || !info.chatId || !curChatId) return true; if (info.chatId === curChatId) return true; return Array.isArray(m && m.ancestorChatIds) && m.ancestorChatIds.includes(info.chatId); };
 const managedBooks = () => new Set([...Object.keys((mem() && mem().loreMap) || {}).map(loreBookOf)]);
 export async function onWorldInfoLoaded(lists) {
-    try { state.activeLore = [...lists.globalLore, ...lists.characterLore, ...lists.chatLore, ...lists.personaLore].slice(0, 120).map(e => ({ world: e.world, uid: e.uid, comment: e.comment, content: e.content, disable: e.disable })); } catch (e) { /* older ST */ }
+    try { const cpKey = v => (Array.isArray(v) ? v.slice() : (typeof v === 'string' ? v : undefined)); state.activeLore = [...lists.globalLore, ...lists.characterLore, ...lists.chatLore, ...lists.personaLore].slice(0, 120).map(e => ({ world: e.world, uid: e.uid, comment: e.comment, content: e.content, disable: e.disable, key: cpKey(e.key), keysecondary: cpKey(e.keysecondary) })); } catch (e) { /* older ST */ }
     try {
         const s = S(); const m = mem(); if (!m || !s.enabled || !Object.keys(m.loreMap || {}).length) return;
         const books = managedBooks();
@@ -5199,7 +5212,7 @@ export async function generateBacklog(pov, { force = false, manual = false } = {
         const groups = groupList.map(({ key, g }) => `${key} | ${g.name} | members: ${(g.members || []).map(slug).filter(x => x !== pov).join(', ')}`);
         const user = `OWNER: ${pov} | ${me.name}${c.bio ? ' | ' + c.bio : ''}${c.texting ? ' | texts: ' + c.texting : ''}${c.tags ? ' | traits: ' + String(c.tags).slice(0, 200) : ''}\n\nWHAT THE OWNER KNOWS:\n${mindSheet(pov)}\n\nCONTACTS (id | name | saved as | what they are to the owner | about | texting):\n${contacts.map(who).join('\n') || '(none)'}\n\nGROUPS (key | name | members):\n${groups.join('\n') || '(none)'}\n\nWORLD:\n${worldFor('texts')}\n\nThese threads are shared: the same chat also appears on the other person's phone, so write them as a real two-sided conversation.\n\nWrite the JSON now.`;
         const backlogAud = [...new Set([pov, ...contacts, ...groupList.flatMap(x => (x.g.members || []).map(slug))].filter(Boolean))];
-        const j = parseJsonLoose(await callPhoneAI({ system: P.BACKLOG_SYSTEM, user }, s, { maxTokens: 1600, label: `older chats for ${me.name}`, noUndo: true, kind: 'backlog', noPhotos: true, pov, ids: [pov], viewer: [pov], audience: backlogAud, manual: !!(manual || force) }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.BACKLOG_SYSTEM, user }, s, { maxTokens: 1600, label: `older chats for ${me.name}`, noUndo: true, kind: 'backlog', noPhotos: true, pov, ids: [pov], voiceIds: backlogAud, viewer: [pov], audience: backlogAud, manual: !!(manual || force) }));
         if (epoch !== state.chatEpoch || mem() !== m) return null;
         for (const [k, v] of Object.entries((j && j.dms) || {})) { const id = state.memory.resolveId(k); if (id && contacts.includes(id) && Array.isArray(v)) { const lines = v.filter(x => x && x.text).slice(0, 8).map(x => ({ by: x.from === 'me' ? pov : id, text: x.text })); if (lines.length) store.pairs[pairKey(pov, id)] = datedThread(pairKey(pov, id), lines); } }
         for (const [k, v] of Object.entries((j && j.groups) || {})) { const key = String(k).toUpperCase().replace(/[^A-Z0-9]+/g, ''); if (!Array.isArray(v) || !groupList.some(x => x.key === key)) continue; const lines = v.filter(x => x && x.text).slice(0, 10).map(x => ({ by: state.memory.resolveId(x.by) || '', text: x.text })); if (lines.length) store.groups[key] = datedThread('G:' + key, lines); }
@@ -5243,7 +5256,7 @@ const DIRECTOR_TARGETS = {
 async function onPlotAction(d) {
     const m = mem(); if (!m || !d) return;
     const epoch = state.chatEpoch; const alive = () => epoch === state.chatEpoch && mem() === m;
-    if (d.a === 'direct') { const pov = d.pov || state.pop.pov; const tpl = hasOwnKey(DIRECTOR_TARGETS, d.target) ? DIRECTOR_TARGETS[d.target] : DIRECTOR_TARGETS.text; const req = `${d.text} – show it ${P.fillTemplate(tpl, { pov: nameOf(pov) })}.`; state.pop.screen = null; return runCustomAction(-1, pov, req); }
+    if (d.a === 'direct') { const pov = d.pov || state.pop.pov; const target = hasOwnKey(DIRECTOR_TARGETS, d.target) ? d.target : 'text'; const req = `${d.text} – show it ${P.fillTemplate(DIRECTOR_TARGETS[target], { pov: nameOf(pov) })}.`; state.pop.screen = null; return runCustomAction(-1, pov, req, { target }); }
     if (d.a === 'action') return runCustomAction(Number(d.i));
     const evs = Array.isArray(m.events) ? m.events : [];
     const ev = evs.find(x => x && x.id === d.id);
@@ -5490,7 +5503,7 @@ export async function phoneSend(rawText, opts = {}) {
                 context: ctxText, cast: castText, chatTitle: th.chat.title, members: bId ? [...others, senderName].join(', ') : th.chat.members.join(', '),
                 world: worldFor('texts', { includeHidden: !absent }), history: (threadSummaries().find(x => x.ckey === histKey) || { lines: [] }).lines.slice(-20).map(l => `[${l.sid}] ${l.time} ${l.text}`).join('\n'), povName: senderName, sent: `[${senderTag}] ${time}** ${sentText}`,
             });
-            const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 700, kind: 'replies', label: `reply in ${th.chat.title}`, manual: true, isolated: absent, psycheIds: others, psycheOnly: true, ids: pMembers, audience: pMembers, viewer: others, pov: others[0] || pov, noCallbacks: !!bId, callbackOpts: { mode: th.chat.kind === 'group' ? 'group' : 'dm', surface: PEH.surfaceKeyForThread(th) } }));
+            const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 700, kind: 'replies', label: `reply in ${th.chat.title}`, manual: true, isolated: absent, psycheIds: others, psycheOnly: true, ids: pMembers, audience: pMembers, voiceAudience: bId ? [] : undefined, viewer: others, pov: bId ? others[0] : (others[0] || pov), voiceChannel: 'written', noCallbacks: !!bId, callbackOpts: { mode: th.chat.kind === 'group' ? 'group' : 'dm', surface: PEH.surfaceKeyForThread(th) } }));
             replied = true;
             if (epoch !== state.chatEpoch || mem() !== m) return false;
             if (th.chat.kind === 'dm' && others[0] && PI.blockReason(m, pov, others[0])) return false;
@@ -5540,7 +5553,7 @@ export async function phoneCall(rawCid, opts = {}) {
         const castText = (absent || bId) ? relevantCastSheet('', { ids: members, only: true, includeUnknown: !!bId }) : relevantCastSheet(callee.name, { ids: members });
         const sys = P.fillTemplate(P.CALL_SYSTEM, { povName: callerName, calleeName: callee.name });
         const user = `STORY SO FAR:\n${ctxText}\n\nCAST:\n${castText}\n\nRecent texts between them:\n${bId ? '(none — unfamiliar/burner line)' : historySheet([pov, cid], 2, 10, { requireAll: true })}\n\nWrite the JSON now.`;
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 400, kind: 'calls', label: `call ${callee.name}`, manual: true, isolated: absent, psycheIds: [cid], psycheOnly: true, ids: members, audience: members, viewer: [cid], pov: cid }));
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 400, kind: 'calls', label: `call ${callee.name}`, manual: true, isolated: absent, psycheIds: [cid], psycheOnly: true, ids: members, audience: members, voiceAudience: bId ? [] : undefined, viewer: [cid], pov: cid, voiceChannel: 'audio' }));
         if (epoch !== state.chatEpoch || mem() !== m) return false;
         const brPost = PI.blockReason(m, pov, cid);
         if (brPost) { postBlocked(brPost); return false; }
@@ -5733,7 +5746,7 @@ export async function refreshSharedFeed(kind, { quiet = false, manual = false, d
         seed = questSeed(kind, { isPublic: true, places: castAreas(), location: currentLocation() });
         const cbText = kind === 'social' ? PEH.rollSocialCallback(extraHost(), pubCast.map(c => c.id)) : '';
         const user = `WORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}${storyDate() ? ' · date ' + storyDate() : ''}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nPEOPLE AND ACCOUNTS:\n${pub || '(none)'}\n\nALREADY IN THE APP (do not repeat):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(ctxMsgs(s, 6), null, { viewer: 'public', kind: 'feed:' + kind })}${feedRules(f)}\n\nWrite 3 to 6 new items: ${what}. Reply with ONLY JSON: { "items": [ ... ]${seed.text ? ', "seed": { "where": "...", "text": "..." } | null' : ''} }${sceneNetworksFocus()}${seed.text}${cbText}`;
-        const j = parseJsonLoose(await callPhoneAI({ system: P.SHARED_FEED_SYSTEM, user }, s, { maxTokens: Number(f.tokens) || 1000, label: kind, kind: 'feed:' + kind, isPublic: true, noPsyche: true, manual, deferredCount }));
+        const j = parseJsonLoose(await callPhoneAI({ system: P.SHARED_FEED_SYSTEM, user }, s, { maxTokens: Number(f.tokens) || 1000, label: kind, kind: 'feed:' + kind, isPublic: true, noPsyche: true, voiceIds: kind === 'social' ? pubCast.map(c => c.id) : undefined, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const rawItems = (j.items || []).filter(x => x && (x.title || x.text)).map(x => { const row = clean(Object.assign({}, x, { by: x.by ? slug(x.by) : undefined, day: m.clock && m.clock.day, turn: m.turn || 0 })); return kind === 'social' ? PAA.stampSocialClock(m, row) : row; });
         const vb = kind === 'social' ? PEH.validateSocialBatch(extraHost(), rawItems, { allowNewImg: !!s.images.enabled }) : null;
@@ -5785,7 +5798,7 @@ export async function refreshNews({ quiet = false, manual = false, deferredCount
         const areas = [...new Set(Object.values(m.cast || {}).map(c => c && c.area).filter(Boolean))];
         seed = questSeed('news', { isPublic: true, places: areas, location: currentLocation() });
         const user = `WORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nEARLIER HEADLINES (do not repeat; follow-ups are fine):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(ctxMsgs(s, 6), null, { viewer: 'public', kind: 'news' })}${areas.length ? `\n\nAREAS PEOPLE LIVE IN: ${areas.join(', ')}` : ''}\n\nWrite 4-6 new articles. Write the JSON now.${sceneNetworksFocus()}`;
-        const f = feedCfg('news'); const j = parseJsonLoose(await callPhoneAI({ system: P.NEWS_SYSTEM, user: user + feedRules(f) + seed.text }, s, { maxTokens: Number(f.tokens) || 1800, label: 'news', kind: 'news', isPublic: true, noPsyche: true, manual, deferredCount }));
+        const f = feedCfg('news'); const j = parseJsonLoose(await callPhoneAI({ system: P.NEWS_SYSTEM, user: user + feedRules(f) + seed.text }, s, { maxTokens: Number(f.tokens) || 1800, label: 'news', kind: 'news', isPublic: true, noPsyche: true, noVoiceGuidance: true, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const items = (j.items || []).filter(x => x && x.title).map(x => clean({ title: String(x.title), body: x.body, source: x.source, tag: x.tag, area: x.area || undefined, day: m.clock && m.clock.day, img: x.img }));
         const added = state.memory.addPublic(id, items); if (added.length) seed.done(j); state.memory.save(); rebuildEngine(); refreshPopout(); if (added.length) imagesPass({ j: { public: [{ app: id, items: added }] } });
@@ -5862,7 +5875,7 @@ export async function socialPost(pov, appId, text, opts = {}) {
     try {
         try {
             const user = `CHARACTER:\n${bId ? `Anonymous alt/burner handle "${bId.handle}" (never reveal or hint at the real owner).` : charSheetFor(pov)}${bId ? '' : `\n\nWHAT THEY KNOW:\n${mindSheet(pov)}`}\n\nWORLD:\n${worldFor('social', { includeHidden: false })}\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages), null, { viewer: bId ? 'public' : [pov], kind: 'actions' })}\n\nPICTURES: ${pics ? 'on' : 'off (text post only, keep it short)'}\nTHE POST IS ABOUT: ${text}\n\nWrite the JSON now.`;
-            j = parseJsonLoose(await callPhoneAI({ system: P.SOCIAL_POST_SYSTEM, user }, s, { maxTokens: 900, label: `post by ${name}`, kind: 'actions', manual: true, noPhotos: true, isPublic: true, noPsyche: true, ids: bId ? [] : [pov], viewer: bId ? 'public' : undefined, pov: bId ? undefined : pov, redactLog: !!bId }));
+            j = parseJsonLoose(await callPhoneAI({ system: P.SOCIAL_POST_SYSTEM, user }, s, { maxTokens: 900, label: `post by ${name}`, kind: 'actions', manual: true, noPhotos: true, isPublic: true, noPsyche: true, ids: bId ? [] : [pov], viewer: bId ? 'public' : undefined, pov: bId ? undefined : pov, voiceChannel: 'public', noVoiceGuidance: !!bId, redactLog: !!bId }));
         } catch (err) {
             if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return null;
             toastr.warning(redactSecrets(String((err && err.message) || err), s), 'Phone Sim: post written as typed', { escapeHtml: true });
@@ -5897,7 +5910,7 @@ export async function runCustomAction(i, povOverride, requestOverride, opt = {})
         const sys = P.fillTemplate(P.ACTION_SYSTEM, { dsl: P.PHONE_DSL, povName: e.charById(pov).name });
         const user = P.fillTemplate(P.ACTION_USER, { context: storyContext(ctxMsgs(s), null, { kind: 'actions' }), cast: relevantCastSheet(storyContext(ctxMsgs(s, 4), null, { kind: 'actions' })), povName: e.charById(pov).name, history: historySheet([pov], 3, 10), request, scene: sceneSheet(), world: worldFor('texts'), mind: mindSheet(pov), notes: (mem().notes || []).slice(-8).map(n => '- ' + n).join('\n') || '(none)' });
         seed = questSeed('director', { targets: pov ? [pov] : [], pov: pov || '', location: currentLocation(), arcId: (opt && opt.arcId) || '', force: !!(opt && opt.forceSeed) });
-        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'actions', label: a.label, pov, background: isBg, manual: !isBg }));
+        const j = parseJsonLoose(await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'actions', label: a.label, pov, background: isBg, manual: !isBg, ...NH.actionVoiceOpts(a, opt) }));
         if (epoch !== state.chatEpoch || mem() !== m) return;
         const appsAdded = applyWorldUpdates(j); rebuildEngine();
         const scripts = (j.phones || []).map(p => typeof p === 'string' ? p : p && p.script).filter(x => x && HEADER_RE.test(x));
@@ -6039,10 +6052,11 @@ function recordLeakFlags(text, { source = 'ai', mesId = null, audience = [], isP
 }
 export function onReceived(mesId) {
     mesId = Number(mesId); const s = S(); const msg = ctx().chat[mesId];
-    if (!msg || msg.is_user || !s.enabled || !mem()) return;
+    if (!msg || msg.is_user || msg.is_system || !s.enabled || !mem()) return;
     const styleChanged = readStyleFrom(mesId, msg);
+    const hadInflight = !!state.inflight || state.genMode === 'impersonate';
     onReplyDone();
-    if (styleChanged) { try { syncSettingsUi(); } catch (e) { /* ignore */ } }
+    if (styleChanged) { if (!hadInflight) updateInjection(); try { syncSettingsUi(); } catch (e) { /* ignore */ } }
     try { const r = scene(); recordLeakFlags(msg.mes, { source: 'story', mesId, audience: r.present || r.top || [] }); } catch (e) { console.warn('[Phone Sim] leak check', e); }
     const epoch = state.chatEpoch;
     const afterDrain = () => {
@@ -6800,13 +6814,7 @@ export function outreachStatus(id) { const m = mem(); const c = m && m.cast[id];
 
 /** BunnyMo / CarrotKernel tag blocks found in the chat and active lorebooks: { name: "<TAG:..>, ..." } */
 export async function bunnyTags(opts = {}) {
-    const out = Object.create(null);
-    const strip = !!(opts && opts.stripHidden);
-    const canRead = opts && typeof opts.canReadEntry === 'function' ? opts.canReadEntry : null;
-    const add = txt => parseBunnyBlocks(strip ? AIP.stripHiddenTags(EPI.stripHiddenText(txt, { phoneMode: 'strip' })) : txt, out);
-    (ctx().chat || []).slice(-200).forEach(x => { if (x && (!strip || !x.is_system)) add(x.mes); });
-    for (const b of activeBooks()) { try { const book = await ctx().loadWorldInfo(b); Object.values((book && book.entries) || {}).forEach(e => { if (e && !e.disable && (!canRead || canRead(b, e))) add(e.content); }); } catch (e) { /* skip */ } }
-    return out;
+    return NH.collectBunnyTagsWith({ ctx, state, activeBooks, mem }, opts);
 }
 function activeBooks() {
     const c = ctx(); const set = new Set();
@@ -6817,11 +6825,11 @@ function activeBooks() {
 /** Ask the AI for profile values. Returns { fields, unsure, why, proposal } (or proposal when `proposeOnly`). */
 export function fillProfile(id, opts = {}) { return AIG.fillProfileWith(proposeHost(), id, opts); }
 /** Apply the ticked values from fillProfile (or the contact generator) to a profile. */
-export function applyProfile(id, vals) {
+export function applyProfile(id, vals, opts = {}) {
     const M = state.memory; const c = M.mem && M.mem.cast && Object.prototype.hasOwnProperty.call(M.mem.cast, id) ? M.mem.cast[id] : null; if (!c || !isPlain(vals)) return 0;
     const prevUndo = Array.isArray(state.undo) ? state.undo.slice() : [];
     snapshot('apply profile: ' + (c.name || id));
-    const applied = AIG.applyProfileFields(M, c, vals);
+    const applied = AIG.applyProfileFields(M, c, vals, { settings: S(), scrub: scrubNarrCreds, narrativeMode: !!(opts && opts.narrativeMode === true) });
     if (!applied) { state.undo = prevUndo; return 0; }
     c.locked = true;
     M.save(); rebuildEngine(); updateInjection();
@@ -6967,7 +6975,7 @@ export async function runRule(r, { env, force = false, manual = false, deferredC
             const verb = { group: `${names} post${actors.length > 1 ? '' : 's'} in ${t.group ? `the group chat "${t.group}"` : 'a fitting group chat they are in'} (they may start a new one if none fits)`, social: `${names} post${actors.length > 1 ? '' : 's'} or comment${actors.length > 1 ? '' : 's'} in a social app`, react: `${names} react${actors.length > 1 ? '' : 's'} to the latest texts or posts they can see`, content: 'non-character content appears: ads, system alerts, app updates, trending tags or spam that fit the world. No story character writes it.' }[t.action];
             const rTok = Number(s.rules.tokens) || 900;
             const ev = {
-                id: 'rule:' + r.id, routine: true, name: r.name, type: 'social', reach: t.action === 'content' ? 'public' : 'private', targets: actors,
+                id: 'rule:' + r.id, routine: true, name: r.name, type: 'social', reach: t.action === 'content' ? 'public' : 'private', targets: actors, noVoiceGuidance: t.action === 'content' || undefined,
                 outputs: { group: ['group'], social: ['social'], react: ['group', 'dm', 'social'], content: ['alert', 'app', 'social', 'search'] }[t.action], tokens: rHardMax ? Math.min(rTok, rHardMax) : rTok, maxTokens: rHardMax || undefined, state: {}, conditions: {}, timing: {},
                 ...(appId ? { source: { appId, owner: appOwner }, isolated: true, noMediaGenerate: true, media: { generate: false, where: 'ai', prompt: '' } } : {}),
                 prompt: `RULE "${r.name}": ${verb}. ${t.prompt || ''} Keep it one small beat that fits the scene.`,
@@ -8724,7 +8732,7 @@ export async function fillApp(id, request = '', opts = {}) {
         if (p.kit) {
             const lv = Object.assign({}, KIT_LEVERS[p.kit] || {}, p.levers || {}); const data = Object.assign(kitDefaults(p.kit), p.data || {});
             const { lv: promptLv, dataSummary } = PAA.stripKitForPrompt(p.kit, lv, data);
-            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_FILL_SYSTEM, user: `APP: ${p.label} (${p.kit})${p.about ? ' – ' + p.about : ''}\nLEVERS: ${JSON.stringify(promptLv)}\nINSTALLED ON: ${(p.installedOn || []).join(', ') || 'nobody yet'}\nCURRENT DATA (summary): ${JSON.stringify(dataSummary).slice(0, 2500)}\n${request ? 'REQUEST: ' + request + '\n' : ''}${PEH.extraKitFillHint(p.kit)}\nCAST:\n${cast}\n\nSTORY:\n${ctxText}${seed.text}\n\nWrite the JSON now.` }, s, { maxTokens: 2200, kind: 'appfill', label: `fill ${p.label}`, isPublic: true, noPsyche: true, manual: !!(opts && opts.manual) }));
+            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_FILL_SYSTEM, user: `APP: ${p.label} (${p.kit})${p.about ? ' – ' + p.about : ''}\nLEVERS: ${JSON.stringify(promptLv)}\nINSTALLED ON: ${(p.installedOn || []).join(', ') || 'nobody yet'}\nCURRENT DATA (summary): ${JSON.stringify(dataSummary).slice(0, 2500)}\n${request ? 'REQUEST: ' + request + '\n' : ''}${PEH.extraKitFillHint(p.kit)}\nCAST:\n${cast}\n\nSTORY:\n${ctxText}${seed.text}\n\nWrite the JSON now.` }, s, { maxTokens: 2200, kind: 'appfill', label: `fill ${p.label}`, isPublic: true, noPsyche: true, voiceChannel: (p.kit === 'forum' || p.kit === 'wiki') ? 'public' : 'none', noVoiceGuidance: p.kit !== 'forum' && p.kit !== 'wiki', manual: !!(opts && opts.manual) }));
             if (epoch !== state.chatEpoch || mem() !== m) return false;
             let kitAdded = 0;
             if (p.kit === 'forum') {
@@ -8767,7 +8775,8 @@ export async function fillApp(id, request = '', opts = {}) {
             saveAppProfile(id, { data });
             if (kitAdded > 0) seed.done(j);
         } else {
-            const j = parseJsonLoose(await callPhoneAI({ system: P.APP_CONTENT_SYSTEM, user: P.fillTemplate(P.APP_CONTENT_USER, { character: owners.map(charSheetFor).join('\n'), cast, context: ctxText, request: `Fill only the "${p.id}" app (${p.kind}) for owners ${owners.join(', ')}.${p.context ? ' App context: ' + p.context : ''}${request ? ' ' + request : ''}` }) + seed.text }, s, { maxTokens: 2000, kind: 'appfill', label: `fill ${p.label}`, ids: isSharedApp ? [] : owners, viewer: isSharedApp ? [] : owners, isPublic: isSharedApp, noPsyche: isSharedApp || owners.length !== 1, manual: !!(opts && opts.manual) }));
+            const vc = NH.appFillVoiceChannel(p, isSharedApp);
+            const j = parseJsonLoose(await callPhoneAI({ system: P.APP_CONTENT_SYSTEM, user: P.fillTemplate(P.APP_CONTENT_USER, { character: owners.map(charSheetFor).join('\n'), cast, context: ctxText, request: `Fill only the "${p.id}" app (${p.kind}) for owners ${owners.join(', ')}.${p.context ? ' App context: ' + p.context : ''}${request ? ' ' + request : ''}` }) + seed.text }, s, { maxTokens: 2000, kind: 'appfill', label: `fill ${p.label}`, ids: isSharedApp ? ((vc === 'public' || vc === 'public-audio') ? undefined : []) : owners, audience: isSharedApp ? [] : undefined, viewer: isSharedApp ? [] : owners, isPublic: isSharedApp, noPsyche: isSharedApp || owners.length !== 1, voiceChannel: vc, noVoiceGuidance: vc === 'none', manual: !!(opts && opts.manual) }));
             if (epoch !== state.chatEpoch || mem() !== m) return false;
             let addedCount = 0;
             (j.apps || []).forEach(a => { if (a && Array.isArray(a.items) && a.items.length && slug(a.app) === p.id) { const res = state.memory.addFeed(slug(a.owner || owners[0]), a.app, a.items); addedCount += Array.isArray(res) ? res.length : 0; } });
@@ -9459,7 +9468,8 @@ export function contextDashboard() {
     const dNow = Math.max(0, numOr(s.narrator.depth, 1));
     const dStatic = Math.max(0, numOr(s.narrator.staticDepth, 6));
     const dWorld = Math.max(0, numOr(s.narrator.worldDepth, 4));
-    const TIER_OF = { direction: 'static', style: 'static', locks: 'static', names: 'static', canon: 'world', weather: 'world', web: 'world', secrets: 'world', npcs: 'world' };
+    const phCfg = NH.normalizePovHandoffSettings(s.narrator && s.narrator.povHandoff);
+    const TIER_OF = { direction: 'static', style: 'static', locks: 'static', names: 'static', canon: 'world', weather: 'world', web: 'world', secrets: 'world', npcs: 'world', narrative: phCfg.tier };
     const st = (k) => by[k] || { calls: 0, inTok: 0, outTok: 0 };
     const row = (key, kind, label, when, toggle, budget, extra = {}) => {
         const tier = TIER_OF[key] || 'now';
@@ -9470,6 +9480,7 @@ export function contextDashboard() {
         row('direction', 'inject', 'Narrator direction (how to write <phone> tags)', 'every narrator turn', 'narrator.inject', null),
         row('recap', 'inject', 'Phone recap + hidden continuity notes', 'every narrator turn', 'narrator.recap', { path: 'narrator.recapLines', label: 'lines', min: 0, max: 60, step: 1 }),
         row('style', 'inject', 'Narrative style guidance (+ locked plot lines, hidden notes, POV)', 'every narrator turn', 'style.inject', null),
+        row('narrative', 'inject', 'Narrative voice & POV handoff (active POV + present external voice)', 'every turn, when filled', 'narrator.povHandoff.enabled', { path: 'narrator.povHandoff.maxTokens', label: 'max tokens', min: 80, max: 1200, step: 20, value: phCfg.maxTokens }, { on: phCfg.enabled }),
         row('locks', 'inject', 'Locked plot lines (when style guidance is off)', 'when locked & style off', null, null),
         row('secrets', 'inject', 'Secrets of the characters in the scene (hidden guidance, never revealed)', 'every narrator turn', 'web.secrets'),
         row('web', 'inject', 'Relationship dynamics of the characters present (feelings, open threads, what they know; POV beliefs with deep styles)', 'every narrator turn', 'web.hint', { path: 'web.hintTokens', label: 'max tokens', min: 40, max: 1000, step: 10 }),
@@ -9708,26 +9719,31 @@ async function runCopilot() {
     toastr.info(`${ideas.length} idea${ideas.length > 1 ? 's' : ''}: ${ideas[0].icon} ${ideas[0].text} Click to see them.`, '🧭 Phone co-pilot', { timeOut: 7000, onclick: () => openManager(defaultPov(), { tab: 'copilot' }) });
 }
 
-/** ✨ Suggest / ⚡ Generate for any text field: { label, value, form, mode:'suggest'|'generate', direction, picks, redactLog, estimateOnly } */
-export async function assistField({ label, value = '', form = '', mode = 'suggest', direction = '', picks = [], redactLog = false, estimateOnly = false, dryRun = false } = {}) {
+/** ✨ Suggest / ⚡ Generate for any text field: { label, value, form, mode:'suggest'|'generate', direction, picks, redactLog, estimateOnly, charId, field } */
+export async function assistField({ label, value = '', form = '', mode = 'suggest', direction = '', picks = [], redactLog = false, estimateOnly = false, dryRun = false, charId = '', field = '' } = {}) {
     const s = S(); const epoch = state.chatEpoch; const m0 = mem();
     const pickList = Array.isArray(picks) ? picks : [];
     const wantList = mode === 'suggest' && !pickList.length;
-    const isRedacted = !!redactLog;
+    let isRedacted = !!redactLog;
     let t = null;
     try {
-        const sc = v => AIP.scrubProseCredentials(String(v ?? ''), s);
+        const nCtx = await NH.buildAssistNarrativeContext(narrativeHost(), { charId, field, m: m0, s });
+        if (epoch !== state.chatEpoch || mem() !== m0 || nCtx.blocked || nCtx.aborted) return (estimateOnly || dryRun) ? null : (wantList ? [] : '');
+        if (nCtx.redactLog) isRedacted = true;
+        const sc = v => (nCtx.isNarrative ? scrubNarrCreds(String(v ?? ''), s) : AIP.scrubProseCredentials(String(v ?? ''), s));
         const safeLabel = sc(label);
         const safeValue = sc(value);
         const safeForm = BUD.sliceSafeHead(sc(form), 2500);
         const safeDir = sc(direction);
         const safePicks = pickList.map(sc);
-        const user = `FIELD: ${safeLabel}\nCURRENT VALUE: ${safeValue || '(empty)'}\nTHE REST OF THIS FORM:\n${safeForm}\n${safeDir ? 'USER DIRECTION: ' + safeDir + '\n' : ''}${safePicks.length ? 'COMBINE THESE CHOSEN IDEAS:\n' + safePicks.map(x => '- ' + x).join('\n') + '\n' : ''}MODE: ${safePicks.length ? 'merge' : mode}\n\nSTORY SO FAR:\n${sc(storyContext(ctxMsgs(s, 12), null, { kind: 'suggest' }))}\n\nCAST:\n${sc(relevantCastSheet(storyContext(ctxMsgs(s, 4), null, { kind: 'suggest' })))}\n\nWrite the JSON now.`;
+        const user = `FIELD: ${safeLabel}\nCURRENT VALUE: ${safeValue || '(empty)'}\nTHE REST OF THIS FORM:\n${safeForm}\n${safeDir ? 'USER DIRECTION: ' + safeDir + '\n' : ''}${safePicks.length ? 'COMBINE THESE CHOSEN IDEAS:\n' + safePicks.map(x => '- ' + x).join('\n') + '\n' : ''}MODE: ${safePicks.length ? 'merge' : mode}${nCtx.text}\n\nSTORY SO FAR:\n${sc(storyContext(ctxMsgs(s, 12), null, { kind: 'suggest', viewer: nCtx.storyOpts.viewer }))}\n\nCAST:\n${sc(relevantCastSheet(storyContext(ctxMsgs(s, 4), null, { kind: 'suggest', viewer: nCtx.storyOpts.viewer }), nCtx.castOpts))}\n\nWrite the JSON now.`;
         if (estimateOnly || dryRun) return AIP.estimateProposalTokens(proposeHost(), { kind: 'suggest', system: P.ASSIST_SYSTEM, user, maxTokens: 700 });
         t = toastr.info(mode === 'suggest' ? 'Thinking of options…' : 'Writing…', 'Phone Sim', { timeOut: 0 });
-        const raw = await callPhoneAI({ system: P.ASSIST_SYSTEM, user }, s, { maxTokens: 700, kind: 'suggest', manual: true, noUndo: true, redactLog: isRedacted, label: isRedacted ? 'assist: [redacted]' : `assist: ${safeLabel.slice(0, 30)}` });
+        const callRes = await callPhoneAI({ system: P.ASSIST_SYSTEM, user }, s, { maxTokens: 700, kind: 'suggest', manual: true, noUndo: true, noNames: nCtx.isNarrative, withMeta: nCtx.isNarrative, redactLog: isRedacted, label: isRedacted ? 'assist: [redacted]' : `assist: ${safeLabel.slice(0, 30)}` });
         if (epoch !== state.chatEpoch || mem() !== m0) return wantList ? [] : '';
+        const raw = typeof callRes === 'string' ? callRes : (callRes && callRes.text) || '';
         const j = raw ? parseJsonLoose(raw) : null;
+        if (nCtx.isNarrative) return nCtx.finish(j, wantList, callRes && callRes.promptLogIds);
         const opts = (j && Array.isArray(j.options)) ? j.options.map(String).filter(Boolean) : [];
         return wantList ? opts : String((j && j.value) || opts[0] || '');
     } catch (err) {
@@ -9806,10 +9822,7 @@ function stampLabel(r, th) {
 /* ------------------------------------------------------------------ v4.13 integrations: BunnyMo, TunnelVision, Doom's Enhancement Suite */
 /** Attach BunnyMo / CarrotKernel tags found in the chat and active lorebooks to matching profiles. Returns how many profiles got tags. */
 export async function attachBunnyTags() {
-    const m = mem(); if (!m) return 0; const all = await bunnyTags(); let n = 0;
-    for (const c of Object.values(m.cast)) { const t = tagsFor(c, all); if (t && t !== c.tags) { c.tags = t; n++; } }
-    if (n) { state.memory.save(); rebuildEngine(); }
-    return n;
+    return NH.attachBunnyTagsWith({ state, mem, bunnyTags, tagsFor, saveMemory: () => state.memory.save(), rebuildEngine });
 }
 /** With TunnelVision, the main model browses lorebooks itself: skip keyword triggers and keep entries well titled. */
 function tvEntry(entry) {
@@ -10687,7 +10700,7 @@ export async function aiMatchInbox(listIn = null, { dry = false } = {}) {
 }
 /* ---------- characters found by the story or on your cards: they wait for your OK unless auto-accept is on */
 export function pendingCast() { const m = mem(); return m ? Object.values(m.cast).filter(c => c.pending) : []; }
-export function acceptCast(ids) { const m = mem(); if (!m) return; (ids || Object.keys(m.cast)).forEach(id => { if (m.cast[id]) delete m.cast[id].pending; }); state.memory.save(); rebuildEngine(); rematchMedia(); refreshPopout(); }
+export function acceptCast(ids) { const m = mem(); if (!m) return; (ids || Object.keys(m.cast)).forEach(id => { if (m.cast[id]) delete m.cast[id].pending; }); state.memory.save(); rebuildEngine(); rematchMedia(); updateInjection({ skipBadge: true }); refreshPopout(); }
 export function dismissCast(ids) {
     const m = mem(); if (!m) return;
     (ids || []).forEach(id => { if (!m.cast[id]) return; delete m.cast[id]; m.blocked = [...new Set([...(m.blocked || []), id])]; });
@@ -11183,11 +11196,30 @@ export const {
     previewCallbackCandidates, getPhotoCallbacks,
     exportSeriesSnapshot, inspectSeriesSnapshot, importSeriesSnapshot, applySeriesSnapshot, getLibraryMediaItems,
 } = extraApi;
+function scrubNarrCreds(txt, s) { return AIP.scrubProseCredentials(AIP.scrubProseCredentials(txt, s || S()), rawSettings()); }
+function narrativeHost() {
+    return {
+        state, mem, S, rawSettings, ctx, personaIdNow, charLoreFacts, proposeHost, scrub: scrubNarrCreds,
+        hasPublicSpoiler, filterPublicLines, redactPromptLogEntries,
+        snapshot, saveMemory: () => state.memory.save(), rebuildEngine, updateInjection, syncSettingsUi,
+    };
+}
+const narrativeApi = NH.createNarrativeApi(narrativeHost, { NARRATIVE_FILL_FIELDS, ALL_FILL_FIELDS, self: NH });
+export const {
+    NARRATIVE_HANDOFF, NARRATIVE_FIELDS, NARRATIVE_EXTERNAL_KEYS, NARRATIVE_POV_KEYS,
+    NARRATIVE_FIELD_KEYS, NARRATIVE_FIELD_CAPS, TXT_VOICE_CAP, TXT_VOICE_SPEC,
+    DEFAULT_POV_HANDOFF, defaultPovHandoff, POV_HANDOFF_LIMITS, POV_HANDOFF_TIERS, VOICE_CHANNELS,
+    NARRATIVE_FILL_DEFAULT_SOURCES, NARRATIVE_LORE_ENTRY_CAP, NARRATIVE_VOICE_CONTRAST_GUIDE,
+    normalizeNarrativeProfile, normalizePovHandoffSettings, isNarrativeEligible, isNarrativeMasked,
+    countNarrativeFilled, detectPovHeader, buildNarrativeInjection, buildPhoneCommsGuidance,
+    previewNarrativeHandoff, estimateNarrativeTokens, updateNarrativeProfile, copyPersonaToNarrative, setActivePov,
+} = narrativeApi;
+export { NARRATIVE_FILL_FIELDS, ALL_FILL_FIELDS, personaIdNow };
 export { PERF };
 AIP.registerThemeProposeProvider(PT.createThemeProposeProvider(themeHost));
 PEH.registerExtraCapabilities({ appHost, AIP });
 
-export const api = { ...extraApi, PHONE_INTERACTIONS: PI, PHONE_APP_ACTIONS: PAA, FEED_PAGE_SIZE, PUBLIC_FEED_CAP, FORUM_FEED_CAP, JOB_STATUSES, MAIL_FOLDERS, NOTE_TINTS, CAMERA_MODES, CAMERA_FACINGS, MAX_LIVE_CALL_TURNS, MAX_UPLOAD_PHOTO_BYTES, stableItemId, paginateItems, storyClockTimestamp, sortFeedChronological, normalizePhoneNumber, registerWalletPayoutHook, getWalletPayoutHook, isContactBlocked, isBlockedEitherWay, getOwnerAppState, getHotlines, saveHotline, deleteHotline, setWeatherDay, clearWeatherDay, getWeatherModel, setWeatherCustomConditions, searchLocalWeb, onAppSchedule, uploadPhoto, getPopoutAppContext, PHONE_THEME: PT, PHONE_SHELL: PSH, THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES, APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK, LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS, resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets, buildThemePreviewDoc, inspectThemePack, createThemeProposeProvider, resolveIconImage, getThemeModel, setThemeField, patchThemeLayer, resetThemeField, resetThemeLayer, promoteChatThemeToCard, copyCardThemeToChat, exportThemePack, importThemePack, deleteActiveCardTheme, appsSheet, getHomeLayout, setHomeLayout, getDeviceState, setDeviceState, resetDeviceState, syncDeviceFx, setContactBlocked, setPopMode, placePopout: () => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; if (h && h.classList?.contains('is-open')) placePopout(h); }, togglePopout, toggleDirectorDrawer, parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex, AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { ...extraApi, ...narrativeApi, PHONE_INTERACTIONS: PI, PHONE_APP_ACTIONS: PAA, FEED_PAGE_SIZE, PUBLIC_FEED_CAP, FORUM_FEED_CAP, JOB_STATUSES, MAIL_FOLDERS, NOTE_TINTS, CAMERA_MODES, CAMERA_FACINGS, MAX_LIVE_CALL_TURNS, MAX_UPLOAD_PHOTO_BYTES, stableItemId, paginateItems, storyClockTimestamp, sortFeedChronological, normalizePhoneNumber, registerWalletPayoutHook, getWalletPayoutHook, isContactBlocked, isBlockedEitherWay, getOwnerAppState, getHotlines, saveHotline, deleteHotline, setWeatherDay, clearWeatherDay, getWeatherModel, setWeatherCustomConditions, searchLocalWeb, onAppSchedule, uploadPhoto, getPopoutAppContext, PHONE_THEME: PT, PHONE_SHELL: PSH, THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES, APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK, LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS, resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets, buildThemePreviewDoc, inspectThemePack, createThemeProposeProvider, resolveIconImage, getThemeModel, setThemeField, patchThemeLayer, resetThemeField, resetThemeLayer, promoteChatThemeToCard, copyCardThemeToChat, exportThemePack, importThemePack, deleteActiveCardTheme, appsSheet, getHomeLayout, setHomeLayout, getDeviceState, setDeviceState, resetDeviceState, syncDeviceFx, setContactBlocked, setPopMode, placePopout: () => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; if (h && h.classList?.contains('is-open')) placePopout(h); }, togglePopout, toggleDirectorDrawer, parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex, AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

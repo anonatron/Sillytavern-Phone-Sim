@@ -2,7 +2,7 @@
 import { esc } from './engine.js';
 import { isSafeKey, isProposalAbort } from './ai-propose.js';
 import { SETUP_STEPS, normalizeSetupStep } from './ai-generators.js';
-import { FILL_FIELDS } from './profiles.js';
+import { ALL_FILL_FIELDS } from './profiles.js';
 import { THEME_PACK_LIST, THEME_PACKS } from './phone-theme.js';
 import { bindTooltips, bindDetailsMemory } from './ui-helpers.js';
 import { renderThemePackCardsHtml, runThemeOp } from './ui-theme.js';
@@ -16,7 +16,8 @@ import {
     renderUndoBarHtml, bindUndoBar,
     createReviewState, refreshReviewContext, renderProposalReview, bindProposalReview,
     renderApiMixPanelHtml, bindApiMixPanel,
-    visibleCastList, renderFillFieldsPickerHtml, coreFillFields,
+    visibleCastList, renderFillFieldsPickerHtml, coreFillFields, narrativeFillFields, hasNarrativeFillField,
+    defaultNarrativeFillSources,
 } from './ui-propose.js';
 
 const stCtx = () => (typeof SillyTavern !== 'undefined' && SillyTavern.getContext ? SillyTavern.getContext() : null);
@@ -105,6 +106,7 @@ function makeSlotState() {
     return {
         sources: null,
         selectedSources: null,
+        baseSelectedSources: null,
         sourcesTouched: false,
         estimate: null,
         estLoading: false,
@@ -246,6 +248,9 @@ export async function openStorySetup(api, opts = {}) {
             ro.batchMode = cfg.batchMode;
             ro.ids = visibleBatchIds();
             ro.fields = cfg.batchFields.slice();
+            if (!sl.sourcesTouched && hasNarrativeFillField(cfg.batchFields)) {
+                ro.sources = defaultNarrativeFillSources(api);
+            }
         }
         if (step === 'cast' && castSub === 'web') {
             ro.mode = 'web';
@@ -400,7 +405,13 @@ export async function openStorySetup(api, opts = {}) {
             if (res && res.ok !== false) {
                 if (Array.isArray(res.sources) && res.sources.length) {
                     sl.sources = res.sources;
-                    if (sl.selectedSources === null) sl.selectedSources = res.sources.filter(s => s && s.selected).map(s => s.id);
+                    if (sl.selectedSources === null) {
+                        const picked = res.sources.filter(s => s && s.selected).map(s => s.id);
+                        sl.selectedSources = picked;
+                        if (!sl.sourcesTouched && !(key === 'cast:profiles' && hasNarrativeFillField(cfg.batchFields))) {
+                            sl.baseSelectedSources = picked.slice();
+                        }
+                    }
                 }
                 sl.estimate = res.estimate || null;
             } else if (res && !res.aborted && !res.cancelled) {
@@ -808,7 +819,16 @@ export async function openStorySetup(api, opts = {}) {
         if (!t || !t.dataset) return;
         if (t.dataset.propSrc !== undefined && t.closest('[data-su-sources]')) {
             const sl = getSlot();
-            const set = new Set(Array.isArray(sl.selectedSources) ? sl.selectedSources : []);
+            let seed;
+            if (Array.isArray(sl.selectedSources)) {
+                seed = sl.selectedSources;
+            } else {
+                const allEls = typeof box.querySelectorAll === 'function' ? [...box.querySelectorAll('[data-su-sources] [data-prop-src]')] : [];
+                seed = allEls.length
+                    ? allEls.filter(x => x.checked).map(x => x.dataset && x.dataset.propSrc).filter(Boolean)
+                    : (Array.isArray(sl.sources) ? sl.sources.filter(r => r && r.selected).map(r => r.id) : []);
+            }
+            const set = new Set(seed);
             if (t.checked) set.add(t.dataset.propSrc); else set.delete(t.dataset.propSrc);
             sl.selectedSources = [...set];
             sl.sourcesTouched = true;
@@ -839,9 +859,11 @@ export async function openStorySetup(api, opts = {}) {
             if (sc) sc.innerHTML = castScopeHtml();
             scheduleEstimate();
         } else if (t.dataset.propField !== undefined && t.closest('[data-su-scope]')) {
+            const prev = cfg.batchFields;
             const set = new Set(cfg.batchFields);
             if (t.checked) set.add(t.dataset.propField); else set.delete(t.dataset.propField);
             cfg.batchFields = [...set];
+            syncBatchNarrSources(prev, cfg.batchFields);
             const sc = box.querySelector('[data-su-scope]');
             if (sc) sc.innerHTML = castScopeHtml();
             scheduleEstimate();
@@ -861,6 +883,24 @@ export async function openStorySetup(api, opts = {}) {
         } else if (t.dataset.suOa !== undefined && isSafeKey(t.dataset.suOa)) {
             cfg.optAppsDraft[t.dataset.suOa] = !!t.checked;
         }
+    };
+    const syncBatchNarrSources = (prevFields, nextFields) => {
+        const sl = getSlot();
+        if (!sl || sl.sourcesTouched) return;
+        const had = hasNarrativeFillField(prevFields);
+        const has = hasNarrativeFillField(nextFields);
+        if (had === has) return;
+        if (has) {
+            if (Array.isArray(sl.selectedSources)) {
+                sl.baseSelectedSources = sl.selectedSources.slice();
+            } else if (Array.isArray(sl.sources)) {
+                sl.baseSelectedSources = sl.sources.filter(r => r && r.selected).map(r => r.id);
+            }
+            sl.selectedSources = defaultNarrativeFillSources(api);
+        } else {
+            sl.selectedSources = Array.isArray(sl.baseSelectedSources) ? sl.baseSelectedSources.slice() : null;
+        }
+        updateEstSlots();
     };
     const onClick = async ev => {
         const t = ev && ev.target;
@@ -891,7 +931,13 @@ export async function openStorySetup(api, opts = {}) {
         const ffBtn = t.closest('[data-prop-ff]');
         if (ffBtn && ffBtn.closest('[data-su-scope]')) {
             const mode = ffBtn.dataset.propFf;
-            cfg.batchFields = mode === 'all' ? FILL_FIELDS.map(([k]) => k) : (mode === 'core' ? coreFillFields() : []);
+            if (mode !== 'all' && mode !== 'core' && mode !== 'narrative' && mode !== 'none') return;
+            const prev = cfg.batchFields;
+            cfg.batchFields = mode === 'all' ? ALL_FILL_FIELDS.map(([k]) => k)
+                : mode === 'core' ? coreFillFields()
+                : mode === 'narrative' ? narrativeFillFields()
+                : [];
+            syncBatchNarrSources(prev, cfg.batchFields);
             const sc = box.querySelector('[data-su-scope]');
             if (sc) sc.innerHTML = castScopeHtml();
             scheduleEstimate();

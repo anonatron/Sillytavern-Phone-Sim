@@ -13,7 +13,8 @@ import {
 } from './phone-interactions.js';
 import { parseTimeMin, storyMinutes } from './events.js';
 import { parseIso } from './weather.js';
-import { stripHiddenText, detectSecretLeaks } from './epistemic.js';
+import { stripHiddenText, detectSecretLeaks, wordMatch } from './epistemic.js';
+import { isSecretName, containsSecretName, revealedNames } from './names.js';
 import { sliceGraphemes } from './world-design.js';
 import { worldFor as worldSheetFor } from './world.js';
 import { LIB_FOLDER, isSafeChatId, chatFolder } from './vault.js';
@@ -132,6 +133,44 @@ export function seedSurfaceForExtraApp(appId) {
     if (id === 'wallet') return 'wallet';
     if (id === 'music' || id === 'radio') return 'radio';
     return '';
+}
+
+const HINT_HIDDEN_RE = /<!--[\s\S]*?(?:-->|$)|<(?:thinking|filter)\b[^>]*\/>|<(?:thinking|filter)\b[^>]*>[\s\S]*?(?:<\/(?:thinking|filter)>|$)/gi;
+
+function publicHintVoiceIds(m, hint) {
+    if (!m || !isPlain(m.cast) || typeof hint !== 'string' || !hint.trim()) return [];
+    let hay = hint;
+    for (let i = 0; i < 8; i++) {
+        const next = stripHiddenText(hay.replace(HINT_HIDDEN_RE, ' '), { stripPhone: true });
+        if (next === hay) break;
+        hay = next;
+    }
+    if (!hay.trim()) return [];
+    const allCast = Object.values(m.cast).filter(ch => ch && typeof ch === 'object' && !Array.isArray(ch));
+    const isAnySec = v => allCast.some(ch => isSecretName(ch, v) || !!containsSecretName(ch, v));
+    const out = [];
+    for (const [id, c] of Object.entries(m.cast)) {
+        if (out.length >= 10) break;
+        if (isBadKey(id) || !c || typeof c !== 'object' || Array.isArray(c)) continue;
+        if (isHiddenChar(c) || c.pending === true || c.kind === 'entity') continue;
+        if (c.kind === 'mystery' && !(c.mystery && c.mystery.revealed === true)) continue;
+        if (c.mystery && c.mystery.hideFromMe === true) continue;
+        const cands = [id, c.name, c.handle, ...(Array.isArray(c.aliases) ? c.aliases : []), ...revealedNames(c)];
+        const hit = cands.some(n => {
+            if (typeof n !== 'string') return false;
+            const t = n.trim();
+            return t.length > 2 && !isAnySec(t) && wordMatch(hay, t);
+        });
+        if (hit) out.push(id);
+    }
+    return out;
+}
+
+/** Voice-guidance routing options for opt-in extra-app AI fills. */
+export function extraAppVoiceOpts(appId, { isPublic = false } = {}) {
+    if (appId === 'voicememos') return { voiceChannel: isPublic ? 'public-audio' : 'voicememo', noVoiceGuidance: false };
+    if (appId === 'music') return { voiceChannel: 'public-audio', noVoiceGuidance: false };
+    return { voiceChannel: 'none', noVoiceGuidance: true };
 }
 
 export function registerExtraSeedSurfaces(registerFn) {
@@ -3207,6 +3246,11 @@ async function runAiFillOp(host, appId, oid, d, ctx) {
         count: d.count, shared: isShared, hasSpoiler: sp,
     });
     if (!prompt) return { ok: false, error: 'This app does not support AI fill.' };
+    const voiceOpts = extraAppVoiceOpts(appId, { isPublic: isPub });
+    const rawHint = typeof d.hint === 'string' ? d.hint : '';
+    const musicVoiceIds = appId === 'music'
+        ? ((rawHint.trim() && !(typeof sp === 'function' && sp(rawHint))) ? publicHintVoiceIds(m, rawHint) : [])
+        : undefined;
     let raw;
     try {
         raw = await host.callPhoneAI({ system: prompt.system, user: prompt.user }, s, {
@@ -3217,6 +3261,9 @@ async function runAiFillOp(host, appId, oid, d, ctx) {
             viewer: isPub ? 'public' : [oid],
             audience: isPub ? [] : [oid],
             namesOnly: true, hideKnowers: true, isolated: true,
+            voiceChannel: voiceOpts.voiceChannel,
+            noVoiceGuidance: voiceOpts.noVoiceGuidance,
+            ...(musicVoiceIds !== undefined ? { voiceIds: musicVoiceIds } : {}),
         });
     } catch (err) {
         if (!isAlive(host, epoch, m)) return { ok: false, aborted: true, error: 'Chat changed.' };

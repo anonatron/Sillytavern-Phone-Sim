@@ -13,7 +13,85 @@ import { normalizeWorldDesign } from './world-design.js';
 import { ruleSummary } from './rules.js';
 import { triggerText } from './events.js';
 import { arcStatus, arcLinkedMysteries } from './arcs.js';
-import { kindOf } from './profiles.js';
+import { parseBunnyBlocks, extractEntryBunnyTags, mergeBunnyTags, matchBunnyTagKeys, stripUnsafeTagBlocks, findBunnyBlocks } from './integrations.js';
+import { containsArcPremise, isBadKey } from './phone-interactions.js';
+
+const VALID_PROFILE_KINDS = new Set(['character', 'npc', 'entity', 'mystery']);
+const kindOf = c => (c && VALID_PROFILE_KINDS.has(c.kind) ? c.kind : 'character');
+export const SPOILER_TAG_RE = /^<(?:SECRET|SPOILER|HIDDEN|TWIST|TRUE_NAME|REAL_NAME)[A-Z0-9_-]*\s*:/i;
+const SPOILER_TAG_GLOBAL_RE = /<(?:SECRET|SPOILER|HIDDEN|TWIST|TRUE_NAME|REAL_NAME)[A-Z0-9_-]*\s*:[^<>\r\n]*>/gi;
+
+/** Remove `<SECRET:...>` / `<SPOILER:...>` / `<HIDDEN:...>` / `<TWIST:...>` / `<TRUE_NAME:...>` / `<REAL_NAME:...>` tokens. */
+export function stripSpoilerTags(text) {
+    const s = typeof text === 'string' ? text : '';
+    if (!s || !s.includes('<')) return s;
+    SPOILER_TAG_GLOBAL_RE.lastIndex = 0;
+    if (!SPOILER_TAG_GLOBAL_RE.test(s)) return s;
+    return s
+        .replace(SPOILER_TAG_GLOBAL_RE, '')
+        .replace(/[ \t]*,[ \t]*(?:,[ \t]*)+/g, ', ')
+        .replace(/(:)[ \t]*,[ \t]*/g, '$1 ')
+        .replace(/^[ \t]*[,;]+[ \t]*|[ \t]*[,;]+[ \t]*$/gm, '')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+}
+
+function cleanBunnyBlockForLore(block, allowSecrets) {
+    if (allowSecrets) return block.block.trim();
+    const cleanedBody = stripSpoilerTags(block.body);
+    if (!/<[^<>\r\n]+>/.test(cleanedBody)) return '';
+    const openEnd = block.block.indexOf('>');
+    const closeStart = block.block.lastIndexOf('<');
+    if (openEnd < 0 || closeStart <= openEnd) return '';
+    return `${block.block.slice(0, openEnd + 1)}${cleanedBody}${block.block.slice(closeStart)}`.trim();
+}
+
+/** Slice a lore entry to `maxLen` while preserving a trailing closed `<BunnymoTags>` block (linear time). */
+export function slicePreservingBunnyTags(text, maxLen, { allowSecrets = false } = {}) {
+    const raw = String(text || '');
+    if (maxLen <= 0) return '';
+    const s = stripUnsafeTagBlocks(raw);
+    const blocks = findBunnyBlocks(s);
+    if (s.length <= maxLen) {
+        if (allowSecrets || !blocks.length) return s;
+        let out = '';
+        let pos = 0;
+        for (const bl of blocks) {
+            out += s.slice(pos, bl.index) + cleanBunnyBlockForLore(bl, false);
+            pos = bl.end;
+        }
+        out += s.slice(pos);
+        return out;
+    }
+    const last = blocks.length ? blocks[blocks.length - 1] : null;
+    if (!last || last.end <= maxLen) {
+        if (allowSecrets || !blocks.length) return BUD.sliceSafeHead(s, maxLen);
+        let out = '';
+        let pos = 0;
+        for (const bl of blocks) {
+            out += s.slice(pos, bl.index) + cleanBunnyBlockForLore(bl, false);
+            pos = bl.end;
+        }
+        out += s.slice(pos);
+        return BUD.sliceSafeHead(out, maxLen);
+    }
+    const tagBlock = cleanBunnyBlockForLore(last, allowSecrets);
+    let before = s.slice(0, last.index).trimEnd();
+    if (!allowSecrets && blocks.length > 1) {
+        let out = '';
+        let pos = 0;
+        for (let i = 0; i < blocks.length - 1; i++) {
+            out += before.slice(pos, blocks[i].index) + cleanBunnyBlockForLore(blocks[i], false);
+            pos = blocks[i].end;
+        }
+        before = (out + before.slice(pos)).trimEnd();
+    }
+    if (!tagBlock) return BUD.sliceSafeHead(before, maxLen);
+    if (tagBlock.length >= maxLen) return BUD.sliceSafeHead(tagBlock, maxLen);
+    const headBudget = maxLen - tagBlock.length - 1;
+    const head = BUD.sliceSafeHead(before, headBudget).trimEnd();
+    return head ? `${head}\n${tagBlock}` : tagBlock;
+}
 
 export const BAD_KEYS = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
 const SECRET_SETTING_KEY_RE = /^(?:custom[_-]?key|api[_-]?key|custom[_-]?url|custom[_-]?include[_-]?headers|password|passwd|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|key)$/i;
@@ -513,7 +591,7 @@ function replaceDiacriticInsensitive(text, term, replacement = '[redacted]', { w
     return { text: out, changed: out !== text, map: null };
 }
 
-function hiddenMysteryPhrases(m) {
+export function hiddenMysteryPhrases(m) {
     const phrases = [];
     const cast = (m && m.cast) || {};
     const addRaw = (raw, minFull = 3) => {
@@ -889,6 +967,10 @@ export async function collectProposalSources(host, opts = {}) {
     const s = readHostSettings(host);
     const c = readHostCtx(host);
     const selected = normalizeSourceSelection(o.sources, o.defaultSources);
+    const bmCfg = s && s.integrations && s.integrations.bunnymo;
+    const bmEnabled = !bmCfg || (bmCfg.enabled !== false && bmCfg.useInPrompts !== false);
+    const tagsExplicit = o.sources != null && selected.has('tags');
+    if (!bmEnabled && !tagsExplicit) selected.delete('tags');
     const selectedOnly = o.selectedOnly === true;
     const publicOnly = o.publicOnly === true;
     const redactLog = o.redactLog === true;
@@ -899,20 +981,165 @@ export async function collectProposalSources(host, opts = {}) {
     const charId = typeof o.charId === 'string' && isSafeKey(o.charId) ? o.charId : '';
     const focusIds = Array.isArray(o.charIds) ? [...new Set(o.charIds.filter(isSafeKey))] : (charId ? [charId] : []);
     const focusChar = charId && m && m.cast && hasOwn(m.cast, charId) ? m.cast[charId] : null;
-    const focusAliases = focusChar && Array.isArray(focusChar.aliases)
-        ? (allowSecrets && (!isHiddenMystery(focusChar) || allowHiddenMystery)
-            ? focusChar.aliases
-            : focusChar.aliases.filter(a => !NAMES.isSecretName(focusChar, a) && !NAMES.containsSecretName(focusChar, a)))
-        : [];
-    const focusNames = focusChar
-        ? [focusChar.name, focusChar.handle, ...focusAliases].map(x => String(x || '').trim()).filter(Boolean)
-        : [];
+    const castObj = m && isPlain(m.cast) ? m.cast : null;
+    const castEntries = castObj ? Object.entries(castObj).filter(([k, ch]) => isSafeKey(k) && ch && typeof ch === 'object' && !Array.isArray(ch)) : [];
+    const castVals = castEntries.map(([, ch]) => ch);
+    const firstTokLow = v => (typeof v === 'string' ? (v.trim().toLowerCase().split(/\s+/)[0] || '') : '');
+    const isSafeNameFor = (ch, nm) => {
+        const t = typeof nm === 'string' ? nm.trim() : '';
+        if (!t || isBadKey(t)) return false;
+        for (const other of castVals) {
+            const canSee = allowSecrets && (!isHiddenMystery(other) || allowHiddenMystery);
+            if (canSee) continue;
+            if (NAMES.isSecretName(other, t) || NAMES.containsSecretName(other, t)) return false;
+        }
+        return true;
+    };
+    const isIdAmbiguous = (ch, cid, idLow) => {
+        for (const [ok, other] of castEntries) {
+            if (other === ch || ok === cid || (ch.id && other.id === ch.id)) continue;
+            if (other.kind === 'entity') continue;
+            if (ok.toLowerCase() === idLow) return true;
+            if (typeof other.id === 'string' && other.id.trim().toLowerCase() === idLow) return true;
+            if (typeof other.name === 'string' && (other.name.trim().toLowerCase() === idLow || firstTokLow(other.name) === idLow)) return true;
+            if (typeof other.handle === 'string' && other.handle.trim().toLowerCase() === idLow) return true;
+        }
+        return false;
+    };
+    const buildFocusProfile = (cid, ch) => {
+        if (!ch || typeof ch !== 'object' || Array.isArray(ch)) return null;
+        const names = [];
+        const nameSeen = new Set();
+        const addUnique = (arr, seen, val) => {
+            if (!isSafeNameFor(ch, val)) return;
+            const t = val.trim();
+            const low = t.toLowerCase();
+            if (seen.has(low)) return;
+            seen.add(low);
+            arr.push(t);
+        };
+        const aliases = Array.isArray(ch.aliases) ? ch.aliases : [];
+        for (const x of [ch.name, ch.handle, ...aliases]) addUnique(names, nameSeen, x);
+        const tagSafeNames = names.slice();
+        const tagSeen = new Set(nameSeen);
+        const loreIds = [];
+        const loreIdSeen = new Set();
+        const idSet = new Set();
+        for (const rawId of [cid, ch.id]) {
+            if (typeof rawId !== 'string' || !rawId.trim()) continue;
+            const t = rawId.trim();
+            if (!isBadKey(t)) idSet.add(t);
+            addUnique(tagSafeNames, tagSeen, t);
+            const low = t.toLowerCase();
+            if (t.length >= 4 && !nameSeen.has(low) && !loreIdSeen.has(low) && isSafeNameFor(ch, t) && !isIdAmbiguous(ch, cid, low)) {
+                loreIdSeen.add(low);
+                loreIds.push(low);
+            }
+        }
+        return { cid, c: ch, names, tagSafeNames, loreIds, idSet };
+    };
+    const focusProf = focusChar ? buildFocusProfile(charId, focusChar) : null;
+    const focusNames = focusProf ? focusProf.names : [];
+    const focusProfiles = focusProf
+        ? [focusProf]
+        : (castObj ? focusIds.map(fid => (hasOwn(castObj, fid) ? buildFocusProfile(fid, castObj[fid]) : null)).filter(Boolean) : []);
+    const loreMapObj = (m && isPlain(m.loreMap)) ? m.loreMap : null;
+    const loreKeyList = v => (Array.isArray(v)
+        ? v.filter(x => typeof x === 'string').map(x => x.trim()).filter(Boolean)
+        : (typeof v === 'string' ? v.split(',').map(x => x.trim()).filter(Boolean) : []));
+    const matchesPrimaryHead = (prof, e) => {
+        const comment = typeof e.comment === 'string' ? e.comment.trim() : '';
+        const keys = loreKeyList(e.key);
+        const hay = `${comment} ${keys.join(' ')}`;
+        if (hay.trim() && prof.names.some(n => EPI.wordMatch(hay, n))) return true;
+        if (prof.loreIds.length) {
+            const cLow = comment.toLowerCase();
+            if (prof.loreIds.includes(cLow)) return true;
+            if (keys.some(k => prof.loreIds.includes(k.toLowerCase()))) return true;
+        }
+        return false;
+    };
+    const matchesSecondaryHead = (prof, e) => {
+        const secKeys = loreKeyList(e.keysecondary);
+        if (!secKeys.length) return false;
+        const hay = secKeys.join(' ');
+        if (prof.names.some(n => EPI.wordMatch(hay, n))) return true;
+        return prof.loreIds.length > 0 && secKeys.some(k => prof.loreIds.includes(k.toLowerCase()));
+    };
+    const loreEntryRankFor = (prof, bookName, e) => {
+        if (!e || !prof) return 0;
+        let isMem = false;
+        if (bookName && loreMapObj && e.uid != null) {
+            const mk = `${bookName}::${e.uid}`;
+            const info = hasOwn(loreMapObj, mk) ? loreMapObj[mk] : null;
+            if (info && !info.rolledBack && typeof info.charId === 'string' && prof.idSet.has(info.charId)) {
+                if (info.source !== 'memories') return 3;
+                isMem = true;
+            }
+        }
+        if (!isMem && (matchesPrimaryHead(prof, e) || matchesSecondaryHead(prof, e))) return 2;
+        if (isMem) return 1.5;
+        const bodyHay = String(e.content || '');
+        if (bodyHay && prof.names.some(n => EPI.wordMatch(bodyHay, n))) return 1;
+        return 0;
+    };
+    const loreEntryRank = (bookName, e) => {
+        if (focusProf) return loreEntryRankFor(focusProf, bookName, e);
+        let best = 0;
+        for (const p of focusProfiles) {
+            const r = loreEntryRankFor(p, bookName, e);
+            if (r > best) best = r;
+            if (best >= 3) break;
+        }
+        return best;
+    };
+    const isExclusivePrimaryEntry = (prof, bookName, e) => {
+        if (!e || !prof) return false;
+        if (bookName && loreMapObj && e.uid != null) {
+            const mk = `${bookName}::${e.uid}`;
+            const info = hasOwn(loreMapObj, mk) ? loreMapObj[mk] : null;
+            if (info && !info.rolledBack) {
+                if (info.source === 'memories') return false;
+                if (typeof info.charId === 'string' && info.charId) return prof.idSet.has(info.charId);
+            }
+        }
+        if (!matchesPrimaryHead(prof, e)) return false;
+        const comment = typeof e.comment === 'string' ? e.comment.trim() : '';
+        const keys = loreKeyList(e.key);
+        const hay = `${comment} ${keys.join(' ')}`;
+        const keysLow = new Set(keys.map(k => k.toLowerCase()));
+        for (const [ok, other] of castEntries) {
+            if (other === prof.c || prof.idSet.has(ok) || (other.id && prof.idSet.has(other.id))) continue;
+            if (other.kind === 'entity') continue;
+            for (const nm of [other.name, other.handle]) {
+                if (typeof nm === 'string' && nm.trim().length > 2 && EPI.wordMatch(hay, nm.trim())) return false;
+            }
+            if (ok.length >= 4 && keysLow.has(ok.toLowerCase())) return false;
+            if (typeof other.id === 'string' && other.id.trim().length >= 4 && keysLow.has(other.id.trim().toLowerCase())) return false;
+        }
+        return true;
+    };
+    const rawLoreEntryCap = parseOptNum(o.loreEntryCap);
+    const customLoreEntryCap = rawLoreEntryCap !== null ? Math.max(100, Math.min(4000, Math.round(rawLoreEntryCap))) : null;
+    const loadedBooks = new Map();
+    const loadBookCached = async b => {
+        if (loadedBooks.has(b)) return loadedBooks.get(b);
+        if (typeof c.loadWorldInfo !== 'function') return null;
+        try {
+            const book = await c.loadWorldInfo(b);
+            loadedBooks.set(b, book || null);
+            return book || null;
+        } catch (e) {
+            loadedBooks.set(b, null);
+            return null;
+        }
+    };
     const maskOpts = { allowSecrets, allowHiddenMystery, publicOnly, host };
     const safeCheckOpts = { allowSecrets: false, allowHiddenMystery: false, publicOnly: false, host };
     const checkLore = makeLoreAccess(m, s, snap.chatId, { publicOnly, allowSecrets, charId, focusIds });
     const phoneSelected = selected.has('phone');
 
-    const maskPart = (raw, maxLen) => {
+    const maskPart = (raw, maxLen, { preserveBunny = false } = {}) => {
         const str = String(raw == null ? '' : raw);
         if (!str) return { text: '', redacted: false, secret: false };
         const mk = maskSensitiveText(str, m, s, maskOpts);
@@ -920,7 +1147,8 @@ export async function collectProposalSources(host, opts = {}) {
         if ((allowSecrets || allowHiddenMystery) && mk.text) {
             secret = maskSensitiveText(mk.text, m, s, safeCheckOpts).redacted;
         }
-        return { text: maxLen > 0 ? BUD.sliceSafeHead(mk.text, maxLen) : '', redacted: mk.redacted, secret };
+        const sliced = maxLen > 0 ? (preserveBunny ? slicePreservingBunnyTags(mk.text, maxLen, { allowSecrets }) : BUD.sliceSafeHead(mk.text, maxLen)) : '';
+        return { text: sliced, redacted: mk.redacted, secret };
     };
 
     let cardFields = null;
@@ -982,23 +1210,42 @@ export async function collectProposalSources(host, opts = {}) {
         } else if (def.id === 'lore') {
             const books = discoverLoreBooks(host, c, m, o);
             const parts = [];
+            const bookGroups = [];
             const seenBooks = new Set();
-            const filterByChar = o.filterLoreByChar === true && focusNames.length > 0;
+            const seenLoreEntries = new Set();
+            const seenAnonLore = new Set();
+            const filterByChar = o.filterLoreByChar === true && !!(focusProf ? (focusNames.length > 0 || focusProf.loreIds.length > 0) : focusProfiles.length > 0);
+            const rankByFocus = filterByChar || (customLoreEntryCap !== null && focusProfiles.length > 0);
+            const entryCapFor = (rank, baseCap) => {
+                if (customLoreEntryCap === null) return baseCap;
+                if (!rankByFocus || rank >= 2) return customLoreEntryCap;
+                return Math.min(customLoreEntryCap, baseCap);
+            };
             if (typeof c.loadWorldInfo === 'function') {
                 for (const b of books) {
+                    const book = await loadBookCached(b);
+                    if (!snap.alive()) return abortOut();
+                    if (!book || !book.entries) continue;
                     try {
-                        const book = await c.loadWorldInfo(b);
-                        if (!snap.alive()) return abortOut();
-                        if (!book || !book.entries) continue;
-                        seenBooks.add(b);
-                        const rows = [];
+                        seenBooks.add(b.trim());
+                        const cands = [];
+                        let idx = 0;
                         for (const e of Object.values(book.entries)) {
                             if (!e || e.disable) continue;
+                            if (e.uid != null) seenLoreEntries.add(`${b.trim()}::${e.uid}`);
                             const acc = checkLore(b, e);
                             if (!acc.ok) continue;
-                            const hay = `${e.comment || ''} ${(Array.isArray(e.key) ? e.key.join(' ') : '')} ${e.content || ''}`.toLowerCase();
-                            if (filterByChar && !focusNames.some(n => hay.includes(n.toLowerCase()))) continue;
-                            const bodyP = maskPart(e.content || '', filterByChar ? 800 : 500);
+                            const rank = rankByFocus ? loreEntryRank(b, e) : 1;
+                            if (filterByChar && !rank) continue;
+                            cands.push({ e, acc, rank, idx: idx++ });
+                        }
+                        if (rankByFocus) cands.sort((a, z) => (z.rank - a.rank) || (a.idx - z.idx));
+                        const primaryRows = [];
+                        const secondaryRows = [];
+                        const maxRows = filterByChar ? 12 : 30;
+                        for (const { e, acc, rank } of cands) {
+                            const cap = entryCapFor(rank, filterByChar ? 800 : 500);
+                            const bodyP = maskPart(e.content || '', cap, { preserveBunny: true });
                             if (!bodyP.text.trim()) {
                                 if (bodyP.redacted) preRedacted = true;
                                 continue;
@@ -1006,22 +1253,47 @@ export async function collectProposalSources(host, opts = {}) {
                             const titleP = maskPart(e.comment || (Array.isArray(e.key) ? e.key.join(', ') : '') || 'entry', 60);
                             if (bodyP.redacted || titleP.redacted) preRedacted = true;
                             if (acc.secret || bodyP.secret || titleP.secret) containsSecret = true;
-                            rows.push(`- ${titleP.text || 'entry'}: ${bodyP.text}`);
+                            const line = `- ${titleP.text || 'entry'}: ${bodyP.text}`;
+                            if (rankByFocus && rank >= 2) primaryRows.push(line);
+                            else secondaryRows.push(line);
                             count++;
-                            if (rows.length >= (filterByChar ? 12 : 30)) break;
+                            if (primaryRows.length + secondaryRows.length >= maxRows) break;
                         }
-                        if (rows.length) parts.push(`Lorebook "${b}":\n${rows.join('\n')}`);
+                        if (primaryRows.length || secondaryRows.length) {
+                            bookGroups.push({ label: `Lorebook "${b}":`, primaryRows, secondaryRows });
+                        }
                     } catch (e) { /* skip unreadable book */ }
                 }
             }
             const activeLore = host.state && Array.isArray(host.state.activeLore) ? host.state.activeLore : [];
-            const extraRows = [];
+            const activeCands = [];
+            let aIdx = 0;
             for (const e of activeLore) {
-                if (!e || e.disable || (e.world && seenBooks.has(e.world))) continue;
-                const acc = e.world ? checkLore(e.world, e) : { ok: true, secret: false };
+                if (!e || e.disable) continue;
+                const w = typeof e.world === 'string' ? e.world.trim() : '';
+                if (w && e.uid != null) {
+                    const ek = `${w}::${e.uid}`;
+                    if (seenLoreEntries.has(ek)) continue;
+                    seenLoreEntries.add(ek);
+                } else if (w && seenBooks.has(w)) {
+                    continue;
+                } else {
+                    const ak = `${w}\0${e.uid ?? ''}\0${e.comment || ''}\0${e.content || ''}`;
+                    if (seenAnonLore.has(ak)) continue;
+                    seenAnonLore.add(ak);
+                }
+                const acc = w ? checkLore(w, e) : { ok: true, secret: false };
                 if (!acc.ok) continue;
-                if (filterByChar && !focusNames.some(n => `${e.comment || ''} ${e.content || ''}`.toLowerCase().includes(n.toLowerCase()))) continue;
-                const bodyP = maskPart(e.content || '', 400);
+                const rank = rankByFocus ? loreEntryRank(w, e) : 1;
+                if (filterByChar && !rank) continue;
+                activeCands.push({ e, acc, rank, idx: aIdx++ });
+            }
+            if (rankByFocus) activeCands.sort((a, z) => (z.rank - a.rank) || (a.idx - z.idx));
+            const activePrimary = [];
+            const activeSecondary = [];
+            for (const { e, acc, rank } of activeCands) {
+                const cap = entryCapFor(rank, 400);
+                const bodyP = maskPart(e.content || '', cap, { preserveBunny: true });
                 if (!bodyP.text.trim()) {
                     if (bodyP.redacted) preRedacted = true;
                     continue;
@@ -1029,11 +1301,21 @@ export async function collectProposalSources(host, opts = {}) {
                 const titleP = maskPart(e.comment || e.world || 'entry', 60);
                 if (bodyP.redacted || titleP.redacted) preRedacted = true;
                 if (acc.secret || bodyP.secret || titleP.secret) containsSecret = true;
-                extraRows.push(`- ${titleP.text || 'entry'}: ${bodyP.text}`);
+                const line = `- ${titleP.text || 'entry'}: ${bodyP.text}`;
+                if (rankByFocus && rank >= 2) activePrimary.push(line);
+                else activeSecondary.push(line);
                 count++;
-                if (extraRows.length >= 20) break;
+                if (activePrimary.length + activeSecondary.length >= 20) break;
             }
-            if (extraRows.length) parts.push(`Active lore:\n${extraRows.join('\n')}`);
+            if (activePrimary.length || activeSecondary.length) {
+                bookGroups.push({ label: 'Active lore:', primaryRows: activePrimary, secondaryRows: activeSecondary });
+            }
+            if (rankByFocus && bookGroups.length > 1) {
+                for (const g of bookGroups) if (g.primaryRows.length) parts.push(`${g.label}\n${g.primaryRows.join('\n')}`);
+                for (const g of bookGroups) if (g.secondaryRows.length) parts.push(`${g.label}\n${g.secondaryRows.join('\n')}`);
+            } else {
+                for (const g of bookGroups) parts.push(`${g.label}\n${[...g.primaryRows, ...g.secondaryRows].join('\n')}`);
+            }
             rawText = parts.join('\n\n');
         } else if (def.id === 'messages') {
             const cfgN = s && s.ai && s.ai.contextMessages != null ? Number(s.ai.contextMessages) : 8;
@@ -1088,40 +1370,196 @@ export async function collectProposalSources(host, opts = {}) {
                 }
             }
         } else if (def.id === 'tags') {
-            if (typeof host.bunnyTags === 'function') {
+            if (tagsExplicit || bmEnabled) {
                 try {
+                    const tagBooks = discoverLoreBooks(host, c, m, o);
+                    const isTagKeyAllowed = k => {
+                        if (!isSafeKey(k) || isBadKey(k)) return false;
+                        const kl = k.trim().toLowerCase();
+                        for (const [ck, ch] of castEntries) {
+                            if (!allowSecrets && (NAMES.isSecretName(ch, k) || NAMES.containsSecretName(ch, k))) return false;
+                            const isHid = ch.hideFromMe === true || !!(ch.mystery && ch.mystery.hideFromMe === true);
+                            const isUnrev = isUnrevMystery(ch);
+                            if (isHid || isUnrev) {
+                                const matchName = [ck, ch.id, ch.name, ch.handle, ...(Array.isArray(ch.aliases) ? ch.aliases : [])]
+                                    .some(nm => nm && String(nm).trim().toLowerCase() === kl);
+                                if (!matchName) continue;
+                                if (isHid && (publicOnly || !allowHiddenMystery)) return false;
+                                if (isUnrev && (publicOnly || !(isHiddenMystery(ch) ? allowHiddenMystery : allowSecrets))) return false;
+                            }
+                        }
+                        return true;
+                    };
+                    const filterSafeTagString = (raw, { allowPlain = false } = {}) => {
+                        if (typeof raw !== 'string' || !raw.trim()) return { angle: '', plain: [] };
+                        const stripped = stripHiddenTags(EPI.stripHiddenText(stripUnsafeTagBlocks(raw), { phoneMode: 'strip' }));
+                        const isUnsafeTok = tok => {
+                            if (!tok) return true;
+                            if (!allowSecrets && SPOILER_TAG_RE.test(tok)) return true;
+                            if ((!allowSecrets || publicOnly) && containsArcPremise(m, tok)) return true;
+                            if (!allowSecrets && castObj) {
+                                if (EPI.detectSecretLeaks(tok, castObj, { isPublic: true }).length > 0) return true;
+                                if (castVals.some(ch => !ch.id && (NAMES.isSecretName(ch, tok) || NAMES.containsSecretName(ch, tok)))) return true;
+                            }
+                            return false;
+                        };
+                        const angleRaw = mergeBunnyTags('', stripped);
+                        const angleKept = [];
+                        for (const tok of (angleRaw.match(/<[^<>\r\n]+>/g) || [])) {
+                            if (isUnsafeTok(tok)) { preRedacted = true; continue; }
+                            angleKept.push(tok);
+                        }
+                        const plain = [];
+                        if (allowPlain) {
+                            const rest = stripped.replace(/<[^<>\r\n]*>/g, ',');
+                            for (const part of rest.split(/[,;\r\n]+/)) {
+                                const pt = part.trim();
+                                if (!pt) continue;
+                                if (isUnsafeTok(pt)) { preRedacted = true; continue; }
+                                plain.push(BUD.sliceSafeHead(pt, 80));
+                                if (plain.length >= 30) break;
+                            }
+                        }
+                        return { angle: angleKept.join(', '), plain };
+                    };
                     let tagLoreSecret = false;
-                    const t = await host.bunnyTags({
-                        stripHidden: true,
-                        canReadEntry: (b, e) => {
-                            const acc = checkLore(b, e);
-                            if (acc.ok && acc.secret && /<BunnymoTags>/i.test(String((e && e.content) || ''))) tagLoreSecret = true;
-                            return acc.ok;
-                        },
-                    });
-                    if (!snap.alive()) return abortOut();
-                    if (isPlain(t)) {
-                        const castVals = m && isPlain(m.cast) ? Object.values(m.cast) : [];
-                        const isTagKeyAllowed = k => {
-                            if (!isSafeKey(k)) return false;
-                            const kl = k.toLowerCase();
-                            for (const ch of castVals) {
-                                if (!ch) continue;
-                                if (!allowSecrets && (NAMES.isSecretName(ch, k) || NAMES.containsSecretName(ch, k))) return false;
-                                if (isUnrevMystery(ch)) {
-                                    const matchName = [ch.id, ch.name, ch.handle].some(nm => nm && String(nm).trim().toLowerCase() === kl);
-                                    if (matchName && (publicOnly || !(isHiddenMystery(ch) ? allowHiddenMystery : allowSecrets))) return false;
+                    const secretTagKeys = new Set();
+                    const allowedMap = Object.create(null);
+                    if (typeof host.bunnyTags === 'function') {
+                        const t = await host.bunnyTags({
+                            stripHidden: true,
+                            books: tagBooks,
+                            loadBook: loadBookCached,
+                            canReadEntry: (b, e) => {
+                                const acc = checkLore(b, e);
+                                const body = String((e && e.content) || '');
+                                if (acc.ok && acc.secret && /<BunnymoTags\b/i.test(body)) {
+                                    const parsed = parseBunnyBlocks(stripHiddenTags(EPI.stripHiddenText(stripUnsafeTagBlocks(body), { phoneMode: 'strip' })), Object.create(null));
+                                    for (const pk of Object.keys(parsed)) secretTagKeys.add(pk.trim().toLowerCase());
+                                }
+                                return acc.ok;
+                            },
+                        });
+                        if (!snap.alive()) return abortOut();
+                        if (isPlain(t)) {
+                            for (const [k, v] of Object.entries(t)) {
+                                if (v && isTagKeyAllowed(k)) allowedMap[k] = v;
+                            }
+                        }
+                    }
+                    const isProfAllowed = ch => {
+                        const isHid = ch.hideFromMe === true || !!(ch.mystery && ch.mystery.hideFromMe === true);
+                        if (isHid && (publicOnly || !allowHiddenMystery)) return false;
+                        if (isUnrevMystery(ch) && (publicOnly || !(isHiddenMystery(ch) ? allowHiddenMystery : allowSecrets))) return false;
+                        return true;
+                    };
+                    if (focusChar || focusIds.length > 0) {
+                        const targets = (focusProf ? [focusProf] : focusProfiles).filter(p => p && isProfAllowed(p.c));
+                        const primaryPool = [];
+                        if (targets.length) {
+                            const seenTagBooks = new Set();
+                            const seenTagEntries = new Set();
+                            const seenTagAnon = new Set();
+                            if (typeof c.loadWorldInfo === 'function') {
+                                for (const b of tagBooks) {
+                                    const book = await loadBookCached(b);
+                                    if (!snap.alive()) return abortOut();
+                                    if (!book || !book.entries) continue;
+                                    try {
+                                        const bt = b.trim();
+                                        seenTagBooks.add(bt);
+                                        for (const e of Object.values(book.entries)) {
+                                            if (!e || e.disable) continue;
+                                            if (e.uid != null) seenTagEntries.add(`${bt}::${e.uid}`);
+                                            const acc = checkLore(b, e);
+                                            if (acc.ok) primaryPool.push({ bookName: b, e, acc });
+                                        }
+                                    } catch (e) { /* skip unreadable book */ }
                                 }
                             }
-                            return true;
-                        };
-                        const entries = Object.entries(t).filter(([k, v]) => v && isTagKeyAllowed(k));
-                        const filtered = focusNames.length
-                            ? entries.filter(([k]) => focusNames.some(n => n.toLowerCase() === k.toLowerCase()))
-                            : entries.slice(0, 30);
-                        count = filtered.length;
+                            const activeLore = host.state && Array.isArray(host.state.activeLore) ? host.state.activeLore : [];
+                            for (const e of activeLore) {
+                                if (!e || e.disable) continue;
+                                const w = typeof e.world === 'string' ? e.world.trim() : '';
+                                if (w && e.uid != null) {
+                                    const ek = `${w}::${e.uid}`;
+                                    if (seenTagEntries.has(ek)) continue;
+                                    seenTagEntries.add(ek);
+                                } else if (w && seenTagBooks.has(w)) {
+                                    continue;
+                                } else {
+                                    const ak = `${w}\0${e.uid ?? ''}\0${e.comment || ''}\0${e.content || ''}`;
+                                    if (seenTagAnon.has(ak)) continue;
+                                    seenTagAnon.add(ak);
+                                }
+                                const acc = w ? checkLore(w, e) : { ok: true, secret: false };
+                                if (acc.ok) primaryPool.push({ bookName: w, e, acc });
+                            }
+                        }
+                        const lines = [];
+                        for (const prof of targets) {
+                            if (lines.length >= 30) break;
+                            const matchedKeys = prof.tagSafeNames.length
+                                ? matchBunnyTagKeys(prof.c, allowedMap, { cast: castObj, safeNames: prof.tagSafeNames })
+                                : [];
+                            let mergedAngle = '';
+                            const plainSeen = new Set();
+                            const plainList = [];
+                            const addPlain = arr => {
+                                for (const p of arr) {
+                                    const low = p.toLowerCase();
+                                    if (!plainSeen.has(low)) { plainSeen.add(low); plainList.push(p); }
+                                }
+                            };
+                            for (const k of matchedKeys) {
+                                const f = filterSafeTagString(String(allowedMap[k] || ''), { allowPlain: true });
+                                if (f.angle || f.plain.length) {
+                                    if (secretTagKeys.has(k.trim().toLowerCase())) tagLoreSecret = true;
+                                }
+                                if (f.angle) mergedAngle = mergeBunnyTags(mergedAngle, f.angle);
+                                addPlain(f.plain);
+                            }
+                            for (const { bookName, e, acc } of primaryPool) {
+                                if (!isExclusivePrimaryEntry(prof, bookName, e)) continue;
+                                const cleaned = stripHiddenTags(EPI.stripHiddenText(stripUnsafeTagBlocks(String(e.content || '')), { phoneMode: 'strip' }));
+                                const ext = extractEntryBunnyTags(cleaned);
+                                if (!ext) continue;
+                                const f = filterSafeTagString(ext);
+                                if (!f.angle) continue;
+                                if (acc.secret) tagLoreSecret = true;
+                                mergedAngle = mergeBunnyTags(mergedAngle, f.angle);
+                            }
+                            if (typeof prof.c.tags === 'string' && prof.c.tags.trim()) {
+                                const sf = filterSafeTagString(prof.c.tags, { allowPlain: true });
+                                if (sf.angle) mergedAngle = mergeBunnyTags(mergedAngle, sf.angle);
+                                addPlain(sf.plain);
+                            }
+                            const combined = [mergedAngle, ...plainList].filter(Boolean).join(', ');
+                            const labelKey = matchedKeys[0]
+                                || [prof.c.name, prof.c.handle, prof.c.id, prof.cid].find(nm => typeof nm === 'string' && nm.trim() && isTagKeyAllowed(nm.trim()))
+                                || '';
+                            if (combined && labelKey) {
+                                count += Math.max(1, matchedKeys.length);
+                                lines.push(`${labelKey.trim()}: ${combined}`);
+                            }
+                        }
+                        if (lines.length) {
+                            if (tagLoreSecret) containsSecret = true;
+                            rawText = lines.join('\n');
+                        }
+                    } else {
+                        const lines = [];
+                        for (const [k, v] of Object.entries(allowedMap)) {
+                            if (lines.length >= 30) break;
+                            const f = filterSafeTagString(String(v || ''), { allowPlain: true });
+                            const combined = [f.angle, ...f.plain].filter(Boolean).join(', ');
+                            if (!combined) continue;
+                            if (secretTagKeys.has(k.trim().toLowerCase())) tagLoreSecret = true;
+                            lines.push(`${k}: ${combined}`);
+                        }
+                        count = lines.length;
                         if (count > 0 && tagLoreSecret) containsSecret = true;
-                        rawText = filtered.map(([k, v]) => `${k}: ${v}`).join('\n');
+                        rawText = lines.join('\n');
                     }
                 } catch (e) { /* ignore */ }
             }
@@ -2516,6 +2954,7 @@ export async function runProposal(host, spec, opts = {}) {
                 maxTokens: o.maxSourceTokens,
                 maxMessages: o.maxMessages,
                 loreBooks: o.loreBooks,
+                loreEntryCap: o.loreEntryCap,
                 worldUse: spec.worldUse,
             }, specSrcOpts, {
                 redactLog: baseRedact,
@@ -2617,6 +3056,7 @@ export async function runProposal(host, spec, opts = {}) {
             preview: true,
             noPhotos: true,
             noPsyche: true,
+            noVoiceGuidance: true,
             redactLog: redacted,
             tierOverride: tierOverride || undefined,
             profileIdOverride: profileIdOverride || undefined,

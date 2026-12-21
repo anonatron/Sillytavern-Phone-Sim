@@ -33,13 +33,18 @@ import {
     renderThemeStudio, phoneLookSectionHtml,
     handlePhoneLookChange, handlePhoneLookClick, handlePhoneLookFocusOut,
 } from './ui-theme.js';
-import { openAiPropose, renderUndoBarHtml, bindUndoBar, hasOverriddenApiMethod, safeText, safeToast } from './ui-propose.js';
+import { openAiPropose, renderUndoBarHtml, bindUndoBar, hasOverriddenApiMethod, safeText, safeToast, isHiddenProfile } from './ui-propose.js';
 import { openStorySetup, setupBannerHtml, handleSetupBannerClick } from './ui-setup.js';
 import { renderWeatherTools, renderHotlinesPanel } from './ui-world-tools.js';
 import {
     renderImmersionPanel, renderOptInAppsPanel, phoneOptInSectionHtml, phoneLockedAppsSectionHtml,
     handlePhoneOptInChange, handlePhoneOptInClick,
 } from './ui-immersion.js';
+import { normalizeNarrativeProfile } from './narrative-handoff.js';
+import {
+    narrativeSectionHtml, narrativeSectionMode, refreshNarrativeSection,
+    handleNarrativeInput, handleNarrativeChange, handleNarrativeClick,
+} from './ui-narrative.js';
 
 const ctx = () => SillyTavern.getContext();
 let API = null;
@@ -151,6 +156,7 @@ export function syncSettingsUi() {
     if (activeStudio && activeStudio.root) syncSettingsContainer(activeStudio.root, API);
     for (const st of [...openStudios]) {
         if (st && typeof st.syncPhoneLook === 'function') { try { st.syncPhoneLook(); } catch (e) { /* */ } }
+        if (st && typeof st.syncNarrative === 'function') { try { st.syncNarrative(); } catch (e) { /* */ } }
     }
 }
 
@@ -226,7 +232,7 @@ export function wipeChatMemory(api) {
 }
 
 /* ------------------------------------------------------------------ 5-tab Character editor */
-export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix = '', openMap = null } = {}) {
+export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix = '', openMap = null, narrPreviewTab = 'pov' } = {}) {
     const M = api.state.memory; const m = M.mem; const e = api.E(); const s = api.S();
     const c = sel && hasOwn(m.cast, sel) ? m.cast[sel] : null;
     if (!c) return '<small>Pick a character on the left, or add one.</small>';
@@ -235,7 +241,7 @@ export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix =
     const isEntity = kind === 'entity';
     const hasPhone = c.hasPhone !== false && !isEntity;
     const ph = hasPhone ? M.phone(sel) : { apps: [] };
-    const cObj = Object.assign({ id: sel }, c, { name: c.name || full.name });
+    const cObj = Object.assign({}, c, { id: sel, name: c.name || full.name });
     const lib = api.library();
     const bunnyOn = !!(s.integrations && s.integrations.bunnymo && s.integrations.bunnymo.enabled);
     const tab = CHAR_TABS.some(([k]) => k === charTab) ? charTab : 'identity';
@@ -251,7 +257,11 @@ export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix =
             ${isEntity ? '' : `<label>Hangs out at <small>(places, comma)</small><input class="text_pole" data-f="places" value="${esc(c.places || '')}" placeholder="the café on 5th, the gym"></label>`}
             <label>${isEntity ? 'Based in' : 'Lives in'} <small>(city or area, for local news)</small><input class="text_pole" data-f="area" value="${esc(c.area || '')}"></label>
           </div>
-          <label>How they ${isEntity ? 'write' : 'text'} (voice, emoji/kaomoji habits) <textarea class="text_pole" rows="2" data-f="texting">${esc(c.texting || '')}</textarea></label>
+          ${isEntity
+              ? (isHiddenProfile(c)
+                  ? '<div class="phx-nr-masked" data-nr-masked="1" data-nr-entity-masked="1"><small class="phx-dim">🔒 How they write is hidden for this spoiler-safe profile.</small></div>'
+                  : `<label>How they write (voice, emoji/kaomoji habits) <textarea class="text_pole" rows="2" data-f="texting" data-nr-char="${esc(sel)}">${esc(c.texting || '')}</textarea></label>`)
+              : narrativeSectionHtml(cObj, m, api, { idSuffix, openMap, previewTab: narrPreviewTab })}
           <label>Who they are (private, used by the phone AI) <textarea class="text_pole" rows="2" data-f="bio">${esc(c.bio || '')}</textarea></label>
           <label>Public bio <small>(shown on contact cards, social profiles, and public feeds; blank = hidden)</small><textarea class="text_pole" rows="2" data-f="publicBio">${esc(c.publicBio || '')}</textarea></label>
           ${isEntity ? '' : `<label>Look, for pictures (hair, eyes, build, usual clothes) <textarea class="text_pole" rows="2" data-f="look" placeholder="Blank = the phone AI fills it from the story when pictures are on">${esc(c.look || '')}</textarea></label>`}
@@ -379,11 +389,19 @@ export async function openManager(focusId, opts = {}) {
     lastSubByHub[hub] = sub;
     let sel = hasChatNow() ? (focusId || Object.keys(M.mem.cast)[0] || null) : null;
     let charTab = CHAR_TABS.some(([k]) => k === opts.charTab) ? opts.charTab : 'identity';
+    let narrPreviewTab = 'pov';
     let gsel = opts.group || null, gdraft = null, dragId = null, kindFilter = '';
     const prevStudio = activeStudio;
     const idSuffix = prevStudio ? '_' + (++_studioSeq) : '';
+    const readChatIdNow = memObj => {
+        if (memObj && memObj.chatId !== undefined && memObj.chatId !== null && memObj.chatId !== '') return memObj.chatId;
+        if (M && M.chatId !== undefined && M.chatId !== null && M.chatId !== '') return M.chatId;
+        if (memObj && memObj.chatId !== undefined) return memObj.chatId;
+        return M && M.chatId !== undefined ? M.chatId : undefined;
+    };
     let lastChatMem = M && M.mem;
     let lastChatEpoch = api.state.chatEpoch;
+    let lastChatId = readChatIdNow(lastChatMem);
     const initDkey = (initRoute.dkey === 'weather-pins' && idSuffix) ? `weather-pins${idSuffix}` : initRoute.dkey;
     let pendingReveal = initDkey ? { dkey: initDkey } : null;
     let searchHits = [];
@@ -539,6 +557,13 @@ export async function openManager(focusId, opts = {}) {
             try { suPend = !!(typeof api.setupStatus === 'function' && api.setupStatus()?.pending); } catch (_e) { suPend = false; }
             dw.querySelectorAll('[data-setup-btn]').forEach(el => { el.hidden = !suPend; });
         }
+        const uBtn = root.querySelector('[data-st-undo]');
+        if (uBtn) {
+            const uInfo = undoInfo();
+            uBtn.disabled = !uInfo.count;
+            uBtn.textContent = `↶ Undo${uInfo.count ? ` (${uInfo.count})` : ''}`;
+            uBtn.title = uInfo.count ? `Undo: ${uInfo.label} (${uInfo.count})` : 'Nothing to undo';
+        }
         const uSlot = root.querySelector('[data-st-aiundo]');
         if (uSlot) uSlot.innerHTML = renderUndoBarHtml(api, { dkey: 'st-ai-undo', compact: true });
     };
@@ -612,6 +637,7 @@ export async function openManager(focusId, opts = {}) {
         clearChatDirty();
         sel = null;
         gsel = null;
+        narrPreviewTab = 'pov';
         plotUi.sh = null;
         plotUi.storage = null;
         plotUi.picked = null;
@@ -640,6 +666,7 @@ export async function openManager(focusId, opts = {}) {
         lastViewKey = '';
         lastChatMem = curMem;
         lastChatEpoch = curEpoch;
+        lastChatId = readChatIdNow(curMem);
         return true;
     };
 
@@ -721,7 +748,7 @@ export async function openManager(focusId, opts = {}) {
         let body = '';
         if (sub === 'cast' && hasChat) {
             const castIds = Object.keys(m.cast).sort((a, b) => (m.cast[a].name || a).localeCompare(m.cast[b].name || b));
-            const libOnly = (api.library().characters || []).filter(x => !m.cast[x.id] && !e.SYSTEM_IDS.has(x.id));
+            const libOnly = (api.library().characters || []).filter(x => x && typeof x.id === 'string' && !BAD_KEYS.has(x.id) && !hasOwn(m.cast, x.id) && !e.SYSTEM_IDS.has(x.id));
             const pend = api.pendingCast();
             body = `<div class="phx-cast">
               <div class="phx-cast-list" data-scroll-key="cast-list">${staleIdsNote(api)}${duplicatesNote(M, api)}
@@ -738,7 +765,7 @@ export async function openManager(focusId, opts = {}) {
                 ${s.integrations.bunnymo.enabled ? '<button type="button" class="menu_button" data-act="bunny">🐰 Find BunnyMo tags</button>' : ''}
                 <div class="phx-chk" style="font-size:.85em;margin-top:4px"><label class="checkbox_label"><input type="checkbox" data-s="autoAcceptCast" ${s.autoAcceptCast ? 'checked' : ''}> Auto-accept new cast</label> ${resetBtn('autoAcceptCast')}</div>
               </div>
-              <div class="phx-cast-edit" data-scroll-key="cast-edit">${characterEditorHtml(sel, api, charTab, { idSuffix, openMap })}</div>
+              <div class="phx-cast-edit" data-scroll-key="cast-edit">${characterEditorHtml(sel, api, charTab, { idSuffix, openMap, narrPreviewTab })}</div>
             </div>`;
         } else if (sub === 'groups' && hasChat) {
             const all = api.buildStory().groups || [];
@@ -918,7 +945,21 @@ export async function openManager(focusId, opts = {}) {
         if (t.dataset.stSearch !== undefined) { renderSearchResults(t.value); return; }
         if (t.dataset.libjson !== undefined) { setDirty('library JSON', true); const d = root.querySelector('[data-lib-dirty]'); if (d) d.hidden = false; }
         if (t.dataset.g !== undefined) { setDirty('group', true); const d = root.querySelector('[data-grp-dirty]'); if (d) d.hidden = false; }
+        if (sub === 'cast' && charTab === 'identity' && sel && hasChatNow() && M.mem === lastChatMem && api.state.chatEpoch === lastChatEpoch && (t.dataset.nr !== undefined || t.dataset.nrField !== undefined)) {
+            handleNarrativeInput(t, sel, api, root);
+        }
     });
+
+    const onNarrToggle = e => {
+        const t = e && e.target;
+        if (closed || !t || !t.open || typeof t.matches !== 'function' || !t.matches('[data-nr-prev-wrap]')) return;
+        if (sub !== 'cast' || charTab !== 'identity' || !sel || !hasChatNow()) return;
+        if (M.mem !== lastChatMem || api.state.chatEpoch !== lastChatEpoch) return;
+        const sec = typeof t.closest === 'function' ? t.closest('[data-nr-section]') : null;
+        if (!sec || !sec.dataset || sec.dataset.nrSection !== sel || sec.dataset.nrDirty !== '1') return;
+        refreshNarrativeSection(sec, sel, api, { fromDom: true });
+    };
+    root.addEventListener('toggle', onNarrToggle, true);
 
     root.addEventListener('keydown', e => {
         const t = e.target;
@@ -1053,6 +1094,27 @@ export async function openManager(focusId, opts = {}) {
             } catch (err) {
                 if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
             } finally { pb.disabled = false; }
+            return;
+        }
+        const nrClick = t.closest('[data-nr-section]');
+        if (nrClick && t.closest('[data-nr-ptab],[data-nr-act],[data-nr-fill]')) {
+            const origSel = sel;
+            if (sub !== 'cast' || !origSel || M.mem !== lastChatMem || api.state.chatEpoch !== lastChatEpoch) return;
+            if (!hasOwn(M.mem.cast, origSel) || !M.mem.cast[origSel] || nrClick.dataset.nrSection !== origSel) return;
+            const nrAlive = () => alive() && M.mem === lastChatMem && api.state.chatEpoch === lastChatEpoch && hasOwn(M.mem.cast, origSel) && !!M.mem.cast[origSel];
+            const res = await handleNarrativeClick(t, origSel, api, {
+                root,
+                alive: nrAlive,
+                chatEpoch: lastChatEpoch,
+                chatId: lastChatId,
+                syncToken: () => _syncSeq,
+                onPreviewTab: k => { narrPreviewTab = k; },
+                onSync: syncSettingsUi,
+            });
+            if (nrAlive() && res === 'redraw') {
+                if (sub === 'cast' && sel === origSel && charTab === 'identity') draw();
+                refreshBadges();
+            }
             return;
         }
         const pf = t.closest('[data-psyfill]');
@@ -1220,8 +1282,8 @@ export async function openManager(focusId, opts = {}) {
         if ((a === 'genportrait' || a === 'genwall') && sel) { api.generateCharImage(sel, a === 'genportrait' ? 'portraits' : 'wallpapers').then(() => { if (alive()) draw(); }); return; }
         if (a === 'usagereset') { api.resetUsage(); draw(); return; }
         if (a === 'restorechats' && sel) { api.restoreChats(sel); draw(); return; }
-        if (a === 'keepnew') { api.acceptCast(api.pendingCast().map(c => c.id)); if (api.updateBadge) api.updateBadge(); draw(); refreshBadges(); return; }
-        if (a === 'keepone' && sel) { api.acceptCast([sel]); if (api.updateBadge) api.updateBadge(); draw(); refreshBadges(); return; }
+        if (a === 'keepnew') { api.acceptCast(api.pendingCast().map(c => c.id)); if (typeof api.updateInjection === 'function') api.updateInjection({ skipBadge: true }); if (api.updateBadge) api.updateBadge(); draw(); refreshBadges(); return; }
+        if (a === 'keepone' && sel) { api.acceptCast([sel]); if (typeof api.updateInjection === 'function') api.updateInjection({ skipBadge: true }); if (api.updateBadge) api.updateBadge(); draw(); refreshBadges(); return; }
         if (a === 'dismissone' && sel) { api.dismissCast([sel]); sel = null; if (api.updateBadge) api.updateBadge(); draw(); refreshBadges(); return; }
         if (a === 'rekey' && sel) {
             const want = (root.querySelector('[data-rekeyid]') || {}).value || ''; if (!want.trim() || slug(want) === sel) return;
@@ -1394,16 +1456,59 @@ export async function openManager(focusId, opts = {}) {
                 sanitizeJsonObject(copy);
                 delete copy.locked; delete copy.firstSeen; delete copy.source;
                 const hid = isHiddenMystery(c);
-                if (hid) {
+                const hidMyst = hid || !!(c.mystery && c.mystery.hideFromMe === true);
+                const isHidden = hid || isHiddenProfile(c);
+                const dropNarr = isHidden || kindOf(c) === 'entity';
+                const hasHiddenSpoiler = txt => {
+                    if (containsHiddenSpoiler(M.mem, txt, { aboutId: c.id, includeSecretNames: true })) return true;
+                    if (hidMyst && !hid && typeof c.id === 'string' && c.id && !BAD_KEYS.has(c.id)) {
+                        const tmpCast = Object.assign(Object.create(null), M.mem.cast);
+                        tmpCast[c.id] = Object.assign(Object.create(null), c, {
+                            kind: 'mystery',
+                            mystery: Object.assign(Object.create(null), c.mystery, { revealed: false }),
+                        });
+                        return containsHiddenSpoiler(Object.assign(Object.create(null), M.mem, { cast: tmpCast }), txt, { aboutId: c.id, includeSecretNames: true });
+                    }
+                    return false;
+                };
+                if (hidMyst) {
                     delete copy.mystery;
-                    if (copy.bio && containsHiddenSpoiler(M.mem, copy.bio, { aboutId: c.id })) delete copy.bio;
-                    if (copy.persona && containsHiddenSpoiler(M.mem, JSON.stringify(copy.persona), { aboutId: c.id })) delete copy.persona;
                     strippedMysteries++;
+                }
+                if (isHidden) {
+                    delete copy.texting;
+                    if (copy.bio && hasHiddenSpoiler(copy.bio)) delete copy.bio;
+                    if (copy.persona && hasHiddenSpoiler(JSON.stringify(copy.persona))) delete copy.persona;
+                }
+                if (dropNarr) {
+                    delete copy.narrative;
+                    if (isPlain(copy.userSet)) {
+                        for (const uk of Object.keys(copy.userSet)) {
+                            if (uk.startsWith('narrative:')) delete copy.userSet[uk];
+                        }
+                    }
+                } else if (copy.narrative !== undefined) {
+                    const nn = normalizeNarrativeProfile(copy.narrative);
+                    if (nn) copy.narrative = nn;
+                    else delete copy.narrative;
                 }
                 const i = L.characters.findIndex(x => x.id === c.id);
                 if (i >= 0) {
                     const merged = Object.assign({}, L.characters[i], copy);
-                    if (hid) delete merged.mystery;
+                    if (hidMyst) delete merged.mystery;
+                    if (isHidden) {
+                        delete merged.texting;
+                        if (!hasOwn(copy, 'bio') && merged.bio && hasHiddenSpoiler(merged.bio)) delete merged.bio;
+                        if (!hasOwn(copy, 'persona') && merged.persona && hasHiddenSpoiler(JSON.stringify(merged.persona))) delete merged.persona;
+                    }
+                    if (dropNarr || !hasOwn(copy, 'narrative')) delete merged.narrative;
+                    if (dropNarr && isPlain(merged.userSet)) {
+                        const us = Object.assign({}, merged.userSet);
+                        for (const uk of Object.keys(us)) {
+                            if (uk.startsWith('narrative:')) delete us[uk];
+                        }
+                        merged.userSet = us;
+                    }
                     L.characters[i] = merged;
                 } else {
                     L.characters.push(copy);
@@ -1414,7 +1519,7 @@ export async function openManager(focusId, opts = {}) {
                 if (!L.groups.some(x => x.name === g.name)) L.groups.push(sanitizeJsonObject(JSON.parse(JSON.stringify(g))));
             });
             s.customLibrary = L; s.library = 'custom'; api.saveSettings(); setDirty('library JSON', false); save(); draw();
-            toastr.success(strippedMysteries ? `Copied into your custom library (${strippedMysteries} hidden mystery secret block${strippedMysteries === 1 ? '' : 's'} stripped).` : 'Copied into your custom library.', 'Phone Sim');
+            toastr.success(strippedMysteries ? `Copied into your custom library (${strippedMysteries} hidden mystery secret block${strippedMysteries === 1 ? '' : 's'} stripped).` : 'Copied into your custom library.', 'Phone Sim', { escapeHtml: true });
         }
     });
 
@@ -1445,7 +1550,28 @@ export async function openManager(focusId, opts = {}) {
         if (!hasChatNow()) return;
         const epoch = api.state.chatEpoch; const m0 = M.mem;
         const alive = () => !closed && M.mem === m0 && api.state.chatEpoch === epoch;
-        if (t.dataset.addlib !== undefined && t.value) { const x = (api.library().characters || []).find(k => k.id === t.value); if (x) { M.upsertChar(Object.assign({}, x, { hasPhone: true }), 'library'); sel = x.id; save(); draw(); } return; }
+        if (t.dataset.addlib !== undefined && t.value) {
+            const x = (api.library().characters || []).find(k => k && k.id === t.value);
+            if (x && typeof x.id === 'string' && x.id && !BAD_KEYS.has(x.id)) {
+                const existing = (M.mem.cast && hasOwn(M.mem.cast, x.id)) ? M.mem.cast[x.id] : null;
+                if (existing && (isHiddenMystery(existing) || isHiddenProfile(existing))) return;
+                const cp = Object.assign({}, x, { hasPhone: true });
+                const cpHidden = isHiddenMystery(cp) || isHiddenProfile(cp);
+                if (kindOf(cp) === 'entity' || cpHidden || (existing && kindOf(existing) === 'entity')) delete cp.narrative;
+                else if (cp.narrative !== undefined) {
+                    const nn = normalizeNarrativeProfile(cp.narrative);
+                    if (nn) cp.narrative = nn;
+                    else delete cp.narrative;
+                }
+                if (cpHidden) delete cp.texting;
+                M.upsertChar(cp, 'library');
+                sel = x.id;
+                save();
+                if (typeof api.updateInjection === 'function') api.updateInjection({ skipBadge: true });
+                draw();
+            }
+            return;
+        }
         if (t.dataset.import !== undefined && t.files && t.files[0]) {
             try {
                 const j = JSON.parse(await t.files[0].text());
@@ -1515,6 +1641,18 @@ export async function openManager(focusId, opts = {}) {
         if (t.closest && t.closest('.phx-oi-char,.phx-la-char')) return;
         const c = sub === 'cast' && sel && hasOwn(M.mem.cast, sel) ? M.mem.cast[sel] : null;
         if (!c) return;
+        const nrRes = handleNarrativeChange(t, sel, api, root, {
+            alive: () => alive() && M.mem === lastChatMem && api.state.chatEpoch === lastChatEpoch,
+            chatEpoch: lastChatEpoch,
+            chatId: lastChatId,
+        });
+        if (nrRes) {
+            if (nrRes === 'saved') {
+                refreshBadges();
+                if (api.redrawBudget) { try { api.redrawBudget(); } catch (_e) { /* */ } }
+            }
+            return;
+        }
         const snap = JSON.parse(JSON.stringify(c)); const pinNow = () => pinDiff(c, snap);
         const pz = psychChange(t, c); if (pz) { c.locked = true; save(); api.updateInjection(); if (pz === 'redraw') draw(); return; }
         const pc = profileChange(t, c, M, api); if (pc) { c.locked = true; pinNow(); save(); api.updateInjection(); if (pc === 'redraw') draw(); return; }
@@ -1535,7 +1673,17 @@ export async function openManager(focusId, opts = {}) {
             c.locked = true; save(); api.updateInjection(); if (k === 'names' || k === 'revealed') draw(); return;
         }
         let changed = false;
-        if (t.dataset.f && !BAD_KEYS.has(t.dataset.f)) { const f = t.dataset.f; c[f] = t.type === 'checkbox' ? t.checked : f === 'aliases' ? t.value.split(',').map(x => x.trim()).filter(Boolean) : t.value; if (f === 'aliases') scrubAliases(c); changed = true; }
+        if (t.dataset.f && !BAD_KEYS.has(t.dataset.f)) {
+            const f = t.dataset.f;
+            if (f === 'texting' && (t.dataset.nrField === 'texting' || t.dataset.nrChar !== undefined || isHiddenProfile(c))) {
+                if (M.mem !== lastChatMem || api.state.chatEpoch !== lastChatEpoch) return;
+                if (t.dataset.nrChar && t.dataset.nrChar !== sel) return;
+                if (isHiddenProfile(c)) return;
+            }
+            c[f] = t.type === 'checkbox' ? t.checked : f === 'aliases' ? t.value.split(',').map(x => x.trim()).filter(Boolean) : t.value;
+            if (f === 'aliases') scrubAliases(c);
+            changed = true;
+        }
         else if (t.dataset.kv && KV_KEYS.has(t.dataset.kv)) {
             const kv = textToKv(t.value);
             c[t.dataset.kv] = t.dataset.kv === 'num' ? Object.fromEntries(Object.entries(kv).map(([k, v]) => [k, /^(y|yes|true|1|on)$/i.test(v)])) : kv;
@@ -1545,6 +1693,9 @@ export async function openManager(focusId, opts = {}) {
         else if (t.dataset.fx) { c.overlays = [...root.querySelectorAll('[data-fx]:checked')].map(x => x.dataset.fx); changed = true; }
         if (!changed) return; // never fall through and save on unrelated inputs
         c.locked = true; pinNow(); save();
+        if (t.dataset.f === 'texting') {
+            refreshNarrativeSection(root, sel, api);
+        }
         if (t.dataset.f === 'handle' && t.dataset.aiApplying === '1') {
             const item = [...root.querySelectorAll('.phx-cast-item[data-sel]')].find(x => x.dataset.sel === sel);
             const sm = item && item.querySelector('small');
@@ -1639,6 +1790,22 @@ export async function openManager(focusId, opts = {}) {
             lastPreviewLook = cur;
             themeCtrl.refreshPreview();
         },
+        syncNarrative: () => {
+            if (closed || sub !== 'cast' || charTab !== 'identity' || !sel || !hasChatNow()) return;
+            if ((M && M.mem) !== lastChatMem || api.state.chatEpoch !== lastChatEpoch) return;
+            const curC = (M.mem.cast && hasOwn(M.mem.cast, sel)) ? M.mem.cast[sel] : null;
+            const expected = narrativeSectionMode(curC, sel);
+            const sec = [...root.querySelectorAll('[data-nr-section]')].find(el => el && el.dataset && el.dataset.nrSection === sel) || null;
+            const mounted = sec
+                ? (sec.dataset.nrMasked === '1' ? 'masked' : (sec.dataset.nrUnrevealed === '1' ? 'unrevealed' : 'full'))
+                : (root.querySelector('[data-nr-entity-masked="1"]') ? 'entity-masked'
+                    : (root.querySelector('[data-f="texting"]') ? 'entity' : 'none'));
+            if (mounted !== expected) { draw(); return; }
+            if (expected === 'full' || expected === 'unrevealed') {
+                const ok = refreshNarrativeSection(root, sel, api, { fromDom: sec.dataset.nrDirty === '1' });
+                if (!ok) draw();
+            }
+        },
         onOverrideClear: () => {
             if (sub === 'costs' && typeof plotUi.redrawCosts === 'function') plotUi.redrawCosts();
             else if (sub === 'apps' && typeof plotUi.refreshAppsRouting === 'function') plotUi.refreshAppsRouting();
@@ -1673,6 +1840,7 @@ export async function openManager(focusId, opts = {}) {
         unbindAiUndo();
         tipsCtrl.destroy();
         detailsCtrl.destroy();
+        if (typeof root.removeEventListener === 'function') root.removeEventListener('toggle', onNarrToggle, true);
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('beforeunload', onBeforeUnload);
         if (activeStudio && activeStudio.root === root) {
             activeStudio = (prevStudio && openStudios.has(prevStudio)) ? prevStudio : ([...openStudios].pop() || null);

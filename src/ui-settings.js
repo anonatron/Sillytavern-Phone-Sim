@@ -9,6 +9,7 @@ import { AI_TIERS, defaultTierConfig, resolveAiRoute } from './budget.js';
 import { DEFAULT_APP_LIMITS, APP_LIMIT_BOUNDS, normalizeAllowedFlags, appSourceIdOf, isSubscriptionCadence } from './app-bridge.js';
 import { DEFAULT_PHONE_LOOK, isExternalFontsEnabled } from './phone-theme.js';
 import { DEFAULT_PHOTO_CALLBACKS, normalizeCallbackSettings } from './photo-callbacks.js';
+import { DEFAULT_POV_HANDOFF, POV_HANDOFF_LIMITS, POV_HANDOFF_TIERS, normalizePovHandoffSettings } from './narrative-handoff.js';
 import { POP_MODES, parseShortcut } from './phone-shell.js';
 import { MAX_STORM_STREAK, parseIso } from './weather.js';
 import { isSafeKey, isPlain, isHiddenChar, safeOwnerId } from './phone-interactions.js';
@@ -61,12 +62,46 @@ const cbSafeText = (m, raw, s) => {
     if (m && containsPathSpoiler(m, str, { includeSecretNames: true })) return CB_REDACTED;
     return safeProseText(m, str, s);
 };
+const POV_HANDOFF_PREFIX = 'narrator.povHandoff.';
+const POV_HANDOFF_ADV_PATHS = [
+    'narrator.povHandoff.includePov',
+    'narrator.povHandoff.includePresent',
+    'narrator.povHandoff.maxPresent',
+    'narrator.povHandoff.includeUserAsPresent',
+    'narrator.povHandoff.usePersonaFallback',
+    'narrator.povHandoff.phoneCommsInner',
+    'narrator.povHandoff.phoneCommsMaxChars',
+];
 const settingDefault = (api, key) => {
     let def = getByPath(defsOf(api), key);
     if (def === undefined && key && key.startsWith('photos.callbacks.')) {
         def = getByPath(DEFAULT_PHOTO_CALLBACKS, key.slice(17));
     }
+    if (def === undefined && key && key.startsWith(POV_HANDOFF_PREFIX)) {
+        def = getByPath(DEFAULT_POV_HANDOFF, key.slice(POV_HANDOFF_PREFIX.length));
+    }
     return def;
+};
+const countPovHandoffChanged = (s, api, paths) => {
+    if (!paths || !paths.length) return 0;
+    const norm = normalizePovHandoffSettings(s && s.narrator ? s.narrator.povHandoff : undefined);
+    let n = 0;
+    for (const p of paths) {
+        const pk = p.startsWith(POV_HANDOFF_PREFIX) ? p.slice(POV_HANDOFF_PREFIX.length) : '';
+        const cur = (pk && hasOwn(norm, pk)) ? norm[pk] : getByPath(s, p);
+        if (cur === undefined) continue;
+        if (!valuesEqual(cur, settingDefault(api, p))) n++;
+    }
+    return n;
+};
+const povTierLabels = nr => {
+    const o = nr && typeof nr === 'object' ? nr : {};
+    const num = (v, fb) => Math.max(0, (v != null && v !== '' && Number.isFinite(Number(v))) ? Number(v) : fb);
+    return Object.assign(Object.create(null), {
+        now: `Immediate — now (depth ${num(o.depth, 1)}, strongest voice)`,
+        world: `World / dynamics (depth ${num(o.worldDepth, 4)})`,
+        static: `Static rules (depth ${num(o.staticDepth, 6)}, cache-friendly)`,
+    });
 };
 const settingRestoreValue = (s, api, key) => {
     if (key && key.startsWith('photos.callbacks.')) {
@@ -74,6 +109,12 @@ const settingRestoreValue = (s, api, key) => {
         const norm = normalizeCallbackSettings(s && s.photos ? s.photos.callbacks : undefined);
         if (hasOwn(norm, ck)) return norm[ck];
         return getByPath(DEFAULT_PHOTO_CALLBACKS, ck) ?? '';
+    }
+    if (key && key.startsWith(POV_HANDOFF_PREFIX)) {
+        const pk = key.slice(POV_HANDOFF_PREFIX.length);
+        const norm = normalizePovHandoffSettings(s && s.narrator ? s.narrator.povHandoff : undefined);
+        if (hasOwn(norm, pk)) return norm[pk];
+        return getByPath(DEFAULT_POV_HANDOFF, pk) ?? '';
     }
     return getByPath(s, key) ?? settingDefault(api, key) ?? '';
 };
@@ -262,6 +303,9 @@ export function styleNarratorHtml(s, api, { simple = false, openMap = null, hasC
     const D = defsOf(api); const pfx = 'phx-s' + idSuffix; const st = s.style || {}; const wb = s.web || {}; const nr = s.narrator || {}; const sy = s.story || {};
     const styleAdv = ['web.beliefs'];
     const narAdv = ['narrator.tiered', 'narrator.depth', 'narrator.worldDepth', 'narrator.staticDepth', 'narrator.legacyTags', 'narrator.groupBeatEvery', 'narrator.groupBeatLines'];
+    const ph = normalizePovHandoffSettings(nr.povHandoff);
+    const phL = POV_HANDOFF_LIMITS;
+    const tierLbls = povTierLabels(nr);
     const storyAdv = ['story.countMinor', 'story.holdOffScene', 'story.desStrict', 'story.sceneWindow', 'story.sceneTopK', 'story.recapScope'];
     return `<div data-settings-pane="style">
       <div class="phx-row"><h4 style="margin:0;flex:1">🎭 Narrative style</h4><button type="button" class="menu_button phx-mini" data-ui="detectstyle" ${hasChat ? 'title="Propose narrative style dials from this story"' : 'disabled title="Open a chat first"'}>✨ Detect style</button></div>
@@ -304,6 +348,30 @@ export function styleNarratorHtml(s, api, { simple = false, openMap = null, hasC
       `, { changed: countChanged(s, D, narAdv), openMap, simple })}
       ${fld(pfx, 'narrator.direction', 'Narrator direction', `<textarea class="text_pole" rows="6" data-s="narrator.direction">${esc(nr.direction || '')}</textarea>`, rst('narrator.direction'))}
       <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="resetdir">↺ Reset direction</button></div>
+
+      <div class="phx-sec phx-nr-settings" data-nr-settings>
+        <h4>🎭 Narrative Voice &amp; POV Handoff</h4>
+        <small class="phx-dim">Automatically sends each character’s voice and POV-lens fields from their Identity &amp; Voice tab. Narrator handoff and Phone Comms handoff work independently; both cost 0 extra AI calls and inject 0 tokens when blank.</small>
+        <div class="phx-grid2" style="margin-top:6px">
+          ${chk(`<input type="checkbox" data-s="narrator.povHandoff.enabled" ${ph.enabled ? 'checked' : ''}>`, 'Narrator voice &amp; POV handoff', `${tip('Injects active POV interiority plus external-only spoken voice & demeanor for present characters into the narrator prompt. Independent of Phone Comms handoff.', { cost: '0 extra AI calls; 0 tokens when blank' })} ${rst('narrator.povHandoff.enabled', 'narrator voice & POV handoff')}`)}
+          ${chk(`<input type="checkbox" data-s="narrator.povHandoff.phoneComms" ${ph.phoneComms ? 'checked' : ''}>`, 'Phone Comms voice handoff', `${tip('Adds channel-aware voice guidance (Txt Voice, spoken voice, demeanor, and optional private inner cues) to phone AI comms calls. Works independently of the narrator toggle.', { cost: '0 extra AI calls; 0 tokens when blank' })} ${rst('narrator.povHandoff.phoneComms', 'Phone Comms voice handoff')}`)}
+          ${fld(pfx, 'narrator.povHandoff.tier', 'Narrator injection tier', `<select class="text_pole" data-s="narrator.povHandoff.tier">${opt('now', ph.tier, tierLbls.now)}${opt('world', ph.tier, tierLbls.world)}${opt('static', ph.tier, tierLbls.static)}</select>`, `${tip('Controls which tiered narrator depth receives the handoff block. Immediate (now) keeps voice closest to the latest reply; World and Static sit deeper for prompt caching. Uses Immediate depth when tiered injection is off.')} ${rst('narrator.povHandoff.tier', 'narrator injection tier')}`)}
+          ${fld(pfx, 'narrator.povHandoff.maxTokens', `Narrator max tokens <small>(${phL.maxTokens.min}–${phL.maxTokens.max})</small>`, `<input class="text_pole" type="number" min="${phL.maxTokens.min}" max="${phL.maxTokens.max}" step="${phL.maxTokens.step}" data-s="narrator.povHandoff.maxTokens" value="${esc(ph.maxTokens)}">`, `${tip('Token budget for the narrator handoff block. Prioritizes the active POV first, then present characters in scene-rank order.', { cost: '0 tokens when blank' })} ${rst('narrator.povHandoff.maxTokens', 'narrator max tokens')}`)}
+          ${fld(pfx, 'narrator.povHandoff.phoneCommsMaxTokens', `Phone Comms max tokens <small>(${phL.phoneCommsMaxTokens.min}–${phL.phoneCommsMaxTokens.max})</small>`, `<input class="text_pole" type="number" min="${phL.phoneCommsMaxTokens.min}" max="${phL.phoneCommsMaxTokens.max}" step="${phL.phoneCommsMaxTokens.step}" data-s="narrator.povHandoff.phoneCommsMaxTokens" value="${esc(ph.phoneCommsMaxTokens)}">`, `${tip('Token budget for voice guidance added to each phone AI comms call. Txt Voice already present in the cast sheet is not duplicated.', { cost: '0 tokens when blank' })} ${rst('narrator.povHandoff.phoneCommsMaxTokens', 'Phone Comms max tokens')}`)}
+          ${chk(`<input type="checkbox" data-s="narrator.povHandoff.autoDetectHeader" ${ph.autoDetectHeader ? 'checked' : ''}>`, 'Auto-detect POV shift headers', `${tip('When active POV is unlocked, detects standalone **[POV Name]** or [POV: Name] headers in replies (explicit <pov> marks still win).', { cost: '0 tokens' })} ${rst('narrator.povHandoff.autoDetectHeader', 'auto-detect POV shift headers')}`)}
+        </div>
+        ${advGroup('narrator-pov-adv', 'Advanced voice & POV handoff', `
+          <div class="phx-grid2">
+            ${chk(`<input type="checkbox" data-s="narrator.povHandoff.includePov" ${ph.includePov ? 'checked' : ''}>`, 'Include active POV fields', `${tip('Send the active POV character’s external and POV-only interiority fields in the narrator handoff.')} ${rst('narrator.povHandoff.includePov', 'include active POV fields')}`)}
+            ${chk(`<input type="checkbox" data-s="narrator.povHandoff.includePresent" ${ph.includePresent ? 'checked' : ''}>`, 'Include present characters', `${tip('Send strictly external spoken voice and demeanor for non-POV characters in the scene (never POV-only fields).')} ${rst('narrator.povHandoff.includePresent', 'include present characters')}`)}
+            ${chk(`<input type="checkbox" data-s="narrator.povHandoff.includeUserAsPresent" ${ph.includeUserAsPresent ? 'checked' : ''}>`, 'Include user persona when present', `${tip('Allow your persona’s external spoken voice and demeanor when present and another character holds the active POV.')} ${rst('narrator.povHandoff.includeUserAsPresent', 'include user persona when present')}`)}
+            ${chk(`<input type="checkbox" data-s="narrator.povHandoff.usePersonaFallback" ${ph.usePersonaFallback ? 'checked' : ''}>`, 'Fall back to Psychology when blank', `${tip('Narrator only: when Overall demeanor or POV Internal world is blank, fall back to Psychology’s Outer persona or Inner world.', { cost: 'May inject tokens when Psychology is filled' })} ${rst('narrator.povHandoff.usePersonaFallback', 'Psychology fallback')}`)}
+            ${chk(`<input type="checkbox" data-s="narrator.povHandoff.phoneCommsInner" ${ph.phoneCommsInner ? 'checked' : ''}>`, 'Private inner cues in Phone Comms', `${tip('Include compact internal world, blind spots, self-image, and quirks as private writer cues on private phone comms. Never sent on public feeds or posts.')} ${rst('narrator.povHandoff.phoneCommsInner', 'private inner cues in Phone Comms')}`, { cls: 'phx-span2' })}
+            ${fld(pfx, 'narrator.povHandoff.maxPresent', `Max present characters <small>(${phL.maxPresent.min}–${phL.maxPresent.max})</small>`, `<input class="text_pole" type="number" min="${phL.maxPresent.min}" max="${phL.maxPresent.max}" step="${phL.maxPresent.step}" data-s="narrator.povHandoff.maxPresent" value="${esc(ph.maxPresent)}">`, `${tip('Maximum non-POV present characters included in the narrator handoff (0 disables present-character entries).')} ${rst('narrator.povHandoff.maxPresent', 'max present characters')}`)}
+            ${fld(pfx, 'narrator.povHandoff.phoneCommsMaxChars', `Phone Comms max characters <small>(${phL.phoneCommsMaxChars.min}–${phL.phoneCommsMaxChars.max})</small>`, `<input class="text_pole" type="number" min="${phL.phoneCommsMaxChars.min}" max="${phL.phoneCommsMaxChars.max}" step="${phL.phoneCommsMaxChars.step}" data-s="narrator.povHandoff.phoneCommsMaxChars" value="${esc(ph.phoneCommsMaxChars)}">`, `${tip('Maximum characters whose voice guidance may be included in a single phone AI comms call.')} ${rst('narrator.povHandoff.phoneCommsMaxChars', 'Phone Comms max characters')}`)}
+          </div>
+        `, { changed: countPovHandoffChanged(s, api, POV_HANDOFF_ADV_PATHS), openMap, simple })}
+      </div>
 
       <h4>📖 Story Queue &amp; context</h4>
       <div class="phx-grid2">
@@ -888,7 +956,7 @@ export function styleNoteIn(wrap, api) {
     }
     const m = api.state && api.state.memory && api.state.memory.mem;
     const cur = (m && m.currentPov) || '';
-    const ppl = Object.values((m && m.cast) || {}).filter(x => x && x.id && !x.pending && x.kind !== 'entity' && x.kind !== 'mystery');
+    const ppl = Object.values((m && m.cast) || {}).filter(x => x && x.id && !x.pending && x.kind !== 'entity' && x.kind !== 'mystery' && x.hideFromMe !== true && !(x.mystery && x.mystery.hideFromMe === true));
     wrap.querySelectorAll('[data-ui="activePov"]').forEach(povSel => {
         if (ae === povSel) return;
         povSel.innerHTML = `<option value="">(auto)</option>${ppl.map(x => `<option value="${esc(x.id)}" ${x.id === cur ? 'selected' : ''}>${esc(x.name || x.id)}</option>`).join('')}`;
@@ -916,7 +984,13 @@ function refreshAdvBadgesIn(wrap, api, s) {
         det.querySelectorAll('[data-cc-optprice]').forEach(el => { if (el.dataset && el.dataset.ccOptprice) optPrices.add(el.dataset.ccOptprice); });
         det.querySelectorAll('[data-cc-optint]').forEach(el => { if (el.dataset && el.dataset.ccOptint) optInts.add(el.dataset.ccOptint); });
         if (!pathSet.size && !ccSet.size && !optPrices.size && !optInts.size) return;
-        let n = countChanged(s, D, [...pathSet]);
+        const phPaths = [];
+        const otherPaths = [];
+        for (const p of pathSet) {
+            if (p.startsWith(POV_HANDOFF_PREFIX)) phPaths.push(p);
+            else otherPaths.push(p);
+        }
+        let n = countChanged(s, D, otherPaths) + countPovHandoffChanged(s, api, phPaths);
         for (const p of ccSet) {
             const cur = getByPath(s, p);
             if (cur === undefined) continue;
@@ -944,6 +1018,11 @@ export function syncSettingsContainer(wrap, api) {
     const s = api.S();
     const ae = typeof document !== 'undefined' ? document.activeElement : null;
     let normCb = null;
+    let normPh = null;
+    const readNormPh = () => {
+        if (!normPh) normPh = normalizePovHandoffSettings(s && s.narrator ? s.narrator.povHandoff : undefined);
+        return normPh;
+    };
     wrap.querySelectorAll('[data-s]').forEach(el => {
         const key = el.dataset.s;
         let v = getByPath(s, key);
@@ -951,6 +1030,17 @@ export function syncSettingsContainer(wrap, api) {
             if (!normCb) normCb = normalizeCallbackSettings(s && s.photos ? s.photos.callbacks : undefined);
             const ck = key.slice(17);
             if (hasOwn(normCb, ck)) v = normCb[ck];
+        } else if (key && key.startsWith(POV_HANDOFF_PREFIX)) {
+            const pk = key.slice(POV_HANDOFF_PREFIX.length);
+            const np = readNormPh();
+            if (hasOwn(np, pk)) v = np[pk];
+            if (key === 'narrator.povHandoff.tier' && typeof el.querySelectorAll === 'function') {
+                const labels = povTierLabels(s && s.narrator);
+                el.querySelectorAll('option').forEach(op => {
+                    const ov = typeof op.getAttribute === 'function' ? op.getAttribute('value') : op.value;
+                    if (ov && hasOwn(labels, ov) && op.textContent !== labels[ov]) op.textContent = labels[ov];
+                });
+            }
         }
         if (el.type === 'checkbox') {
             el.checked = key === 'phoneLook.externalFonts' ? isExternalFontsEnabled(v)
@@ -979,7 +1069,13 @@ export function syncSettingsContainer(wrap, api) {
     wrap.querySelectorAll('[data-coding-src]').forEach(el => { if (ae !== el) el.value = getByPath(s, 'ai.tiers.coding.source') || 'inherit'; });
     wrap.querySelectorAll('[data-coding-prof]').forEach(el => { if (ae !== el) el.value = getByPath(s, 'ai.tiers.coding.profileId') || ''; });
     wrap.querySelectorAll('[data-cc-set]').forEach(el => {
-        const v = getByPath(s, el.dataset.ccSet);
+        const ck = el.dataset.ccSet;
+        let v = getByPath(s, ck);
+        if (ck && ck.startsWith(POV_HANDOFF_PREFIX)) {
+            const pk = ck.slice(POV_HANDOFF_PREFIX.length);
+            const np = readNormPh();
+            if (hasOwn(np, pk)) v = np[pk];
+        }
         if (el.type === 'checkbox') el.checked = !!v;
         else if (ae !== el && v !== undefined) el.value = v ?? '';
     });
@@ -1156,7 +1252,7 @@ export function applySettingSideEffects(key, api, wrap, { onPhoneLookChange = nu
     if (/^(phoneLinesVisible|historyLines|readReceipts|dateStamps|liveReveal|autoWeather|autoHackFx|flavorChats|fillerMode|imgBase|inline|showChip|inlineLast|enabled|narrator\.legacyTags|photos\.rollLibrary|photos\.callbacks\.badge)$/.test(key)) {
         api.rebuildEngine(); api.decorateAll(); api.refreshPopout();
     }
-    if (key === 'ai.pauseBackground' || /^feeds\.|^offscreenLife\.|^memories\.|^npcs\.offscreen|^events\.|^rules\.|^outreach\.|^automations\./.test(key)) {
+    if (key === 'ai.pauseBackground' || /^feeds\.|^offscreenLife\.|^memories\.|^npcs\.offscreen|^events\.|^rules\.|^outreach\.|^automations\.|^narrator\.povHandoff\./.test(key)) {
         if (api.redrawBudget) api.redrawBudget();
     }
 }
@@ -1281,7 +1377,23 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
                         v = Math.max(min, Math.min(max, isInt ? Math.round(v) : v));
                         if (fromChange) t.value = String(v);
                     }
+                } else if (key.startsWith(POV_HANDOFF_PREFIX)) {
+                    const pk = key.slice(POV_HANDOFF_PREFIX.length);
+                    if (hasOwn(POV_HANDOFF_LIMITS, pk)) {
+                        const { min, max } = POV_HANDOFF_LIMITS[pk];
+                        if (!fromChange && (v < min || v > max)) return true;
+                        v = Math.max(min, Math.min(max, Math.round(v)));
+                        if (v === 0) v = 0;
+                        if (fromChange) t.value = String(v);
+                    }
                 }
+            } else if (key === 'narrator.povHandoff.tier') {
+                const next = String(t.value || '').trim();
+                if (!POV_HANDOFF_TIERS.includes(next)) {
+                    if (fromChange) t.value = POV_HANDOFF_TIERS.includes(cur) ? cur : DEFAULT_POV_HANDOFF.tier;
+                    return true;
+                }
+                v = next;
             } else {
                 v = t.value;
             }
@@ -1301,7 +1413,28 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
         }
         if (t.dataset.ui === 'activePov') {
             const M = api.state.memory;
-            if (M && M.mem) { M.mem.currentPov = t.value; M.mem.povFromMesId = null; M.save(); api.updateInjection(); onSync(); }
+            if (M && M.mem) {
+                if (typeof api.setActivePov === 'function') {
+                    const before = typeof syncToken === 'function' ? syncToken() : null;
+                    const res = api.setActivePov(t.value, {});
+                    if (!res || !res.ok) {
+                        t.value = M.mem.currentPov || '';
+                        safeToast('warning', (res && res.error) || 'Could not update active POV.', api);
+                        return true;
+                    }
+                    if (before === null || syncToken() === before) onSync();
+                } else {
+                    const next = String(t.value || '');
+                    if (next) {
+                        const ch = (M.mem.cast && isSafeKey(next) && hasOwn(M.mem.cast, next)) ? M.mem.cast[next] : null;
+                        if (!ch || ch.pending || ch.kind === 'entity' || ch.kind === 'mystery' || ch.hideFromMe === true || (ch.mystery && ch.mystery.hideFromMe === true)) {
+                            t.value = M.mem.currentPov || '';
+                            return true;
+                        }
+                    }
+                    M.mem.currentPov = next; M.mem.povFromMesId = null; M.save(); api.updateInjection(); onSync();
+                }
+            }
             return true;
         }
         if (t.dataset.ui === 'povLocked') {
@@ -1377,8 +1510,8 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
             }
             if (isWxKey && typeof api.runWeather === 'function') api.runWeather(true);
             onSync();
-            if (typeof onOverrideClear === 'function') onOverrideClear(key);
             api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
+            if (typeof onOverrideClear === 'function') onOverrideClear(key);
             if (isWxKey && typeof onWeatherChange === 'function') onWeatherChange(key);
             if (key === 'phoneLook.popMode' || key === 'phoneLook') api.placePopout?.();
             if (/^phoneLook(\.|$)/.test(key) && key !== 'phoneLook.shortcut' && key !== 'phoneLook.popMode' && typeof onPhoneLookChange === 'function') onPhoneLookChange(key);
@@ -1395,13 +1528,19 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
             if (def === undefined && k === 'apps.allowedFlags') def = [];
             if (def === undefined && k.startsWith('phoneLook.')) def = getByPath(DEFAULT_PHONE_LOOK, k.slice(10));
             if (def === undefined && k.startsWith('photos.callbacks.')) def = getByPath(DEFAULT_PHOTO_CALLBACKS, k.slice(17));
+            if (def === undefined && k.startsWith(POV_HANDOFF_PREFIX)) def = getByPath(DEFAULT_POV_HANDOFF, k.slice(POV_HANDOFF_PREFIX.length));
             if (def === undefined && k === 'weather.autoWeatherAlerts') def = false;
             if (def === undefined) return;
             const copy = def && typeof def === 'object' ? JSON.parse(JSON.stringify(def)) : def;
             const hasChat = !!(api.state && api.state.memory && api.state.memory.mem);
             const inChatScope = hasChat && api.state.settingsScope === 'chat' && typeof api.ovClear === 'function';
             const raw = inChatScope && typeof api.rawSettings === 'function' ? api.rawSettings() : null;
-            const gVal = raw ? getByPath(raw, k) : undefined;
+            let gVal = raw ? getByPath(raw, k) : undefined;
+            if (raw && k.startsWith(POV_HANDOFF_PREFIX)) {
+                const pk = k.slice(POV_HANDOFF_PREFIX.length);
+                const gNorm = normalizePovHandoffSettings(raw.narrator ? raw.narrator.povHandoff : undefined);
+                if (hasOwn(gNorm, pk)) gVal = gNorm[pk];
+            }
             let usedSetPopMode = false;
             if (inChatScope && (gVal === undefined || valuesEqual(gVal, def))) {
                 api.ovClear(k.split('.'));
@@ -1525,8 +1664,8 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
             const d = wrap.querySelector('[data-lib-dirty]');
             if (ta && (!d || d.hidden)) ta.value = JSON.stringify(api.S().customLibrary || api.DEFAULT_LIBRARY, null, 1);
             onSync();
-            if (typeof onOverrideClear === 'function') onOverrideClear('');
             api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
+            if (typeof onOverrideClear === 'function') onOverrideClear('');
             if (hadPopModeOv || prevPopMode !== getByPath(api.S(), 'phoneLook.popMode')) api.placePopout?.();
             if (hadPhoneLookOv && typeof onPhoneLookChange === 'function') onPhoneLookChange('');
             if (wxChanged && typeof onWeatherChange === 'function') onWeatherChange('');
