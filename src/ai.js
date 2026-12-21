@@ -3,7 +3,7 @@
 //   profile – a Connection Manager profile (any API ST supports, own model/preset)
 //   custom  – any OpenAI-compatible URL + key + model (sent through ST's server, so no CORS problems)
 
-import { extractUsage } from './budget.js';
+import { AI_TIERS, MAX_RETRY_429, MAX_BACKOFF_MS, DEFAULT_BACKOFF_MS, extractUsage, resolveAiRoute, resolveTierPricing, trimPromptToChars } from './budget.js';
 
 const ctx = () => SillyTavern.getContext();
 let warnedStoryApi = false;
@@ -45,16 +45,137 @@ function finishOf(res, depth = 0) {
 const modelOf = (raw, fallback) => (raw && typeof raw === 'object' && ((typeof raw.model === 'string' && raw.model) || (raw.data && typeof raw.data === 'object' && typeof raw.data.model === 'string' && raw.data.model))) || fallback;
 const cleanKey = k => String(k).replace(/["\\\r\n]/g, '');
 
-/**
- * @param {{system:string,user:string}} p
- * @param {object} s extension settings
- * @param {{maxTokens?:number, signal?:AbortSignal, temperature?:number, route?:object, rawFinish?:boolean}} o
- * @returns {Promise<{text:string, finishReason:string, usage:object|null, source:string, model:string}>}
- */
-export async function callPhoneAI(p, s, o = {}) {
+export const MAX_RETRY_AFTER_MS = 30000;
+const RATE_LIMIT_MSG_RE = /\b429\b|too many requests|rate[\s_-]*limit(?:ed|ing)?|resource[\s_-]*exhausted|quota exceeded/i;
+
+function makeAbortError(message = 'Aborted', chatChanged = false) {
+    const err = new Error(message);
+    err.name = 'AbortError';
+    err.aborted = true;
+    if (chatChanged) err.chatChanged = true;
+    return err;
+}
+
+function checkAlive(signal, isStale) {
+    if (typeof isStale === 'function' && isStale()) throw makeAbortError('Chat changed', true);
+    if (signal && signal.aborted) throw makeAbortError('Aborted', false);
+}
+
+/** Detect HTTP 429 / provider rate-limit errors (never matches aborts or chat switches). */
+export function isRateLimitError(err) {
+    if (!err || err.name === 'AbortError' || err.chatChanged || err.aborted) return false;
+    const status = err.status ?? err.statusCode ?? (err.response && err.response.status) ?? (err.cause && (err.cause.status ?? err.cause.statusCode)) ?? (err.error && (err.error.status ?? err.error.code));
+    if (Number(status) === 429 || String(status || '').toUpperCase() === 'RESOURCE_EXHAUSTED') return true;
+    const code = String(err.code ?? (err.error && err.error.code) ?? '').toLowerCase();
+    if (code === '429' || code === 'rate_limit_exceeded' || code === 'too_many_requests' || code === 'resource_exhausted') return true;
+    const msg = String(err.message || err || '');
+    return RATE_LIMIT_MSG_RE.test(msg);
+}
+
+function readHeader(headers, name) {
+    if (!headers || typeof headers !== 'object') return undefined;
+    if (typeof headers.get === 'function') {
+        try { const v = headers.get(name); if (v != null) return v; } catch (e) { /* ignore */ }
+    }
+    const low = name.toLowerCase();
+    for (const k of Object.keys(headers)) {
+        if (k.toLowerCase() === low) return headers[k];
+    }
+    return undefined;
+}
+
+/** Parse a Retry-After hint (ms, seconds, or HTTP-date) from an error, capped to `maxMs`. Returns null if absent. */
+export function parseRetryAfterMs(err, { maxMs = MAX_RETRY_AFTER_MS, now = Date.now() } = {}) {
+    if (!err || typeof err !== 'object') return null;
+    const cap = Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Number.isFinite(Number(maxMs)) ? Number(maxMs) : MAX_RETRY_AFTER_MS));
+    const clamp = ms => Math.min(cap, Math.max(0, Math.round(ms)));
+    const directMs = err.retryAfterMs ?? readHeader(err.headers, 'retry-after-ms') ?? readHeader(err.response && err.response.headers, 'retry-after-ms');
+    if (directMs !== undefined && directMs !== null && String(directMs).trim() !== '' && Number.isFinite(Number(directMs))) {
+        return clamp(Number(directMs));
+    }
+    const raw = err.retryAfter ?? readHeader(err.headers, 'retry-after') ?? readHeader(err.response && err.response.headers, 'retry-after') ?? (err.cause && err.cause.retryAfter);
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+        const str = String(raw).trim();
+        if (/^\d+(?:\.\d+)?$/.test(str)) return clamp(Number(str) * 1000);
+        const dt = Date.parse(str);
+        if (Number.isFinite(dt)) return clamp(dt - now);
+    }
+    const msg = String(err.message || '');
+    const mm = /retry[\s_-]*after[:=\s]+(\d+(?:\.\d+)?)(?:\s*(ms|milliseconds?|minutes?|mins?|m|seconds?|secs?|s)\b)?/i.exec(msg);
+    if (mm) {
+        const val = Number(mm[1]);
+        const unit = (mm[2] || 's').toLowerCase();
+        if (Number.isFinite(val)) {
+            const mult = (unit === 'ms' || unit.startsWith('millisecond')) ? 1
+                : (unit === 'm' || unit.startsWith('min')) ? 60000
+                : 1000;
+            return clamp(val * mult);
+        }
+    }
+    return null;
+}
+
+/** Abort-aware delay helper with optional injectable `sleepFn(ms, signal)` for tests. */
+export async function sleepWithAbort(ms, signal = null, sleepFn = null) {
+    if (signal && signal.aborted) throw makeAbortError('Aborted', false);
+    const wait = Math.max(0, Math.round(Number(ms) || 0));
+    if (typeof sleepFn === 'function') {
+        await sleepFn(wait, signal);
+        if (signal && signal.aborted) throw makeAbortError('Aborted', false);
+        return;
+    }
+    if (wait <= 0) return;
+    await new Promise((resolve, reject) => {
+        const onAbort = () => { clearTimeout(timer); reject(makeAbortError('Aborted', false)); };
+        const timer = setTimeout(() => {
+            if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, wait);
+        if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+function keyToken(rawKey, keyIds) {
+    const k = String(rawKey || '').trim();
+    if (!k) return '';
+    if (keyIds) {
+        let id = keyIds.get(k);
+        if (!id) { id = `k${keyIds.size + 1}`; keyIds.set(k, id); }
+        return id;
+    }
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < k.length; i++) {
+        const ch = k.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+    }
+    return `h${h1.toString(36)}_${h2.toString(36)}`;
+}
+
+function endpointKey(cfg, keyIds = null) {
+    const src = (cfg && cfg.source) || 'main';
+    if (src === 'profile') return `profile:${String(cfg.profileId || '').trim()}`;
+    if (src === 'custom') return `custom:${String(cfg.customUrl || '').trim().replace(/\/+$/, '')}|${String(cfg.customModel || '').trim()}|${keyToken(cfg.customKey, keyIds)}`;
+    return 'main';
+}
+
+function annotateErr(err, cur, rateLimitRetries, fallbackChain, sentPrompt) {
+    if (!err || typeof err !== 'object' || !Object.isExtensible(err)) return;
+    try {
+        if (!err.source) err.source = cur.source || 'main';
+        if (cur.tier && !err.tier) err.tier = cur.tier;
+        err.rateLimitRetries = rateLimitRetries;
+        err.fallbackChain = fallbackChain.slice();
+        err.sentPrompt = sentPrompt;
+        err.profileOverridden = !!cur.profileOverridden;
+        err.profileChanged = !!(cur.profileChanged !== undefined ? cur.profileChanged : cur.profileOverridden);
+    } catch (e) { /* ignore non-writable error properties */ }
+}
+
+async function sendPhoneAIOnce(p, s, cfg, o) {
     const c = ctx();
     const baseAi = (s && s.ai) || {};
-    const cfg = o.route || baseAi;
     const maxTokens = Number(o.maxTokens) || Number(baseAi.maxTokens) || 1600;
     const messages = [{ role: 'system', content: p.system }, { role: 'user', content: p.user }];
     const source = cfg.source || 'main';
@@ -87,7 +208,18 @@ export async function callPhoneAI(p, s, o = {}) {
         const hint = 'Your main connection is a story-writing text model (NovelAI-style), which caps replies at a few hundred tokens and does not follow JSON or code instructions well. In Phone Sim settings, set “Phone AI source” to a Connection profile or custom endpoint that uses a chat/instruct model.';
         if (storyApi && !warnedStoryApi) { warnedStoryApi = true; try { toastr.warning(hint, 'Phone Sim', { timeOut: 15000 }); } catch (e) { /* no toastr */ } }
         try { raw = await c.generateRaw({ prompt: p.user, systemPrompt: p.system, responseLength: maxTokens, trimNames: false, ...(o.signal ? { signal: o.signal } : {}) }); }
-        catch (err) { if (storyApi && !(err && (err.name === 'AbortError' || err.chatChanged))) throw new Error(`${err.message || err}. ${hint}`); throw err; }
+        catch (err) {
+            if (storyApi && !(err && (err.name === 'AbortError' || err.chatChanged))) {
+                const wrapped = new Error(`${(err && err.message) || err}. ${hint}`, err && typeof err === 'object' ? { cause: err } : undefined);
+                if (err && typeof err === 'object') {
+                    for (const f of ['status', 'statusCode', 'code', 'headers', 'response', 'retryAfter', 'retryAfterMs']) {
+                        if (err[f] !== undefined) wrapped[f] = err[f];
+                    }
+                }
+                throw wrapped;
+            }
+            throw err;
+        }
     }
     const finishReason = finishOf(raw);
     const usage = extractUsage(raw);
@@ -100,6 +232,129 @@ export async function callPhoneAI(p, s, o = {}) {
         throw err;
     }
     return { text, finishReason, usage, source, model: usedModel };
+}
+
+function nextFallbackRoute(cur, s, kind, visitedTiers, visitedEndpoints, keyIds) {
+    let probe = cur;
+    for (let step = 0; step <= AI_TIERS.length; step++) {
+        const fbProf = String((probe && probe.fallbackProfileId) || '').trim();
+        if (fbProf && !visitedEndpoints.has(`profile:${fbProf}`)) {
+            return Object.assign({}, probe, {
+                source: 'profile', profileId: fbProf, usePreset: false,
+                customUrl: '', customModel: '', customKey: '',
+                inherited: false, inheritedFrom: '', profileOverridden: true, profileChanged: true,
+                pricing: resolveTierPricing(s, (probe && probe.tier) || kind, { useGlobalPricing: true }),
+                fallbackProfileId: '',
+            });
+        }
+        const fbTier = String((probe && probe.fallbackTier) || '').trim();
+        if (!fbTier || !AI_TIERS.includes(fbTier) || visitedTiers.has(fbTier)) return null;
+        visitedTiers.add(fbTier);
+        const cand = resolveAiRoute(s, kind, { tierOverride: fbTier });
+        if (!visitedEndpoints.has(endpointKey(cand, keyIds))) return cand;
+        probe = cand;
+    }
+    return null;
+}
+
+/**
+ * @param {{system:string,user:string}} p
+ * @param {object} s extension settings
+ * @param {{maxTokens?:number, signal?:AbortSignal, temperature?:number, route?:object, kind?:string, tierOverride?:string, profileIdOverride?:string, rawFinish?:boolean, sleep?:Function, isStale?:Function, maxRetryAfterMs?:number, onRetry?:Function, onFallback?:Function}} o
+ * @returns {Promise<{text:string, finishReason:string, usage:object|null, source:string, model:string, tier:string, rateLimitRetries:number, fallbackUsed:boolean, fallbackChain:string[], sentPrompt:{system:string,user:string}, profileOverridden:boolean, profileChanged:boolean, pricing:object|null}>}
+ */
+export async function callPhoneAI(p, s, o = {}) {
+    const baseAi = (s && s.ai) || {};
+    const kind = o.kind || 'other';
+    let initial;
+    if (o.route) {
+        initial = o.route;
+        const pidOv = typeof o.profileIdOverride === 'string' ? o.profileIdOverride.trim() : '';
+        if (pidOv && (initial.source !== 'profile' || initial.profileId !== pidOv)) {
+            initial = Object.assign({}, initial, {
+                source: 'profile', profileId: pidOv, usePreset: false,
+                customUrl: '', customModel: '', customKey: '',
+                inherited: false, inheritedFrom: '', profileOverridden: true, profileChanged: true,
+                pricing: resolveTierPricing(s, initial.tier || kind, { useGlobalPricing: true }),
+            });
+        }
+    } else if (o.tierOverride || o.profileIdOverride || o.kind) {
+        initial = resolveAiRoute(s, kind, { tierOverride: o.tierOverride, profileIdOverride: o.profileIdOverride });
+    } else {
+        initial = baseAi;
+    }
+    const maxRetryAfter = o.maxRetryAfterMs != null && Number.isFinite(Number(o.maxRetryAfterMs))
+        ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Number(o.maxRetryAfterMs)))
+        : MAX_RETRY_AFTER_MS;
+    const visitedTiers = new Set();
+    const visitedEndpoints = new Set();
+    const keyIds = new Map();
+    const fallbackChain = [];
+    const maxHops = AI_TIERS.length + 1;
+    let cur = initial;
+    let rateLimitRetries = 0;
+    let fallbackUsed = false;
+    let hops = 0;
+
+    while (true) {
+        checkAlive(o.signal, o.isStale);
+        if (cur.tier && !cur.profileOverridden) visitedTiers.add(cur.tier);
+        visitedEndpoints.add(endpointKey(cur, keyIds));
+        const maxPC = Math.max(0, Number(cur.maxPromptChars) || 0);
+        const curPrompt = maxPC > 0 ? trimPromptToChars(p, maxPC) : p;
+        const rawRetries = Number(cur.retry429);
+        const maxRetries = Number.isFinite(rawRetries) && rawRetries > 0 ? Math.min(MAX_RETRY_429, Math.floor(rawRetries)) : 0;
+        const hasBackoff = cur.backoffMs !== '' && cur.backoffMs != null && Number.isFinite(Number(cur.backoffMs)) && Number(cur.backoffMs) >= 0;
+        const baseBackoff = hasBackoff ? Math.min(MAX_BACKOFF_MS, Math.round(Number(cur.backoffMs))) : DEFAULT_BACKOFF_MS;
+        let lastErr = null;
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            checkAlive(o.signal, o.isStale);
+            try {
+                const res = await sendPhoneAIOnce(curPrompt, s, cur, o);
+                checkAlive(o.signal, o.isStale);
+                return Object.assign(res, {
+                    tier: cur.tier || '',
+                    rateLimitRetries,
+                    fallbackUsed,
+                    fallbackChain,
+                    sentPrompt: curPrompt,
+                    profileOverridden: !!cur.profileOverridden,
+                    profileChanged: !!(cur.profileChanged !== undefined ? cur.profileChanged : cur.profileOverridden),
+                    pricing: cur.pricing || null,
+                });
+            } catch (err) {
+                checkAlive(o.signal, o.isStale);
+                if (!isRateLimitError(err)) {
+                    annotateErr(err, cur, rateLimitRetries, fallbackChain, curPrompt);
+                    throw err;
+                }
+                lastErr = err;
+                if (attempt < maxRetries) {
+                    const ra = parseRetryAfterMs(err, { maxMs: maxRetryAfter });
+                    const delay = ra !== null ? ra : Math.min(MAX_BACKOFF_MS, Math.round(baseBackoff * Math.pow(2, attempt)));
+                    rateLimitRetries += 1;
+                    if (typeof o.onRetry === 'function') {
+                        try { o.onRetry({ attempt: attempt + 1, maxRetries, delayMs: delay, tier: cur.tier || '', source: cur.source || 'main', retryAfter: ra !== null }); } catch (e) { /* ignore */ }
+                    }
+                    await sleepWithAbort(delay, o.signal, o.sleep);
+                    checkAlive(o.signal, o.isStale);
+                }
+            }
+        }
+        const next = hops < maxHops ? nextFallbackRoute(cur, s, kind, visitedTiers, visitedEndpoints, keyIds) : null;
+        if (!next) {
+            annotateErr(lastErr, cur, rateLimitRetries, fallbackChain, curPrompt);
+            throw lastErr;
+        }
+        hops += 1;
+        fallbackUsed = true;
+        const label = next.profileOverridden ? `profile:${next.profileId}` : (next.tier || next.source || 'main');
+        fallbackChain.push(label);
+        if (typeof o.onFallback === 'function') {
+            try { o.onFallback({ from: cur.tier || cur.source || 'main', to: label, hop: hops }); } catch (e) { /* ignore */ }
+        }
+        cur = next;
+    }
 }
 
 /** Pull the first JSON object out of a model reply (handles code fences, prose, trailing commas, smart quotes). */
@@ -209,6 +464,7 @@ export function redactSecrets(text, s = null) {
     };
     if (s && typeof s === 'object') {
         scanCfg(s.vision);
+        scanCfg(s.images);
         scanCfg(s.ai);
         const tiers = s.ai && s.ai.tiers;
         if (tiers && typeof tiers === 'object') for (const t of Object.values(tiers)) scanCfg(t);
@@ -219,7 +475,8 @@ export function redactSecrets(text, s = null) {
     }
     out = out
         .replace(/(\/\/)[^/\s:@]+:[^/\s@]+@/g, '$1[redacted]@')
-        .replace(/\b(Bearer)\s+[^\s"',;)]+/gi, '$1 [redacted]')
+        .replace(/\b(Bearer|Basic)\s+[^\s"',;)]+/gi, '$1 [redacted]')
+        .replace(/\b(authorization|proxy-authorization|x-api-key|api-key)\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?[^\s"',;)\r\n]+/gi, '$1: [redacted]')
         .replace(/([?&](?:key|api_key|apikey|token|access_token)=)[^&\s"'<>]+/gi, '$1[redacted]')
         .replace(/\b(?:sk|pk|rk|ghp|AIza)[A-Za-z0-9_-]{12,}\b/g, '[redacted]');
     return out;

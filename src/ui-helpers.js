@@ -308,6 +308,32 @@ export function advGroup(key, label, bodyHtml, { changed = 0, open = false, open
         + `<div class="phx-adv-body">${bodyHtml || ''}</div></details>`;
 }
 
+/** Update an existing `advGroup` `<details class="phx-adv">` changed-count badge in place. */
+export function setAdvBadge(det, count) {
+    if (!det) return;
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    if (det.classList) det.classList.toggle('has-changed', n > 0);
+    const sm = Array.from(det.children || []).find(ch => String(ch.tagName || '').toUpperCase() === 'SUMMARY');
+    if (!sm) return;
+    const kids = Array.from(sm.children || []);
+    let badge = kids.find(ch => ch.classList && ch.classList.contains('phx-adv-badge'));
+    const doc = det.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (n > 0) {
+        if (!badge && doc && typeof doc.createElement === 'function' && typeof sm.insertBefore === 'function') {
+            badge = doc.createElement('span');
+            badge.className = 'phx-adv-badge';
+            const hint = kids.find(ch => ch.classList && ch.classList.contains('phx-adv-hint')) || null;
+            sm.insertBefore(badge, hint);
+        }
+        if (badge) {
+            if (badge.dataset) badge.dataset.advChanged = String(n);
+            badge.textContent = `· ${n} changed`;
+        }
+    } else if (badge && typeof badge.remove === 'function') {
+        badge.remove();
+    }
+}
+
 /**
  * Render a keyboard-accessible per-field `↺` reset-to-default button.
  * Uses `data-sreset` so it never collides with character-wipe `data-reset` buttons.
@@ -370,7 +396,7 @@ function scrollKey(el, counts) {
     return `${base}#${occ}`;
 }
 
-const FOCUS_ATTRS = ['data-focus-key', 'data-s', 'data-path', 'data-f', 'data-r', 'data-ui', 'data-dkey', 'data-sreset', 'name'];
+const FOCUS_ATTRS = ['data-focus-key', 'data-s', 'data-path', 'data-f', 'data-r', 'data-ui', 'data-dkey', 'data-sreset', 'data-aperm', 'data-alim', 'data-wd', 'data-wd-hex', 'data-ae', 'data-cc-set', 'data-cc-optprice', 'data-cc-optint', 'data-cc-temp', 'data-cc-tier', 'name'];
 const attrToDataset = attr => attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 function readAttr(el, attr) {
     if (!el) return '';

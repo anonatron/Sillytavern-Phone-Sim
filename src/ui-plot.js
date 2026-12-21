@@ -5,13 +5,27 @@ import { EVENT_PLACES, EVENT_TYPES, EVENT_OUTPUTS, EVENT_MODES, TIMING_KINDS, EV
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { renderRulesTab, suggestRulesFlow, recentPhotoSharesHtml } from './ui-rules.js';
 import { newRule } from './rules.js';
+import { isSubscriptionCadence, appSourceIdOf, MIN_AUTOMATION_TOKENS, MAX_AUTOMATION_TOKENS, MIN_SUB_TURNS, MIN_SUB_DAYS } from './app-bridge.js';
 import { estBadge, estTitle } from './ui-budget.js';
 import { captureUiState, restoreUiState } from './ui-helpers.js';
-import { explainAutomation, explainAutomationHtml, confirmDialog } from './ui-studio.js';
+import { explainAutomation, explainAutomationHtml, confirmDialog, redactForAuthor, containsHiddenSpoiler, hiddenMysteryIds } from './ui-studio.js';
+import { safeOwnerRef } from './ui-app-preview.js';
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
-const badNum = t => String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
+const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const CF_FIELDS = new Set(['enabled', 'maxTokens', 'every', 'unit', 'name', 'space', 'who', 'tokens', 'prompt']);
+const REDACTED_TEXT = '[Hidden — spoiler-safe mystery]';
+const badNum = t => !!(t && t.validity && t.validity.badInput) || String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
+const isDayUnit = u => u === 'days' || u === 'day' || u === 'storyDays';
+const appBadgeHtml = (appId, isSub = false, maxTokens = 0, m = null, about = []) => {
+    const safeApp = (m && appId) ? redactForAuthor(m, appId, { aboutId: about, includeSecretNames: true }) : appId;
+    return [
+        isSub ? '<span class="phx-badge phx-badge-app" data-sub-badge>📬 newsletter</span>' : '',
+        appId ? `<span class="phx-badge phx-badge-app" data-app-badge="${esc(safeApp)}" title="Created by custom app ${esc(safeApp)}">📲 ${esc(safeApp)}</span>` : '',
+        Number(maxTokens) > 0 ? `<span class="phx-badge phx-badge-est" title="Hard token cap">≤${esc(Math.round(Number(maxTokens)))} tok</span>` : '',
+    ].filter(Boolean).join(' ');
+};
 
 /* ------------------------------------------------------------------ World */
 export function renderWorldTab(host, api, ui) {
@@ -99,7 +113,26 @@ export function renderEventsTab(host, api, ui) {
         const snap = captureUiState(host);
         const ev = m.events.find(x => x.id === sel);
         const env = api.eventEnv(); const rows = api.automationRows(); const A = s.automations || {};
-        const group = (kind, title, sub) => { const list = rows.filter(r => r.kind === kind); if (!list.length) return ''; return `<div class="phx-autogrp"><small class="phx-dim">${title}${sub ? ' · ' + sub : ''}</small>${list.map(r => { const key = kind === 'event' ? r.id : kind + ':' + r.id; return `<div class="phx-cast-item ${key === sel ? 'is-on' : ''} ${r.on ? '' : 'is-off'}" data-evsel="${esc(key)}"><span class="phx-gico">${esc(r.icon)}</span><span>${esc(r.name)}<small>${esc(r.when)}</small><small class="phx-dim">${esc(r.on ? r.status : 'off')}${r.runs ? ` · ran ${esc(r.runs)}×` : ''}</small></span></div>`; }).join('')}</div>`; };
+        const group = (kind, title, sub) => {
+            const list = rows.filter(r => r.kind === kind);
+            if (!list.length) return '';
+            return `<div class="phx-autogrp"><small class="phx-dim">${title}${sub ? ' · ' + sub : ''}</small>${list.map(r => {
+                const key = kind === 'event' ? r.id : kind + ':' + r.id;
+                const raw = kind === 'event' ? (m.events || []).find(x => x && x.id === r.id)
+                    : kind === 'rule' ? (m.rules || []).find(x => x && x.id === r.id)
+                    : null;
+                const srcApp = r.sourceAppId || appSourceIdOf(raw);
+                const maxTok = Number(r.maxTokens) || (raw ? (Number(raw.maxTokens) || 0) : 0);
+                const about = raw && srcApp ? hiddenMysteryIds(m, kind === 'event' ? [...(raw.targets || []), raw.source && raw.source.owner] : [raw.scope && raw.scope.kind === 'profile' ? raw.scope.id : '', raw.source && raw.source.owner]) : [];
+                const dispName = srcApp ? redactForAuthor(m, r.name, { aboutId: about, includeSecretNames: true }) : r.name;
+                const dispWhen = srcApp ? redactForAuthor(m, r.when, { aboutId: about, includeSecretNames: true }) : r.when;
+                const badges = srcApp ? `<span class="phx-row" style="gap:3px;margin-top:2px">${appBadgeHtml(srcApp, false, maxTok, m, about)}</span>` : '';
+                return `<div class="phx-cast-item ${key === sel ? 'is-on' : ''} ${r.on ? '' : 'is-off'}" data-evsel="${esc(key)}"><span class="phx-gico">${esc(r.icon)}</span><span>${esc(dispName)}${badges}<small>${esc(dispWhen)}</small><small class="phx-dim">${esc(r.on ? r.status : 'off')}${r.runs ? ` · ran ${esc(r.runs)}×` : ''}</small></span></div>`;
+            }).join('')}</div>`;
+        };
+        const cadAll = api.cadenceList();
+        const cadOn = cadAll.filter(c => c && c.enabled && !c.paused).length;
+        const subCount = cadAll.filter(isSubscriptionCadence).length;
         host.innerHTML = `<div class="phx-cast">
       <div class="phx-cast-list">
         <div class="phx-row"><button class="menu_button" data-ev="new">＋ New</button><select class="text_pole" data-evtpl style="flex:1"><option value="">From a template…</option>${EVENT_TEMPLATES.map((t, i) => `<option value="${i}">${esc(t.name)}</option>`).join('')}</select></div>
@@ -111,7 +144,7 @@ export function renderEventsTab(host, api, ui) {
         ${group('event', '📣 Events', 'story moments with their own triggers')}
         ${group('rule', '⚡ Rules', 'small routine beats, photo shares, flags')}
         <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ev="newrule">＋ New rule</button><button type="button" class="menu_button phx-mini" data-ev="suggestrules" title="${esc(estTitle(api, 'suggest'))}">✨ Suggest rules</button></div>
-        <div class="phx-autogrp"><small class="phx-dim">🔁 App activity · keeps apps and group chats alive</small><div class="phx-cast-item ${sel === '__cadence' ? 'is-on' : ''}" data-evsel="__cadence"><span class="phx-gico">🔁</span><span>App activity<small>${api.cadenceList().filter(c => c.enabled).length} on · networks / groups every N messages</small></span></div></div>
+        <div class="phx-autogrp"><small class="phx-dim">🔁 App activity · keeps apps and group chats alive</small><div class="phx-cast-item ${sel === '__cadence' ? 'is-on' : ''}" data-evsel="__cadence"><span class="phx-gico">🔁</span><span>App activity<small>${cadOn} on${subCount ? ` · ${subCount} newsletter${subCount === 1 ? '' : 's'}` : ''} · networks / groups every N messages</small></span></div></div>
         ${group('outreach', '📤 Outreach', 'includes disabled · edit on profile')}
         ${recentPhotoSharesHtml(m)}
         ${(m.eventLog || []).length ? `<details data-dkey="ev-fired"><summary>Fired (${m.eventLog.length})</summary>${m.eventLog.slice(-15).reverse().map(l => `<div class="phx-evlog"><b>${esc(l.name)}</b> <small>turn ${esc(l.turn)}</small><br><small>${esc(l.summary)}</small> <button class="menu_button phx-mini" data-evundo="${esc(l.id)}">↶ Undo</button></div>`).join('')}</details>` : ''}
@@ -141,25 +174,84 @@ export function renderEventsTab(host, api, ui) {
         const L = api.cadenceList(); const apps = appList();
         const spaces = [...apps.map(a => [a.id, `${a.icon || ''} ${a.label}`]), ...(e.GROUPS || []).map(g => ['grp:' + g.name, '💬 ' + g.name])];
         const whos = [['ai', '✨ AI picks who (every N turns)'], ...(m.networks || []).map(n => ['net:' + n.id, '🕸 ' + n.name]), ...(e.GROUPS || []).map(g => ['grp:' + g.name, '💬 ' + g.name])];
-        return `<h4>🔁 App activity</h4><small>Keep apps and group chats alive without writing events: every N of your messages, a network, a group chat's members, or whoever the AI picks engage in one place (post, reply, react) about what is happening now. Each row has its own token limit. Counting starts at the next message after you add a row.</small>
-        ${L.map(c => `<div class="phx-cadrow" data-cad="${esc(c.id)}">
+        return `<h4>🔁 App activity &amp; newsletters</h4><small>Keep apps and group chats alive without writing events: every N of your messages, a network, a group chat's members, or whoever the AI picks engage in one place (post, reply, react) about what is happening now. App-created newsletter subscriptions also appear here with their hard token cap. Counting starts at the next message after you add a row.</small>
+        ${L.map(c => {
+            const isSub = isSubscriptionCadence(c);
+            const srcApp = appSourceIdOf(c);
+            const on = !!c.enabled && !c.paused;
+            const isDay = isDayUnit(c.unit);
+            const about = hiddenMysteryIds(m, [c.target, c.owner, c.who, c.source && c.source.owner]);
+            const canJumpApp = !!(srcApp && !containsHiddenSpoiler(m, srcApp, { aboutId: about, includeSecretNames: true }));
+            if (isSub) {
+                const rawName = String(c.name || c.label || c.id || 'Newsletter');
+                const nameHid = containsHiddenSpoiler(m, rawName, { aboutId: about, includeSecretNames: true });
+                const safeName = nameHid ? REDACTED_TEXT : rawName;
+                const rawPrompt = String(c.prompt || '');
+                const promptHid = containsHiddenSpoiler(m, rawPrompt, { aboutId: about, includeSecretNames: true });
+                const safePrompt = promptHid ? REDACTED_TEXT : rawPrompt;
+                const whoLabel = safeOwnerRef(m, c.target || c.owner || c.who);
+                const hardCap = Number(c.maxTokens) || Number(c.tokens) || 600;
+                const minEvery = isDay ? MIN_SUB_DAYS : MIN_SUB_TURNS;
+                return `<div class="phx-cadrow phx-cadrow-sub${on ? '' : ' is-off'}" data-cad="${esc(c.id)}" data-cad-sub="1">
+                  <div class="phx-row" style="margin-bottom:4px">
+                    <b style="flex:1">${esc(safeName)}</b>
+                    ${appBadgeHtml(srcApp, true, hardCap, m, about)}
+                    <span class="phx-badge ${on ? 'phx-badge-act' : 'phx-badge-warn'}">${on ? 'active' : 'paused'}</span>
+                    ${canJumpApp ? `<button type="button" class="menu_button phx-mini" data-jump="apps:apps:${esc(srcApp)}">📲 App</button>` : ''}
+                  </div>
+                  <small class="phx-dim">${whoLabel ? `Subscriber: <b>${esc(whoLabel)}</b> · ` : ''}Channel: <b>${esc(c.channel || c.space || 'mail')}</b> · every ${esc(c.every)} ${isDay ? (Number(c.every) === 1 ? 'story day' : 'story days') : 'messages'}</small>
+                  <div class="phx-grid2" style="margin-top:4px">
+                    <label>Name <input class="text_pole" data-cf="name"${nameHid ? ' data-cf-redacted="1"' : ''} value="${esc(safeName)}"></label>
+                    <label>Max tokens <small>(hard cap, ${MIN_AUTOMATION_TOKENS}–${MAX_AUTOMATION_TOKENS})</small><input class="text_pole" type="number" min="${MIN_AUTOMATION_TOKENS}" max="${MAX_AUTOMATION_TOKENS}" step="50" data-cf="maxTokens" value="${esc(hardCap)}"></label>
+                    <label>Every <input class="text_pole" type="number" min="${minEvery}" max="200" data-cf="every" value="${esc(c.every)}"></label>
+                    <label>Interval unit <select class="text_pole" data-cf="unit">${opt('turns', isDay ? 'days' : 'turns', `messages (min ${MIN_SUB_TURNS})`)}${opt('days', isDay ? 'days' : 'turns', `story days (min ${MIN_SUB_DAYS})`)}</select></label>
+                    <label class="phx-span2">Newsletter prompt <input class="text_pole" data-cf="prompt"${promptHid ? ' data-cf-redacted="1"' : ''} value="${esc(safePrompt)}" placeholder="What each issue covers"></label>
+                  </div>
+                  <details class="phx-sec" data-dkey="cad-trig-${esc(c.id)}" ${(c.triggers || []).length ? 'open' : ''}><summary><small>⏰ Only when… (${(c.triggers || []).length} triggers)</small></summary>${triggersBlock('cad:' + c.id, c, Object.assign(triggerOptions(api), { hint: 'Optional. When set, the newsletter only runs on its interval if these also hold.' }))}</details>
+                  <div class="phx-row">
+                    <button type="button" class="menu_button phx-mini" data-ev="subtoggle" data-id="${esc(c.id)}" data-on="${on ? '0' : '1'}">${on ? '⏸ Pause' : '▶ Resume'}</button>
+                    <button type="button" class="menu_button phx-mini" data-ev="cadrun" data-id="${esc(c.id)}">▶ Run now</button>
+                    <button type="button" class="menu_button phx-mini" data-ev="why" data-wk="cadence" data-wid="${esc(c.id)}">❓ Why?</button>
+                    <button type="button" class="menu_button phx-mini phx-red" data-ev="subunsub" data-id="${esc(c.id)}">Unsubscribe</button>
+                  </div>
+                  <div data-evwhy></div>
+                </div>`;
+            }
+            const cadHardMax = Number(c.maxTokens) > 0 ? Math.min(200000, Math.round(Number(c.maxTokens))) : 0;
+            const cadMax = cadHardMax > 0 ? cadHardMax : 200000;
+            const cadMin = cadHardMax > 0 ? Math.min(MIN_AUTOMATION_TOKENS, cadHardMax) : MIN_AUTOMATION_TOKENS;
+            const rawCadPrompt = String(c.prompt || '');
+            const cadPromptHid = !!srcApp && containsHiddenSpoiler(m, rawCadPrompt, { aboutId: about, includeSecretNames: true });
+            const safeCadPrompt = cadPromptHid ? REDACTED_TEXT : rawCadPrompt;
+            const srcHead = srcApp ? `<div class="phx-row" style="margin-bottom:4px">${appBadgeHtml(srcApp, false, c.maxTokens, m, about)}<span class="phx-badge ${on ? 'phx-badge-act' : 'phx-badge-warn'}">${on ? 'active' : 'paused'}</span><span style="flex:1"></span>${canJumpApp ? `<button type="button" class="menu_button phx-mini" data-jump="apps:apps:${esc(srcApp)}">📲 App</button>` : ''}</div>` : '';
+            return `<div class="phx-cadrow" data-cad="${esc(c.id)}">
+          ${srcHead}
           <div class="phx-grid2"><label>Where <select class="text_pole" data-cf="space">${spaces.map(([v, l]) => opt(v, c.space, l)).join('')}</select></label>
           <label>Who <select class="text_pole" data-cf="who">${whos.map(([v, l]) => opt(v, c.who, l)).join('')}</select></label>
           <label>Every <span class="phx-row"><input class="text_pole" type="number" min="1" max="200" data-cf="every" value="${esc(c.every)}" style="width:70px"> messages</span></label>
-          <label>Max tokens <input class="text_pole" type="number" min="100" max="200000" step="100" data-cf="tokens" value="${esc(c.tokens)}"></label>
-          <label class="phx-span2">Focus <small>(optional)</small><input class="text_pole" data-cf="prompt" value="${esc(c.prompt || '')}" placeholder="e.g. hype for Saturday's match"></label></div>
+          <label>Max tokens${cadHardMax > 0 ? ` <small>(hard cap ≤${esc(cadHardMax)})</small>` : ''} <input class="text_pole" type="number" min="${cadMin}" max="${cadMax}" step="50" data-cf="tokens" value="${esc(c.tokens)}"></label>
+          <label class="phx-span2">Focus <small>(optional)</small><input class="text_pole" data-cf="prompt"${cadPromptHid ? ' data-cf-redacted="1"' : ''} value="${esc(safeCadPrompt)}" placeholder="e.g. hype for Saturday's match"></label></div>
           <details class="phx-sec" data-dkey="cad-trig-${esc(c.id)}" ${(c.triggers || []).length ? 'open' : ''}><summary><small>⏰ Only when… (${(c.triggers || []).length} triggers)</small></summary>${triggersBlock('cad:' + c.id, c, Object.assign(triggerOptions(api), { hint: 'Optional. When set, the row only runs on its every-N message if these also hold.' }))}</details>
-          <div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-cf="enabled" ${c.enabled ? 'checked' : ''}> On</label><button class="menu_button phx-mini" data-ev="cadrun" data-id="${esc(c.id)}">▶ Run now</button><button type="button" class="menu_button phx-mini" data-ev="why" data-wk="cadence" data-wid="${esc(c.id)}">❓ Why?</button><button class="menu_button phx-mini phx-red" data-ev="caddel" data-id="${esc(c.id)}">✕ Remove</button></div>
-          <div data-evwhy></div></div>`).join('')}
+          <div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-cf="enabled" ${on ? 'checked' : ''}> On</label><button class="menu_button phx-mini" data-ev="cadrun" data-id="${esc(c.id)}">▶ Run now</button><button type="button" class="menu_button phx-mini" data-ev="why" data-wk="cadence" data-wid="${esc(c.id)}">❓ Why?</button><button class="menu_button phx-mini phx-red" data-ev="caddel" data-id="${esc(c.id)}">✕ Remove</button></div>
+          <div data-evwhy></div></div>`;
+        }).join('')}
         <button class="menu_button" data-ev="cadnew">＋ Add app activity</button>`;
     };
     const evForm = (ev, env) => {
         const c = ev.conditions, t = ev.timing;
+        const evSrcApp = appSourceIdOf(ev);
+        const evAbout = evSrcApp ? hiddenMysteryIds(m, [...(ev.targets || []), ev.source && ev.source.owner]) : [];
+        const evCanJumpApp = !!(evSrcApp && !containsHiddenSpoiler(m, evSrcApp, { aboutId: evAbout, includeSecretNames: true }));
+        const evNameHid = !!evSrcApp && containsHiddenSpoiler(m, ev.name || '', { aboutId: evAbout, includeSecretNames: true });
+        const evSafeName = evNameHid ? REDACTED_TEXT : (ev.name || '');
+        const evPromptHid = !!evSrcApp && containsHiddenSpoiler(m, ev.prompt || '', { aboutId: evAbout, includeSecretNames: true });
+        const evSafePrompt = evPromptHid ? REDACTED_TEXT : (ev.prompt || '');
+        const evSafeWhy = ev.why ? (evSrcApp ? redactForAuthor(m, ev.why, { aboutId: evAbout, includeSecretNames: true }) : ev.why) : '';
         let due = ''; try { due = isDueText(ev, env); } catch (x) { /* ignore */ }
         const legacy = !!(c.keywords || c.location || c.weather || c.requires || (c.chars || []).length);
         const what = `<label>Tell the AI what you want <small>(plain words; it fills every section below, and you can edit anything after)</small><textarea class="text_pole" rows="2" data-evdir placeholder="e.g. when it storms and Alex isn't in the scene, the hero network's group chat gets nervous about the gate">${esc(ui.evDir || '')}</textarea></label>
       <div class="phx-row"><button class="menu_button" data-ev="fill">✨ Fill from my direction</button></div>
-      <label>What happens <small>({{target}} = who it's about, {{pov}} = the current phone)</small><textarea class="text_pole" rows="3" data-e="prompt">${esc(ev.prompt)}</textarea></label>
+      <label>What happens <small>({{target}} = who it's about, {{pov}} = the current phone)</small><textarea class="text_pole" rows="3" data-e="prompt"${evPromptHid ? ' data-e-redacted="1"' : ''}>${esc(evSafePrompt)}</textarea></label>
       <label>Linked plot arc <small>(optional; groups this event on the Plot Arcs board)</small><select class="text_pole" data-e="arcId"><option value="">(none)</option>${(m.quests || []).map(q => opt(q.id, ev.arcId || '', q.name || q.id)).join('')}</select></label>`;
         const when = `${triggersBlock('ev:' + ev.id, ev, Object.assign(triggerOptions(api), { hint: 'Triggers are checked before each of your messages. With none, the timing below decides.' }))}
       <div class="phx-grid2">
@@ -213,8 +305,9 @@ export function renderEventsTab(host, api, ui) {
       </div><small class="phx-dim">When this comes due on the same message as other automations, they share one call (see "One call per message" on the left).</small>`;
         const summ = (ev.triggers || []).length ? (ev.triggers || []).length + ' triggers' : (TIMING_KINDS.find(x => x[0] === t.kind) || ['', ''])[1];
         return `
-      <div class="phx-row"><label style="flex:1">Name <input class="text_pole" data-e="name" value="${esc(ev.name)}"></label><label class="checkbox_label"><input type="checkbox" data-e="enabled" ${ev.enabled ? 'checked' : ''}> On</label></div>
-      <small class="phx-evstat">${esc(due)}</small>${ev.why ? `<small class="phx-dim"> · idea: ${esc(ev.why)}</small>` : ''}
+      ${evSrcApp ? `<div class="phx-row" style="margin-bottom:4px">${appBadgeHtml(evSrcApp, false, ev.maxTokens, m, evAbout)}<small class="phx-dim" style="flex:1">Created by custom app</small>${evCanJumpApp ? `<button type="button" class="menu_button phx-mini" data-jump="apps:apps:${esc(evSrcApp)}">📲 Open app</button>` : ''}</div>` : ''}
+      <div class="phx-row"><label style="flex:1">Name <input class="text_pole" data-e="name"${evNameHid ? ' data-e-redacted="1"' : ''} value="${esc(evSafeName)}"></label><label class="checkbox_label"><input type="checkbox" data-e="enabled" ${ev.enabled ? 'checked' : ''}> On</label></div>
+      <small class="phx-evstat">${esc(due)}</small>${evSafeWhy ? `<small class="phx-dim"> · idea: ${esc(evSafeWhy)}</small>` : ''}
       ${sec('what', '✏️ What happens', what, true)}
       ${sec('when', `⏰ When <small>(${esc(summ)})</small>`, when, true)}
       ${sec('who', `👥 Who <small>(${(ev.targets || []).length ? ev.targets.length + ' picked' : 'AI picks'})</small>`, who)}
@@ -244,6 +337,29 @@ export function renderEventsTab(host, api, ui) {
         if (a === 'cadnew') { api.newCadence(); draw(); return; }
         if (a === 'newrule') { const r = newRule({ state: { armedTurn: m.turn || 0 } }); m.rules = m.rules || []; m.rules.push(r); sel = ui.eventSel = 'rule:' + r.id; save(); draw(); return; }
         if (a === 'ideas') { const out = await api.automationIdeas((host.querySelector('[data-ideadir]') || {}).value || ''); if (!alive()) return; if (out.length) sel = ui.eventSel = out[0].id; draw(); return; }
+        if (a === 'subtoggle') {
+            const id = String(b.dataset.id || '');
+            const nextOn = b.dataset.on === '1';
+            if (!id) return;
+            if (!nextOn && typeof api.unsubscribeApp === 'function') api.unsubscribeApp(id, { pause: true });
+            else if (typeof api.setAutomationOn === 'function') api.setAutomationOn('cadence|' + id, nextOn);
+            else {
+                const c = api.cadenceList().find(x => x && x.id === id);
+                if (c) { c.enabled = nextOn; c.paused = !nextOn; save(); }
+            }
+            if (api.redrawAutos) api.redrawAutos();
+            if (api.redrawBudget) api.redrawBudget();
+            draw(); return;
+        }
+        if (a === 'subunsub') {
+            const id = String(b.dataset.id || '');
+            if (!id) return;
+            if (!(await confirmDialog('Unsubscribe and remove this newsletter subscription? (Undoable in the app’s Activity Log.)', { okButton: 'Unsubscribe', cancelButton: 'Cancel' })) || !alive()) return;
+            if (typeof api.unsubscribeApp === 'function') api.unsubscribeApp(id);
+            if (api.redrawAutos) api.redrawAutos();
+            if (api.redrawBudget) api.redrawBudget();
+            draw(); return;
+        }
         if (a === 'caddel') { if (!(await confirmDialog('Remove this app activity row?')) || !alive()) return; const L = api.cadenceList(); const i = L.findIndex(x => x.id === b.dataset.id); if (i >= 0) L.splice(i, 1); save(); draw(); return; }
         if (a === 'cadrun') { await api.runCadenceNow(b.dataset.id); if (!alive()) return; draw(); return; }
         if (a === 'new') { const n = newEvent({ mode: s.events.mode, tokens: s.events.tokens, chance: s.events.chance, chanceStep: s.events.chanceStep, state: { armedTurn: m.turn || 0 } }); m.events.push(n); sel = ui.eventSel = n.id; save(); draw(); return; }
@@ -281,7 +397,11 @@ export function renderEventsTab(host, api, ui) {
         if (t.dataset.cf) {
             const row = t.closest('[data-cad]');
             const c = row && api.cadenceList().find(x => x.id === row.dataset.cad);
-            if (c) t.value = c[t.dataset.cf] ?? '';
+            if (c && CF_FIELDS.has(t.dataset.cf)) {
+                t.value = t.dataset.cf === 'maxTokens'
+                    ? (Number(c.maxTokens) || Number(c.tokens) || 600)
+                    : (c[t.dataset.cf] ?? '');
+            }
             return true;
         }
         const ev = cur(); if (!ev) return false;
@@ -316,43 +436,95 @@ export function renderEventsTab(host, api, ui) {
         if (t.dataset.cf) {
             const row = t.closest('[data-cad]'); const c = row && api.cadenceList().find(x => x.id === row.dataset.cad);
             if (c) {
-                if (t.type === 'number' && badNum(t)) { t.value = c[t.dataset.cf] ?? ''; return; }
-                c[t.dataset.cf] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; save();
+                const f = t.dataset.cf;
+                if (!CF_FIELDS.has(f)) return;
+                if (t.dataset.cfRedacted === '1' && t.value === REDACTED_TEXT) return;
+                if (t.type === 'number' && badNum(t)) { restoreEvNum(t); return; }
+                const isSub = isSubscriptionCadence(c);
+                let needDraw = false;
+                if (f === 'enabled') {
+                    c.enabled = !!t.checked;
+                    if (c.enabled) c.paused = false;
+                    else if (isSub) c.paused = true;
+                    needDraw = true;
+                } else if (f === 'maxTokens') {
+                    const v = Math.max(MIN_AUTOMATION_TOKENS, Math.min(MAX_AUTOMATION_TOKENS, Math.round(Number(t.value))));
+                    c.maxTokens = v; c.tokens = v; t.value = String(v);
+                    needDraw = true;
+                } else if (f === 'tokens') {
+                    const hardMax = Number(c.maxTokens) > 0 ? Math.min(200000, Math.round(Number(c.maxTokens))) : 0;
+                    const hi = hardMax > 0 ? hardMax : 200000;
+                    const lo = hardMax > 0 ? Math.min(MIN_AUTOMATION_TOKENS, hardMax) : MIN_AUTOMATION_TOKENS;
+                    const v = Math.max(lo, Math.min(hi, Math.round(Number(t.value))));
+                    c.tokens = v; t.value = String(v);
+                } else if (f === 'every') {
+                    const minE = isSub ? (isDayUnit(c.unit) ? MIN_SUB_DAYS : MIN_SUB_TURNS) : 1;
+                    const v = Math.max(minE, Math.min(200, Math.round(Number(t.value))));
+                    c.every = v; t.value = String(v);
+                    if (isSub) needDraw = true;
+                } else if (f === 'unit') {
+                    c.unit = t.value === 'days' ? 'days' : 'turns';
+                    if (isSub && c.unit === 'turns' && (Number(c.every) || 0) < MIN_SUB_TURNS) c.every = MIN_SUB_TURNS;
+                    needDraw = true;
+                } else if (f === 'name') {
+                    c.name = t.value; c.label = t.value;
+                    delete t.dataset.cfRedacted;
+                    needDraw = true;
+                } else {
+                    c[f] = String(t.value ?? '');
+                    if (f === 'prompt') delete t.dataset.cfRedacted;
+                }
+                save();
+                if (api.redrawAutos) api.redrawAutos();
+                if (['maxTokens', 'tokens', 'every', 'unit', 'enabled'].includes(f) && api.redrawBudget) api.redrawBudget();
+                if (needDraw) draw();
             }
             return;
         }
         const ev = cur(); if (!ev) return;
-        if (t.dataset.e === 'contextMessages' && String(t.value ?? '').trim() === '') { delete ev.contextMessages; save(); return; }
+        if (t.dataset.eRedacted === '1' && t.value === REDACTED_TEXT) return;
+        if (t.dataset.e === 'contextMessages' && String(t.value ?? '').trim() === '') {
+            delete ev.contextMessages;
+            if (appSourceIdOf(ev)) ev.userEdited = true;
+            save(); return;
+        }
         if (t.type === 'number' && badNum(t)) { restoreEvNum(t); return; }
         const val = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;
         let redraw = false;
-        if (t.dataset.e) {
+        let touched = false;
+        if (t.dataset.e && !BAD_KEYS.has(t.dataset.e)) {
             if (t.dataset.e === 'arcId') {
                 const prev = ev.arcId || '';
                 if (prev && prev !== val) { const pq = (m.quests || []).find(q => q && q.id === prev); if (pq && Array.isArray(pq.linkedEvents)) pq.linkedEvents = pq.linkedEvents.filter(x => x !== ev.id); }
                 if (val) { const nq = (m.quests || []).find(q => q && q.id === val); if (nq) nq.linkedEvents = [...new Set([...(nq.linkedEvents || []), ev.id])]; }
             }
             ev[t.dataset.e] = val;
+            delete t.dataset.eRedacted;
+            touched = true;
             if (t.dataset.e === 'enabled' && val) ev.state.delayedUntil = null;
             redraw = ['name', 'enabled', 'mode', 'recurring', 'type'].includes(t.dataset.e);
         }
-        if (t.dataset.t) { ev.timing[t.dataset.t] = val; if (t.dataset.t === 'kind') { ev.state.nextDue = null; redraw = true; } }
-        if (t.dataset.c) ev.conditions[t.dataset.c] = val;
-        if (t.dataset.ch) { ev.chain[t.dataset.ch] = val; redraw = t.dataset.ch === 'eventId'; }
-        if (t.dataset.etarget) ev.targets = t.checked ? [...new Set([...ev.targets, t.dataset.etarget])] : ev.targets.filter(x => x !== t.dataset.etarget);
-        if (t.dataset.eout) ev.outputs = t.checked ? [...new Set([...ev.outputs, t.dataset.eout])] : ev.outputs.filter(x => x !== t.dataset.eout);
-        if (t.dataset.eapp) ev.apps = t.checked ? [...new Set([...(ev.apps || []), t.dataset.eapp])] : (ev.apps || []).filter(x => x !== t.dataset.eapp);
-        if (t.dataset.emedia) { ev.media = Object.assign({ generate: false, where: 'ai', prompt: '' }, ev.media || {}); ev.media[t.dataset.emedia] = val; redraw = t.dataset.emedia === 'generate'; }
-        if (t.dataset.ephoto !== undefined) { const p = (ev.photos || [])[+t.dataset.ephoto]; if (p) { p[t.dataset.k] = val; if (t.dataset.k === 'id' && !p.desc) { const it = api.state.media.byId.get(val); if (it) { p.desc = it.desc || ''; redraw = true; } } } }
+        if (t.dataset.t && !BAD_KEYS.has(t.dataset.t)) { ev.timing[t.dataset.t] = val; touched = true; if (t.dataset.t === 'kind') { ev.state.nextDue = null; redraw = true; } }
+        if (t.dataset.c && !BAD_KEYS.has(t.dataset.c)) { ev.conditions[t.dataset.c] = val; touched = true; }
+        if (t.dataset.ch && !BAD_KEYS.has(t.dataset.ch)) { ev.chain[t.dataset.ch] = val; touched = true; redraw = t.dataset.ch === 'eventId'; }
+        if (t.dataset.etarget) { ev.targets = t.checked ? [...new Set([...ev.targets, t.dataset.etarget])] : ev.targets.filter(x => x !== t.dataset.etarget); touched = true; }
+        if (t.dataset.eout) { ev.outputs = t.checked ? [...new Set([...ev.outputs, t.dataset.eout])] : ev.outputs.filter(x => x !== t.dataset.eout); touched = true; }
+        if (t.dataset.eapp) { ev.apps = t.checked ? [...new Set([...(ev.apps || []), t.dataset.eapp])] : (ev.apps || []).filter(x => x !== t.dataset.eapp); touched = true; }
+        if (t.dataset.emedia && !BAD_KEYS.has(t.dataset.emedia)) { ev.media = Object.assign({ generate: false, where: 'ai', prompt: '' }, ev.media || {}); ev.media[t.dataset.emedia] = val; touched = true; redraw = t.dataset.emedia === 'generate'; }
+        if (t.dataset.ephoto !== undefined && t.dataset.k && !BAD_KEYS.has(t.dataset.k)) { const p = (ev.photos || [])[+t.dataset.ephoto]; if (p) { p[t.dataset.k] = val; touched = true; if (t.dataset.k === 'id' && !p.desc) { const it = api.state.media.byId.get(val); if (it) { p.desc = it.desc || ''; redraw = true; } } } }
         if (t.dataset.eout === 'app') redraw = true;
-        if (t.dataset.cchar) ev.conditions.chars = t.checked ? [...new Set([...ev.conditions.chars, t.dataset.cchar])] : ev.conditions.chars.filter(x => x !== t.dataset.cchar);
-        save(); if (redraw) draw(); else { const st = host.querySelector('.phx-evstat'); if (st) st.textContent = isDueText(ev, api.eventEnv()); }
+        if (t.dataset.cchar) { ev.conditions.chars = t.checked ? [...new Set([...ev.conditions.chars, t.dataset.cchar])] : ev.conditions.chars.filter(x => x !== t.dataset.cchar); touched = true; }
+        if (!touched) return;
+        if (appSourceIdOf(ev)) ev.userEdited = true;
+        save();
+        if (['enabled', 'mode', 'tokens'].includes(t.dataset.e) && api.redrawBudget) api.redrawBudget();
+        if (redraw) draw(); else { const st = host.querySelector('.phx-evstat'); if (st) st.textContent = isDueText(ev, api.eventEnv()); }
     };
     host.addEventListener('toggle', e0 => { const d = e0.target; if (d.matches && d.matches('details[data-sec]')) ui.evOpen = Object.assign({}, ui.evOpen, { [d.dataset.sec]: d.open }); }, true);
     bindTriggers(host, key => {
         const [kind, id] = [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];
         const holder = kind === 'ev' ? m.events.find(x => x.id === id) : kind === 'rule' ? (m.rules || []).find(x => x.id === id) : kind === 'cad' ? api.cadenceList().find(x => x.id === id) : null;
-        return { holder, save, redraw: () => { const y = host.scrollTop; draw(); host.scrollTop = y; } };
+        return { holder, save: () => { if (holder && (kind === 'ev' || kind === 'rule') && appSourceIdOf(holder)) holder.userEdited = true; save(); }, redraw: () => { const y = host.scrollTop; draw(); host.scrollTop = y; } };
     });
     if (ui.ruleScope) { const r = newRule({ name: 'New rule', scope: ui.ruleScope, state: { armedTurn: m.turn || 0 } }); m.rules = m.rules || []; m.rules.push(r); ui.ruleScope = null; sel = ui.eventSel = 'rule:' + r.id; save(); }
     if (ui.focusEvent !== undefined) { if (ui.focusEvent) sel = ui.eventSel = ui.focusEvent; ui.focusEvent = undefined; }

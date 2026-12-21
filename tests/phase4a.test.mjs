@@ -2003,7 +2003,10 @@ test('19. M8 & Nits 1-4: switcher roving tabindex, focus restoration, IME, Escap
     const ids = ['alice', 'bob', 'carol', 'dana', 'eli', 'fay'];
     const m = makeChat(ids);
     m.cast.fay.name = '👩‍💻 Fay';
-    m.phones.alice = { apps: [{ id: 'contacts', label: 'Custom Contacts', icon: '📇', color: '#123456', html: '<p>x</p>' }], feeds: {}, appState: {} };
+    m.phones.alice = { apps: [
+        { id: 'contacts', label: 'Custom Contacts', icon: '📇', color: '#123456', html: '<p>x</p>' },
+        { id: 'phxplot', label: 'Custom Plot', icon: '🎭', color: '#654321', html: '<p>y</p>' },
+    ], feeds: {}, appState: {} };
     IDX.rebuildEngine();
     IDX.unreadSummary();
     IDX.state.memory.addPublic('news', [{ title: 'N1' }]);
@@ -2074,14 +2077,21 @@ test('19. M8 & Nits 1-4: switcher roving tabindex, focus restoration, IME, Escap
     await new Promise(r => setTimeout(r, 10));
     assert.equal(swPop.hidden, true);
 
-    // Nit 4: editapp does not fall back to 'x-' + slug(raw) when on system screen 'contacts'.
+    // Nit 4: editapp opens 'contacts' directly (never 'x-contacts') and falls back to '__home' on excluded 'phxplot' (never 'x-phxplot').
     IDX.openPopout({ pov: 'alice', screen: 'contacts' });
     let openedEl = null;
     stCtx.callGenericPopup = async el => { openedEl = el; return true; };
     host.querySelector('[data-pop="editapp"]').dispatchEvent({ type: 'click' });
     assert.ok(openedEl);
-    assert.ok(openedEl.querySelector('[data-asel="__home"].is-on'));
+    assert.ok(openedEl.querySelector('[data-asel="contacts"].is-on'));
     assert.equal(openedEl.querySelector('[data-asel="x-contacts"].is-on'), null);
+
+    openedEl = null;
+    IDX.openPopout({ pov: 'alice', screen: 'phxplot' });
+    host.querySelector('[data-pop="editapp"]').dispatchEvent({ type: 'click' });
+    assert.ok(openedEl);
+    assert.ok(openedEl.querySelector('[data-asel="__home"].is-on'));
+    assert.equal(openedEl.querySelector('[data-asel="x-phxplot"].is-on'), null);
 });
 
 test('20. L1-L10 & Nits 6/8: profiles, calendar/guild, merge, shareFeeds, secrets, ckeys, lock, weather, misc', async () => {

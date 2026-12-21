@@ -72,6 +72,11 @@ export function ruleHolds(r, env) {
     if (o.mode === 'once' && (st.runs || 0) > 0) return { ok: false, why: 'already ran once' };
     if (o.mode === 'everyN' && st.lastTurn != null && env.turn - st.lastTurn < Math.max(1, Number(o.n) || 1)) return { ok: false, why: 'waiting between runs' };
     if (o.mode === 'perDay' && today >= Math.max(1, Number(o.n) || 1)) return { ok: false, why: 'daily limit reached' };
+    if (o.mode === 'perDay' && st.lastTurn != null) {
+        const isAppAi = !!(r.source && typeof r.source === 'object' && (r.source.appId || r.source.app) && ruleUsesAi(r));
+        const minGap = Math.max(Number(o.minTurns) > 1 ? Math.round(Number(o.minTurns)) : 0, isAppAi ? 2 : 0);
+        if (minGap > 1 && env.turn - st.lastTurn < minGap) return { ok: false, why: 'waiting between runs' };
+    }
     if (st.lastTurn === env.turn) return { ok: false, why: 'already ran this turn' };
     // conditions
     if (w.keywords && !matchKeywords(w.keywords, env.text, w.keywordMode)) return { ok: false, why: 'keywords not in the scene' };

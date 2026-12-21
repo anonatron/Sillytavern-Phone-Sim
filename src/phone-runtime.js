@@ -364,6 +364,67 @@ export function iframeMain() {
   }
   // custom apps run in a sandbox that SillyTavern's image headers block: pictures from SillyTavern are fetched here and handed over as data
   const IMG_CACHE = new Map();
+  const MAX_IMG_CACHE = 48;
+  const MAX_IMG_BYTES = 8 * 1024 * 1024;
+  const MAX_ALLOW_IMGS = 500;
+  const RASTER_EXT = /\.(?:png|jpe?g|gif|webp|avif|bmp)$/i;
+  const RASTER_MIME = /^image\/(?!svg)(?:png|jpe?g|gif|webp|avif|bmp)(?:\s*;|$)/i;
+  const RASTER_DATA = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,/i;
+  const BAD_IMG_RAW = /[\x00-\x1f\x7f]|\\|\.\.|%(?:2e|2f|5c|00|25(?:2e|2f|5c|00))/i;
+  function expectedParentOrigin() {
+    let o = '';
+    try { if (typeof window !== 'undefined' && window.origin && window.origin !== 'null') o = window.origin; } catch (e) {}
+    if (!o) { try { if (typeof location !== 'undefined' && location.origin && location.origin !== 'null') o = location.origin; } catch (e) {} }
+    if (!o) { try { if (parent && parent.location && parent.location.origin && parent.location.origin !== 'null') o = parent.location.origin; } catch (e) {} }
+    return o;
+  }
+  function detectRasterMime(bytes) {
+    if (!bytes || !bytes.length) return '';
+    const n = bytes.length;
+    if (n >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return 'image/png';
+    if (n >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+    if (n >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38 && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) return 'image/gif';
+    if (n >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+    if (n >= 12 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+      const br = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+      if (br === 'avif' || br === 'avis' || br === 'mif1') return 'image/avif';
+    }
+    if (n >= 14 && bytes[0] === 0x42 && bytes[1] === 0x4d) return 'image/bmp';
+    return '';
+  }
+  function encodeB64(bytes) {
+    if (typeof btoa === 'function') {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      return btoa(bin);
+    }
+    const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const b0 = bytes[i], b1 = i + 1 < bytes.length ? bytes[i + 1] : 0, b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      const t = (b0 << 16) | (b1 << 8) | b2;
+      out += abc[(t >> 18) & 63] + abc[(t >> 12) & 63] + (i + 1 < bytes.length ? abc[(t >> 6) & 63] : '=') + (i + 2 < bytes.length ? abc[t & 63] : '=');
+    }
+    return out;
+  }
+  function parseSafeSameOriginImg(url) {
+    if (typeof url !== 'string' || !url || url.length > 2048 || !/^https?:/i.test(url)) return null;
+    if (BAD_IMG_RAW.test(url)) return null;
+    let u; try { u = new URL(url); } catch (e) { return null; }
+    if (!u.origin || u.origin === 'null' || /^\/proxy(\/|$)/i.test(u.pathname)) return null;
+    let decP = '', decS = '';
+    try { decP = decodeURIComponent(u.pathname); decS = decodeURIComponent(u.search || ''); } catch (e) { return null; }
+    if (/[\x00-\x1f\x7f\\%]|\.\./.test(decP) || /[\x00-\x1f\x7f\\%]|\.\./.test(decS)) return null;
+    if (/\.svgz?(?:$|[?#&/])/i.test(decP) || /\.svgz?(?:$|[?#&/])/i.test(decS)) return null;
+    if (u.pathname === '/thumbnail') {
+      const f = u.searchParams.get('file') || '';
+      if (!f || /[/\\]|\.\.|[\x00-\x1f\x7f%]/.test(f) || !RASTER_EXT.test(f)) return null;
+    } else if (!RASTER_EXT.test(decP)) {
+      return null;
+    }
+    const exp = expectedParentOrigin();
+    return (exp && u.origin === exp) ? u : null;
+  }
   function allowSet(appFrame) {
     if (!appFrame._allowImgs) {
       let arr = []; try { arr = JSON.parse(appFrame.dataset.allowImgs || '[]'); } catch (e) { arr = []; }
@@ -371,28 +432,184 @@ export function iframeMain() {
     }
     return appFrame._allowImgs;
   }
-  function imgData(url, appFrame) {
-    if (typeof url !== 'string' || !/^https?:/i.test(url) || !appFrame) return Promise.resolve('');
-    let u; try { u = new URL(url); } catch (e) { return Promise.resolve(''); }
-    if (!u.origin || u.origin === 'null' || /^\/proxy(\/|$)/i.test(u.pathname)) return Promise.resolve('');
-    let same = false;
-    try { same = u.origin === location.origin; } catch (e) {}
-    if (!same) { try { same = !!(parent && parent.location && u.origin === parent.location.origin); } catch (e) {} }
-    if (!same || !allowSet(appFrame).has(u.href)) return Promise.resolve('');
-    const key = u.href;
-    if (!IMG_CACHE.has(key)) IMG_CACHE.set(key, fetch(key).then(r => r.ok ? r.blob() : null).then(b => !b || !/^image\/(?!svg)/i.test(b.type) ? '' : new Promise(res => { const fr = new FileReader(); fr.onload = () => res(String(fr.result || '')); fr.onerror = () => res(''); fr.readAsDataURL(b); })).catch(() => ''));
-    return IMG_CACHE.get(key);
+  function avatarSet(appFrame) {
+    if (!appFrame._avatarImgs) {
+      let arr = []; try { arr = JSON.parse((appFrame.dataset && appFrame.dataset.avatarImgs) || '[]'); } catch (e) { arr = []; }
+      appFrame._avatarImgs = new Set(Array.isArray(arr) ? arr : []);
+    }
+    return appFrame._avatarImgs;
   }
+  function appendAllowImg(appFrame, urls) {
+    if (!appFrame) return;
+    const set = allowSet(appFrame);
+    const avas = avatarSet(appFrame);
+    let changed = false;
+    (Array.isArray(urls) ? urls : [urls]).forEach(raw => {
+      const u = parseSafeSameOriginImg(raw);
+      if (!u) return;
+      if (set.has(u.href)) { set.delete(u.href); set.add(u.href); return; }
+      while (set.size >= MAX_ALLOW_IMGS) {
+        let victim = '';
+        for (const cur of set) { if (!avas.has(cur)) { victim = cur; break; } }
+        if (!victim) victim = set.values().next().value;
+        if (!victim) break;
+        set.delete(victim);
+      }
+      set.add(u.href); changed = true;
+    });
+    if (changed && appFrame.dataset) appFrame.dataset.allowImgs = JSON.stringify(Array.from(set));
+  }
+  function imgData(url, appFrame) {
+    if (!appFrame) return Promise.resolve('');
+    const u = parseSafeSameOriginImg(url);
+    if (!u || !allowSet(appFrame).has(u.href)) return Promise.resolve('');
+    const key = u.href;
+    if (IMG_CACHE.has(key)) {
+      const hit = IMG_CACHE.get(key);
+      IMG_CACHE.delete(key);
+      IMG_CACHE.set(key, hit);
+      return hit;
+    }
+    const job = Promise.resolve().then(() => fetch(key, { redirect: 'error' })).then(async r => {
+      if (!r || !r.ok || r.redirected || r.type === 'opaqueredirect') return '';
+      let hdrType = '';
+      if (r.headers && typeof r.headers.get === 'function') {
+        const cl = Number(r.headers.get('content-length'));
+        if (Number.isFinite(cl) && cl > MAX_IMG_BYTES) return '';
+        hdrType = String(r.headers.get('content-type') || '').trim();
+        if (hdrType && !RASTER_MIME.test(hdrType)) return '';
+      }
+      let bytes = null;
+      let rawMime = hdrType;
+      if (r.body && typeof r.body.getReader === 'function') {
+        const reader = r.body.getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const step = await reader.read();
+          if (!step || step.done) break;
+          const v = step.value;
+          const ch = v instanceof Uint8Array ? v : new Uint8Array(v.buffer || v, v.byteOffset || 0, v.byteLength != null ? v.byteLength : v.length);
+          total += ch.byteLength;
+          if (total > MAX_IMG_BYTES) { try { await reader.cancel(); } catch (e) {} return ''; }
+          chunks.push(ch);
+        }
+        bytes = new Uint8Array(total);
+        let off = 0;
+        for (const ch of chunks) { bytes.set(ch, off); off += ch.byteLength; }
+      } else if (typeof r.blob === 'function') {
+        const b = await r.blob();
+        if (!b || (Number.isFinite(b.size) && b.size > MAX_IMG_BYTES)) return '';
+        rawMime = String(b.type || hdrType || '').trim();
+        if (!RASTER_MIME.test(rawMime)) return '';
+        const buf = await b.arrayBuffer();
+        if (!buf || buf.byteLength > MAX_IMG_BYTES) return '';
+        bytes = new Uint8Array(buf);
+      } else {
+        return '';
+      }
+      rawMime = String(rawMime || '').trim().toLowerCase();
+      if (!RASTER_MIME.test(rawMime)) return '';
+      const cleanMime = rawMime.split(';')[0].trim().replace(/^image\/jpg$/, 'image/jpeg');
+      const sniffed = detectRasterMime(bytes);
+      if (!sniffed || sniffed !== cleanMime) return '';
+      const s = 'data:' + cleanMime + ';base64,' + encodeB64(bytes);
+      return RASTER_DATA.test(s) ? s : '';
+    }).catch(() => '').then(data => {
+      if (!data && IMG_CACHE.get(key) === job) IMG_CACHE.delete(key);
+      return data;
+    });
+    while (IMG_CACHE.size >= MAX_IMG_CACHE) IMG_CACHE.delete(IMG_CACHE.keys().next().value);
+    IMG_CACHE.set(key, job);
+    return job;
+  }
+  // track user interaction with nested custom-app iframes so onload scripts cannot spoof gestures
+  const frameGestureAt = new WeakMap();
+  const frameInteracted = new WeakSet();
+  const markAppFrame = el => {
+    if (el && el.tagName === 'IFRAME' && el.classList && el.classList.contains('qt-appframe')) {
+      frameInteracted.add(el);
+      frameGestureAt.set(el, Date.now());
+    }
+  };
+  window.addEventListener('blur', () => { markAppFrame(document.activeElement); setTimeout(() => markAppFrame(document.activeElement), 0); });
+  document.addEventListener('pointerdown', ev => { const f = ev && ev.target && ev.target.closest && ev.target.closest('iframe.qt-appframe'); if (f) markAppFrame(f); }, true);
+  const hostGestureFor = appFrame => {
+    const scr = appFrame.closest && appFrame.closest('.qt-screen');
+    const visible = !!(!scr || (scr.classList && scr.classList.contains('is-active')));
+    const focused = document.activeElement === appFrame;
+    const interacted = frameInteracted.has(appFrame);
+    const hasUa = !!(typeof navigator !== 'undefined' && navigator.userActivation);
+    const ua = hasUa && navigator.userActivation.isActive === true;
+    const at = frameGestureAt.get(appFrame) || 0;
+    const recent = at > 0 && (Date.now() - at) <= 10000;
+    const uaOk = visible && focused && interacted && ua;
+    const activated = hasUa ? uaOk : (visible && interacted && recent);
+    return { activated, focused, visible, interacted, userActivation: uaOk, hasUserActivationApi: hasUa, interactedAt: at };
+  };
+  const cleanGesture = g => {
+    if (g === true) return { active: true, at: 0, ageMs: 0, type: '', seq: 0 };
+    if (!g || typeof g !== 'object' || Array.isArray(g)) return { active: false, at: 0, ageMs: null, type: '', seq: 0 };
+    return { active: g.active === true, at: Number.isFinite(Number(g.at)) ? Number(g.at) : 0, ageMs: g.ageMs != null && Number.isFinite(Number(g.ageMs)) ? Number(g.ageMs) : null, type: String(g.type || '').slice(0, 20), seq: Number.isFinite(Number(g.seq)) ? Math.round(Number(g.seq)) : 0 };
+  };
   // messages from SillyTavern (replies) and from nested AI apps
   window.addEventListener('message', ev => {
     const d = ev.data; if (!d || typeof d !== 'object') return;
     if (d.phxImg || d.phxApp) {
+      if (ev.origin !== 'null') return;
       const appFrame = $$('iframe.qt-appframe').find(f => f.contentWindow && f.contentWindow === ev.source);
       if (!appFrame) return;
       if (d.phxImg) { const src = ev.source; const reqUrl = d.phxImg; imgData(reqUrl, appFrame).then(data => { try { src.postMessage({ phxImgUrl: reqUrl, data }, '*'); } catch (e) { /* frame gone */ } }); return; }
-      post('app', { appId: appFrame.dataset.appid || '', kind: String(d.phxApp), state: d.state, text: d.text, data: d.data }); return;
+      const kind = String(d.phxApp);
+      const appId = appFrame.dataset.appid || '';
+      if (!interactive) {
+        if (kind === 'rpc' && typeof d.requestId === 'string' && d.requestId) {
+          try { ev.source.postMessage({ phxAppRes: true, requestId: d.requestId.slice(0, 80), ok: false, code: 'inline_readonly', error: 'Open the pop-out phone to run interactive app actions.' }, '*'); } catch (e) { /* frame gone */ }
+        }
+        return;
+      }
+      const msg = { appId, kind, state: d.state, text: d.text, data: d.data, story: !!d.story };
+      if (kind === 'rpc') {
+        msg.requestId = typeof d.requestId === 'string' ? d.requestId.slice(0, 80) : '';
+        msg.method = typeof d.method === 'string' ? d.method.slice(0, 80) : '';
+        msg.payload = d.payload;
+        msg.gesture = cleanGesture(d.gesture);
+        msg.hostGesture = hostGestureFor(appFrame);
+      } else if (kind === 'console') {
+        const sec = String(d.section || '');
+        msg.level = String(d.level || 'log').slice(0, 16);
+        msg.message = String(d.message || '').slice(0, 600);
+        msg.section = (sec === 'js' || sec === 'html' || sec === 'shim') ? sec : '';
+        msg.line = Number(d.line) || 0;
+        msg.col = Number(d.col) || 0;
+        msg.stack = String(d.stack || '').slice(0, 1200);
+      } else if (kind === 'schedule' || kind === 'unschedule') {
+        msg.gesture = cleanGesture(d.gesture);
+        msg.hostGesture = hostGestureFor(appFrame);
+      }
+      post('app', msg); return;
     }
     if (ev.source !== parent) return;
+    if (d.phxAllowImg || d.phxRevokeImg || d.phxAppRes) {
+      if (!ev.origin || ev.origin === 'null') return;
+      const expOrigin = expectedParentOrigin();
+      if (!expOrigin || ev.origin !== expOrigin) return;
+      const targetId = String(d.appId || '');
+      const appFrame = targetId ? $$('iframe.qt-appframe').find(f => f.dataset.appid === targetId) : null;
+      if (!appFrame) return;
+      if (d.phxRevokeImg) {
+        appFrame._allowImgs = new Set();
+        appFrame._avatarImgs = new Set();
+        if (appFrame.dataset) { appFrame.dataset.allowImgs = '[]'; appFrame.dataset.avatarImgs = '[]'; }
+        return;
+      }
+      if (d.phxAllowImg) { appendAllowImg(appFrame, Array.isArray(d.urls) ? d.urls : [d.url]); return; }
+      if (Array.isArray(d.allowImgs) && d.allowImgs.length) appendAllowImg(appFrame, d.allowImgs);
+      if (appFrame.contentWindow) {
+        try { appFrame.contentWindow.postMessage({ phxAppRes: true, requestId: d.requestId, ok: !!d.ok, result: d.result, error: d.error, code: d.code }, '*'); } catch (e) { /* frame gone */ }
+      }
+      return;
+    }
     if (d.phxBadges) { applyBadgePayload(d.phxBadges); return; }
     if (d.phxSearch) { const out = $$('[data-results]').find(x => x.dataset.results === String(d.app || '')); if (out) out.innerHTML = (d.answer ? '<div class="qb-result" style="background:rgba(232,240,254,.95)"><div>' + escH(d.answer) + '</div></div>' : '') + (d.results || []).map(r => '<div class="qb-result"><small>' + escH(r.url || '') + '</small><b>' + escH(r.title || '') + '</b><div>' + escH(r.snippet || '') + '</div></div>').join(''); }
     if (d.phxCall) { if (cs.dataset.state === 'dial') { cs.dataset.transcript = d.transcript || ''; if (d.answered === false) { st0('No answer'); setTimeout(() => call.end('No answer'), 1200); } else call.answer(); } }
@@ -554,4 +771,397 @@ export function iframeMain() {
   if ($('.qt-screen.is-active[data-screen="chat"]')) startReveal();
   else if ($('.qt-screen.is-active[data-screen="lock"]')) { [400, 1500].forEach(t => setTimeout(buzz, t)); }
   try { parent.postMessage({ type: PHX.ready, id: PHX.id }, '*'); } catch (e) {}
+}
+
+// Runs INSIDE each sandboxed custom-app iframe (stringified). Must not reference outer-scope bindings.
+export function phxAppShim(boot, cfg) {
+  var PHX = boot;
+  window.PHX = PHX;
+  cfg = cfg || {};
+  var _now = Date.now;
+  var _uaObj = null, _uaGet = null;
+  try {
+    if (typeof navigator !== 'undefined' && navigator && navigator.userActivation) {
+      _uaObj = navigator.userActivation;
+      var _uaProto = Object.getPrototypeOf(_uaObj);
+      var _uaDesc = (_uaProto && Object.getOwnPropertyDescriptor(_uaProto, 'isActive')) || Object.getOwnPropertyDescriptor(_uaObj, 'isActive');
+      if (_uaDesc && typeof _uaDesc.get === 'function') _uaGet = _uaDesc.get;
+    }
+  } catch (e) { _uaObj = null; _uaGet = null; }
+  var readUa = function () {
+    if (!_uaObj) return false;
+    try { return _uaGet ? _uaGet.call(_uaObj) === true : _uaObj.isActive === true; } catch (e) { return false; }
+  };
+  var htmlStartLine = Number(cfg.htmlStartLine) > 0 ? Math.floor(Number(cfg.htmlStartLine)) : 0;
+  var jsStartLine = Number(cfg.jsStartLine) > 0 ? Math.floor(Number(cfg.jsStartLine)) : 0;
+  var mapLoc = function (rawLine, rawCol, stack) {
+    var ln = Number(rawLine) > 0 ? Math.floor(Number(rawLine)) : 0;
+    var cl = Number(rawCol) > 0 ? Math.floor(Number(rawCol)) : 0;
+    if (!ln && stack) {
+      var sm = /(?:about:srcdoc|<anonymous>):(\d+):(\d+)/.exec(String(stack));
+      if (sm) {
+        ln = parseInt(sm[1], 10) || 0;
+        if (!cl) cl = parseInt(sm[2], 10) || 0;
+      }
+    }
+    if (!ln) return { section: '', line: 0, col: cl };
+    if (!htmlStartLine && !jsStartLine) return { section: '', line: ln, col: cl };
+    if (jsStartLine > 0 && ln >= jsStartLine) return { section: 'js', line: ln - jsStartLine + 1, col: cl };
+    if (htmlStartLine > 0 && ln >= htmlStartLine) return { section: 'html', line: ln - htmlStartLine + 1, col: cl };
+    return { section: 'shim', line: ln, col: cl };
+  };
+  var slugId = function (s) { return String(s == null ? '' : s).toLowerCase().replace(/['"]/g, '').replace(/[^a-z0-9]+/g, '').slice(0, 40); };
+  var isBadKey = function (k) { return k === '__proto__' || k === 'constructor' || k === 'prototype'; };
+  var hasOwn = function (o, k) { return !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k); };
+  var SAFE_DATA_OR_BLOB = /^(?:data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=]+|blob:[^\s"'()\\\x00-\x1f]+)$/i;
+  var isSafeImgData = function (u) { return typeof u === 'string' && SAFE_DATA_OR_BLOB.test(u); };
+  var postParent = function (msg) { try { parent.postMessage(msg, '*'); } catch (e) { /* detached */ } };
+
+  // 1. Bounded, rate-limited console & runtime error forwarding
+  var logWinStart = 0, logCount = 0;
+  var fmtVal = function (v) {
+    if (v == null) return String(v);
+    if (typeof v === 'string') return v.slice(0, 300);
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+    if (v instanceof Error) return (v.name ? v.name + ': ' : '') + String(v.message || v).slice(0, 300);
+    try {
+      var seen = typeof WeakSet === 'function' ? new WeakSet() : null;
+      return JSON.stringify(v, function (_k, x) {
+        if (x && typeof x === 'object' && seen) { if (seen.has(x)) return '[Circular]'; seen.add(x); }
+        if (typeof x === 'function') return '[Function]';
+        return x;
+      }).slice(0, 300);
+    } catch (e) {
+      try { return String(v).slice(0, 300); } catch (e2) { return '[Unprintable]'; }
+    }
+  };
+  var emitConsole = function (level, message, line, col, stack, section) {
+    try {
+      var now = _now();
+      if (now - logWinStart > 5000) { logWinStart = now; logCount = 0; }
+      if (++logCount > 40) return;
+      var sec = (section === 'js' || section === 'html' || section === 'shim') ? section : '';
+      postParent({
+        phxApp: 'console',
+        level: String(level || 'log').slice(0, 16),
+        message: String(message == null ? '' : message).slice(0, 500),
+        section: sec,
+        line: Number(line) || 0,
+        col: Number(col) || 0,
+        stack: String(stack || '').slice(0, 1000),
+      });
+    } catch (e) { /* never throw */ }
+  };
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('error', function (ev) {
+      try {
+        var err = ev && ev.error;
+        var st = err && err.stack;
+        var loc = mapLoc(ev && ev.lineno, ev && ev.colno, st);
+        emitConsole('error', (ev && ev.message) || fmtVal(err) || 'Script error', loc.line, loc.col, st, loc.section);
+      } catch (e) { /* */ }
+    });
+    window.addEventListener('unhandledrejection', function (ev) {
+      try {
+        var r = ev && ev.reason;
+        var st = r && r.stack;
+        var loc = mapLoc(0, 0, st);
+        emitConsole('error', 'Unhandled rejection: ' + fmtVal(r), loc.line, loc.col, st, loc.section);
+      } catch (e) { /* */ }
+    });
+  }
+  if (typeof console !== 'undefined' && console) {
+    var levels = (cfg.captureConsole || cfg.preview) ? ['error', 'warn', 'log', 'info'] : ['error', 'warn'];
+    levels.forEach(function (lv) {
+      var orig = typeof console[lv] === 'function' ? console[lv].bind(console) : null;
+      try {
+        console[lv] = function () {
+          var parts = [];
+          for (var i = 0; i < arguments.length && i < 8; i++) parts.push(fmtVal(arguments[i]));
+          emitConsole(lv, parts.join(' '), 0, 0, '');
+          if (orig) return orig.apply(console, arguments);
+        };
+      } catch (e) { /* read-only console */ }
+    });
+  }
+
+  // 2. Trusted user-gesture tracking (closure-private)
+  var lastGestureAt = 0, lastGestureType = '', gestureSeq = 0;
+  var onGesture = function (ev) {
+    if (!ev || ev.isTrusted !== true) return;
+    lastGestureAt = _now();
+    lastGestureType = String(ev.type || '');
+    gestureSeq++;
+  };
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    ['pointerdown', 'mousedown', 'touchstart', 'click', 'keydown', 'submit', 'change'].forEach(function (tp) {
+      window.addEventListener(tp, onGesture, true);
+    });
+  }
+  var gestureSnap = function () {
+    var now = _now();
+    var age = lastGestureAt > 0 ? Math.max(0, now - lastGestureAt) : null;
+    var ua = readUa();
+    if (ua && (age === null || age > 10000)) age = 0;
+    return { active: !!((age !== null && age <= 5000) || ua), at: lastGestureAt, ageMs: age, type: lastGestureType, seq: gestureSeq };
+  };
+
+  // 3. requestId Promise RPC + phxImg relay (closure-private)
+  var pending = Object.create(null), pendingCount = 0, reqSeq = 0;
+  var defaultTimeout = Number(cfg.rpcTimeoutMs) > 0 ? Number(cfg.rpcTimeoutMs) : 15000;
+  var longTimeout = Number(cfg.longTimeoutMs) > 0 ? Number(cfg.longTimeoutMs) : 60000;
+  var FAST_METHODS = { capabilities: 1, 'images.list': 1, 'images.get': 1, 'flags.get': 1, 'automations.list': 1, subscriptions: 1 };
+  var cache = Object.create(null), cacheKeys = [], wait = Object.create(null);
+  var keyCache = Object.create(null), keyCacheOrder = [], keyWait = Object.create(null);
+  var putBounded = function (map, order, k, v, max) {
+    if (!hasOwn(map, k)) {
+      if (order.length >= max) { var old = order.shift(); delete map[old]; }
+      order.push(k);
+    }
+    map[k] = v;
+  };
+  var baseRef = function () { return PHX.baseHref || (PHX.origin ? PHX.origin + '/' : ''); };
+  var abs = function (u) {
+    var b = baseRef();
+    try { return b ? new URL(u, b).href : new URL(u).href; } catch (e) { return ''; }
+  };
+  var ours = function (u) {
+    if (!PHX.origin) return false;
+    var b = baseRef();
+    try { return (b ? new URL(u, b) : new URL(u)).origin === PHX.origin; } catch (e) { return false; }
+  };
+  var fix = function (img) {
+    if (!img || !img.getAttribute) return;
+    var s = img.getAttribute('src');
+    if (!s || /^(data:|blob:)/i.test(s) || !ours(s)) return;
+    var u = abs(s);
+    if (!u) return;
+    if (hasOwn(cache, u)) { img.src = cache[u]; return; }
+    img.removeAttribute('src');
+    (wait[u] = wait[u] || []).push(img);
+    if (wait[u].length === 1) postParent({ phxImg: u });
+  };
+
+  var rpc = function (method, payload) {
+    return new Promise(function (resolve, reject) {
+      var m = String(method || '');
+      if (!m) { var e0 = new Error('Missing method'); e0.code = 'invalid_payload'; return reject(e0); }
+      if (pendingCount >= 128) { var e1 = new Error('Too many pending PHX requests'); e1.code = 'rate_limited'; return reject(e1); }
+      var body;
+      try { body = payload == null ? {} : JSON.parse(JSON.stringify(payload)); } catch (err) {
+        var e2 = new Error('Payload must be JSON-serializable'); e2.code = 'invalid_payload'; return reject(e2);
+      }
+      var id = 'r' + (++reqSeq).toString(36) + '_' + _now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+      var ms = hasOwn(FAST_METHODS, m) ? defaultTimeout : longTimeout;
+      var timer = setTimeout(function () {
+        if (!hasOwn(pending, id)) return;
+        delete pending[id];
+        pendingCount = Math.max(0, pendingCount - 1);
+        var et = new Error('PHX request timed out: ' + m);
+        et.code = 'timeout';
+        reject(et);
+      }, ms);
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
+      pendingCount++;
+      postParent({ phxApp: 'rpc', requestId: id, method: m, payload: body, gesture: gestureSnap() });
+    });
+  };
+
+  var getImage = function (idOrKey) {
+    var k = String(idOrKey == null ? '' : idOrKey).trim();
+    if (!k) return Promise.resolve('');
+    if (isSafeImgData(k)) return Promise.resolve(k);
+    if (hasOwn(keyCache, k)) return Promise.resolve(keyCache[k]);
+    if (hasOwn(keyWait, k)) return keyWait[k];
+    var p = rpc('images.get', { id: k }).then(function (res) {
+      delete keyWait[k];
+      var u = typeof res === 'string' ? res : (res && typeof res.url === 'string' ? res.url : '');
+      if (u && isSafeImgData(u)) { putBounded(keyCache, keyCacheOrder, k, u, 64); return u; }
+      return '';
+    }, function (err) {
+      delete keyWait[k];
+      throw err;
+    });
+    keyWait[k] = p;
+    return p;
+  };
+
+  var boundKeys = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var bindPhxImg = function (el) {
+    if (!el || !el.getAttribute) return;
+    var k = String(el.getAttribute('data-phx-img') || '').trim();
+    if (!k) return;
+    if (boundKeys && boundKeys.get(el) === k) return;
+    if (boundKeys) boundKeys.set(el, k);
+    getImage(k).then(function (url) {
+      if (!url || !isSafeImgData(url)) return;
+      if (String(el.getAttribute('data-phx-img') || '').trim() !== k) return;
+      if (el.tagName === 'IMG') el.src = url;
+      else if (el.style) el.style.backgroundImage = 'url("' + url + '")';
+    }).catch(function () { /* permission off/denied or inline readonly */ });
+  };
+
+  var scanNode = function (root) {
+    if (!root) return;
+    if (root.nodeType === 1) {
+      if (root.tagName === 'IMG') fix(root);
+      if (root.hasAttribute && root.hasAttribute('data-phx-img')) bindPhxImg(root);
+    }
+    if (root.querySelectorAll) {
+      root.querySelectorAll('img').forEach(fix);
+      root.querySelectorAll('[data-phx-img]').forEach(bindPhxImg);
+    }
+  };
+
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('message', function (ev) {
+      if (!ev || ev.source !== parent) return;
+      var d = ev.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.phxImgUrl && hasOwn(wait, d.phxImgUrl)) {
+        var l = wait[d.phxImgUrl];
+        delete wait[d.phxImgUrl];
+        var safeData = isSafeImgData(d.data) ? d.data : '';
+        if (safeData) putBounded(cache, cacheKeys, d.phxImgUrl, safeData, 64);
+        l.forEach(function (im) { im.src = safeData || 'data:,'; });
+        return;
+      }
+      if (d.phxAppRes && typeof d.requestId === 'string' && hasOwn(pending, d.requestId)) {
+        var entry = pending[d.requestId];
+        delete pending[d.requestId];
+        pendingCount = Math.max(0, pendingCount - 1);
+        clearTimeout(entry.timer);
+        if (d.ok) entry.resolve(d.result);
+        else {
+          var err = new Error(String(d.error || 'Request failed'));
+          err.code = String(d.code || 'error');
+          entry.reject(err);
+        }
+      }
+    });
+  }
+
+  if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.documentElement) {
+    new MutationObserver(function (ms) {
+      ms.forEach(function (m) {
+        if (m.type === 'attributes') {
+          if (m.attributeName === 'src' && m.target.tagName === 'IMG') fix(m.target);
+          else if (m.attributeName === 'data-phx-img') bindPhxImg(m.target);
+        } else {
+          m.addedNodes.forEach(function (nd) { if (nd && nd.nodeType === 1) scanNode(nd); });
+        }
+      });
+    }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['src', 'data-phx-img'] });
+  }
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading' && document.addEventListener) {
+      document.addEventListener('DOMContentLoaded', function () { scanNode(document); }, { once: true });
+    } else {
+      scanNode(document);
+    }
+  }
+
+  // 4. Backward-compatible PHX v1 + typed PHX v2 API
+  PHX.person = function (x) {
+    if (x && typeof x === 'object') x = x.id || x.name;
+    var n = function (v) { return String(v == null ? '' : v).toLowerCase().replace(/[^a-z0-9]+/g, ''); };
+    var k = n(x);
+    if (!k) return null;
+    var keys = function (c) { return [c.id, c.name, c.handle, c.savedAs].concat(c.aliases || []); };
+    return PHX.cast.find(function (c) { return keys(c).some(function (v) { return n(v) === k; }); })
+      || PHX.cast.find(function (c) { return keys(c).some(function (v) { return String(v || '').toLowerCase().split(/[^a-z0-9]+/).some(function (w) { return w.length > 2 && w === k; }); }); })
+      || null;
+  };
+  PHX.avatar = function (x) { var p = PHX.person(x); return p ? p.avatar : ''; };
+  PHX.save = function (st) { PHX.state = st; postParent({ phxApp: 'save', appId: PHX.app.id, state: st }); };
+  PHX.act = function (text, opts) {
+    var story = !!(opts && (opts === true || opts.story));
+    postParent({ phxApp: 'act', appId: PHX.app.id, text: String(text == null ? '' : text), story: story });
+  };
+  PHX.send = function (kind, data) {
+    postParent({ phxApp: String(kind), appId: PHX.app.id, data: JSON.parse(JSON.stringify(data || {})), gesture: gestureSnap() });
+  };
+  PHX.schedule = function (it) {
+    var copy = JSON.parse(JSON.stringify(it || {}));
+    if (!copy.id) copy.id = 's' + _now().toString(36) + Math.random().toString(36).slice(2, 5);
+    var sid = slugId(copy.id) || ('s' + _now().toString(36) + Math.random().toString(36).slice(2, 5));
+    if (typeof copy.id !== 'string' || copy.id.length <= 64) copy.id = sid;
+    var p = rpc('schedule', copy).then(function (res) {
+      if (res && Array.isArray(PHX.scheduled)) {
+        PHX.scheduled = PHX.scheduled.filter(function (x) { return x && x.id !== res.id; }).concat([res]);
+      }
+      return res;
+    });
+    // Prevent unhandledrejection for legacy fire-and-forget callers while keeping `await p` rejecting.
+    p.catch(function () {});
+    p.id = sid;
+    p.toString = function () { return sid; };
+    p.valueOf = function () { return sid; };
+    p.toJSON = function () { return sid; };
+    return p;
+  };
+  PHX.unschedule = function (id) {
+    var raw = id && typeof id === 'object' && id.id != null ? id.id : id;
+    var p = rpc('unschedule', { id: String(raw == null ? '' : raw) }).then(function (res) {
+      if (res && Array.isArray(PHX.scheduled)) {
+        PHX.scheduled.forEach(function (x) { if (x && x.id === res.id) x.status = 'cancelled'; });
+      }
+      return res;
+    });
+    p.catch(function () {});
+    return p;
+  };
+  PHX.lore = { upsert: function (p) { return rpc('lore.upsert', p || {}); } };
+  PHX.automations = {
+    createEvent: function (spec) { return rpc('automations.createEvent', spec || {}); },
+    createRule: function (spec) { return rpc('automations.createRule', spec || {}); },
+    cancel: function (id) { return rpc('automations.cancel', id && typeof id === 'object' ? id : { id: String(id == null ? '' : id) }); },
+    list: function () { return rpc('automations.list', {}); },
+  };
+  PHX.subscribe = function (spec) { return rpc('subscribe', spec || {}); };
+  PHX.unsubscribe = function (idOrName) {
+    return rpc('unsubscribe', idOrName && typeof idOrName === 'object' ? idOrName : { id: String(idOrName == null ? '' : idOrName) });
+  };
+  PHX.subscriptions = function () { return rpc('subscriptions', {}); };
+  PHX.images = {
+    list: function (opts) { return rpc('images.list', opts || {}); },
+    get: getImage,
+    pick: function (opts) {
+      return rpc('images.pick', opts || {}).then(function (res) {
+        if (res && res.id && isSafeImgData(res.url)) putBounded(keyCache, keyCacheOrder, res.id, res.url, 64);
+        return res;
+      });
+    },
+    generate: function (opts) {
+      return rpc('images.generate', opts || {}).then(function (res) {
+        if (res && res.id && isSafeImgData(res.url)) putBounded(keyCache, keyCacheOrder, res.id, res.url, 64);
+        if (res && res.key && isSafeImgData(res.url)) putBounded(keyCache, keyCacheOrder, res.key, res.url, 64);
+        return res;
+      });
+    },
+  };
+  PHX.reply = function (opts) { return rpc('reply', opts || {}); };
+  PHX.web = { adjust: function (opts) { return rpc('web.adjust', opts || {}); } };
+  PHX.flags = {
+    get: function (name) { return rpc('flags.get', name && typeof name === 'object' ? name : { name: String(name == null ? '' : name) }); },
+    set: function (name, value) { return rpc('flags.set', { name: String(name == null ? '' : name), value: value === undefined ? null : value }); },
+  };
+  PHX.notify = function (opts) { return rpc('notify', typeof opts === 'string' ? { body: opts } : (opts || {})); };
+  PHX.ai = { ask: function (opts) { return rpc('ai.ask', opts || {}); } };
+  PHX.capabilities = function () { return rpc('capabilities', {}); };
+  PHX.invoke = function (method, payload) { return rpc(String(method || ''), payload || {}); };
+
+  // 5. Open registered extension capability namespaces (e.g. PHX.wallet)
+  (Array.isArray(cfg.namespaces) ? cfg.namespaces : []).forEach(function (entry) {
+    if (!entry || typeof entry !== 'object') return;
+    var ns = String(entry.namespace || '');
+    if (!/^[a-z][a-zA-Z0-9_]{1,31}$/.test(ns) || isBadKey(ns) || hasOwn(PHX, ns)) return;
+    var api = {};
+    (Array.isArray(entry.methods) ? entry.methods : []).forEach(function (mn) {
+      var part = String(mn || '');
+      if (!/^[a-z][a-zA-Z0-9_]{0,39}$/.test(part) || isBadKey(part)) return;
+      api[part] = function (payload) { return rpc(ns + '.' + part, payload || {}); };
+    });
+    PHX[ns] = api;
+  });
 }

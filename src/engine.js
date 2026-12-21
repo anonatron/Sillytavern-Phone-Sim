@@ -10,8 +10,11 @@
  * Nothing in here touches SillyTavern: history comes in through ctx, so it can come from the memory file.
  */
 import { PHONE_CSS_FN } from './phone-css.js';
-import { iframeMain } from './phone-runtime.js';
+import { iframeMain, phxAppShim } from './phone-runtime.js';
 import { contrastInk } from './ui-helpers.js';
+import { worldDesignCss } from './world-design.js';
+
+export const CUSTOM_APP_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none';";
 
 // Image layout inside SillyTavern's user/images/ (v4.26; one folder level: ST's image API can't make deeper folders,
 // so the rest of the hierarchy is in the file name, separated by "__", owner first):
@@ -582,20 +585,268 @@ export function createEngine(story, opts = {}) {
     }
     // AI-built apps run in their own sandboxed frame (no access to SillyTavern). They can save state with
     //   parent.postMessage({ phxApp: 'save', state: {...} }, '*')   and read it back from window.PHX.state
-    function customAppDoc(app, owner, state, extraAllow = []) {
-        const sched = (story.appSchedule || []).filter(x => x.appId === app.id && x.owner === owner.id);
-        const visChars = CHARACTERS.filter(c => c.kind !== 'mystery' || c.id === owner.id);
-        const appData = (app.data && typeof app.data === 'object' && Array.isArray(app.data.orders))
-            ? Object.assign({}, app.data, { orders: app.data.orders.filter(o => o && (o.by === owner.id || o.owner === owner.id || o.who === owner.id)) })
-            : (app.data || {});
-        const boot = { owner: { id: owner.id, name: owner.name, handle: owner.handle }, app: { id: app.id, label: app.label }, state: state || {}, data: appData, levers: app.levers || {}, names: Object.fromEntries(visChars.map(c => [c.id, c.name])), clock: story.clock || {}, cast: visChars.filter(c => !SYSTEM_IDS.has(c.id)).map(c => ({ id: c.id, name: c.name, handle: c.handle || '', aliases: c.aliases || [], savedAs: (owner.nick || {})[c.id] || '', kind: c.kind || '', emoji: c.emoji || '', avatar: absUrl(avatarUrl(c, owner.id)) })), scheduled: sched };
-        boot.owner.avatar = absUrl(avatarUrl(owner)); boot.origin = (typeof location !== 'undefined' && location.origin) || '';
-        const allowImgs = uniq([boot.owner.avatar, ...boot.cast.map(c => c.avatar), ...(extraAllow || []).map(absUrl)].filter(u => /^https?:/i.test(u)));
-        const helper = `window.PHX=${jsJson(boot)};(function(){var cache={},wait={};function abs(u){try{return new URL(u,document.baseURI).href}catch(e){return ''}}function ours(u){try{return new URL(u,document.baseURI).origin===PHX.origin}catch(e){return false}}function fix(img){var s=img.getAttribute('src');if(!s||/^(data:|blob:)/i.test(s)||!ours(s))return;var u=abs(s);if(cache[u]){img.src=cache[u];return}img.removeAttribute('src');(wait[u]=wait[u]||[]).push(img);if(wait[u].length===1){parent.postMessage({phxImg:u},'*')}}window.addEventListener('message',function(ev){if(ev.source!==parent)return;var d=ev.data||{};if(d.phxImgUrl&&wait[d.phxImgUrl]){var l=wait[d.phxImgUrl];delete wait[d.phxImgUrl];if(d.data)cache[d.phxImgUrl]=d.data;l.forEach(function(im){im.src=d.data||'data:,'})}});new MutationObserver(function(ms){ms.forEach(function(m){if(m.type==='attributes'){if(m.target.tagName==='IMG')fix(m.target)}else m.addedNodes.forEach(function(nd){if(nd.nodeType!==1)return;if(nd.tagName==='IMG')fix(nd);if(nd.querySelectorAll)nd.querySelectorAll('img').forEach(fix)})})}).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['src']});})();PHX.person=function(x){if(x&&typeof x==='object')x=x.id||x.name;var n=function(v){return String(v==null?'':v).toLowerCase().replace(/[^a-z0-9]+/g,'')};var k=n(x);if(!k)return null;var keys=function(c){return [c.id,c.name,c.handle,c.savedAs].concat(c.aliases||[])};return PHX.cast.find(function(c){return keys(c).some(function(v){return n(v)===k})})||PHX.cast.find(function(c){return keys(c).some(function(v){return String(v||'').toLowerCase().split(/[^a-z0-9]+/).some(function(w){return w.length>2&&w===k})})})||null};PHX.avatar=function(x){var p=PHX.person(x);return p?p.avatar:''};PHX.save=function(st){PHX.state=st;parent.postMessage({phxApp:'save',appId:PHX.app.id,state:st},'*')};PHX.act=function(text){parent.postMessage({phxApp:'act',appId:PHX.app.id,text:String(text)},'*')};PHX.send=function(kind,data){parent.postMessage({phxApp:String(kind),appId:PHX.app.id,data:JSON.parse(JSON.stringify(data||{}))},'*')};PHX.schedule=function(it){it=JSON.parse(JSON.stringify(it||{}));if(!it.id)it.id='s'+Date.now().toString(36);PHX.send('schedule',it);return it.id};PHX.unschedule=function(id){PHX.send('unschedule',{id:String(id)})};`;
-        const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none';">`;
-        const safeCss = String(app.css || '').replace(/<\/style/gi, '<\\/style');
-        const doc = `<!doctype html><html><head><meta charset="utf-8">${csp}<style>:root{--accent:${safeColor(app.color, '#8b5cf6')}}html,body{margin:0;padding:0;background:transparent;color:#f5f5ff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px}*{box-sizing:border-box}${safeCss}</style><script>${helper}<\/script></head><body>${app.html || ''}${app.js ? `<script>${String(app.js).replace(/<\/script/gi, '<\\/script')}<\/script>` : ''}</body></html>`;
-        return { doc, allowImgs };
+    const SECRET_PART_STOP = new Set(['the', 'and', 'von', 'van', 'del', 'der', 'den', 'de', 'la', 'le', 'du', 'of', 'mr', 'mrs', 'ms', 'mx', 'dr', 'sir', 'lady', 'lord', 'jr', 'sr', 'ii', 'iii', 'iv']);
+    const BAD_BOOT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+    function hasUnrevealedSecret(c, raw) {
+        if (!c || !c.secret || c.secret.revealed) return false;
+        const names = secNames(c); if (!names.length) return false;
+        const text = String(raw || '').trim(); if (!text) return false;
+        const nt = norm(text);
+        const low = text.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+        const pub = new Set([c.id, c.name, c.handle].flatMap(v => String(v || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)));
+        for (const nm of names) {
+            const nn = norm(nm);
+            if (nn && (nt === nn || nt.includes(nn))) return true;
+            const toks = nm.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').split(/[^a-z0-9]+/).filter(Boolean);
+            if (toks.length > 1) {
+                const words = new Set(low.split(/[^a-z0-9]+/).filter(Boolean));
+                if (toks.some(t => t.length >= 3 && !SECRET_PART_STOP.has(t) && !pub.has(t) && words.has(t))) return true;
+            }
+        }
+        return false;
+    }
+    const META_TAG_RE = /<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+    const RASTER_EXT_APP = /\.(?:png|jpe?g|gif|webp|avif|bmp)$/i;
+    const stripMetaRefresh = html => String(html || '').replace(META_TAG_RE, tag => {
+        const hm = /\bhttp-equiv\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"'/]+))/i.exec(tag);
+        if (!hm) return tag;
+        const hv = (hm[1] ?? hm[2] ?? hm[3] ?? '')
+            .replace(/&#x([0-9a-f]+);?/gi, (_, h) => String.fromCharCode(parseInt(h, 16) || 0))
+            .replace(/&#(\d+);?/g, (_, d) => String.fromCharCode(parseInt(d, 10) || 0))
+            .replace(/[\u0000-\u0020]+/g, ' ').trim().toLowerCase();
+        return hv === 'refresh' ? tag.replace(/[^\n]/g, '') : tag;
+    });
+    const escapeInlineJs = raw => {
+        const s = String(raw || '');
+        if (!s.includes('<!--') && !/<\/script/i.test(s)) return s;
+        let out = '';
+        const n = s.length;
+        let i = 0;
+        let st = 'code';
+        let reClass = false;
+        let lastSig = '';
+        const tplBraces = [];
+        const canStartRe = () => !lastSig || /[(,[{;:?=+\-*%&|^!~<>]$/.test(lastSig) || /^(?:return|throw|case|in|of|typeof|void|delete|new|else|do|yield|await)$/.test(lastSig);
+        while (i < n) {
+            const ch = s[i];
+            if (st === 'sq' || st === 'dq') {
+                const q = st === 'sq' ? "'" : '"';
+                if (ch === '\\' && i + 1 < n) { out += ch + s[i + 1]; i += 2; continue; }
+                if (ch === q) { out += ch; st = 'code'; lastSig = q; i++; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\!--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (st === 'tpl') {
+                if (ch === '\\' && i + 1 < n) { out += ch + s[i + 1]; i += 2; continue; }
+                if (ch === '`') { out += ch; st = 'code'; lastSig = '`'; i++; continue; }
+                if (ch === '$' && s[i + 1] === '{') { out += '${'; tplBraces.push(0); st = 'code'; lastSig = '{'; i += 2; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\!--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (st === 'line') {
+                if (ch === '\n' || ch === '\r') { out += ch; st = 'code'; i++; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\!--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (st === 'block') {
+                if (ch === '*' && s[i + 1] === '/') { out += '*/'; st = 'code'; i += 2; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\!--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (st === 're') {
+                if (ch === '\\' && i + 1 < n) { out += ch + s[i + 1]; i += 2; continue; }
+                if (ch === '[') { reClass = true; out += ch; i++; continue; }
+                if (ch === ']' && reClass) { reClass = false; out += ch; i++; continue; }
+                if (ch === '/' && !reClass) { out += ch; st = 'code'; lastSig = 're'; i++; continue; }
+                if (ch === '\n' || ch === '\r') { out += ch; st = 'code'; reClass = false; i++; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\x21--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (ch === "'") { out += ch; st = 'sq'; i++; continue; }
+            if (ch === '"') { out += ch; st = 'dq'; i++; continue; }
+            if (ch === '`') { out += ch; st = 'tpl'; i++; continue; }
+            if (ch === '/' && s[i + 1] === '/') { out += '//'; st = 'line'; i += 2; continue; }
+            if (ch === '/' && s[i + 1] === '*') { out += '/*'; st = 'block'; i += 2; continue; }
+            if (ch === '/' && canStartRe()) { out += ch; st = 're'; reClass = false; i++; continue; }
+            if (ch === '{' && tplBraces.length) { tplBraces[tplBraces.length - 1]++; out += ch; lastSig = '{'; i++; continue; }
+            if (ch === '}' && tplBraces.length) {
+                if (tplBraces[tplBraces.length - 1] === 0) { tplBraces.pop(); out += ch; st = 'tpl'; i++; continue; }
+                tplBraces[tplBraces.length - 1]--; out += ch; lastSig = '}'; i++; continue;
+            }
+            if (ch === '<' && s.startsWith('<!--', i)) { out += '< !--'; lastSig = '--'; i += 4; continue; }
+            if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '< '; lastSig = '<'; i++; continue; }
+            if (/[A-Za-z0-9_$]/.test(ch)) {
+                let j = i + 1;
+                while (j < n && /[A-Za-z0-9_$]/.test(s[j])) j++;
+                const word = s.slice(i, j);
+                out += word; lastSig = word; i = j; continue;
+            }
+            if (!/\s/.test(ch)) lastSig = ch;
+            out += ch; i++;
+        }
+        return out.replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
+    };
+    const countNewlines = str => { let n = 0; for (let i = 0; i < str.length; i++) if (str.charCodeAt(i) === 10) n++; return n; };
+    function customAppDoc(app, ownerOrId, state, extraAllow = [], docOpts = {}) {
+        const o = docOpts && typeof docOpts === 'object' ? docOpts : {};
+        const owner = typeof ownerOrId === 'string' ? charById(ownerOrId) : (ownerOrId || DEFAULT_CHAR);
+        const visChars = CHARACTERS.filter(c => c && (c.id === owner.id || (c.hideFromMe !== true && (c.kind !== 'mystery' || !!(c.mystery && c.mystery.revealed)))));
+        const visIds = new Set(visChars.map(c => c.id));
+        const secretChars = CHARACTERS.filter(sc => sc && sc.secret && !sc.secret.revealed && secNames(sc).length > 0);
+        const leaksAnySecret = raw => !!raw && secretChars.some(sc => hasUnrevealedSecret(sc, raw));
+        const safeText = (raw, fallback = '') => {
+            const s = String(raw || '');
+            return (!s || leaksAnySecret(s)) ? fallback : s;
+        };
+        const safeCharName = c => safeText(c.name) || safeText(c.handle) || (leaksAnySecret(c.id) ? 'Unknown' : String(c.id || 'Unknown'));
+        const safeCharHandle = c => safeText(c.handle);
+        const rawSched = Array.isArray(o.scheduled) ? o.scheduled : (story.appSchedule || []);
+        const sched = rawSched
+            .filter(x => x && x.appId === app.id && x.owner === owner.id)
+            .map(x => ({
+                id: String(x.id || ''),
+                title: String(x.title || ''),
+                day: x.day != null ? x.day : null,
+                date: String(x.date || ''),
+                time: String(x.time || ''),
+                with: (Array.isArray(x.with) ? x.with : []).filter(id => visIds.has(id)),
+                status: String(x.status || 'booked'),
+            }));
+        const rawFeed = Array.isArray(o.feed) ? o.feed : [];
+        const feed = rawFeed.slice(-40).map(it => {
+            if (!it || typeof it !== 'object' || Array.isArray(it)) return null;
+            const from = String(it.from || '').slice(0, 80);
+            const subject = String(it.subject || it.title || '').slice(0, 120);
+            const title = String(it.title || it.subject || '').slice(0, 120);
+            const body = String(it.body || it.text || '').slice(0, 4000);
+            if (leaksAnySecret(`${from}\n${subject}\n${title}\n${body}`)) return null;
+            return {
+                id: String(it.id || '').slice(0, 64),
+                from, subject, title, body,
+                kind: String(it.kind || '').slice(0, 32),
+                tag: String(it.tag || '').slice(0, 32),
+                time: String(it.time || '').slice(0, 64),
+                subId: String(it.subId || '').slice(0, 120),
+                at: Number.isFinite(Number(it.at)) ? Number(it.at) : 0,
+            };
+        }).filter(Boolean);
+        const srcData = o.data !== undefined ? o.data : app.data;
+        const appData = (srcData && typeof srcData === 'object' && Array.isArray(srcData.orders))
+            ? Object.assign({}, srcData, { orders: srcData.orders.filter(ord => ord && (ord.by === owner.id || ord.owner === owner.id || ord.who === owner.id)) })
+            : (srcData && typeof srcData === 'object' ? srcData : {});
+        const names = Object.create(null);
+        for (const c of visChars) {
+            if (c.id && !BAD_BOOT_KEYS.has(c.id)) names[c.id] = safeCharName(c);
+        }
+        const safeAliases = c => (Array.isArray(c.aliases) ? c.aliases : []).filter(a => typeof a === 'string' && !leaksAnySecret(a));
+        const safeSavedAs = c => {
+            const raw = owner.nick && Object.prototype.hasOwnProperty.call(owner.nick, c.id) ? String(owner.nick[c.id] || '') : '';
+            if (!raw || leaksAnySecret(raw)) return '';
+            return raw;
+        };
+        const origin = o.origin || ((typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '');
+        const baseHref = o.baseHref || ((typeof location !== 'undefined' && location.href) ? location.href : (origin ? origin + '/' : ''));
+        let effOrigin = origin && /^https?:/i.test(origin) ? origin : '';
+        if (!effOrigin && baseHref) {
+            try { const bo = new URL(baseHref).origin; if (bo && bo !== 'null' && /^https?:/i.test(bo)) effOrigin = bo; } catch (e) { /* */ }
+        }
+        const BAD_ALLOW_RAW = /[\u0000-\u001f\u007f]|\\|\.\.|%(?:2e|2f|5c|00|25(?:2e|2f|5c|00))/i;
+        const toAbs = u => {
+            if (!u) return '';
+            const raw = typeof u === 'string' ? u.trim() : (u && typeof u === 'object' && typeof u.url === 'string' ? u.url.trim() : '');
+            if (!raw || raw.startsWith('//') || BAD_ALLOW_RAW.test(raw)) return '';
+            if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+                if (!/^https?:/i.test(raw) || !effOrigin) return '';
+            }
+            try { return new URL(raw, baseHref || 'http://localhost/').href; } catch (e) { return ''; }
+        };
+        const isSafeAllow = u => {
+            if (!u || typeof u !== 'string' || u.length > 2048 || BAD_ALLOW_RAW.test(u) || !/^https?:/i.test(u)) return false;
+            let parsed;
+            try { parsed = new URL(u); } catch (e) { return false; }
+            if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.origin || parsed.origin === 'null') return false;
+            if (effOrigin && parsed.origin !== effOrigin) return false;
+            if (/^\/proxy(\/|$)/i.test(parsed.pathname)) return false;
+            let decP = '', decS = '';
+            try { decP = decodeURIComponent(parsed.pathname); decS = decodeURIComponent(parsed.search || ''); } catch (e) { return false; }
+            if (/[\u0000-\u001f\u007f\\%]|(\.\.)/.test(decP) || /[\u0000-\u001f\u007f\\%]|(\.\.)/.test(decS)) return false;
+            if (/\.svgz?(?:$|[?#&/])/i.test(decP) || /\.svgz?(?:$|[?#&/])/i.test(decS)) return false;
+            if (parsed.pathname === '/thumbnail') {
+                const f = parsed.searchParams.get('file') || '';
+                return !!f && !/[/\\]|\.\.|[\u0000-\u001f\u007f%]/.test(f) && RASTER_EXT_APP.test(f);
+            }
+            return RASTER_EXT_APP.test(decP);
+        };
+        const allowAvatars = o.allowAvatars !== false;
+        const safeAvatar = c => {
+            if (!allowAvatars) return '';
+            const abs = toAbs(avatarUrl(c, owner.id));
+            if (!abs || !isSafeAllow(abs)) return '';
+            try {
+                const parsed = new URL(abs);
+                const decPath = decodeURIComponent(parsed.pathname);
+                const filePart = parsed.pathname === '/thumbnail' ? (parsed.searchParams.get('file') || '') : (decPath.split('/').pop() || '');
+                const decFile = filePart.replace(RASTER_EXT_APP, '').replace(/[_-]+/g, ' ');
+                if (leaksAnySecret(decFile) || leaksAnySecret(decPath.replace(/[_/.-]+/g, ' '))) return '';
+            } catch (e) { return ''; }
+            return abs;
+        };
+        const ownerAva = safeAvatar(owner);
+        const ownerName = safeCharName(owner);
+        const boot = {
+            owner: { id: owner.id, name: ownerName, handle: safeCharHandle(owner) || ownerName, avatar: ownerAva },
+            app: { id: app.id, label: app.label },
+            state: state || {},
+            data: appData,
+            levers: app.levers || {},
+            names: Object.assign({}, names),
+            clock: story.clock || {},
+            cast: visChars.filter(c => !SYSTEM_IDS.has(c.id)).map(c => ({
+                id: c.id,
+                name: safeCharName(c),
+                handle: safeCharHandle(c),
+                aliases: safeAliases(c),
+                savedAs: safeSavedAs(c),
+                kind: c.kind || '',
+                emoji: c.emoji || '',
+                avatar: safeAvatar(c),
+            })),
+            scheduled: sched,
+            feed,
+            origin,
+            baseHref,
+        };
+        const avatarImgs = uniq([ownerAva, ...boot.cast.map(c => c.avatar)].filter(isSafeAllow));
+        const allowImgs = uniq([...avatarImgs, ...(Array.isArray(extraAllow) ? extraAllow : []).map(toAbs).filter(isSafeAllow)]);
+        const shimCfg = {
+            captureConsole: !!o.captureConsole,
+            preview: !!o.preview,
+            namespaces: Array.isArray(o.registeredNamespaces) ? o.registeredNamespaces : [],
+            htmlStartLine: 0,
+            jsStartLine: 0,
+        };
+        if (Number(o.rpcTimeoutMs) > 0) shimCfg.rpcTimeoutMs = Number(o.rpcTimeoutMs);
+        if (Number(o.longTimeoutMs) > 0) shimCfg.longTimeoutMs = Number(o.longTimeoutMs);
+        const escapeCss = s => String(s || '').replace(/<\/style/gi, '<\\/style');
+        const baseCss = escapeCss(worldDesignCss(o.worldDesign !== undefined ? o.worldDesign : story.worldDesign, { appAccent: app.color })).replace(/\r\n?/g, '\n');
+        const safeCss = escapeCss(app.css || '').replace(/\r\n?/g, '\n');
+        const safeHtml = stripMetaRefresh(String(app.html || '').replace(/\r\n?/g, '\n'));
+        const safeJs = app.js ? escapeInlineJs(String(app.js).replace(/\r\n?/g, '\n')) : '';
+        const shimFn = phxAppShim.toString().replace(/\r\n?/g, '\n');
+        const bootJson = jsJson(boot);
+        const csp = `<meta http-equiv="Content-Security-Policy" content="${CUSTOM_APP_CSP}">`;
+        const makeHead = cfg => `<!doctype html><html><head><meta charset="utf-8">${csp}<style data-phx-design>${baseCss}</style><style>${safeCss}</style><script>${escapeInlineJs(`(${shimFn})(${bootJson},${jsJson(cfg)});`)}<\/script></head><body>\n`;
+        const htmlStartLine = 1 + countNewlines(makeHead(shimCfg));
+        const jsStartLine = safeJs ? (htmlStartLine + countNewlines(`${safeHtml}<script>\n`)) : 0;
+        shimCfg.htmlStartLine = htmlStartLine;
+        shimCfg.jsStartLine = jsStartLine;
+        const doc = `${makeHead(shimCfg)}${safeHtml}${safeJs ? `<script>\n${safeJs}<\/script>` : ''}</body></html>`;
+        return { doc, allowImgs, avatarImgs, htmlStartLine, jsStartLine };
     }
     const asObj = (it, keys) => {
         let o;
@@ -647,7 +898,13 @@ export function createEngine(story, opts = {}) {
         const bar = `<div class="qt-appbar glass" style="${accent}"><span data-go="back">‹</span><span class="qx-appic" style="background:${appCol}">${esc(app.icon || '')}</span><b>${esc(app.label)}</b>${app.custom ? '<small>✨</small>' : ''}</div>`;
         const wrap = (body, extra) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(A)}" style="${accent}">${bar}<div class="qt-pane" style="padding:0">${body}</div></div>${extra || ''}`;
         const search = (ph) => `<div class="qx-search">⌕<input data-filter placeholder="${esc(ph)}"></div>`;
-        if (app.custom) { const built = customAppDoc(app, owner, (ctx.appState || {})[app.id], ctx.allowedAppImgs); return `<div class="qt-screen" data-screen="${esc(A)}">${bar}<div class="qt-pane qt-pane--app"><iframe class="qt-appframe" sandbox="allow-scripts" data-appid="${esc(A)}" data-allow-imgs="${esc(JSON.stringify(built.allowImgs))}" srcdoc="${esc(built.doc)}"></iframe></div></div>`; }
+        if (app.custom) {
+            const allowList = typeof ctx.allowedAppImgs === 'function' ? ctx.allowedAppImgs(app.id) : ctx.allowedAppImgs;
+            const allowAvatars = typeof ctx.allowAppAvatars === 'function' ? ctx.allowAppAvatars(app.id) : (ctx.allowAppAvatars !== false);
+            const appFeed = (extraFeeds && !BAD_BOOT_KEYS.has(app.id) && Object.prototype.hasOwnProperty.call(extraFeeds, app.id) && Array.isArray(extraFeeds[app.id])) ? extraFeeds[app.id] : [];
+            const built = customAppDoc(app, owner, (ctx.appState || {})[app.id], allowList, { registeredNamespaces: ctx.registeredNamespaces, allowAvatars, feed: appFeed });
+            return `<div class="qt-screen" data-screen="${esc(A)}">${bar}<div class="qt-pane qt-pane--app"><iframe class="qt-appframe" sandbox="allow-scripts" data-appid="${esc(A)}" data-allow-imgs="${esc(JSON.stringify(built.allowImgs))}" data-avatar-imgs="${esc(JSON.stringify(built.avatarImgs || []))}" srcdoc="${esc(built.doc)}"></iframe></div></div>`;
+        }
         const { items, fresh } = feedItems(app, th, rnd, extraFeeds);
         const hint = t => `<div class="qt-hint">${t}</div>`;
         const isNew = i => i < fresh ? '<span class="qa-chip is-new">new</span>' : '';
@@ -770,13 +1027,34 @@ export function createEngine(story, opts = {}) {
                   ${W.climate ? `<div class="qw-foot">${esc(W.climate)} climate</div>` : ''}</div>`;
                 return wrap(body);
             }
-            case 'calendar': { // v4.35: the world's public calendar, shared by every phone
-                const today = String((story.clock || {}).date || '');
-                const evs = items.map(it => asObj(it, ['title', 'body'])).filter(e => e.date || e.title).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+            case 'calendar': { // v4.35: the world's public calendar, plus this phone owner's app bookings
+                const ck = story.clock || {};
+                const today = String(ck.date || '');
+                const todayDay = Number(ck.day) || 0;
+                const bookingDate = b => {
+                    if (b.date && /^\d{4}-\d{2}-\d{2}$/.test(String(b.date))) return String(b.date);
+                    const bd = Number(b.day) || 0;
+                    if (bd && today && todayDay && /^\d{4}-\d{2}-\d{2}$/.test(today)) {
+                        const dt = new Date(today + 'T12:00:00Z');
+                        if (!isNaN(dt)) { dt.setUTCDate(dt.getUTCDate() + (bd - todayDay)); return dt.toISOString().slice(0, 10); }
+                    }
+                    return bd ? `Day ${bd}` : '';
+                };
+                const bookings = (Array.isArray(story.appSchedule) ? story.appSchedule : [])
+                    .filter(b => b && b.owner === owner.id && b.status !== 'cancelled')
+                    .map(b => ({
+                        date: bookingDate(b),
+                        _day: Number(b.day) || 0,
+                        title: String(b.title || 'Booking'),
+                        body: [b.time || '', b.appId ? String(b.appId).replace(/^x-/, '') : ''].filter(Boolean).join(' · '),
+                        kind: 'booking',
+                    }));
+                const evs = [...items.map(it => asObj(it, ['title', 'body'])), ...bookings].filter(e => e.date || e.title).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
                 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']; const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
                 const lab = d => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d || ''); if (!m) return { wd: '', dd: d || '?', mo: '' }; const dt = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])); return { wd: WD[dt.getUTCDay()], dd: String(+m[3]), mo: MON[+m[2] - 1] }; };
-                const up = evs.filter(e => !today || !e.date || e.date >= today); const past = evs.filter(e => today && e.date && e.date < today).slice(-3);
-                const ICO = { holiday: '🎉', sports: '🏟️', school: '🎓', work: '💼', local: '📍', culture: '🎭', deadline: '⏰' };
+                const isPastEv = e => (/^\d{4}-\d{2}-\d{2}$/.test(String(e.date || '')) && today) ? e.date < today : !!(e._day && todayDay && e._day < todayDay);
+                const up = evs.filter(e => !isPastEv(e)); const past = evs.filter(isPastEv).slice(-3);
+                const ICO = { holiday: '🎉', sports: '🏟️', school: '🎓', work: '💼', local: '📍', culture: '🎭', deadline: '⏰', booking: '📌' };
                 const row = (e, i, old) => { const L = lab(e.date); return `<div class="qc-row${old ? ' is-past' : ''}${e.date === today ? ' is-today' : ''}"><div class="qc-date"><small>${esc(L.wd)}</small><b>${esc(L.dd)}</b><small>${esc(L.mo)}</small></div><div class="qc-main"><b>${ICO[e.kind] || '•'} ${esc(e.title || '')}</b>${e.body ? `<small>${esc(e.body)}</small>` : ''}</div>${i < fresh && !old ? '<span class="qa-chip is-new">new</span>' : ''}</div>`; };
                 const tl = lab(today);
                 const body = `<div class="qa qc"><div class="qc-hero"><div><small>${esc(tl.wd)}</small><h2>${esc(tl.mo)} ${esc(tl.dd)}</h2></div><small>${up.length} coming up</small></div>
@@ -1110,8 +1388,9 @@ export function createEngine(story, opts = {}) {
     const BASE_CSS = '*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent!important}body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:rgba(250,250,255,.96);-webkit-font-smoothing:antialiased}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.3);border-radius:99px}';
     const lookCss = () => { const l = story.look || {}; const fs = Math.min(1.8, Math.max(0.8, Number(l.textSize) || 1.15)); const fr = Math.min(0.9, Math.max(0, Number(l.frost ?? 0.55))); return `:root{--phx-fs:${fs};--phx-frost:${fr};--phx-blur:${Math.round(8 + fr * 14)}px}`; };
     function buildSrcdoc(type, html, frameId) {
-        if (type === 'INTERNAL') return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}</style></head><body>${html}<script>try{parent.postMessage({type:${jsJson(IFRAME_READY_EVENT)},id:${jsJson(frameId || '')},h:document.body.scrollHeight},'*')}catch(e){}<\/script></body></html>`;
-        return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}${PHONE_CSS_FN()}${lookCss()}</style></head><body>${html}<script>window.__PHX__=${jsJson({ ready: IFRAME_READY_EVENT, id: frameId || '' })};(${iframeMain.toString()})();<\/script></body></html>`;
+        const frameCsp = '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'">';
+        if (type === 'INTERNAL') return `<!doctype html><html><head><meta charset="utf-8">${frameCsp}<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}</style></head><body>${html}<script>try{parent.postMessage({type:${jsJson(IFRAME_READY_EVENT)},id:${jsJson(frameId || '')},h:document.body.scrollHeight},'*')}catch(e){}<\/script></body></html>`;
+        return `<!doctype html><html><head><meta charset="utf-8">${frameCsp}<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}${PHONE_CSS_FN()}${lookCss()}</style></head><body>${html}<script>window.__PHX__=${jsJson({ ready: IFRAME_READY_EVENT, id: frameId || '' })};(${iframeMain.toString()})();<\/script></body></html>`;
     }
 
     /** Character list for prompts: one compact line each. */
@@ -1139,7 +1418,7 @@ export function createEngine(story, opts = {}) {
     }
 
     return {
-        story, settings: S, parseThread, renderPhone, forumFavsFor, homeModel, dateLabel, buildSrcdoc, expandInternal, summarize, resolveChat, getChar, getCharKnown, charById,
+        story, settings: S, parseThread, renderPhone, customAppDoc, forumFavsFor, homeModel, dateLabel, buildSrcdoc, expandInternal, summarize, resolveChat, getChar, getCharKnown, charById,
         avatarUrl, bgUrls, dmTitle, castSheet, applyEmoji, CHARACTERS, GROUPS, CHAR_BY_KEY, IFRAME_READY_EVENT, SYSTEM_IDS, INTRUDER_IDS,
         emojiKeys: () => Object.keys(EMOJI_TRIGGERS), reactionKeys: () => Object.keys(REACTIONS), imgUrl, photoUrl,
     };

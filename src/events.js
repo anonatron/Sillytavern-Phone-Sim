@@ -45,7 +45,7 @@ export const storyMinutes = clock => (clock && clock.day ? (clock.day - 1) * 144
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const MONTHS_FULL = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
 
-function splitKeywords(list) {
+export function splitKeywords(list) {
     const s = String(list || ''); const out = []; let cur = '';
     let inRe = false, inClass = false, escNext = false;
     for (let i = 0; i < s.length; i++) {

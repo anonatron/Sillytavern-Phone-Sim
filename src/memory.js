@@ -21,6 +21,9 @@ import { normalizeProfile, REL_REVERSE, mirrorRel, kindOf } from './profiles.js'
 import { newRule } from './rules.js';
 import { normalizeArc, normalizeThread, threadParties } from './arcs.js';
 import { NOTIF_VERSION, migrateNotifications, bumpSharedSeq, bumpPrivateSeq, onShareFeedMove, mergePhoneNotif, isSafeKey } from './notifications.js';
+import { normalizeAppHistory, pruneOrphanAppHistory } from './app-patch.js';
+import { normalizeWorldDesign } from './world-design.js';
+import { normalizeAppActivity, normalizeAppFlags, rewriteAppActivityChar, pruneAppActivityChar, isSubscriptionCadence, appSourceIdOf } from './app-bridge.js';
 
 const ctx = () => SillyTavern.getContext();
 export const MEMORY_VERSION = 2;
@@ -42,6 +45,7 @@ export function emptyMemory(chatId) {
         clock: { day: null, time: null, date: null, updated: null }, // story clock
         turn: 0,            // user turns seen (events use it for cooldowns and timing)
         worldSheet: null,   // World tab (see world.js)
+        worldDesign: null,  // World Design Brief token contract (see world-design.js)
         events: [],         // Events tab (see events.js)
         eventLog: [],       // [{ id, eventId, name, at, turn, summary, recordKeys, publicIds, queueId, knowers }]
         flags: [],          // story flags set by events ("fired:<id>", custom)
@@ -58,6 +62,9 @@ export function emptyMemory(chatId) {
         outreachLog: [],
         rules: [],          // IF/THEN rules (see rules.js)
         appProfiles: {},    // appId (library id, or 'x-<id>' for custom/kit apps) -> { label, icon, about, context, triggers, conditions, feedsStory, disabled, installedOn, levers, data, kit, html, css, js }
+        appHistory: {},     // appId -> last 10 revisions [{ id, at, label, mode, html, css, js, meta, stats }] (see app-patch.js)
+        appActivity: [],    // undoable PHX capability bridge activity log, capped at 100 (see app-bridge.js)
+        appFlags: {},       // app-namespaced (app:<appId>:<key>) and permitted typed flag values (see app-bridge.js)
         inventory: {},      // charId -> [{ name, n, emoji, from, at, day }] (shop orders)
         ruleLog: [],    // [{ at, turn, from, to:[ids], channels, summary, recordKeys }]
         deferred: [],   // persistent budget-deferred background AI jobs (see budget.js)
@@ -108,7 +115,7 @@ export async function saveMemoryFile(name, mem) {
 }
 
 /** Schema-aware character ID rewrite shared by rekeyChar and mergeChar. Never touches prose, secret.names, or unrelated config keys. */
-export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
+export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = null, keepHadFeel = null } = {}) {
     if (!m || !oldId || !newId || oldId === newId) return;
     const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
     const sw = x => (x === oldId ? newId : x);
@@ -126,13 +133,20 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         if (typ === 'G' && rest.includes('+')) return `${cp}G:${swPair(rest)}`;
         return k;
     };
+    const oldSlug = slug(oldId), newSlug = slug(newId);
+    const swAppScopedId = s => {
+        if (typeof s !== 'string' || !oldSlug || !newSlug || oldSlug === newSlug) return s;
+        const mm = /^(app|sub)-([a-z0-9]+)-([a-z0-9]+)-(.+)$/.exec(s);
+        if (mm && mm[3] === oldSlug) return `${mm[1]}-${mm[2]}-${newSlug}-${mm[4]}`;
+        return s;
+    };
     const swEventId = s => {
         if (typeof s !== 'string') return s;
         if (s.startsWith('fired:')) return 'fired:' + swEventId(s.slice(6));
         if (s.startsWith('outreach:')) return 'outreach:' + sw(s.slice(9));
         if (s.startsWith('offlife:')) return 'offlife:' + swPair(s.slice(8));
         if (s.startsWith('batch:')) return 'batch:' + s.slice(6).split('+').map(swEventId).join('+');
-        return s;
+        return swAppScopedId(s);
     };
     const swUserSet = k => {
         const mm = /^(rel|num|nick|feel|know):(.+)$/.exec(k);
@@ -174,6 +188,7 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         if (t.type === 'fired' && typeof t.id === 'string') t.id = swEventId(t.id);
         for (const f of ['ids', 'present', 'absent']) if (Array.isArray(t[f])) t[f] = swArr(t[f]);
     };
+    const swSrcOwner = o => { if (o && o.source && typeof o.source === 'object' && o.source.owner) o.source.owner = sw(o.source.owner); };
     const swFeeds = feeds => {
         for (const list of Object.values(feeds || {})) {
             if (!Array.isArray(list)) continue;
@@ -182,16 +197,34 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
                 if (typeof it.by === 'string') it.by = sw(it.by);
                 if (typeof it.from === 'string') it.from = sw(it.from);
                 if (typeof it.to === 'string') it.to = sw(it.to); else if (Array.isArray(it.to)) it.to = swArr(it.to);
+                if (typeof it.subId === 'string') it.subId = swAppScopedId(it.subId);
                 if (Array.isArray(it.comments)) it.comments.forEach(cm => { if (cm && typeof cm.by === 'string') cm.by = sw(cm.by); });
+                swSrcOwner(it);
             }
         }
     };
+    let effKeepRel = keepHadRel;
+    let effKeepFeel = keepHadFeel;
+    if (merge && (!effKeepRel || !effKeepFeel)) {
+        effKeepRel = effKeepRel || new Set();
+        effKeepFeel = effKeepFeel || new Set();
+        for (const [cid, ch] of Object.entries(m.cast || {})) {
+            if (!ch || typeof ch !== 'object' || cid === oldId) continue;
+            if (cid === newId) {
+                for (const b of Object.keys(ch.rel || {})) effKeepRel.add(`${newId}|${b}`);
+                for (const b of Object.keys(ch.feel || {})) effKeepFeel.add(`${newId}|${b}`);
+            } else {
+                if (ch.rel && has(ch.rel, newId)) effKeepRel.add(`${cid}|${newId}`);
+                if (ch.feel && has(ch.feel, newId)) effKeepFeel.add(`${cid}|${newId}`);
+            }
+        }
+    }
     if (m.currentPov === oldId) m.currentPov = newId;
     for (const c of Object.values(m.cast || {})) {
         if (!c || typeof c !== 'object') continue;
         for (const f of ['rel', 'nick', 'num', 'feel', 'lastSeen']) swMap(c[f]);
         swMap(c.knows, sw, (keep, drop) => [...(keep || []), ...(drop || [])].slice(-20));
-        for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => { if (k && Array.isArray(k.with)) k.with = swArr(k.with); });
+        for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => { if (k && typeof k === 'object') { if (Array.isArray(k.with)) k.with = swArr(k.with); swSrcOwner(k); } });
         swMap(c.relHistory, sw, (keep, drop) => [...(drop || []), ...(keep || [])].slice(-30));
         swMap(c.userSet, swUserSet);
         if (Array.isArray(c.beliefs)) c.beliefs.forEach(b => { if (b && b.about) b.about = sw(b.about); });
@@ -264,13 +297,15 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         if (!r || typeof r !== 'object') continue;
         if (r.pov) r.pov = sw(r.pov);
         if (r.ckey) r.ckey = swCkey(r.ckey);
+        swSrcOwner(r);
     }
-    (m.queue || []).forEach(q => { if (!q) return; if (q.by) q.by = sw(q.by); if (q.chars) q.chars = swArr(q.chars); if (q.knowers) q.knowers = swArr(q.knowers); });
+    (m.queue || []).forEach(q => { if (!q) return; if (q.by) q.by = sw(q.by); if (q.chars) q.chars = swArr(q.chars); if (q.knowers) q.knowers = swArr(q.knowers); swSrcOwner(q); });
     (m.threads || []).forEach(t => {
         if (!t) return;
         const parties = swArr(threadParties(t));
         t.parties = parties; t.a = parties[0] || ''; t.b = parties[1] || '';
         if (Array.isArray(t.knowers)) t.knowers = swArr(t.knowers);
+        swSrcOwner(t);
     });
     if (merge && Array.isArray(m.threads)) m.threads = m.threads.filter(t => t && threadParties(t).length >= 2);
     const swEv = ev => {
@@ -282,7 +317,18 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         if (Array.isArray(ev.excludeKnowers)) ev.excludeKnowers = swArr(ev.excludeKnowers);
         if (ev.conditions) { if (Array.isArray(ev.conditions.present)) ev.conditions.present = swArr(ev.conditions.present); if (Array.isArray(ev.conditions.absent)) ev.conditions.absent = swArr(ev.conditions.absent); if (Array.isArray(ev.conditions.chars)) ev.conditions.chars = swArr(ev.conditions.chars); }
         (ev.triggers || []).forEach(swTrig);
+        swSrcOwner(ev);
     };
+    const origKeepEvIds = merge && Array.isArray(m.events) ? new Set(m.events.filter(ev => ev && typeof ev.id === 'string' && ev.id.startsWith('app-') && swAppScopedId(ev.id) === ev.id).map(ev => ev.id)) : null;
+    const droppedEvIds = new Set();
+    if (merge && Array.isArray(m.events)) {
+        m.events = m.events.filter(ev => {
+            if (!ev || typeof ev.id !== 'string' || !ev.id.startsWith('app-')) return true;
+            const nextId = swAppScopedId(ev.id);
+            if (nextId !== ev.id && origKeepEvIds.has(nextId)) { droppedEvIds.add(ev.id); return false; }
+            return true;
+        });
+    }
     (m.events || []).forEach(swEv);
     (m.eventLog || []).forEach(el => { if (!el) return; if (el.eventId) el.eventId = swEventId(el.eventId); if (Array.isArray(el.eventIds)) el.eventIds = el.eventIds.map(swEventId); if (Array.isArray(el.flags)) el.flags = [...new Set(el.flags.map(swEventId))]; if (Array.isArray(el.knowers)) el.knowers = swArr(el.knowers); });
     if (Array.isArray(m.flags)) m.flags = [...new Set(m.flags.map(swEventId))];
@@ -293,10 +339,40 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
         if (r.then) {
             for (const f of ['from', 'sender', 'to']) if (typeof r.then[f] === 'string') r.then[f] = sw(r.then[f]);
             for (const f of ['whoIds', 'toIds', 'never', 'to', 'sendTo']) if (Array.isArray(r.then[f])) r.then[f] = swArr(r.then[f]);
+            if (typeof r.then.eventId === 'string') r.then.eventId = swEventId(r.then.eventId);
         }
         (r.triggers || []).forEach(swTrig);
+        swSrcOwner(r);
     });
-    (m.appCadence || []).forEach(cd => { if (cd && Array.isArray(cd.triggers)) cd.triggers.forEach(swTrig); });
+    const wasOldSub = new WeakSet();
+    const origSubId = new WeakMap();
+    (m.appCadence || []).forEach(cd => {
+        if (!cd) return;
+        const isSub = isSubscriptionCadence(cd);
+        if (isSub && (cd.target === oldId || cd.who === oldId)) { wasOldSub.add(cd); origSubId.set(cd, cd.id); }
+        if (cd.who && (cd.who !== 'ai' || isSub)) cd.who = sw(cd.who);
+        if (cd.target) cd.target = sw(cd.target);
+        if (cd.owner) cd.owner = sw(cd.owner);
+        if (isSub && typeof cd.id === 'string') cd.id = swAppScopedId(cd.id);
+        swSrcOwner(cd);
+        if (Array.isArray(cd.triggers)) cd.triggers.forEach(swTrig);
+    });
+    if (merge && Array.isArray(m.appCadence)) {
+        const subKeyOf = cd => `${appSourceIdOf(cd)}|${cd.subId || cd.name || cd.id}|${cd.target || cd.who || ''}`;
+        const keepSubKeys = new Set();
+        for (const cd of m.appCadence) {
+            if (cd && isSubscriptionCadence(cd) && !wasOldSub.has(cd)) keepSubKeys.add(subKeyOf(cd));
+        }
+        const seenSubs = new Set();
+        m.appCadence = m.appCadence.filter(cd => {
+            if (!cd || !isSubscriptionCadence(cd)) return true;
+            const sk = subKeyOf(cd);
+            if (wasOldSub.has(cd) && keepSubKeys.has(sk)) { const oid = origSubId.get(cd); if (oid) droppedEvIds.add(oid); return false; }
+            if (seenSubs.has(sk)) { const oid = origSubId.get(cd); if (oid) droppedEvIds.add(oid); return false; }
+            seenSubs.add(sk);
+            return true;
+        });
+    }
     (m.quests || []).forEach(q => {
         if (!q) return;
         if (Array.isArray(q.targets)) q.targets = swArr(q.targets);
@@ -317,12 +393,12 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
             (st.triggers || []).forEach(swTrig);
         });
     });
-    const swLore = v => { if (!v || typeof v !== 'object') return; if (v.charId) v.charId = sw(v.charId); if (Array.isArray(v.knowers)) v.knowers = swArr(v.knowers); if (Array.isArray(v.prevKnowers)) v.prevKnowers = swArr(v.prevKnowers); if (typeof v.ref === 'string' && v.ref === 'char:' + oldId) v.ref = 'char:' + newId; };
+    const swLore = v => { if (!v || typeof v !== 'object') return; if (v.charId) v.charId = sw(v.charId); if (Array.isArray(v.knowers)) v.knowers = swArr(v.knowers); if (Array.isArray(v.prevKnowers)) v.prevKnowers = swArr(v.prevKnowers); if (typeof v.ref === 'string' && v.ref === 'char:' + oldId) v.ref = 'char:' + newId; swSrcOwner(v); };
     (m.loreInbox || []).forEach(swLore);
     Object.values(m.loreMap || {}).forEach(swLore);
     (m.memoryInbox || []).forEach(x => { if (x && x.who) x.who = sw(x.who); });
     (m.memoryLog || []).forEach(x => { if (x && x.who) x.who = sw(x.who); });
-    Object.values(m.images || {}).forEach(x => { if (x && x.owner) x.owner = sw(x.owner); });
+    Object.values(m.images || {}).forEach(x => { if (!x) return; if (x.owner) x.owner = sw(x.owner); swSrcOwner(x); });
     (m.imageSlots || []).forEach(x => { if (x && x.owner) x.owner = sw(x.owner); });
     (m.outreachLog || []).forEach(x => { if (!x) return; if (x.from) x.from = sw(x.from); if (Array.isArray(x.to)) x.to = swArr(x.to); });
     (m.ruleLog || []).forEach(x => { if (!x) return; if (x.from) x.from = sw(x.from); if (Array.isArray(x.to)) x.to = swArr(x.to); });
@@ -333,13 +409,31 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
             if (Array.isArray(ap.levers.activeIds)) ap.levers.activeIds = swArr(ap.levers.activeIds);
             else if (typeof ap.levers.activeIds === 'string') ap.levers.activeIds = [...new Set(ap.levers.activeIds.split(',').map(x => x.trim()).filter(Boolean).map(sw))].join(', ');
         }
-        if (ap.data) {
-            (ap.data.scores || []).forEach(s => { if (s && s.by) s.by = sw(s.by); });
-            (ap.data.orders || []).forEach(o => { if (o && o.by) o.by = sw(o.by); });
-            (ap.data.boards || []).forEach(b => (b && b.threads || []).forEach(th => { if (th.by) th.by = sw(th.by); (th.posts || []).forEach(p => { if (p && p.by) p.by = sw(p.by); }); }));
+        if (ap.data && typeof ap.data === 'object') {
+            if (Array.isArray(ap.data.scores)) ap.data.scores.forEach(s => { if (s && typeof s === 'object' && s.by) s.by = sw(s.by); });
+            if (Array.isArray(ap.data.orders)) ap.data.orders.forEach(o => { if (o && typeof o === 'object' && o.by) o.by = sw(o.by); });
+            if (Array.isArray(ap.data.boards)) ap.data.boards.forEach(b => {
+                if (!b || !Array.isArray(b.threads)) return;
+                b.threads.forEach(th => {
+                    if (!th || typeof th !== 'object') return;
+                    if (th.by) th.by = sw(th.by);
+                    if (Array.isArray(th.posts)) th.posts.forEach(p => { if (p && typeof p === 'object' && p.by) p.by = sw(p.by); });
+                });
+            });
         }
     }
-    if (Array.isArray(m.appSchedule)) m.appSchedule.forEach(s => { if (!s) return; if (s.owner) s.owner = sw(s.owner); if (Array.isArray(s.with)) s.with = swArr(s.with); });
+    if (Array.isArray(m.appSchedule)) {
+        if (merge) {
+            const keepSched = new Set(m.appSchedule.filter(s => s && s.owner === newId && s.evId).map(s => s.evId));
+            m.appSchedule = m.appSchedule.filter(s => {
+                if (!s || s.owner !== oldId || !s.evId) return true;
+                if (droppedEvIds.has(s.evId) || keepSched.has(swEventId(s.evId))) { droppedEvIds.add(s.evId); return false; }
+                return true;
+            });
+        }
+        m.appSchedule.forEach(s => { if (!s) return; if (s.owner) s.owner = sw(s.owner); if (s.evId) s.evId = swEventId(s.evId); if (Array.isArray(s.with)) s.with = swArr(s.with); swSrcOwner(s); });
+    }
+    if (Array.isArray(m.appActivity)) rewriteAppActivityChar(m.appActivity, oldId, newId, { merge, swEventId, swTrig, keepHadRel: effKeepRel, keepHadFeel: effKeepFeel, droppedScopedIds: droppedEvIds });
     const swW = e => {
         if (!e || typeof e !== 'object') return;
         if (e.a) e.a = sw(e.a); if (e.b) e.b = sw(e.b);
@@ -390,6 +484,8 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
                 d.dedupeKey = parts.join(':');
             } else if (d.dedupeKey && d.dedupeKey.startsWith('event:')) {
                 d.dedupeKey = 'event:' + swEventId(d.dedupeKey.slice(6));
+            } else if (d.dedupeKey && d.dedupeKey.startsWith('cadence:')) {
+                d.dedupeKey = 'cadence:' + swAppScopedId(d.dedupeKey.slice(8));
             } else if (d.dedupeKey && d.dedupeKey.startsWith('lore:')) {
                 const parts = d.dedupeKey.split(':');
                 const src = parts[1] || ''; const tail = parts.slice(2).join(':');
@@ -401,6 +497,7 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
                 if (p.charId) p.charId = sw(p.charId);
                 if (p.actorId) p.actorId = sw(p.actorId);
                 if (p.id && ['outreach', 'mystery', 'backlog', 'offscreen'].includes(d.type)) p.id = sw(p.id);
+                if (p.id && d.type === 'cadence') p.id = swAppScopedId(p.id);
                 if (p.evId) p.evId = swEventId(p.evId);
                 if (p.ref === 'char:' + oldId) p.ref = 'char:' + newId;
                 if (Array.isArray(p.ids)) p.ids = swArr(p.ids);
@@ -500,6 +597,10 @@ export class PhoneMemory {
         mem.rules = (mem.rules || []).map(r => newRule(r));
         mem.quests = (Array.isArray(mem.quests) ? mem.quests : []).map(q => normalizeArc(q));
         if (Array.isArray(mem.threads)) mem.threads = mem.threads.map(t => normalizeThread(t));
+        mem.appHistory = normalizeAppHistory(mem.appHistory);
+        mem.appActivity = normalizeAppActivity(mem.appActivity);
+        mem.appFlags = normalizeAppFlags(mem.appFlags);
+        mem.worldDesign = mem.worldDesign && typeof mem.worldDesign === 'object' && !Array.isArray(mem.worldDesign) ? normalizeWorldDesign(mem.worldDesign) : null;
         migrateNotifications(mem, { forceLegacy: notifV0 < NOTIF_VERSION });
         mem.version = MEMORY_VERSION;
         this.mem = mem; this.file = file;
@@ -566,6 +667,19 @@ export class PhoneMemory {
     mergeChar(keep, drop) {
         const m = this.mem; if (!m || !m.cast[keep] || !m.cast[drop] || keep === drop) return false;
         const K = m.cast[keep], D = m.cast[drop];
+        const keepHadRel = new Set();
+        const keepHadFeel = new Set();
+        const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+        for (const [cid, ch] of Object.entries(m.cast)) {
+            if (!ch || typeof ch !== 'object' || cid === drop) continue;
+            if (cid === keep) {
+                for (const b of Object.keys(ch.rel || {})) keepHadRel.add(`${keep}|${b}`);
+                for (const b of Object.keys(ch.feel || {})) keepHadFeel.add(`${keep}|${b}`);
+            } else {
+                if (hasOwn(ch.rel, keep)) keepHadRel.add(`${cid}|${keep}`);
+                if (hasOwn(ch.feel, keep)) keepHadFeel.add(`${cid}|${keep}`);
+            }
+        }
         const skip = new Set(['id', 'rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory', 'userSet', 'netRel', 'beliefs', 'persona', 'secret', 'mystery', 'memories', 'offscreen', 'aliases', 'networks', 'pending', 'firstSeen', 'source']);
         for (const [k, v] of Object.entries(D)) { if (skip.has(k)) continue; if ((K[k] == null || K[k] === '') && v != null && v !== '') K[k] = JSON.parse(JSON.stringify(v)); }
         for (const f of ['rel', 'nick', 'num', 'feel', 'lastSeen', 'userSet', 'netRel', 'networks']) if (D[f] || K[f]) K[f] = Object.assign({}, D[f] || {}, K[f] || {});
@@ -588,7 +702,7 @@ export class PhoneMemory {
         K.aliases = [...new Set([...(K.aliases || []), D.name, D.handle, drop, ...(D.aliases || [])].filter(x => x && slug(x) !== keep))].slice(0, 16);
         scrubAliases(K);
         delete m.cast[drop];
-        rewriteCharId(m, drop, keep, { merge: true });
+        rewriteCharId(m, drop, keep, { merge: true, keepHadRel, keepHadFeel });
         (m.mergedIds = m.mergedIds || {})[drop] = keep;
         for (const [k, v] of Object.entries(m.mergedIds)) if (v === drop) m.mergedIds[k] = keep;
         for (const [k, v] of Object.entries(m.renamedIds || {})) if (v === drop) m.renamedIds[k] = keep;
@@ -813,13 +927,14 @@ export class PhoneMemory {
                 }
             }
         }
-        if (mode === 'apps' || mode === 'all') this.mem.phones[id] = { apps: [], feeds: {}, appState: {} };
+        if (mode === 'apps' || mode === 'all') { this.mem.phones[id] = { apps: [], feeds: {}, appState: {} }; pruneOrphanAppHistory(this.mem, slug); }
         if (mode === 'all') { delete this.mem.minds[id]; this.mem.queue = this.mem.queue.filter(q => !(q.status === 'new' && q.by === id)); }
         if (typeof this.onResetChar === 'function') { try { this.onResetChar(id, mode); } catch (e) { /* ignore */ } }
     }
     deleteChar(id, block) {
         const m = this.mem; if (!m || !id) return;
         delete m.cast[id]; delete m.phones[id]; delete m.minds[id];
+        pruneOrphanAppHistory(m, slug);
         for (const ph of Object.values(m.phones || {})) {
             if (!ph || typeof ph !== 'object' || !ph.lastScreen || typeof ph.lastScreen !== 'object') continue;
             const ck = String(ph.lastScreen.ckey || '');
@@ -841,7 +956,7 @@ export class PhoneMemory {
         if (m.currentPov === id) m.currentPov = '';
         Object.values(m.cast).forEach(c => {
             for (const f of ['rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory']) if (c[f]) delete c[f][id];
-            for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => { if (k && Array.isArray(k.with)) k.with = k.with.filter(x => x !== id); });
+            for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => { if (k && typeof k === 'object') { if (Array.isArray(k.with)) k.with = k.with.filter(x => x !== id); if (k.source && typeof k.source === 'object' && k.source.owner === id) k.source.owner = ''; } });
             if (c.userSet) for (const k of Object.keys(c.userSet)) {
                 if (/^(rel|num|nick|feel|know):/.test(k) && k.split(':')[1] === id) delete c.userSet[k];
                 else if (k.startsWith('thread:') && k.slice(7).split('+').includes(id)) {
@@ -906,7 +1021,28 @@ export class PhoneMemory {
                 if (st.pov === id) st.pov = '';
             });
         });
-        if (Array.isArray(m.appSchedule)) m.appSchedule.forEach(s => { if (!s) return; if (s.owner === id) s.owner = ''; if (Array.isArray(s.with)) s.with = s.with.filter(x => x !== id); });
+        const clrSrcOwner = o => { if (o && o.source && typeof o.source === 'object' && o.source.owner === id) o.source.owner = ''; };
+        if (Array.isArray(m.appSchedule)) m.appSchedule.forEach(s => { if (!s) return; if (s.owner === id) s.owner = ''; if (Array.isArray(s.with)) s.with = s.with.filter(x => x !== id); clrSrcOwner(s); });
+        if (Array.isArray(m.appCadence)) m.appCadence.forEach(cd => {
+            if (!cd) return;
+            clrSrcOwner(cd);
+            if (isSubscriptionCadence(cd) && (cd.target === id || cd.who === id || cd.owner === id)) {
+                if (cd.target === id) cd.target = '';
+                if (cd.who === id) cd.who = '';
+                if (cd.owner === id) cd.owner = '';
+                if (!cd.target && !cd.who) { cd.enabled = false; cd.paused = true; }
+            }
+        });
+        (m.events || []).forEach(clrSrcOwner);
+        (m.rules || []).forEach(clrSrcOwner);
+        Object.values(m.blocks || {}).forEach(clrSrcOwner);
+        (m.threads || []).forEach(clrSrcOwner);
+        Object.values(m.images || {}).forEach(clrSrcOwner);
+        (m.queue || []).forEach(clrSrcOwner);
+        const clrFeedSrc = feeds => { for (const list of Object.values(feeds || {})) if (Array.isArray(list)) list.forEach(clrSrcOwner); };
+        for (const ph of Object.values(m.phones || {})) if (ph && ph.feeds) clrFeedSrc(ph.feeds);
+        clrFeedSrc(m.publicFeeds);
+        if (Array.isArray(m.appActivity)) pruneAppActivityChar(m.appActivity, id);
         if (m.watcher && Array.isArray(m.watcher.pending)) {
             m.watcher.pending = m.watcher.pending.filter(e => {
                 if (!e || e.kind !== 'thread') return true;
@@ -922,8 +1058,11 @@ export class PhoneMemory {
         }
         (m.groups || []).forEach(g => { if (g && Array.isArray(g.members)) g.members = g.members.filter(x => x !== id); });
         (m.networks || []).forEach(n => { if (n && n.groupOut) for (const k of Object.keys(n.groupOut)) n.groupOut[k] = (n.groupOut[k] || []).filter(x => x !== id); });
-        for (const v of Object.values(m.loreMap || {})) if (v && Array.isArray(v.knowers) && v.knowers.length) { v.knowers = v.knowers.filter(x => x !== id); if (!v.knowers.length) v.knowers = ['__none__']; }
-        if (Array.isArray(m.loreInbox)) m.loreInbox = m.loreInbox.filter(x => x && x.charId !== id);
+        for (const v of Object.values(m.loreMap || {})) { clrSrcOwner(v); if (v && Array.isArray(v.knowers) && v.knowers.length) { v.knowers = v.knowers.filter(x => x !== id); if (!v.knowers.length) v.knowers = ['__none__']; } }
+        if (Array.isArray(m.loreInbox)) {
+            m.loreInbox = m.loreInbox.filter(x => x && x.charId !== id);
+            m.loreInbox.forEach(x => { clrSrcOwner(x); if (Array.isArray(x.knowers) && x.knowers.length) { x.knowers = x.knowers.filter(k => k !== id); if (!x.knowers.length) x.knowers = ['__none__']; } });
+        }
         if (Array.isArray(m.memoryInbox)) m.memoryInbox = m.memoryInbox.filter(x => x && x.who !== id);
         if (Array.isArray(m.deferred)) {
             m.deferred = m.deferred.filter(x => {
@@ -1092,10 +1231,15 @@ export class PhoneMemory {
 }
 
 export function makeQueueItem(o) {
-    return {
+    const it = {
         id: o.id || 'q' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
         kind: o.kind || 'note', text: String(o.text || '').trim(), detail: o.detail || '',
         chars: [...new Set((o.chars || []).filter(Boolean))], knowers: o.knowers ? [...new Set(o.knowers.filter(Boolean))] : null,
         at: o.at || Date.now(), checked: o.checked !== false, userSet: false, status: 'new', sentAt: null, sentFor: null, by: o.by || null,
     };
+    if (o.source && typeof o.source === 'object' && !Array.isArray(o.source)) {
+        const appId = String(o.source.appId || o.source.app || '').trim();
+        if (appId) it.source = { appId, owner: String(o.source.owner || '').trim() };
+    }
+    return it;
 }

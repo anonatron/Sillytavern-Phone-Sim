@@ -2,21 +2,31 @@
 // synchronous turn reservations, persistent deferred queue, and projections.
 // Pure, zero-DOM module shared by src/ai.js, index.js, and the Cost Center UI.
 
-export const AI_TIERS = ['fast', 'standard', 'strong'];
+export const AI_TIERS = ['fast', 'standard', 'strong', 'coding'];
 export const TIER_META = {
-    fast: { label: 'Fast / cheap', desc: 'Watcher, feeds, search, canon checks, weave, picture prompts, and routine chatter.' },
-    standard: { label: 'Standard', desc: 'Phone screens, replies, events, outreach, rules, memories, profiles, and AI suggestions.' },
-    strong: { label: 'Strong', desc: 'App building/editing, mystery planning, world sheet pulls, quest stages, and secret briefs.' },
+    fast: { label: 'Fast / cheap', desc: 'Watcher, feeds, search, canon checks, weave, picture prompts, custom-app runtime AI, and routine chatter.' },
+    standard: { label: 'Standard', desc: 'Phone screens, replies, events, outreach, rules, memories, profiles, blueprints, and AI suggestions.' },
+    strong: { label: 'Strong', desc: 'Mystery planning, world sheet pulls, quest stages, and secret briefs.' },
+    coding: { label: 'Custom apps', desc: 'Building and surgically editing custom phone apps. Inherits Strong (then default Phone AI) when unset.' },
 };
+
+export const MAX_RETRY_429 = 3;
+export const MAX_BACKOFF_MS = 60000;
+export const DEFAULT_BACKOFF_MS = 1000;
+export const DEFAULT_MAX_CONTEXT_CHARS = 24000;
 
 export const defaultTierConfig = () => ({
     source: 'inherit', profileId: '', usePreset: false,
     customUrl: '', customModel: '', customKey: '', temperature: '',
+    maxContextChars: null, maxPromptChars: null,
+    inPrice: null, outPrice: null, cachedPrice: null,
+    retry429: 0, backoffMs: DEFAULT_BACKOFF_MS, fallbackTier: '', fallbackProfileId: '',
 });
 export const defaultTiers = () => ({
     fast: defaultTierConfig(),
     standard: defaultTierConfig(),
     strong: defaultTierConfig(),
+    coding: defaultTierConfig(),
 });
 
 const K = (key, label, defaultCap, defaultIn, tier, isBackground, priority, desc, extra = {}) => Object.assign({
@@ -32,7 +42,9 @@ export const CALL_KIND_LIST = [
     K('calls', 'Phone calls', 400, 2200, 'standard', false, 10, 'Live voice-call beats when you call a contact.', { photoCall: true }),
     K('search', 'Web search', 600, 1800, 'fast', false, 10, 'In-world browser search results.', { isPublic: true }),
     K('actions', 'Custom phone actions', 1600, 2800, 'standard', false, 15, 'Director buttons, social posts, and co-pilot actions.', { photoCall: true }),
-    K('apps', 'Build & edit apps', 8000, 3500, 'strong', false, 15, 'Creates or edits interactive custom phone apps.', { settingsPath: 'ai.appTokens', multiCallNote: 'Up to 4 calls (1 build + up to 3 continuations if cut off).' }),
+    K('apps', 'Build apps', 8000, 3500, 'coding', false, 15, 'Creates interactive custom phone apps and kit profiles.', { settingsPath: 'ai.appTokens', multiCallNote: 'Up to 4 calls (1 build + up to 3 continuations if cut off).' }),
+    K('app-edit', 'Edit apps (patch)', 3000, 2200, 'coding', false, 15, 'Surgically patches or edits existing custom phone apps and kits.', { multiCallNote: 'Up to 3 calls (1 patch + up to 1 continuation if cut off + up to 1 targeted retry on a missed hunk or syntax error).' }),
+    K('app-ai', 'Custom app AI calls', 600, 1200, 'fast', false, 20, 'Runtime AI calls made by interactive custom phone apps.'),
     K('appfill', 'App content fills', 2200, 2800, 'standard', false, 15, 'Fills built-in or kit apps with fresh items.', { photoCall: true }),
     K('profiles', 'Profiles & contacts', 1200, 2500, 'standard', false, 20, 'AI profile fill and contact generator.', { skipLeak: true }),
     K('suggest', 'Suggest / Generate', 900, 2200, 'standard', false, 20, 'Field assist, event/rule/automation ideas, and app theming.', { skipLeak: true }),
@@ -68,7 +80,8 @@ export const CALL_KIND_LIST = [
 ];
 
 export const CALL_KINDS = Object.fromEntries(CALL_KIND_LIST.map(k => [k.key, k]));
-const KIND_ALIASES = { assist: 'suggest' };
+const KIND_ALIASES = { assist: 'suggest', 'world-design': 'world', 'app-blueprint': 'suggest' };
+const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 
 export const BACKGROUND_KINDS = new Set(CALL_KIND_LIST.filter(k => k.isBackground).map(k => k.key));
 export const PHOTO_CALLS = new Set(CALL_KIND_LIST.filter(k => k.photoCall).map(k => k.key));
@@ -79,8 +92,8 @@ export function normalizeKind(kind) {
     const raw = String(kind || 'other').trim();
     if (raw.startsWith('cadence:')) return 'cadence';
     if (raw === 'copilot:auto') return 'actions';
-    const mapped = KIND_ALIASES[raw] || raw;
-    return Object.prototype.hasOwnProperty.call(CALL_KINDS, mapped) ? mapped : 'other';
+    const mapped = hasOwn(KIND_ALIASES, raw) ? KIND_ALIASES[raw] : raw;
+    return hasOwn(CALL_KINDS, mapped) ? mapped : 'other';
 }
 export const kindMeta = kind => CALL_KINDS[normalizeKind(kind)] || CALL_KINDS.other;
 
@@ -108,42 +121,264 @@ export function writePath(obj, path, val) {
     return true;
 }
 
-/** Resolve the effective AI connection config for a call kind using optional per-tier routing. */
-export function resolveAiRoute(s, kind) {
+const isBlankVal = v => v === null || v === undefined || typeof v === 'boolean' || (typeof v === 'string' && v.trim() === '');
+const parseOptPrice = v => {
+    if (isBlankVal(v)) return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+};
+const parseOptPosInt = v => {
+    if (isBlankVal(v)) return 0;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+};
+const parseGlobalCap = (v, dflt) => {
+    if (isBlankVal(v)) return dflt;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : dflt;
+};
+const parseOptTemp = tc => {
+    if (!tc || isBlankVal(tc.temperature)) return null;
+    const n = Number(tc.temperature);
+    return Number.isFinite(n) ? n : null;
+};
+const parseRetry429 = v => {
+    if (isBlankVal(v)) return 0;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.min(MAX_RETRY_429, Math.floor(n)) : 0;
+};
+const parseBackoffMs = (v, dflt = DEFAULT_BACKOFF_MS) => {
+    if (isBlankVal(v)) return dflt;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.min(MAX_BACKOFF_MS, Math.round(n)) : dflt;
+};
+const tierCfgOf = (base, tier) => {
+    const tiers = base && base.tiers;
+    if (!tiers || typeof tiers !== 'object' || !AI_TIERS.includes(tier) || !hasOwn(tiers, tier)) return null;
+    const tc = tiers[tier];
+    return tc && typeof tc === 'object' ? tc : null;
+};
+const isConfiguredTier = tc => !!(tc && tc.source && tc.source !== 'inherit');
+const pickTier = (s, kindOrTier, opts = {}) => {
     const base = (s && s.ai) || {};
-    const meta = kindMeta(kind);
-    const customTier = base.tierByKind && base.tierByKind[meta.key];
-    const tier = AI_TIERS.includes(customTier) ? customTier : meta.tier;
-    const tc = (base.tiers && base.tiers[tier]) || null;
-    const hasTemp = !!(tc && tc.temperature !== '' && tc.temperature != null && Number.isFinite(Number(tc.temperature)));
-    const temp = hasTemp ? Number(tc.temperature) : base.temperature;
-    if (!tc || !tc.source || tc.source === 'inherit') {
-        return {
-            tier, inherited: true,
-            source: base.source || 'main',
-            profileId: base.profileId || '',
-            usePreset: !!base.usePreset,
-            customUrl: base.customUrl || '',
-            customModel: base.customModel || '',
-            customKey: base.customKey || '',
-            temperature: temp,
-            hasExplicitTemp: hasTemp,
-        };
-    }
+    const ov = opts && typeof opts.tierOverride === 'string' ? opts.tierOverride.trim() : '';
+    if (ov && AI_TIERS.includes(ov)) return { tier: ov, tierOverridden: true };
+    const raw = String(kindOrTier || '').trim();
+    if (!(opts && opts.asKind) && AI_TIERS.includes(raw)) return { tier: raw, tierOverridden: false };
+    const meta = kindMeta(raw);
+    const customTier = base.tierByKind && hasOwn(base.tierByKind, meta.key) ? base.tierByKind[meta.key] : '';
+    return { tier: AI_TIERS.includes(customTier) ? customTier : meta.tier, tierOverridden: false };
+};
+const codingStrongLevers = (base, tier, tc) => {
+    if (tier !== 'coding' || isConfiguredTier(tc)) return null;
+    return tierCfgOf(base, 'strong');
+};
+const codingInheritsStrong = (base, tier, tc) => {
+    const st = codingStrongLevers(base, tier, tc);
+    return isConfiguredTier(st) ? st : null;
+};
+
+/** Surrogate-safe head slice (never leaves a trailing unpaired high surrogate). */
+export function sliceSafeHead(text, maxLen) {
+    const s = String(text == null ? '' : text);
+    let n = Math.floor(Number(maxLen) || 0);
+    if (n <= 0) return '';
+    if (n >= s.length) return s;
+    const hi = s.charCodeAt(n - 1);
+    const lo = s.charCodeAt(n);
+    if (hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF) n -= 1;
+    return n > 0 ? s.slice(0, n) : '';
+}
+
+/** Surrogate-safe tail slice (never leaves a leading unpaired low surrogate). */
+export function sliceSafeTail(text, maxLen) {
+    const s = String(text == null ? '' : text);
+    const n = Math.floor(Number(maxLen) || 0);
+    if (n <= 0) return '';
+    if (n >= s.length) return s;
+    let start = s.length - n;
+    const lo = s.charCodeAt(start);
+    const hi = start > 0 ? s.charCodeAt(start - 1) : 0;
+    if (lo >= 0xDC00 && lo <= 0xDFFF && hi >= 0xD800 && hi <= 0xDBFF) start += 1;
+    return start < s.length ? s.slice(start) : '';
+}
+
+export const PROMPT_TRIM_MARKER = '\n\n[… trimmed to maxPromptChars …]\n\n';
+
+/**
+ * Trim `p.user` to fit `maxChars` without dropping `p.system` or slicing mid-surrogate.
+ * When `p.system` alone leaves less room than the marker plus a tiny margin, a small
+ * bounded slice of `p.user` is retained so the request remains coherent.
+ */
+export function trimPromptToChars(p, maxChars) {
+    if (!p || typeof p !== 'object') return p;
+    const cap = Math.round(Number(maxChars) || 0);
+    const sys = String(p.system || '');
+    const u = String(p.user || '');
+    if (!(cap > 0) || sys.length + u.length <= cap) return p;
+    const marker = PROMPT_TRIM_MARKER;
+    const rawRoom = cap - sys.length;
+    const minRoom = marker.length + 16;
+    const room = Math.max(rawRoom, minRoom);
+    if (u.length <= room) return p;
+    const avail = room - marker.length;
+    const head = Math.floor(avail * 0.25);
+    const tail = avail - head;
+    return Object.assign({}, p, { user: sliceSafeHead(u, head) + marker + sliceSafeTail(u, tail) });
+}
+
+/**
+ * Resolve effective context/prompt character caps for a call kind or tier.
+ * Positive per-tier values override global settings; unset/null/''/0 inherit.
+ */
+export function getTierLimits(s, kindOrTier, opts = {}) {
+    const base = (s && s.ai) || {};
+    const { tier } = pickTier(s, kindOrTier, opts);
+    const tc = tierCfgOf(base, tier);
+    const strongTc = codingStrongLevers(base, tier, tc);
+    const gCtx = parseGlobalCap(base.maxContextChars, DEFAULT_MAX_CONTEXT_CHARS);
+    const gPrm = parseGlobalCap(base.maxPromptChars, 0);
+    const tCtx = parseOptPosInt(tc && tc.maxContextChars);
+    const sCtx = strongTc ? parseOptPosInt(strongTc.maxContextChars) : 0;
+    const tPrm = parseOptPosInt(tc && tc.maxPromptChars);
+    const sPrm = strongTc ? parseOptPosInt(strongTc.maxPromptChars) : 0;
     return {
-        tier, inherited: false,
-        source: tc.source,
-        profileId: tc.profileId || '',
-        usePreset: !!tc.usePreset,
-        customUrl: tc.customUrl || '',
-        customModel: tc.customModel || '',
-        customKey: tc.customKey || '',
-        temperature: temp,
-        hasExplicitTemp: hasTemp,
+        tier,
+        maxContextChars: tCtx || sCtx || gCtx,
+        maxPromptChars: tPrm || sPrm || gPrm,
+        contextSource: tCtx ? 'tier' : (sCtx ? 'strong' : 'global'),
+        promptSource: tPrm ? 'tier' : (sPrm ? 'strong' : 'global'),
     };
 }
 
+/** True when any configured tier defines an explicit inPrice, outPrice, or cachedPrice (including 0). */
+export function hasAnyTierPricing(s) {
+    const base = (s && s.ai) || {};
+    for (const t of AI_TIERS) {
+        const tc = tierCfgOf(base, t);
+        if (!tc) continue;
+        if (parseOptPrice(tc.inPrice) !== null || parseOptPrice(tc.outPrice) !== null || parseOptPrice(tc.cachedPrice) !== null) return true;
+    }
+    return false;
+}
+
+/**
+ * Resolve effective $/1M pricing for a tier or call kind.
+ * Explicit `0` (or `'0'`) means `$0` (overrides global); `null`/`''`/`undefined` inherit global.
+ * When a tier sets `inPrice: 0` without setting `cachedPrice`, cached input also resolves to `0`.
+ */
+export function resolveTierPricing(s, kindOrTier, opts = {}) {
+    const g = (s && s.usage) || {};
+    const gIn = Math.max(0, Number(g.inPrice) || 0);
+    const gOut = Math.max(0, Number(g.outPrice) || 0);
+    const gCached = Math.max(0, Number(g.cachedPrice) || 0);
+    const imagePrice = Math.max(0, Number(g.imagePrice) || 0);
+    const raw = String(kindOrTier || '').trim();
+    const globalPricing = tierLabel => ({
+        tier: tierLabel, inPrice: gIn, outPrice: gOut, cachedPrice: gCached,
+        hasCachedPrice: gCached > 0, imagePrice, isFree: false, hasOverride: false,
+    });
+    if (raw === 'vision' || raw === 'vision settings') {
+        return globalPricing('vision');
+    }
+    const base = (s && s.ai) || {};
+    const { tier } = pickTier(s, raw, opts);
+    if (opts && opts.useGlobalPricing) {
+        return globalPricing(tier);
+    }
+    const tc = tierCfgOf(base, tier);
+    const strongTc = codingStrongLevers(base, tier, tc);
+    const tIn = parseOptPrice(tc && tc.inPrice);
+    const sIn = strongTc ? parseOptPrice(strongTc.inPrice) : null;
+    const tOut = parseOptPrice(tc && tc.outPrice);
+    const sOut = strongTc ? parseOptPrice(strongTc.outPrice) : null;
+    const tCached = parseOptPrice(tc && tc.cachedPrice);
+    const sCached = strongTc ? parseOptPrice(strongTc.cachedPrice) : null;
+    const oIn = tIn !== null ? tIn : sIn;
+    const oOut = tOut !== null ? tOut : sOut;
+    const inPrice = oIn !== null ? oIn : gIn;
+    const outPrice = oOut !== null ? oOut : gOut;
+    let cachedPrice;
+    let hasCachedPrice;
+    if (tCached !== null) {
+        cachedPrice = tCached;
+        hasCachedPrice = true;
+    } else if (tIn !== null && tIn === 0) {
+        cachedPrice = 0;
+        hasCachedPrice = true;
+    } else if (sCached !== null) {
+        cachedPrice = tIn !== null ? Math.min(sCached, inPrice) : sCached;
+        hasCachedPrice = true;
+    } else if (oIn !== null && inPrice === 0) {
+        cachedPrice = 0;
+        hasCachedPrice = true;
+    } else {
+        cachedPrice = oIn !== null ? Math.min(gCached, inPrice) : gCached;
+        hasCachedPrice = gCached > 0;
+    }
+    const hasOverride = oIn !== null || oOut !== null || tCached !== null || sCached !== null;
+    const isFree = (oIn !== null || oOut !== null) && inPrice === 0 && outPrice === 0 && cachedPrice === 0;
+    return { tier, inPrice, outPrice, cachedPrice, hasCachedPrice, imagePrice, isFree, hasOverride };
+}
+
+/** Resolve the effective AI connection config for a call kind using optional per-tier routing and one-off overrides. */
+export function resolveAiRoute(s, kind, opts = {}) {
+    const base = (s && s.ai) || {};
+    const { tier, tierOverridden } = pickTier(s, kind, Object.assign({}, opts, { asKind: true }));
+    const tc = tierCfgOf(base, tier);
+    const configured = isConfiguredTier(tc);
+    const strongConn = configured ? null : codingInheritsStrong(base, tier, tc);
+    const strongLev = configured ? null : codingStrongLevers(base, tier, tc);
+    const conn = configured ? tc : (strongConn || base);
+    const inheritedFrom = configured ? '' : (strongConn ? 'strong' : 'default');
+    const tTemp = parseOptTemp(tc);
+    const sTemp = strongLev ? parseOptTemp(strongLev) : null;
+    const hasTemp = tTemp !== null || sTemp !== null;
+    const temp = tTemp !== null ? tTemp : (sTemp !== null ? sTemp : base.temperature);
+    const limits = getTierLimits(s, tier);
+    const pricing = resolveTierPricing(s, tier);
+    const ownRetry = parseRetry429(tc && tc.retry429);
+    const retry429 = ownRetry > 0 ? ownRetry : (strongLev ? parseRetry429(strongLev.retry429) : 0);
+    const ownBackoff = parseBackoffMs(tc && tc.backoffMs, DEFAULT_BACKOFF_MS);
+    const backoffMs = (tc && !isBlankVal(tc.backoffMs) && (ownRetry > 0 || !strongLev))
+        ? ownBackoff
+        : (strongLev ? parseBackoffMs(strongLev.backoffMs, ownBackoff) : ownBackoff);
+    const rawFbTier = String((tc && tc.fallbackTier) || (strongLev && strongLev.fallbackTier) || '').trim();
+    const fallbackTier = AI_TIERS.includes(rawFbTier) && rawFbTier !== tier ? rawFbTier : '';
+    const fallbackProfileId = String((tc && tc.fallbackProfileId) || (strongLev && strongLev.fallbackProfileId) || '').trim();
+    const pidOv = opts && typeof opts.profileIdOverride === 'string' ? opts.profileIdOverride.trim() : '';
+    const common = {
+        tier, tierOverridden,
+        temperature: temp, hasExplicitTemp: hasTemp,
+        maxContextChars: limits.maxContextChars,
+        maxPromptChars: limits.maxPromptChars,
+        retry429, backoffMs, fallbackTier, fallbackProfileId,
+        pricing,
+    };
+    if (pidOv) {
+        const sameProfile = (conn.source === 'profile') && conn.profileId === pidOv;
+        const usePreset = opts.usePresetOverride != null ? !!opts.usePresetOverride : (sameProfile ? !!conn.usePreset : false);
+        const effPricing = sameProfile ? pricing : resolveTierPricing(s, tier, { useGlobalPricing: true });
+        return Object.assign(common, {
+            inherited: false, inheritedFrom: '', profileOverridden: true, profileChanged: !sameProfile,
+            pricing: effPricing,
+            source: 'profile', profileId: pidOv, usePreset,
+            customUrl: '', customModel: '', customKey: '',
+        });
+    }
+    return Object.assign(common, {
+        inherited: !configured, inheritedFrom, profileOverridden: false, profileChanged: false,
+        source: conn.source || 'main',
+        profileId: conn.profileId || '',
+        usePreset: !!conn.usePreset,
+        customUrl: conn.customUrl || '',
+        customModel: conn.customModel || '',
+        customKey: conn.customKey || '',
+    });
+}
+
 const pos = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+const isSubCadence = c => !!(c && (c.isSubscription || c.kind === 'newsletter' || c.kind === 'subscription' || c.subscription));
 const memPeopleOf = m => (m && m.cast ? Object.values(m.cast).filter(c => c && c.memories && c.memories.on && !c.pending) : []);
 const memDefaultCap = (s, ppl, memoryTokensFn = null) => {
     if (!ppl || !ppl.length) return 0;
@@ -180,7 +415,15 @@ export function getKindCap(s, kind, fallback = 0, { m = null, preferFallback = f
     if (raw.startsWith('cadence:')) {
         const id = raw.slice(8);
         const c = m && Array.isArray(m.appCadence) ? m.appCadence.find(x => x && x.id === id) : null;
-        return pos(tk.cadence) || pos(c && c.tokens) || pos(fallback) || CALL_KINDS.cadence.defaultCap;
+        const hardMax = pos(c && c.maxTokens);
+        const ownTok = pos(c && c.tokens);
+        if (isSubCadence(c)) {
+            const effHard = (ownTok > 0 && hardMax > 0) ? Math.min(ownTok, hardMax) : (hardMax || ownTok || pos(fallback) || 400);
+            const appAiOv = pos(tk['app-ai']);
+            return appAiOv > 0 ? Math.min(appAiOv, effHard) : effHard;
+        }
+        const cap = pos(tk.cadence) || ownTok || hardMax || pos(fallback) || CALL_KINDS.cadence.defaultCap;
+        return hardMax > 0 ? Math.min(cap, hardMax) : cap;
     }
     const norm = normalizeKind(raw);
     const meta = CALL_KINDS[norm];
@@ -216,12 +459,20 @@ export function setKindCap(s, m, kind, val) {
         const id = raw.slice(8);
         const list = m && Array.isArray(m.appCadence) ? m.appCadence : [];
         const c = list.find(x => x && x.id === id) || null;
-        const prevCad = pos(tk.cadence);
-        if (prevCad > 0) list.forEach(x => { if (x && x.id !== id) x.tokens = prevCad; });
-        const v = n || CALL_KINDS.cadence.defaultCap;
+        const isSub = isSubCadence(c);
+        const hardMax = pos(c && c.maxTokens);
+        const prevCad = !isSub ? pos(tk.cadence) : 0;
+        if (prevCad > 0) list.forEach(x => {
+            if (!x || x.id === id || isSubCadence(x)) return;
+            const xMax = pos(x.maxTokens);
+            x.tokens = xMax > 0 ? Math.min(prevCad, xMax) : prevCad;
+        });
+        const dflt = isSub ? (hardMax || 400) : CALL_KINDS.cadence.defaultCap;
+        let v = n || dflt;
+        if (hardMax > 0) v = Math.min(v, hardMax);
         if (c) c.tokens = v;
-        if (tk.cadence !== undefined) clearTk(tk, 'cadence');
-        return { target: (c || (prevCad > 0 && list.length)) ? 'both' : 'settings', path: raw, value: v };
+        if (!isSub && tk.cadence !== undefined) clearTk(tk, 'cadence');
+        return { target: isSub ? (c ? 'memory' : 'settings') : ((c || (prevCad > 0 && list.length)) ? 'both' : 'settings'), path: raw, value: v };
     }
     const norm = normalizeKind(raw);
     const meta = CALL_KINDS[norm];
@@ -318,12 +569,94 @@ export function calcCost({ inTok = 0, outTok = 0, cachedTok = 0, images = 0 } = 
     const outP = Math.max(0, Number(p.outPrice) || 0);
     const imgP = Math.max(0, Number(p.imagePrice) || 0);
     const cpRaw = Number(p.cachedPrice);
-    const hasCachedP = p.cachedPrice !== '' && p.cachedPrice != null && Number.isFinite(cpRaw) && cpRaw > 0;
+    const hasCachedP = p.cachedPrice !== '' && p.cachedPrice != null && Number.isFinite(cpRaw) && (cpRaw > 0 || (cpRaw === 0 && p.hasCachedPrice === true));
     const totalIn = Math.max(0, Number(inTok) || 0);
     const cached = hasCachedP ? Math.min(totalIn, Math.max(0, Number(cachedTok) || 0)) : 0;
     const uncached = totalIn - cached;
     return ((uncached * inP + cached * (hasCachedP ? cpRaw : inP) + Math.max(0, Number(outTok) || 0) * outP) / 1e6)
         + Math.max(0, Number(images) || 0) * imgP;
+}
+
+/** Estimate dollar cost for a token usage object using the effective pricing of a kind or tier. */
+export function estimateCost(kindOrTier, usage = {}, s = null, opts = {}) {
+    return calcCost(usage, resolveTierPricing(s, kindOrTier, opts));
+}
+
+const USAGE_TIER_KEYS = [...AI_TIERS, 'override'];
+const isObjRec = v => !!v && typeof v === 'object' && !Array.isArray(v);
+function sumByTierCost(byTier, s) {
+    const g = (s && s.usage) || {};
+    let cost = 0; let seenIn = 0; let seenOut = 0; let seenCached = 0;
+    if (!isObjRec(byTier)) return { cost, seenIn, seenOut, seenCached };
+    for (const t of USAGE_TIER_KEYS) {
+        if (!hasOwn(byTier, t)) continue;
+        const bt = byTier[t];
+        if (!isObjRec(bt)) continue;
+        const bi = Math.max(0, Number(bt.inTok) || 0);
+        const bo = Math.max(0, Number(bt.outTok) || 0);
+        const bc = Math.min(bi, Math.max(0, Number(bt.cachedTok) || 0));
+        seenIn += bi; seenOut += bo; seenCached += bc;
+        cost += calcCost({ inTok: bi, outTok: bo, cachedTok: bc }, t === 'override' ? g : resolveTierPricing(s, t));
+    }
+    return { cost, seenIn, seenOut, seenCached };
+}
+
+function calcKindStatCost(kind, stat, s) {
+    if (!stat || typeof stat !== 'object') return 0;
+    const totalIn = Math.max(0, Number(stat.inTok) || 0);
+    const totalOut = Math.max(0, Number(stat.outTok) || 0);
+    const totalCached = Math.min(totalIn, Math.max(0, Number(stat.cachedTok) || 0));
+    if (kind === 'vision') return calcCost({ inTok: totalIn, outTok: totalOut, cachedTok: totalCached }, (s && s.usage) || {});
+    const tierSum = sumByTierCost(stat.byTier, s);
+    let cost = tierSum.cost;
+    const remIn = Math.max(0, totalIn - tierSum.seenIn);
+    const remOut = Math.max(0, totalOut - tierSum.seenOut);
+    const remCached = Math.min(remIn, Math.max(0, totalCached - tierSum.seenCached));
+    if (remIn > 0 || remOut > 0) {
+        cost += calcCost({ inTok: remIn, outTok: remOut, cachedTok: remCached }, resolveTierPricing(s, kind, { asKind: true }));
+    }
+    return cost;
+}
+
+/** Compute total usage-ledger cost respecting per-tier pricing (including explicit $0 tiers and legacy saves). */
+export function calcUsageCost(usage, s) {
+    const u = usage || {};
+    const g = (s && s.usage) || {};
+    const totalIn = Math.max(0, Number(u.inTok) || 0);
+    const totalOut = Math.max(0, Number(u.outTok) || 0);
+    const totalCached = Math.min(totalIn, Math.max(0, Number(u.cachedTok) || 0));
+    const images = Math.max(0, Number(u.images) || 0);
+    if (!hasAnyTierPricing(s)) {
+        return calcCost({ inTok: totalIn, outTok: totalOut, cachedTok: totalCached, images }, g);
+    }
+    let cost = calcCost({ images }, g);
+    let seenIn = 0; let seenOut = 0; let seenCached = 0;
+    const by = isObjRec(u.byKind) ? u.byKind : null;
+    if (by) {
+        for (const [rawK, st] of Object.entries(by)) {
+            if (BAD_KEYS.has(rawK) || !isObjRec(st)) continue;
+            const k = normalizeKind(rawK);
+            const bi = Math.max(0, Number(st.inTok) || 0);
+            const bo = Math.max(0, Number(st.outTok) || 0);
+            const bc = Math.min(bi, Math.max(0, Number(st.cachedTok) || 0));
+            seenIn += bi; seenOut += bo; seenCached += bc;
+            cost += calcKindStatCost(k, st, s);
+        }
+    }
+    if (seenIn === 0 && seenOut === 0 && isObjRec(u.byTier)) {
+        const tierSum = sumByTierCost(u.byTier, s);
+        cost += tierSum.cost;
+        seenIn += tierSum.seenIn;
+        seenOut += tierSum.seenOut;
+        seenCached += tierSum.seenCached;
+    }
+    const remIn = Math.max(0, totalIn - seenIn);
+    const remOut = Math.max(0, totalOut - seenOut);
+    const remCached = Math.min(remIn, Math.max(0, totalCached - seenCached));
+    if (remIn > 0 || remOut > 0) {
+        cost += calcCost({ inTok: remIn, outTok: remOut, cachedTok: remCached }, g);
+    }
+    return cost;
 }
 
 export function formatTokens(n) {
@@ -365,11 +698,15 @@ export function estimateCall(kind, s, m, opts = {}) {
     const inTok = oneIn * count;
     const outCap = oneOut * count;
     const images = Math.max(0, Number(opts.images) || 0);
-    const cost = calcCost({ inTok, outTok: outCap, images }, (s && s.usage) || {});
-    const tier = norm === 'vision' ? 'vision settings' : resolveAiRoute(s, norm).tier;
+    const route = norm === 'vision' ? null : resolveAiRoute(s, norm, { tierOverride: opts.tierOverride, profileIdOverride: opts.profileIdOverride });
+    const tier = norm === 'vision' ? 'vision settings' : route.tier;
+    const pricing = norm === 'vision' ? resolveTierPricing(s, 'vision') : route.pricing;
+    const cost = calcCost({ inTok, outTok: outCap, images }, pricing);
+    const isFree = !!(pricing && pricing.isFree && !(route && route.profileChanged) && images === 0 && cost === 0);
+    const costTag = cost > 0 ? ` (≈${formatCost(cost)})` : (isFree ? ' (≈$0)' : '');
     const multiCallNote = opts.multiCallNote !== undefined ? opts.multiCallNote : (meta.multiCallNote || '');
-    const badge = `~${formatTokens(inTok)} in / ≤${formatTokens(outCap)} out tok${cost > 0 ? ` (≈${formatCost(cost)})` : ''}${count > 1 ? ` · ${count} calls` : ''}`;
-    return { kind: norm, label: meta.label, inTok, outCap, total: inTok + outCap, cost, source, tier, count, multiCallNote, badge };
+    const badge = `~${formatTokens(inTok)} in / ≤${formatTokens(outCap)} out tok${costTag}${count > 1 ? ` · ${count} calls` : ''}`;
+    return { kind: norm, label: meta.label, inTok, outCap, total: inTok + outCap, cost, isFree, pricing, source, tier, count, multiCallNote, badge };
 }
 
 /* ---------- usage ledger (backward-compatible with legacy m.usage) ---------- */
@@ -384,11 +721,22 @@ export const emptyUsage = (since = Date.now()) => ({
 });
 
 const mergeKindStat = (a, b) => {
-    const out = Object.assign({ calls: 0, inTok: 0, outTok: 0, cachedTok: 0, reasoningTok: 0, actualCalls: 0, estCalls: 0, failedCalls: 0, retries: 0, last: 0 }, a || {});
-    if (b && typeof b === 'object') {
+    const out = Object.assign({ calls: 0, inTok: 0, outTok: 0, cachedTok: 0, reasoningTok: 0, actualCalls: 0, estCalls: 0, failedCalls: 0, retries: 0, last: 0 }, isObjRec(a) ? a : {});
+    delete out.byTier;
+    if (isObjRec(b)) {
         for (const f of ['calls', 'inTok', 'outTok', 'cachedTok', 'reasoningTok', 'actualCalls', 'estCalls', 'failedCalls', 'retries']) out[f] = (Number(out[f]) || 0) + (Number(b[f]) || 0);
         out.last = Math.max(Number(out.last) || 0, Number(b.last) || 0);
     }
+    const mergedTiers = {};
+    for (const src of [a && a.byTier, b && b.byTier]) {
+        if (!isObjRec(src)) continue;
+        for (const t of USAGE_TIER_KEYS) {
+            if (!hasOwn(src, t) || !isObjRec(src[t])) continue;
+            const dst = mergedTiers[t] || (mergedTiers[t] = { calls: 0, inTok: 0, outTok: 0, cachedTok: 0 });
+            for (const f of ['calls', 'inTok', 'outTok', 'cachedTok']) dst[f] += Math.max(0, Number(src[t][f]) || 0);
+        }
+    }
+    if (Object.keys(mergedTiers).length) out.byTier = mergedTiers;
     const calls = Number(out.calls) || 0; const act = Number(out.actualCalls) || 0;
     if (act + (Number(out.estCalls) || 0) < calls) out.estCalls = Math.max(0, calls - act);
     return out;
@@ -441,18 +789,37 @@ export function recordUsage(m, entry = {}) {
     else { u.userInTok += inTok; u.userOutTok += outTok; }
     u.images += images;
     if (countCall || inTok || outTok) {
-        const b = u.byKind[k] || (u.byKind[k] = { calls: 0, inTok: 0, outTok: 0, cachedTok: 0, reasoningTok: 0, actualCalls: 0, estCalls: 0, failedCalls: 0, retries: 0, last: 0 });
+        const b = hasOwn(u.byKind, k) && isObjRec(u.byKind[k])
+            ? u.byKind[k]
+            : (u.byKind[k] = { calls: 0, inTok: 0, outTok: 0, cachedTok: 0, reasoningTok: 0, actualCalls: 0, estCalls: 0, failedCalls: 0, retries: 0, last: 0 });
         if (countCall) {
-            b.calls = (b.calls || 0) + 1;
-            if (isActual) b.actualCalls = (b.actualCalls || 0) + 1; else b.estCalls = (b.estCalls || 0) + 1;
-            if (entry.failed) b.failedCalls = (b.failedCalls || 0) + 1;
-            if (entry.retry) b.retries = (b.retries || 0) + 1;
+            b.calls = (Number(b.calls) || 0) + 1;
+            if (isActual) b.actualCalls = (Number(b.actualCalls) || 0) + 1; else b.estCalls = (Number(b.estCalls) || 0) + 1;
+            if (entry.failed) b.failedCalls = (Number(b.failedCalls) || 0) + 1;
+            if (entry.retry) b.retries = (Number(b.retries) || 0) + 1;
         }
-        b.inTok = (b.inTok || 0) + inTok;
-        b.outTok = (b.outTok || 0) + outTok;
-        b.cachedTok = (b.cachedTok || 0) + cachedTok;
-        b.reasoningTok = (b.reasoningTok || 0) + reasoningTok;
+        b.inTok = (Number(b.inTok) || 0) + inTok;
+        b.outTok = (Number(b.outTok) || 0) + outTok;
+        b.cachedTok = (Number(b.cachedTok) || 0) + cachedTok;
+        b.reasoningTok = (Number(b.reasoningTok) || 0) + reasoningTok;
         b.last = Date.now();
+        const tierKey = entry.profileOverridden === true
+            ? 'override'
+            : (typeof entry.tier === 'string' && AI_TIERS.includes(entry.tier) ? entry.tier : '');
+        if (tierKey) {
+            if (!isObjRec(b.byTier)) b.byTier = {};
+            const bt = hasOwn(b.byTier, tierKey) && isObjRec(b.byTier[tierKey]) ? b.byTier[tierKey] : (b.byTier[tierKey] = { calls: 0, inTok: 0, outTok: 0, cachedTok: 0 });
+            if (countCall) bt.calls = (Number(bt.calls) || 0) + 1;
+            bt.inTok = (Number(bt.inTok) || 0) + inTok;
+            bt.outTok = (Number(bt.outTok) || 0) + outTok;
+            bt.cachedTok = (Number(bt.cachedTok) || 0) + cachedTok;
+            if (!isObjRec(u.byTier)) u.byTier = {};
+            const ut = hasOwn(u.byTier, tierKey) && isObjRec(u.byTier[tierKey]) ? u.byTier[tierKey] : (u.byTier[tierKey] = { calls: 0, inTok: 0, outTok: 0, cachedTok: 0 });
+            if (countCall) ut.calls = (Number(ut.calls) || 0) + 1;
+            ut.inTok = (Number(ut.inTok) || 0) + inTok;
+            ut.outTok = (Number(ut.outTok) || 0) + outTok;
+            ut.cachedTok = (Number(ut.cachedTok) || 0) + cachedTok;
+        }
     }
     return u;
 }
@@ -467,11 +834,13 @@ export function getTurnSpend(holder, chatId, turn) {
             chatId: cid, turn: t,
             tokens: 0, calls: 0, waited: 0, warned: false,
             bgTokens: 0, bgReserved: 0, bgCalls: 0, bgReservedCalls: 0,
+            appReserved: 0,
             userTokens: 0, userCalls: 0,
         };
         if (holder) holder.spend = fresh;
         return fresh;
     }
+    if (cur.appReserved === undefined) cur.appReserved = 0;
     return cur;
 }
 
@@ -492,12 +861,13 @@ export function reserveBudget(sp, budget, { kind, estimate = 0, isBackground, ma
     const maxCalls = Math.max(0, Math.round(Number(b.maxCallsPerTurn) || 0));
     const overflow = b.overflow || 'defer';
     const gated = !isRetry || b.retryInBudget !== false;
-    const overTokens = gated && lim > 0 && (sp.bgTokens + sp.bgReserved + est > lim);
+    const appRes = Math.max(0, Number(sp.appReserved) || 0);
+    const overTokens = gated && lim > 0 && (sp.bgTokens + sp.bgReserved + appRes + est > lim);
     const overCalls = gated && maxCalls > 0 && (sp.bgCalls + sp.bgReservedCalls + 1 > maxCalls);
     let oversize = false; let warn = false; let reason = '';
     if (overTokens || overCalls) {
         reason = overCalls ? 'calls' : 'tokens';
-        const emptyTurn = sp.bgCalls === 0 && sp.bgReservedCalls === 0 && sp.bgTokens === 0 && sp.bgReserved === 0;
+        const emptyTurn = sp.bgCalls === 0 && sp.bgReservedCalls === 0 && sp.bgTokens === 0 && sp.bgReserved === 0 && appRes === 0;
         if (overflow === 'allow') {
             warn = !sp.warned;
             sp.warned = true;
@@ -614,13 +984,14 @@ const dueFromModulo = (period, turn) => {
     return rem === 0 ? 1 : p - rem + 1;
 };
 
-export function simulateTurns(rows, { horizon = 12, combine = true, combinedMax = 2400, combinedIn = 3800, pricing = {} } = {}) {
+export function simulateTurns(rows, { horizon = 12, combine = true, combinedMax = 2400, combinedIn = 3800, pricing = {}, combinedPricing = null } = {}) {
     const H = Math.min(60, Math.max(1, Math.round(Number(horizon) || 12)));
     const active = (rows || []).filter(r => r && !r.paused && r.period > 0 && r.count > 0);
     const perTurn = [];
     for (let t = 1; t <= H; t++) {
         let inT = 0; let outT = 0; let calls = 0; let bgCalls = 0; let bgInT = 0; let bgOutT = 0; let bgTotal = 0;
-        let batchCount = 0; let batchIn = 0; let batchOut = 0;
+        let batchCount = 0; let batchIn = 0; let batchOut = 0; let singleBatchPricing = null;
+        let turnCost = 0;
         const due = [];
         for (const r of active) {
             const first = Math.max(1, Math.round(r.nextDueIn || r.period));
@@ -630,23 +1001,27 @@ export function simulateTurns(rows, { horizon = 12, combine = true, combinedMax 
                 batchCount += r.count;
                 batchIn += r.inTok * r.count;
                 batchOut += r.outCap * r.count;
+                singleBatchPricing = r.pricing || pricing;
             } else {
                 const ri = r.inTok * r.count; const ro = r.outCap * r.count;
                 inT += ri; outT += ro; calls += r.count;
+                turnCost += calcCost({ inTok: ri, outTok: ro }, r.pricing || pricing);
                 if (r.isBackground !== false) { bgCalls += r.count; bgInT += ri; bgOutT += ro; bgTotal += ri + ro; }
             }
         }
         let combinedSaved = 0;
         if (batchCount === 1) {
             inT += batchIn; outT += batchOut; calls += 1; bgCalls += 1; bgInT += batchIn; bgOutT += batchOut; bgTotal += batchIn + batchOut;
+            turnCost += calcCost({ inTok: batchIn, outTok: batchOut }, singleBatchPricing || pricing);
         } else if (batchCount >= 2) {
             const cIn = Math.max(combinedIn, Math.round(batchIn / batchCount));
             const cOut = combinedMax > 0 ? Math.min(combinedMax, batchOut) : batchOut;
             combinedSaved = Math.max(0, (batchIn + batchOut) - (cIn + cOut));
             inT += cIn; outT += cOut; calls += 1; bgCalls += 1; bgInT += cIn; bgOutT += cOut; bgTotal += cIn + cOut;
+            turnCost += calcCost({ inTok: cIn, outTok: cOut }, combinedPricing || pricing);
         }
         const total = inT + outT;
-        perTurn.push({ t, inT, outT, total, calls, bgCalls, bgInT, bgOutT, bgTotal, combined: batchCount >= 2, combinedSaved, uncombinedTotal: total + combinedSaved, cost: calcCost({ inTok: inT, outTok: outT }, pricing), due });
+        perTurn.push({ t, inT, outT, total, calls, bgCalls, bgInT, bgOutT, bgTotal, combined: batchCount >= 2, combinedSaved, uncombinedTotal: total + combinedSaved, cost: turnCost, due });
     }
     const empty = { t: 0, inT: 0, outT: 0, total: 0, calls: 0, bgCalls: 0, bgInT: 0, bgOutT: 0, bgTotal: 0, cost: 0, due: [] };
     const worst = perTurn.reduce((a, b) => b.total > a.total ? b : a, empty);
@@ -671,6 +1046,14 @@ export function buildBudgetModel({
     const combine = ((s && s.automations) || {}).combine !== false;
     const effCombinedMax = readCombinedMax(s);
     const avgIn = k => { const b = by[normalizeKind(k)]; return b && b.calls ? Math.round(b.inTok / b.calls) : kindMeta(k).defaultIn; };
+    const appSourceId = x => (x && x.source && typeof x.source === 'object' ? String(x.source.appId || x.source.app || '').trim() : '');
+    const effItemCap = (x, baseCap, hasGlobalOv = false) => {
+        const hardMax = pos(x && x.maxTokens);
+        const ownTok = pos(x && x.tokens);
+        const raw = hasGlobalOv ? baseCap : (hardMax > 0 ? (ownTok || hardMax) : Math.max(baseCap, ownTok));
+        return hardMax > 0 ? Math.min(raw, hardMax) : raw;
+    };
+    const usesAi = typeof ruleUsesAi === 'function' ? ruleUsesAi : r => !['flag', 'notify'].includes((r && r.then && r.then.action) || '') && !((r && r.then && r.then.action) === 'photo' && r.then.where === 'roll');
     const rows = [];
     const add = (key, label, period, count, outCap, extra = {}) => {
         const p = Math.max(1, Math.round(Number(period) || 0));
@@ -680,16 +1063,20 @@ export function buildBudgetModel({
         const isBg = extra.isBackground !== undefined ? !!extra.isBackground : meta.isBackground;
         const inTok = extra.inTok != null ? extra.inTok : avgIn(key);
         const stat = by[meta.key] || {};
+        const rt = resolveAiRoute(s, meta.key);
+        const rowPricing = extra.pricing || rt.pricing;
         rows.push(Object.assign({
             key, kind: meta.key, label, period: p, count: cnt, inTok, outCap,
             worst: (inTok + outCap) * cnt,
             nextDueIn: extra.nextDueIn != null ? Math.max(1, Math.round(extra.nextDueIn)) : p,
-            tier: resolveAiRoute(s, meta.key).tier,
+            tier: rt.tier,
+            pricing: rowPricing,
+            isFree: !!(rowPricing && rowPricing.isFree),
             isBackground: isBg,
             batchable: extra.batchable !== undefined ? !!extra.batchable : meta.batchable,
             paused: isBg && paused,
             inSource: stat.calls > 0 ? (stat.actualCalls > 0 ? 'avg' : 'est') : 'default',
-            cost: calcCost({ inTok: inTok * cnt, outTok: outCap * cnt }, pricing),
+            cost: calcCost({ inTok: inTok * cnt, outTok: outCap * cnt }, rowPricing),
         }, extra));
     };
 
@@ -711,8 +1098,13 @@ export function buildBudgetModel({
         if (s.events && s.events.enabled && enEvents.length) {
             const cnt = Math.min(enEvents.length, Math.max(1, Number(s.events.perTurn) || 1));
             const baseEvCap = getKindCap(s, 'events', 0, { m });
-            const evCap = pos((ai.tokensByKind || {}).events) > 0 ? baseEvCap : Math.max(baseEvCap, ...enEvents.map(e => pos(e.tokens)));
-            add('events', 'Events', 1, cnt, evCap, { nextDueIn: 1, note: `${enEvents.length} enabled · only when due` });
+            const hasEvOv = pos((ai.tokensByKind || {}).events) > 0;
+            const evCap = Math.max(...enEvents.map(e => effItemCap(e, baseEvCap, hasEvOv)));
+            const appEvCount = enEvents.filter(e => !!appSourceId(e)).length;
+            add('events', 'Events', 1, cnt, evCap, {
+                nextDueIn: 1, appCount: appEvCount,
+                note: `${enEvents.length} enabled${appEvCount ? ` (${appEvCount} from apps)` : ''} · only when due`,
+            });
             if (loreSourcesOn > 0) {
                 add('lore', 'Lorebook drafts', 1, 1, getKindCap(s, 'lore', 0, { m }), { nextDueIn: 1, note: `${loreSourcesOn} source${loreSourcesOn === 1 ? '' : 's'} on · after events/quests` });
             }
@@ -749,17 +1141,51 @@ export function buildBudgetModel({
                 add('mystery', 'Mystery planning', minDev, 1, getKindCap(s, 'mystery', 0, { m }), { nextDueIn: minDev, note: `${myst.length} AI-planned mystery profile${myst.length === 1 ? '' : 's'}` });
             }
         }
-        const usesAi = typeof ruleUsesAi === 'function' ? ruleUsesAi : r => !['flag', 'notify'].includes((r && r.then && r.then.action) || '') && !((r && r.then && r.then.action) === 'photo' && r.then.where === 'roll');
         const aiRules = ((m && m.rules) || []).filter(r => r && r.enabled !== false && usesAi(r));
         if (s.rules && s.rules.enabled && aiRules.length) {
             const cnt = Math.min(aiRules.length, Math.max(1, Number(s.rules.perTurn) || 1));
-            add('rules', 'IF/THEN rules (AI)', 1, cnt, getKindCap(s, 'rules', 0, { m }), { nextDueIn: 1, note: `${aiRules.length} AI rule${aiRules.length === 1 ? '' : 's'} · no-AI rules excluded` });
-        }
-        ((m && m.appCadence) || []).filter(c => c && c.enabled && Number(c.every) > 0).forEach(c => {
-            const cp = Math.max(1, Number(c.every) || 5);
-            add('cadence:' + c.id, `App activity: ${c.space}${c.who && c.who !== 'ai' ? ' · ' + String(c.who).replace(/^(net|grp):/, '') : ''}`, cp, 1, getKindCap(s, 'cadence:' + c.id, c.tokens, { m }), {
-                cadence: c.id, nextDueIn: dueFromLast(cp, c.last, turn, true), periodPath: 'cadence:' + c.id, schedKind: 'last', last: c.last,
+            const baseRuleCap = getKindCap(s, 'rules', 0, { m });
+            const hasRuleOv = pos((ai.tokensByKind || {}).rules) > 0;
+            const ruleCap = Math.max(...aiRules.map(r => effItemCap(r, baseRuleCap, hasRuleOv)));
+            const appRuleCount = aiRules.filter(r => !!appSourceId(r)).length;
+            add('rules', 'IF/THEN rules (AI)', 1, cnt, ruleCap, {
+                nextDueIn: 1, appCount: appRuleCount,
+                note: `${aiRules.length} AI rule${aiRules.length === 1 ? '' : 's'}${appRuleCount ? ` (${appRuleCount} from apps)` : ''} · no-AI rules excluded`,
             });
+        }
+        const curDay = (m && m.clock && m.clock.day != null && Number.isFinite(Number(m.clock.day))) ? Number(m.clock.day) : null;
+        ((m && m.appCadence) || []).filter(c => c && c.enabled && !c.paused && Number(c.every) > 0).forEach(c => {
+            const isDay = c.unit === 'days' || c.unit === 'day' || c.unit === 'storyDays';
+            const rawEvery = Math.max(1, Math.round(Number(c.every) || (isDay ? 1 : 5)));
+            const cp = isDay ? rawEvery * dayTurns : Math.max(1, Number(c.every) || 5);
+            const srcApp = appSourceId(c);
+            const isSub = isSubCadence(c);
+            const hardMax = pos(c.maxTokens);
+            const label = isSub
+                ? `Newsletter: ${c.label || c.name || c.space || srcApp || c.id}`
+                : `App activity: ${c.space}${c.who && c.who !== 'ai' ? ' · ' + String(c.who).replace(/^(net|grp):/, '') : ''}`;
+            const noteParts = [];
+            if (srcApp) noteParts.push(`from app ${srcApp}`);
+            if (isDay) noteParts.push(`every ${rawEvery} day${rawEvery === 1 ? '' : 's'} (~${cp} msgs)`);
+            if (hardMax > 0) noteParts.push(`cap ≤${hardMax} tok`);
+            let dayNextDue = cp;
+            if (isDay && curDay !== null && c.lastDay != null && Number.isFinite(Number(c.lastDay))) {
+                const remDays = rawEvery - Math.max(0, curDay - Number(c.lastDay));
+                dayNextDue = remDays <= 0 ? 1 : Math.max(1, Math.round(remDays * dayTurns));
+            }
+            const subRt = isSub ? resolveAiRoute(s, 'app-ai') : null;
+            const subStat = isSub ? (by['app-ai'] || {}) : null;
+            const subExtra = isSub ? {
+                batchable: false,
+                tier: subRt.tier,
+                pricing: subRt.pricing,
+                inTok: avgIn('app-ai'),
+                inSource: subStat.calls > 0 ? (subStat.actualCalls > 0 ? 'avg' : 'est') : 'default',
+                isSubscription: true,
+            } : {};
+            add('cadence:' + c.id, label, cp, 1, getKindCap(s, 'cadence:' + c.id, c.tokens, { m }), Object.assign({
+                cadence: c.id, nextDueIn: isDay ? dayNextDue : dueFromLast(cp, c.last, turn, true), periodPath: isDay ? '' : 'cadence:' + c.id, schedKind: isDay ? '' : 'last', last: c.last,
+            }, subExtra, srcApp ? { sourceAppId: srcApp, isAppOwned: true, isSubscription: isSub } : {}, hardMax > 0 ? { maxTokens: hardMax } : {}, noteParts.length ? { note: noteParts.join(' · ') } : {}));
         });
         const cp = s.copilot || {};
         if (cp.mode && cp.mode !== 'off') {
@@ -824,9 +1250,72 @@ export function buildBudgetModel({
         }
     }
 
+    const appAutomations = [];
+    {
+        const cadRt = resolveAiRoute(s, 'cadence');
+        const cadIn = avgIn('cadence');
+        const subRt = resolveAiRoute(s, 'app-ai');
+        const subIn = avgIn('app-ai');
+        for (const c of (m && m.appCadence) || []) {
+            const appId = appSourceId(c); if (!appId) continue;
+            const isSub = isSubCadence(c);
+            const isDay = c.unit === 'days' || c.unit === 'day' || c.unit === 'storyDays';
+            const outCap = getKindCap(s, 'cadence:' + c.id, c.tokens, { m });
+            const rawP = Number(c.every) > 0 ? Math.max(1, Math.round(Number(c.every))) : 0;
+            const period = isDay ? rawP * dayTurns : rawP;
+            const rt = isSub ? subRt : cadRt;
+            const inTok = isSub ? subIn : cadIn;
+            appAutomations.push({
+                kind: isSub ? 'newsletter' : 'cadence', id: c.id, appId,
+                label: String(c.label || c.name || c.space || c.id || appId),
+                enabled: !!c.enabled && Number(c.every) > 0,
+                paused: !!c.paused || paused, itemPaused: !!c.paused, bgPaused: !!paused,
+                batchable: !isSub,
+                period, maxTokens: pos(c.maxTokens) || 0, inTok, outCap,
+                tier: rt.tier, cost: calcCost({ inTok, outTok: outCap }, rt.pricing),
+                rowKey: 'cadence:' + c.id,
+            });
+        }
+        const evRt = resolveAiRoute(s, 'events');
+        const evIn = avgIn('events');
+        const baseEvCap = getKindCap(s, 'events', 0, { m });
+        const hasEvOv = pos((ai.tokensByKind || {}).events) > 0;
+        for (const e of (m && m.events) || []) {
+            const appId = appSourceId(e); if (!appId) continue;
+            const outCap = effItemCap(e, baseEvCap, hasEvOv);
+            appAutomations.push({
+                kind: 'event', id: e.id, appId,
+                label: String(e.name || e.id || appId),
+                enabled: !!(e.enabled && e.mode !== 'suggest' && s && s.events && s.events.enabled),
+                paused, itemPaused: !!e.paused, bgPaused: !!paused,
+                period: 1, maxTokens: pos(e.maxTokens) || 0, outCap,
+                tier: evRt.tier, cost: calcCost({ inTok: evIn, outTok: outCap }, evRt.pricing),
+                rowKey: 'events',
+            });
+        }
+        const ruRt = resolveAiRoute(s, 'rules');
+        const ruIn = avgIn('rules');
+        const baseRuCap = getKindCap(s, 'rules', 0, { m });
+        const hasRuOv = pos((ai.tokensByKind || {}).rules) > 0;
+        for (const r of (m && m.rules) || []) {
+            const appId = appSourceId(r); if (!appId || !usesAi(r)) continue;
+            const outCap = effItemCap(r, baseRuCap, hasRuOv);
+            appAutomations.push({
+                kind: 'rule', id: r.id, appId,
+                label: String(r.name || r.id || appId),
+                enabled: !!(r.enabled !== false && s && s.rules && s.rules.enabled),
+                paused, itemPaused: !!r.paused, bgPaused: !!paused,
+                period: 1, maxTokens: pos(r.maxTokens) || 0, outCap,
+                tier: ruRt.tier, cost: calcCost({ inTok: ruIn, outTok: outCap }, ruRt.pricing),
+                rowKey: 'rules',
+            });
+        }
+    }
+
     const horizon = Math.min(60, Math.max(1, Math.round(Number(bCfg.horizon) || 12)));
     const combinedIn = avgIn('combined');
-    const simOpts = { horizon, combine, combinedMax: effCombinedMax, combinedIn, pricing };
+    const combinedPricing = resolveTierPricing(s, 'combined', { asKind: true });
+    const simOpts = { horizon, combine, combinedMax: effCombinedMax, combinedIn, pricing, combinedPricing };
     const { perTurn, worst, worstBg } = simulateTurns(rows, simOpts);
     const beyondHorizon = rows.filter(r => !r.paused && (r.period > horizon || r.nextDueIn > horizon));
     const sum = (n, field = 'total') => perTurn.slice(0, n).reduce((a, b) => a + (b[field] || 0), 0);
@@ -850,26 +1339,29 @@ export function buildBudgetModel({
         const hasOverride = meta.key === 'memories'
             ? (pos(tk.memories) > 0 || mPeopleAll.some(c => (Number(c.memories && c.memories.tokens) || 400) !== 400))
             : (meta.settingsPath ? (cap !== meta.defaultCap || pos(tk[meta.key]) > 0) : pos(tk[meta.key]) > 0);
+        const kTier = meta.key === 'vision' ? 'vision settings' : resolveAiRoute(s, meta.key).tier;
+        const kPricing = resolveTierPricing(s, meta.key === 'vision' ? 'vision' : kTier);
         return {
             key: meta.key, label: meta.label, desc: meta.desc,
             isBackground: meta.isBackground, defaultCap: meta.defaultCap, cap, hasOverride,
-            settingsPath: meta.settingsPath, tier: meta.key === 'vision' ? 'vision settings' : resolveAiRoute(s, meta.key).tier,
+            settingsPath: meta.settingsPath, tier: kTier, isFree: !!kPricing.isFree,
             multiCallNote: meta.multiCallNote,
             runs, inTok, outTok, cachedTok, reasoningTok: st.reasoningTok || 0,
             avgIn: runs ? Math.round(inTok / runs) : meta.defaultIn,
             avgOut: runs ? Math.round(outTok / runs) : 0,
             actualCalls, estCalls,
             failedCalls: st.failedCalls || 0, retries: st.retries || 0,
-            cost: calcCost({ inTok, outTok, cachedTok }, pricing),
+            cost: calcKindStatCost(meta.key, st, s),
         };
     });
     const onRequestRows = allKindRows.filter(r => !r.isBackground || r.key === 'backlog');
     const u = m && m.usage ? Object.assign(emptyUsage(m.usage.since), m.usage) : emptyUsage();
     u.estCalls = Math.max(Number(u.estCalls) || 0, Math.max(0, (Number(u.calls) || 0) - (Number(u.actualCalls) || 0)));
-    const usageCost = calcCost({ inTok: u.inTok, outTok: u.outTok, cachedTok: u.cachedTok, images: u.images }, pricing);
+    const usageCost = calcUsageCost(u, s);
+    const tierPricing = Object.fromEntries(AI_TIERS.map(t => [t, resolveTierPricing(s, t)]));
 
     return {
-        rows, onRequestRows, allKindRows, beyondHorizon,
+        rows, onRequestRows, allKindRows, beyondHorizon, appAutomations,
         perTurn, worst, worstBg, turn,
         after1, after1Bg, after1Cost, after2: sum(2),
         horizon, dayTurns, total, totalCost,
@@ -884,7 +1376,7 @@ export function buildBudgetModel({
         afterReply: !!((s && s.automations) || {}).afterReply,
         injected: Math.max(0, Math.round(Number(injected) || 0)),
         injectedCost: calcCost({ inTok: injected }, pricing),
-        pricing,
+        pricing, tierPricing, combinedPricing,
         usage: Object.assign({}, u, { cost: usageCost }),
         spend: Object.assign({ tokens: 0, calls: 0, waited: 0, bgTokens: 0, bgReserved: 0, bgCalls: 0, userTokens: 0, userCalls: 0 }, spend || {}),
         deferredCount: m && Array.isArray(m.deferred) ? m.deferred.length : 0,
@@ -910,7 +1402,7 @@ const pairedKeyOf = key => (key === 'watcher' ? 'canon' : key === 'copilot' ? 'c
 
 export function planBudgetAdjust(model, { allowSpacing = false } = {}) {
     const L = Math.max(0, Number(model && model.limit) || 0);
-    const simOpts = { horizon: model && model.horizon, combine: model && model.combine, combinedMax: model && model.combinedMax, combinedIn: model && model.combinedIn, pricing: (model && model.pricing) || {} };
+    const simOpts = { horizon: model && model.horizon, combine: model && model.combine, combinedMax: model && model.combinedMax, combinedIn: model && model.combinedIn, pricing: (model && model.pricing) || {}, combinedPricing: (model && model.combinedPricing) || null };
     const work = ((model && model.rows) || []).map(r => Object.assign({}, r));
     const turn = (model && Number(model.turn)) || 0;
     const beforeWorst = (model && model.worstBg && model.worstBg.bgTotal != null)

@@ -2,9 +2,10 @@
 import { esc } from './engine.js';
 
 const ctx = () => SillyTavern.getContext();
-const SKIP = '.phx-mono,[data-libjson],[data-adata],[data-st-notes],[data-s="narrator.direction"],[data-ui="actions"],[data-acode],[data-import],[data-qs-note],[data-qf="premise"]';
+const SKIP = '.phx-mono,[data-libjson],[data-adata],[data-st-notes],[data-s="narrator.direction"],[data-ui="actions"],[data-acode],[data-aedit],[data-abp-state],[data-abp],[data-an="request"],[data-wd],[data-wd-note],[data-aimport],[data-import],[data-qs-note],[data-qf="premise"]';
 const labelOf = el => { const fld = el.closest('.phx-fld'); const l = el.closest('label') || (fld && fld.querySelector('.phx-fld-head label')); const t = l ? [...l.childNodes].filter(n => n.nodeType === 3 || (n.tagName === 'SMALL')).map(n => n.textContent).join(' ').trim() : ''; return t || el.placeholder || el.dataset.f || 'text'; };
-const PRIVATE_FIELD = 'input[type="password"],[data-my],[data-sec],[data-psy="secrets"],[data-qf="premise"],[data-ltpremise],[data-qs-note],[data-qf="revealBrief"]';
+const PRIVATE_FIELD = 'input[type="password"],[data-s$="customUrl"],[data-cc-set$="customUrl"],[data-my],[data-sec],[data-psy="secrets"],[data-qf="premise"],[data-ltpremise],[data-qs-note],[data-qf="revealBrief"]';
+const FORM_SKIP = '[data-acode],[data-adata]';
 function inClosedSpoiler(x) {
     let d = x.closest('details');
     while (d) {
@@ -16,7 +17,7 @@ function inClosedSpoiler(x) {
 }
 function formText(el) {
     const box = el.closest('.phx-rule-ed, .phx-cast-edit, .phx-sec, .phx-mbody') || el.parentElement;
-    return [...box.querySelectorAll('input.text_pole, textarea, select')].filter(x => x !== el && x.value && x.type !== 'file' && !x.matches(PRIVATE_FIELD) && !inClosedSpoiler(x)).slice(0, 30).map(x => `${labelOf(x)}: ${x.value}`).join('\n');
+    return [...box.querySelectorAll('input.text_pole, textarea, select')].filter(x => x !== el && x.value && x.type !== 'file' && !x.matches(PRIVATE_FIELD) && !x.matches(FORM_SKIP) && !inClosedSpoiler(x)).slice(0, 30).map(x => `${labelOf(x)}: ${x.value}`).join('\n');
 }
 export function enhanceAssist(root, api) {
     root.querySelectorAll('textarea.text_pole').forEach(el => {

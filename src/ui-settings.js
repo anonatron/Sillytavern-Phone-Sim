@@ -5,9 +5,11 @@ import { DEFAULT_NARRATOR_DIRECTION } from './prompts.js';
 import { IMAGE_USES, IMAGE_BACKENDS, IMAGE_APPROVAL } from './images.js';
 import { STYLE_DIALS } from './style.js';
 import { NPC_DEFAULTS } from './npcs.js';
+import { AI_TIERS, defaultTierConfig, resolveAiRoute } from './budget.js';
+import { DEFAULT_APP_LIMITS, APP_LIMIT_BOUNDS, normalizeAllowedFlags, appSourceIdOf, isSubscriptionCadence } from './app-bridge.js';
 import { estBadge, estTitle } from './ui-budget.js';
-import { tip, advGroup, resetBtn, getByPath, setByPath, countChanged, valuesEqual } from './ui-helpers.js';
-import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump } from './ui-studio.js';
+import { tip, advGroup, setAdvBadge, resetBtn, getByPath, setByPath, countChanged, valuesEqual } from './ui-helpers.js';
+import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump, redactForAuthor, hiddenMysteryIds } from './ui-studio.js';
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur ?? '') === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
@@ -17,6 +19,22 @@ const isDiscrete = t => !!t && (String(t.tagName || '').toUpperCase() === 'SELEC
 const splitPipe = raw => { const s = String(raw || ''); const i = s.indexOf('|'); return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)]; };
 const isSharedReadKey = k => k === 'notifications.sharedRead' || String(k || '').startsWith('notifications.sharedApps.');
 const SHARED_READ_KEYS = ['notifications.sharedRead', 'notifications.sharedApps.news', 'notifications.sharedApps.forum', 'notifications.sharedApps.weather', 'notifications.sharedApps.social', 'notifications.sharedApps.calendar', 'notifications.sharedApps.jobs'];
+const APP_LIMIT_PATHS = [
+    'apps.limits.maxTokensPerCall', 'apps.limits.maxPromptChars', 'apps.limits.maxCallsPerTurn',
+    'apps.limits.cooldownSec', 'apps.limits.requireUserGesture', 'apps.limits.maxAutomations',
+    'apps.limits.maxSubscriptions', 'apps.limits.maxBookings', 'apps.limits.maxNotifyPerMin', 'apps.limits.maxLoreEntries',
+    'apps.allowedFlags',
+];
+const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+function profilePathOf(kind) {
+    const k = String(kind || '').trim();
+    if (k === 'ai') return 'ai.profileId';
+    if (k === 'vision') return 'vision.profileId';
+    if (k === 'coding') return 'ai.tiers.coding.profileId';
+    const m = /^ai\.tiers\.([a-z]+)\.(profileId|fallbackProfileId)$/.exec(k);
+    if (m && AI_TIERS.includes(m[1])) return k;
+    return '';
+}
 let _profSeq = 0;
 
 const fldId = (prefix, key) => `${prefix || 'phx-s'}-${String(key || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -96,7 +114,7 @@ export function apiSettingsHtml(s, api, { simple = false, openMap = null, hasCha
     const ai = s.ai || {}; const D = defsOf(api); const pfx = 'phx-s' + idSuffix;
     const advPaths = ['ai.temperature', 'ai.appTokens', 'ai.replies', 'ai.calls', 'ai.search'];
     return `<div data-settings-pane="api">
-      <small>Default Phone AI connection and call behavior. Route individual call kinds to fast, standard, or strong models in Cost Center.</small>
+      <small>Default Phone AI connection and call behavior. Route individual call kinds to fast, standard, strong, or coding models in Cost Center.</small>
       <div class="phx-row" style="margin:6px 0">
         ${chk(`<input type="checkbox" data-s="enabled" ${s.enabled ? 'checked' : ''}>`, 'Enable Phone Sim', rst('enabled'))}
         ${chk(`<input type="checkbox" data-s="ai.pauseBackground" ${ai.pauseBackground ? 'checked' : ''}>`, 'Pause all background AI', `${tip('Holds scheduled background calls while leaving manual clicks and <phone> tag expansion controlled separately.', { cost: '0 bg tokens while paused' })} ${rst('ai.pauseBackground')}`)}
@@ -122,7 +140,8 @@ export function apiSettingsHtml(s, api, { simple = false, openMap = null, hasCha
         ${chk(`<input type="checkbox" data-s="ai.calls" ${ai.calls ? 'checked' : ''}>`, 'Contacts can pick up when you call', rst('ai.calls'))}
         ${chk(`<input type="checkbox" data-s="ai.search" ${ai.search ? 'checked' : ''}>`, 'Browser searches return in-story results', rst('ai.search'))}
       `, { changed: countChanged(s, D, advPaths), openMap, simple })}
-      ${!hasChat ? `<h4>🎨 Global Pictures &amp; Vision</h4>${picturesSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}
+      ${!hasChat ? `<h4>📲 Global Custom App Defaults</h4>${appsSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix, includeAppTokens: false })}
+      <h4>🎨 Global Pictures &amp; Vision</h4>${picturesSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}
       <h4>⚡ Global Automations, Feeds &amp; Off-screen Life</h4>${automationsSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}
       <h4>🧠 Global Character Memories</h4>${memoriesSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}` : ''}
     </div>`;
@@ -313,7 +332,7 @@ export function libraryDataHtml(s, api, { hasChat = true } = {}) {
     const M = api.state && api.state.memory; const m = M && M.mem;
     const chatBox = hasChat && m ? `<div class="phx-sec" style="margin-bottom:10px">
       <b>💾 This chat’s phone memory</b>
-      <small class="phx-dim phx-break" style="display:block">File: user/files/${esc(M.file || '')} · API keys and custom endpoint URLs are stripped on export and import.</small>
+      <small class="phx-dim phx-break" style="display:block">File: user/files/${esc(M.file || '')} · API keys and custom endpoint URLs are stripped on export and import; imported custom-app permissions reset to Ask / Off.</small>
       <div class="phx-row" style="margin-top:6px">
         <button type="button" class="menu_button" data-act="export">⬇ Export memory</button>
         <label class="menu_button">⬆ Import<input type="file" accept=".json" data-import hidden></label>
@@ -338,13 +357,34 @@ export function libraryDataHtml(s, api, { hasChat = true } = {}) {
 export function autosHtml(api) {
     let rows = []; try { rows = api.automationRows(); } catch (e) { return '<small>Open a chat to see its automations.</small>'; }
     if (!rows.length) return '<small>No automations in this chat yet. Add one below, start from a template, or ask the AI for ideas.</small>';
+    const m = api && api.state && api.state.memory ? api.state.memory.mem : null;
     const kinds = { event: '📣 Event', rule: '⚡ Rule', cadence: '🔁 App activity', outreach: '📤 Outreach', offlife: '🌒 Live phones', offday: '📝 Daily summary' };
-    return `<div class="phx-table-wrap"><table class="phx-dash phx-autotab"><tr><th></th><th>Automation</th><th>Runs when</th><th>Now</th><th>Max tok</th><th></th></tr>${rows.map(r => `<tr class="${r.on ? '' : 'is-off'}">
-      <td><input type="checkbox" data-auton="${esc(r.kind + '|' + r.id)}" ${r.on ? 'checked' : ''} aria-label="Toggle ${esc(r.name)}"></td>
-      <td><a href="#" data-autoopen="${esc(r.kind + '|' + r.id)}">${esc(r.icon)} ${esc(r.name)}</a><br><small class="phx-dim">${esc(kinds[r.kind] || r.kind)}${r.runs ? ` · ran ${esc(r.runs)}×` : ''}</small></td>
-      <td><small>${esc(r.when)}</small></td><td><small>${esc(r.on ? r.status : 'off')}</small></td><td><small>${esc(r.tokens)}</small></td>
+    return `<div class="phx-table-wrap"><table class="phx-dash phx-autotab"><tr><th></th><th>Automation</th><th>Runs when</th><th>Now</th><th>Max tok</th><th></th></tr>${rows.map(r => {
+        const raw = !m ? null
+            : r.kind === 'event' ? (m.events || []).find(x => x && x.id === r.id)
+            : r.kind === 'rule' ? (m.rules || []).find(x => x && x.id === r.id)
+            : r.kind === 'cadence' ? (m.appCadence || []).find(x => x && x.id === r.id)
+            : null;
+        const srcApp = r.sourceAppId || appSourceIdOf(raw);
+        const isSub = !!(r.isSubscription || isSubscriptionCadence(raw));
+        const about = m && raw
+            ? hiddenMysteryIds(m, r.kind === 'cadence' ? [raw.target, raw.owner, raw.who, raw.source && raw.source.owner]
+                : r.kind === 'event' ? [...(raw.targets || []), raw.source && raw.source.owner]
+                : r.kind === 'rule' ? [raw.scope && raw.scope.kind === 'profile' ? raw.scope.id : '', raw.source && raw.source.owner]
+                : [])
+            : [];
+        const dispName = (m && (isSub || srcApp)) ? redactForAuthor(m, r.name, { aboutId: about, includeSecretNames: true }) : r.name;
+        const dispWhen = (m && (isSub || srcApp)) ? redactForAuthor(m, r.when, { aboutId: about, includeSecretNames: true }) : r.when;
+        const safeSrcApp = (m && srcApp) ? redactForAuthor(m, srcApp, { aboutId: about, includeSecretNames: true }) : srcApp;
+        const maxTok = Number(r.maxTokens) || (raw ? Number(raw.maxTokens) || 0 : 0);
+        const badges = `${isSub ? ' <span class="phx-badge phx-badge-app">newsletter</span>' : ''}${srcApp ? ` <span class="phx-badge phx-badge-app">📲 ${esc(safeSrcApp)}</span>` : ''}${srcApp && maxTok > 0 ? ` <span class="phx-badge phx-badge-est" title="Hard token cap">≤${esc(Math.round(maxTok))} tok</span>` : ''}`;
+        return `<tr class="${r.on ? '' : 'is-off'}">
+      <td><input type="checkbox" data-auton="${esc(r.kind + '|' + r.id)}" ${r.on ? 'checked' : ''} aria-label="Toggle ${esc(dispName)}"></td>
+      <td><a href="#" data-autoopen="${esc(r.kind + '|' + r.id)}">${esc(r.icon)} ${esc(dispName)}</a>${badges}<br><small class="phx-dim">${esc(isSub ? '📬 Newsletter' : (kinds[r.kind] || r.kind))}${r.runs ? ` · ran ${esc(r.runs)}×` : ''}</small></td>
+      <td><small>${esc(dispWhen)}</small></td><td><small>${esc(r.on ? r.status : 'off')}</small></td><td><small>${esc(r.tokens)}</small></td>
       <td><button type="button" class="menu_button phx-mini" data-autowhy="${esc(r.kind + '|' + r.id)}" title="Zero-cost trigger check (0 tokens)">Why?</button></td>
-    </tr>`).join('')}</table></div>
+    </tr>`;
+    }).join('')}</table></div>
     <div data-why-slot="overview"></div>
     <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="autorefresh">↻ Refresh</button></div>`;
 }
@@ -484,17 +524,39 @@ export function npcAdvHtml(s, api, { simple = false, openMap = null, hasChat = t
     `, { changed: countChanged(s, D, ['npcs.promoteAfter', 'npcs.offscreenMax']), openMap, simple })}</div>`;
 }
 
-export function appsSettingsHtml(s, api, { simple = false, openMap = null, idSuffix = '' } = {}) {
+export function appsSettingsHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '', includeAppTokens = true } = {}) {
     const D = defsOf(api); const pfx = 'phx-app' + idSuffix;
-    return `<div data-settings-pane="apps" style="margin-bottom:6px">${advGroup('apps-settings', '⚙ App build & AI settings', `
+    const apps = (s && s.apps) || {};
+    const lim = Object.assign({}, DEFAULT_APP_LIMITS, apps.limits || {});
+    const flags = Array.isArray(apps.allowedFlags) ? apps.allowedFlags.join(', ') : '';
+    const B = APP_LIMIT_BOUNDS;
+    const buildBox = includeAppTokens ? advGroup('apps-settings', '⚙ App build & AI settings', `
       <div class="phx-grid2">
-        ${fld(pfx, 'ai.appTokens', 'Max tokens for building apps', `<input class="text_pole" type="number" min="1000" max="200000" step="1000" data-s="ai.appTokens" value="${esc((s.ai || {}).appTokens ?? 8000)}">`, `${tip('Output token ceiling when building or editing custom apps. Dedicated coding tier & Custom App Studio arrive in Phase 4B.', { cost: 'Up to 4 calls (1 + up to 3 continuations)' })} ${rst('ai.appTokens')}`)}
+        ${fld(pfx, 'ai.appTokens', 'Max tokens for building apps', `<input class="text_pole" type="number" min="1000" max="200000" step="1000" data-s="ai.appTokens" value="${esc((s.ai || {}).appTokens ?? 8000)}">`, `${tip('Output token ceiling for initial custom app builds and full rewrites. Surgical edits use the separate app-edit cap in Cost Center.', { cost: 'Up to 4 calls (1 + up to 3 continuations)' })} ${rst('ai.appTokens')}`)}
       </div>
       <div class="phx-row">
-        <button type="button" class="menu_button phx-mini" data-jump="settings:costs:routing">🔀 Model routing</button>
-        <button type="button" class="menu_button phx-mini" data-jump="plot:feeds">📰 Shared feed schedules</button>
+        <button type="button" class="menu_button phx-mini" data-jump="settings:costs:routing">🔀 Coding tier &amp; routing</button>
+        <button type="button" class="menu_button phx-mini" data-jump="settings:costs:caps">🎚 Calls &amp; Caps</button>
+        ${hasChat ? '<button type="button" class="menu_button phx-mini" data-jump="plot:feeds">📰 Shared feed schedules</button>' : ''}
       </div>
-    `, { changed: countChanged(s, D, ['ai.appTokens']), openMap, simple })}</div>`;
+    `, { changed: countChanged(s, D, ['ai.appTokens']), openMap, simple }) : '';
+    const limitsBox = advGroup('apps-limits', '🛡 Default custom-app AI & sandbox limits', `
+      <small class="phx-dim">Default quotas and rate limits for interactive custom apps using the sandboxed <code>PHX.*</code> bridge. Individual apps can override these in the Apps tab. Mutating, recurring, and AI capabilities default to Ask or Off.</small>
+      <div class="phx-grid2">
+        ${fld(pfx, 'apps.limits.maxTokensPerCall', 'Max tokens per AI call', `<input class="text_pole" type="number" min="${B.maxTokensPerCall[0]}" max="${B.maxTokensPerCall[1]}" step="50" data-s="apps.limits.maxTokensPerCall" value="${esc(lim.maxTokensPerCall)}">`, `${tip('Default output token cap for PHX.ai.ask and PHX.reply.', { cost: `${B.maxTokensPerCall[0]}–${B.maxTokensPerCall[1]} tok` })} ${rst('apps.limits.maxTokensPerCall')}`)}
+        ${fld(pfx, 'apps.limits.maxPromptChars', 'Max prompt chars', `<input class="text_pole" type="number" min="${B.maxPromptChars[0]}" max="${B.maxPromptChars[1]}" step="100" data-s="apps.limits.maxPromptChars" value="${esc(lim.maxPromptChars)}">`, `${tip('Maximum prompt length accepted from an in-app AI call.')} ${rst('apps.limits.maxPromptChars')}`)}
+        ${fld(pfx, 'apps.limits.maxCallsPerTurn', 'Max AI calls per turn', `<input class="text_pole" type="number" min="${B.maxCallsPerTurn[0]}" max="${B.maxCallsPerTurn[1]}" step="1" data-s="apps.limits.maxCallsPerTurn" value="${esc(lim.maxCallsPerTurn)}">`, `${tip('Maximum runtime AI calls per custom app per chat turn (0 blocks runtime AI calls).')} ${rst('apps.limits.maxCallsPerTurn')}`)}
+        ${fld(pfx, 'apps.limits.cooldownSec', 'AI cooldown (seconds)', `<input class="text_pole" type="number" min="${B.cooldownSec[0]}" max="${B.cooldownSec[1]}" step="1" data-s="apps.limits.cooldownSec" value="${esc(lim.cooldownSec)}">`, `${tip('Minimum pause between runtime AI calls from the same custom app.')} ${rst('apps.limits.cooldownSec')}`)}
+        ${fld(pfx, 'apps.limits.maxAutomations', 'Max automations per app', `<input class="text_pole" type="number" min="${B.maxAutomations[0]}" max="${B.maxAutomations[1]}" step="1" data-s="apps.limits.maxAutomations" value="${esc(lim.maxAutomations)}">`, `${tip('Maximum events and IF/THEN rules one custom app may own at once.')} ${rst('apps.limits.maxAutomations')}`)}
+        ${fld(pfx, 'apps.limits.maxSubscriptions', 'Max subscriptions per app', `<input class="text_pole" type="number" min="${B.maxSubscriptions[0]}" max="${B.maxSubscriptions[1]}" step="1" data-s="apps.limits.maxSubscriptions" value="${esc(lim.maxSubscriptions)}">`, `${tip('Maximum recurring newsletters or mailing-list cadences per custom app.')} ${rst('apps.limits.maxSubscriptions')}`)}
+        ${B.maxBookings ? fld(pfx, 'apps.limits.maxBookings', 'Max bookings per app', `<input class="text_pole" type="number" min="${B.maxBookings[0]}" max="${B.maxBookings[1]}" step="1" data-s="apps.limits.maxBookings" value="${esc(lim.maxBookings)}">`, `${tip('Maximum active scheduled bookings owned by one custom app (0 blocks).')} ${rst('apps.limits.maxBookings')}`) : ''}
+        ${fld(pfx, 'apps.limits.maxNotifyPerMin', 'Max notifications / min', `<input class="text_pole" type="number" min="${B.maxNotifyPerMin[0]}" max="${B.maxNotifyPerMin[1]}" step="1" data-s="apps.limits.maxNotifyPerMin" value="${esc(lim.maxNotifyPerMin)}">`, `${tip('Rate limit on plain-text PHX.notify calls per custom app.')} ${rst('apps.limits.maxNotifyPerMin')}`)}
+        ${fld(pfx, 'apps.limits.maxLoreEntries', 'Max lore entries per app', `<input class="text_pole" type="number" min="${B.maxLoreEntries[0]}" max="${B.maxLoreEntries[1]}" step="1" data-s="apps.limits.maxLoreEntries" value="${esc(lim.maxLoreEntries)}">`, `${tip('Maximum Lore Inbox drafts owned by one custom app.')} ${rst('apps.limits.maxLoreEntries')}`)}
+      </div>
+      ${chk(`<input type="checkbox" data-s="apps.limits.requireUserGesture" ${lim.requireUserGesture !== false ? 'checked' : ''}>`, 'Require a recent click/tap before in-app AI calls', `${tip('Blocks silent onload or timer-driven AI loops inside custom apps.')} ${rst('apps.limits.requireUserGesture')}`)}
+      ${fld(pfx, 'apps.allowedFlags', 'Allowed shared story flags <small>(comma-separated)</small>', `<input class="text_pole" data-s="apps.allowedFlags" data-s-list="flags" value="${esc(flags)}" placeholder="e.g. festival_open, guild_member">`, `${tip('Apps always get isolated app:<appId>:* flags. Only list extra story flags every custom app may access; app: and fired: prefixes are rejected.')} ${rst('apps.allowedFlags')}`)}
+    `, { changed: countChanged(s, D, APP_LIMIT_PATHS), openMap, simple });
+    return `<div data-settings-pane="apps" style="margin-bottom:6px">${buildBox}${limitsBox}</div>`;
 }
 
 export function picturesSettingsHtml(s, api, { simple = false, openMap = null, idSuffix = '' } = {}) {
@@ -556,6 +618,7 @@ export function themeStudioSlotHtml() {
       <h3>🖌 Theme Studio &amp; Base App Customizer <span class="phx-badge phx-badge-est">Planned · Phase 6A</span></h3>
       <p><small>Full phone OS themes, per-card theme scope (<code>All chats</code> / <code>This card</code> / <code>This chat</code>), and base-app layout customization are scheduled for Phase 6A. Today you can customize app names, icons, colors, text size, bubble frost, and per-phone wallpapers/bubbles below:</small></p>
       <div class="phx-row">
+        <button type="button" class="menu_button" data-jump="apps:apps:__design">🎨 World Design Brief</button>
         <button type="button" class="menu_button" data-jump="apps:apps:__home">🏠 Home screen: names &amp; icons</button>
         <button type="button" class="menu_button" data-jump="settings:display">📱 Text size, frost &amp; FX</button>
         <button type="button" class="menu_button" data-jump="cast:cast">👤 Per-phone wallpapers &amp; bubbles</button>
@@ -605,8 +668,16 @@ export function markOverridesIn(wrap, api) {
         if (!on && dot && typeof dot.remove === 'function') dot.remove();
     };
     wrap.querySelectorAll('[data-s]').forEach(el => markOne(el, el.dataset && el.dataset.s));
-    wrap.querySelectorAll('#phx_profile, [data-profile-sel="ai"]').forEach(el => markOne(el, 'ai.profileId'));
-    wrap.querySelectorAll('#phx_vprofile, [data-profile-sel="vision"]').forEach(el => markOne(el, 'vision.profileId'));
+    wrap.querySelectorAll('#phx_profile').forEach(el => markOne(el, 'ai.profileId'));
+    wrap.querySelectorAll('#phx_vprofile').forEach(el => markOne(el, 'vision.profileId'));
+    wrap.querySelectorAll('[data-profile-sel]').forEach(el => { const p = profilePathOf(el.dataset && el.dataset.profileSel); if (p) markOne(el, p); });
+    wrap.querySelectorAll('[data-cc-set]').forEach(el => markOne(el, el.dataset && el.dataset.ccSet));
+    wrap.querySelectorAll('[data-cc-temp]').forEach(el => markOne(el, el.dataset && el.dataset.ccTemp));
+    wrap.querySelectorAll('[data-cc-optprice]').forEach(el => markOne(el, el.dataset && el.dataset.ccOptprice));
+    wrap.querySelectorAll('[data-cc-optint]').forEach(el => markOne(el, el.dataset && el.dataset.ccOptint));
+    wrap.querySelectorAll('[data-cc-tier]').forEach(el => { if (el.dataset && el.dataset.ccTier) markOne(el, 'ai.tierByKind.' + el.dataset.ccTier); });
+    wrap.querySelectorAll('[data-coding-src]').forEach(el => markOne(el, 'ai.tiers.coding.source'));
+    wrap.querySelectorAll('[data-coding-prof]').forEach(el => markOne(el, 'ai.tiers.coding.profileId'));
     wrap.querySelectorAll('[data-path]').forEach(el => { if (el.dataset && el.dataset.path) markOne(el, 'paths.' + el.dataset.path); });
     wrap.querySelectorAll('[data-ui="actions"]').forEach(el => markOne(el, 'actions'));
     wrap.querySelectorAll('[data-lib]').forEach(el => markOne(el, 'library'));
@@ -653,38 +724,45 @@ export function styleNoteIn(wrap, api) {
     wrap.querySelectorAll('[data-ui="povLocked"]').forEach(chk => { chk.checked = !!(m && m.povLocked); });
 }
 
+const isBlankOpt = v => v === null || v === undefined || typeof v === 'boolean' || (typeof v === 'string' && v.trim() === '');
+
 function refreshAdvBadgesIn(wrap, api, s) {
     if (!wrap || typeof wrap.querySelectorAll !== 'function') return;
     const D = defsOf(api);
-    const doc = wrap.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const tierDef = defaultTierConfig();
     wrap.querySelectorAll('details.phx-adv').forEach(det => {
         const pathSet = new Set();
+        const ccSet = new Set();
+        const optPrices = new Set();
+        const optInts = new Set();
         det.querySelectorAll('[data-s]').forEach(el => { if (el.dataset && el.dataset.s) pathSet.add(el.dataset.s); });
         if (det.querySelector('[data-path]')) pathSet.add('paths');
         if (det.querySelector('[data-ui="actions"]')) pathSet.add('actions');
-        if (det.querySelector('[data-profile-sel="ai"]')) pathSet.add('ai.profileId');
-        if (det.querySelector('[data-profile-sel="vision"]')) pathSet.add('vision.profileId');
-        if (!pathSet.size) return;
-        const n = countChanged(s, D, [...pathSet]);
-        if (det.classList) det.classList.toggle('has-changed', n > 0);
-        const sm = Array.from(det.children || []).find(ch => String(ch.tagName || '').toUpperCase() === 'SUMMARY');
-        if (!sm) return;
-        const kids = Array.from(sm.children || []);
-        let badge = kids.find(ch => ch.classList && ch.classList.contains('phx-adv-badge'));
-        if (n > 0) {
-            if (!badge && doc && typeof doc.createElement === 'function' && typeof sm.insertBefore === 'function') {
-                badge = doc.createElement('span');
-                badge.className = 'phx-adv-badge';
-                const hint = kids.find(ch => ch.classList && ch.classList.contains('phx-adv-hint')) || null;
-                sm.insertBefore(badge, hint);
+        det.querySelectorAll('[data-profile-sel]').forEach(el => { const p = profilePathOf(el.dataset && el.dataset.profileSel); if (p) pathSet.add(p); });
+        det.querySelectorAll('[data-cc-set]').forEach(el => { if (el.dataset && el.dataset.ccSet && !pathSet.has(el.dataset.ccSet)) ccSet.add(el.dataset.ccSet); });
+        det.querySelectorAll('[data-cc-optprice]').forEach(el => { if (el.dataset && el.dataset.ccOptprice) optPrices.add(el.dataset.ccOptprice); });
+        det.querySelectorAll('[data-cc-optint]').forEach(el => { if (el.dataset && el.dataset.ccOptint) optInts.add(el.dataset.ccOptint); });
+        if (!pathSet.size && !ccSet.size && !optPrices.size && !optInts.size) return;
+        let n = countChanged(s, D, [...pathSet]);
+        for (const p of ccSet) {
+            const cur = getByPath(s, p);
+            if (cur === undefined) continue;
+            let def = getByPath(D, p);
+            if (def === undefined) {
+                const tm = /^ai\.tiers\.[^.]+\.([a-zA-Z0-9_]+)$/.exec(p);
+                if (tm && hasOwn(tierDef, tm[1])) def = tierDef[tm[1]];
             }
-            if (badge) {
-                if (badge.dataset) badge.dataset.advChanged = String(n);
-                badge.textContent = `· ${n} changed`;
-            }
-        } else if (badge && typeof badge.remove === 'function') {
-            badge.remove();
+            if (!valuesEqual(cur, def)) n++;
         }
+        for (const p of optPrices) {
+            const v = getByPath(s, p);
+            if (!isBlankOpt(v) && Number.isFinite(Number(v)) && Number(v) >= 0) n++;
+        }
+        for (const p of optInts) {
+            const v = getByPath(s, p);
+            if (!isBlankOpt(v) && Number.isFinite(Number(v)) && Number(v) > 0) n++;
+        }
+        setAdvBadge(det, n);
     });
 }
 
@@ -695,7 +773,7 @@ export function syncSettingsContainer(wrap, api) {
     wrap.querySelectorAll('[data-s]').forEach(el => {
         const v = getByPath(s, el.dataset.s);
         if (el.type === 'checkbox') el.checked = !!v;
-        else if (ae !== el) el.value = v ?? '';
+        else if (ae !== el) el.value = (el.dataset.sList === 'flags' && Array.isArray(v)) ? v.join(', ') : (v ?? '');
     });
     wrap.querySelectorAll('[data-path]').forEach(el => {
         if (ae !== el) el.value = (s.paths && Object.prototype.hasOwnProperty.call(s.paths, el.dataset.path) ? s.paths[el.dataset.path] : '') ?? '';
@@ -705,8 +783,38 @@ export function syncSettingsContainer(wrap, api) {
     });
     const aiPid = (s.ai && s.ai.profileId) || '';
     const vPid = (s.vision && s.vision.profileId) || '';
-    wrap.querySelectorAll('#phx_profile, [data-profile-sel="ai"]').forEach(el => { if (ae !== el) el.value = aiPid; });
-    wrap.querySelectorAll('#phx_vprofile, [data-profile-sel="vision"]').forEach(el => { if (ae !== el) el.value = vPid; });
+    wrap.querySelectorAll('#phx_profile').forEach(el => { if (ae !== el) el.value = aiPid; });
+    wrap.querySelectorAll('#phx_vprofile').forEach(el => { if (ae !== el) el.value = vPid; });
+    wrap.querySelectorAll('[data-profile-sel]').forEach(el => {
+        const p = profilePathOf(el.dataset && el.dataset.profileSel);
+        if (p && ae !== el) el.value = getByPath(s, p) || '';
+    });
+    wrap.querySelectorAll('[data-coding-src]').forEach(el => { if (ae !== el) el.value = getByPath(s, 'ai.tiers.coding.source') || 'inherit'; });
+    wrap.querySelectorAll('[data-coding-prof]').forEach(el => { if (ae !== el) el.value = getByPath(s, 'ai.tiers.coding.profileId') || ''; });
+    wrap.querySelectorAll('[data-cc-set]').forEach(el => {
+        const v = getByPath(s, el.dataset.ccSet);
+        if (el.type === 'checkbox') el.checked = !!v;
+        else if (ae !== el && v !== undefined) el.value = v ?? '';
+    });
+    wrap.querySelectorAll('[data-cc-temp]').forEach(el => {
+        if (ae === el) return;
+        const v = getByPath(s, el.dataset.ccTemp);
+        el.value = (v === '' || v == null) ? '' : String(v);
+    });
+    wrap.querySelectorAll('[data-cc-optprice]').forEach(el => {
+        if (ae === el) return;
+        const v = getByPath(s, el.dataset.ccOptprice);
+        el.value = isBlankOpt(v) ? '' : String(v);
+    });
+    wrap.querySelectorAll('[data-cc-optint]').forEach(el => {
+        if (ae === el) return;
+        const v = getByPath(s, el.dataset.ccOptint);
+        el.value = (!isBlankOpt(v) && Number(v) > 0) ? String(Math.round(Number(v))) : '';
+    });
+    wrap.querySelectorAll('[data-cc-tier]').forEach(el => {
+        if (ae === el || !el.dataset || !el.dataset.ccTier) return;
+        el.value = resolveAiRoute(s, el.dataset.ccTier).tier;
+    });
     wrap.querySelectorAll('[data-est]').forEach(el => {
         try { const e = api.estimateCall(el.dataset.est); if (e) { el.textContent = e.badge; el.title = estTitle(api, el.dataset.est); } } catch (x) { /* */ }
     });
@@ -729,23 +837,24 @@ export function bindProfileDropdowns(wrap, api, { onSync = null } = {}) {
     const s = api.S();
     const doc = wrap.ownerDocument || (typeof document !== 'undefined' ? document : null);
     const bindOne = (el, kind) => {
-        if (!el || !el.id || el.dataset.cmBound) return;
+        const path = profilePathOf(kind);
+        if (!el || !el.id || !path || el.dataset.cmBound) return;
         el.dataset.cmBound = '1';
         if (doc && typeof doc.getElementById === 'function') {
             const existing = doc.getElementById(el.id);
             if (existing && existing !== el) el.id = `${el.id}_${++_profSeq}`;
         }
-        const cur = kind === 'vision' ? s.vision.profileId : s.ai.profileId;
+        const cur = getByPath(s, path) || '';
+        const emptyLabel = path.endsWith('.fallbackProfileId') ? '(none)' : '(pick a profile)';
         try {
             const svc = ctx().ConnectionManagerRequestService;
             if (!svc || typeof svc.handleDropdown !== 'function') throw new Error('no cm');
             svc.handleDropdown('#' + el.id, cur, p => {
                 const live = api.S();
                 const next = p ? p.id : '';
-                const prev = kind === 'vision' ? (live.vision.profileId || '') : (live.ai.profileId || '');
+                const prev = getByPath(live, path) || '';
                 if (prev !== next) {
-                    if (kind === 'vision') live.vision.profileId = next;
-                    else live.ai.profileId = next;
+                    setByPath(live, path, next);
                     api.saveSettings();
                 }
                 if (typeof onSync === 'function') onSync();
@@ -757,17 +866,20 @@ export function bindProfileDropdowns(wrap, api, { onSync = null } = {}) {
                 // Populate from extensionSettings.connectionManager.profiles if available; otherwise show note.
                 let list = [];
                 try { list = ctx().extensionSettings.connectionManager.profiles || []; } catch (x) { list = []; }
-                if (Array.isArray(list) && list.length) {
-                    el.innerHTML = `<option value="">(pick a profile)</option>${list.map(p => opt(p.id, cur, p.name || p.id)).join('')}`;
+                const clean = Array.isArray(list) ? list.filter(p => p && p.id) : [];
+                if (clean.length) {
+                    const hasSaved = !cur || clean.some(p => p.id === cur);
+                    el.innerHTML = `<option value="">${esc(emptyLabel)}</option>${!hasSaved ? opt(cur, cur, cur) : ''}${clean.map(p => opt(p.id, cur, p.name || p.id)).join('')}`;
                     el.value = cur || '';
-                } else {
+                } else if (el.dataset.keepSelect !== '1') {
                     el.outerHTML = '<small class="phx-dim">Connection Manager is not available in this SillyTavern.</small>';
                 }
             }
         }
     };
-    wrap.querySelectorAll('#phx_profile, [data-profile-sel="ai"]').forEach(el => bindOne(el, 'ai'));
-    wrap.querySelectorAll('#phx_vprofile, [data-profile-sel="vision"]').forEach(el => bindOne(el, 'vision'));
+    wrap.querySelectorAll('#phx_profile').forEach(el => bindOne(el, 'ai'));
+    wrap.querySelectorAll('#phx_vprofile').forEach(el => bindOne(el, 'vision'));
+    wrap.querySelectorAll('[data-profile-sel]').forEach(el => bindOne(el, el.dataset && el.dataset.profileSel));
 }
 
 export function applySettingSideEffects(key, api, wrap) {
@@ -825,7 +937,7 @@ export function applySettingSideEffects(key, api, wrap) {
  * Bind single-fire settings, scope, reset (`data-sreset`), and automation-runner
  * handlers on either the Thin Drawer or the Studio root.
  */
-export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager = () => {}, onJump = null, onRedraw = null, onAutosDraw = null, onEventsRedraw = null } = {}) {
+export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager = () => {}, onJump = null, onRedraw = null, onAutosDraw = null, onEventsRedraw = null, onOverrideClear = null } = {}) {
     if (!wrap || typeof wrap.addEventListener !== 'function') return;
     const jump = spec => {
         if (typeof onJump === 'function') onJump(spec);
@@ -843,11 +955,13 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
         }
         if (t.dataset.profileSel && fromChange) {
             if (t.dataset.cmManaged === '1') { onSync(); return true; }
-            const isVis = t.dataset.profileSel === 'vision';
-            const prev = isVis ? (s.vision.profileId || '') : (s.ai.profileId || '');
+            const path = profilePathOf(t.dataset.profileSel);
+            if (!path) return true;
+            const prev = getByPath(s, path) || '';
             if (prev === t.value) return true;
-            if (isVis) { s.vision.profileId = t.value; api.saveSettings(); showSrcIn(wrap, api); }
-            else { s.ai.profileId = t.value; api.saveSettings(); }
+            setByPath(s, path, t.value);
+            api.saveSettings();
+            if (path === 'vision.profileId') showSrcIn(wrap, api);
             onSync();
             return true;
         }
@@ -855,6 +969,16 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             const key = t.dataset.s;
             const cur = getByPath(s, key);
             const def = getByPath(defsOf(api), key);
+            if (t.dataset.sList === 'flags') {
+                const v = normalizeAllowedFlags(String(t.value || '').split(',').map(x => x.trim()).filter(Boolean));
+                if (fromChange) t.value = v.join(', ');
+                if (valuesEqual(Array.isArray(cur) ? cur : [], v)) return true;
+                if (!setByPath(s, key, v)) return true;
+                api.saveSettings();
+                applySettingSideEffects(key, api, wrap);
+                onSync();
+                return true;
+            }
             const isNum = t.type === 'number' || t.type === 'range' || typeof cur === 'number' || typeof def === 'number';
             let v;
             if (t.type === 'checkbox') {
@@ -866,6 +990,15 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
                     return true; // never coerce cleared number input to 0
                 }
                 v = Number(raw);
+                if (key.startsWith('apps.limits.')) {
+                    const lk = key.slice(12);
+                    if (hasOwn(APP_LIMIT_BOUNDS, lk)) {
+                        const [min, max] = APP_LIMIT_BOUNDS[lk];
+                        if (!fromChange && (v < min || v > max)) return true;
+                        v = Math.max(min, Math.min(max, Math.round(v)));
+                        if (fromChange) t.value = String(v);
+                    }
+                }
             } else {
                 v = t.value;
             }
@@ -957,7 +1090,9 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
                 const d = wrap.querySelector('[data-lib-dirty]');
                 if (ta && (!d || d.hidden)) ta.value = JSON.stringify(api.S().customLibrary || api.DEFAULT_LIBRARY, null, 1);
             }
-            onSync(); api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
+            onSync();
+            if (typeof onOverrideClear === 'function') onOverrideClear(key);
+            api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
             if (api.redrawBudget) api.redrawBudget();
             return;
         }
@@ -967,6 +1102,8 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             const k = sr.dataset.sreset;
             let def = getByPath(defsOf(api), k);
             if (def === undefined && k.startsWith('npcs.')) def = getByPath(NPC_DEFAULTS, k.slice(5));
+            if (def === undefined && k.startsWith('apps.limits.')) def = getByPath(DEFAULT_APP_LIMITS, k.slice(12));
+            if (def === undefined && k === 'apps.allowedFlags') def = [];
             if (def === undefined) return;
             const copy = def && typeof def === 'object' ? JSON.parse(JSON.stringify(def)) : def;
             const hasChat = !!(api.state && api.state.memory && api.state.memory.mem);
@@ -1062,7 +1199,9 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             const ta = wrap.querySelector('[data-libjson]');
             const d = wrap.querySelector('[data-lib-dirty]');
             if (ta && (!d || d.hidden)) ta.value = JSON.stringify(api.S().customLibrary || api.DEFAULT_LIBRARY, null, 1);
-            onSync(); api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
+            onSync();
+            if (typeof onOverrideClear === 'function') onOverrideClear('');
+            api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
             if (api.redrawBudget) api.redrawBudget();
             toastr.info('This chat uses the all-chats settings again.', 'Phone Sim');
             return;

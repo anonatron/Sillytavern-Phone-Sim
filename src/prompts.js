@@ -128,17 +128,29 @@ export const SEARCH_SYSTEM = `You are a search engine inside a story's phone. Th
 KNOWLEDGE BOUNDARIES (strict): return ONLY publicly available in-world information. Never expose private conversations, unrevealed secret identities, mystery alter egos, hidden plot twists, or things only a few characters know; if a query asks about a private secret, return ordinary, inconclusive, or unrelated public results.
 Reply with ONLY JSON: { "answer": "one-line summary box, optional", "results": [ { "title": "", "url": "in-world domain/path", "snippet": "" } ] } with 3-5 results.`;
 
-const APP_API = `- window.PHX gives { owner:{id,name,handle}, app:{id,label}, state, clock:{day,date,time}, cast:[{id,name,handle,aliases,savedAs,kind,emoji,avatar}], scheduled:[what this app has booked: {id,title,day,date,time,with,status}] }.
+export const PHX_V2_DOC = `- Optional async PHX v2 capabilities (return Promises; wrap in try/catch because permissions default to Ask/Off; list used keys in ===META=== "capabilities"):
+  - images: PHX.images.list({ kind, tag, owner, appOnly }), PHX.images.get(idOrKey) -> data URL, PHX.images.pick({ kind, tag, owner, appOnly }) -> { id, key, desc, kind, url }|null (click-only). Or add data-phx-img="<idOrKey>" to <img> (sets src) or any element (sets background-image).
+  - images.generate (click-only): PHX.images.generate({ prompt, desc, kind, owner, share }) -> { id, key, url }.
+  - lore: PHX.lore.upsert({ key, title, content, keys, knowers }) (stages/updates only this app's own Lore inbox draft).
+  - automations: PHX.automations.createEvent(spec), .createRule(spec), .cancel(id), .list() (own items only, token-capped).
+  - subscribe: PHX.subscribe({ id, name, channel:"mail"|"app", prompt, every, unit:"turns"|"days", maxTokens, target }), PHX.unsubscribe(idOrName), PHX.subscriptions(). Dispatches sent to channel:"app" are exposed at boot in PHX.feed (up to 40 items: { id, from, subject, title, body, kind, tag, time, subId, at }).
+  - reply (click-only): PHX.reply({ from, channel:"in-app"|"dm"|"mail", subject, context, prompt, maxTokens }) -> { from, text, delivered }.
+  - web: PHX.web.adjust({ a, b, rel, feelDelta:{trust,warmth,tension}, note, thread }) (clamped ±15; returns { ok, applied, clamped, lockedSkipped }).
+  - flags: PHX.flags.get("app:"+PHX.app.id+":key"), PHX.flags.set(name, primitiveOrNull).
+  - notify: PHX.notify({ title, body, badge }) (or string; rate-limited).
+  - ai (click-only): PHX.ai.ask({ prompt, system, maxTokens, json }) -> { text, json?, tokens }.
+  - PHX.capabilities() -> { permissions, limits, registered }. Never call AI/image methods on load or in timers; only inside user click/key handlers.`;
+const APP_API = `- window.PHX gives { owner:{id,name,handle,avatar}, app:{id,label}, state, clock:{day,date,time}, cast:[{id,name,handle,aliases,savedAs,kind,emoji,avatar}], scheduled:[what this app has booked: {id,title,day,date,time,with,status}], feed:[in-app subscription dispatches: {id,from,subject,title,body,kind,tag,time,subId,at}] }.
 - PHX.save(stateObject) persists the user's changes (per phone). Keep ALL the app's data in that one object.
-- PHX.act("short description") reports a story-relevant action to the narrator, e.g. PHX.act("transferred $500 to Alex").
-- PHX.schedule({ id, title, day | date | inDays, time, with:[cast ids], where:"phone"|"story", details }) books something for a future story day (an appointment, a session, a meeting, a reminder). When that day comes it plays out as a phone event (reminders, confirmations, last-minute messages). day = story day number; date = "YYYY-MM-DD"; inDays = days from today (PHX.clock.day). Use the same id again to move it.
-- PHX.unschedule(id) cancels it. PHX.schedule returns the id. Keep your own copy in PHX.save too, so the app can show it right away.
+- PHX.act("short description", { story: true }) reports an action to the narrator (omit { story: true } for minor actions).
+- PHX.schedule({ id, title, day | date | inDays, time, with:[cast ids], where:"phone"|"story", details }) books a future story day (capability: schedule). Returns a Promise resolving to { id, status, ... } (with .id also set synchronously). Use the same id to move it; PHX.unschedule(id) cancels only this app's booking.
 - Use PHX.clock for "today" in calendars and planners, and PHX.cast for pickers of people.
 - People's pictures: PHX.avatar(idOrName) returns the URL of that character's profile picture ("" if unknown), PHX.person(idOrName) returns their cast entry; both match the id, name, handle, any other name, what the owner saved them as, or a single first/last name, so store whatever name the story uses and look people up through these. Use them in <img src> with an onerror fallback to initials or emoji. Never guess image file paths yourself.
-- Apps made from a kit (forum, game, shop) also read PHX.data (shared data), PHX.levers and PHX.names, and report with PHX.send("post"|"score"|"order", data). Keep those calls working.`;
+- Apps made from a kit (forum, game, shop) also read PHX.data (shared data), PHX.levers and PHX.names, and report with PHX.send("post"|"score"|"order", data). Keep those calls working.
+${PHX_V2_DOC}`;
 const APP_FORMAT = `Reply in this exact format (sections in this order, nothing before or after):
 ===META===
-{ "id": "short-id", "label": "App Name", "icon": "one emoji", "color": "#hex", "about": "one line" }
+{ "id": "short-id", "label": "App Name", "icon": "one emoji", "color": "#hex", "about": "one line", "capabilities": [] }
 ===HTML===
 (body content)
 ===CSS===
@@ -146,11 +158,11 @@ const APP_FORMAT = `Reply in this exact format (sections in this order, nothing 
 ===JS===
 (vanilla js)
 ===END===`;
-export const APP_SYSTEM = `You design a phone app that belongs on a specific story character's phone. It must look and behave like a REAL mobile app (not a chat log): proper header, tabs or sections, cards, buttons, inputs, small animations, believable data from the story world. Personalise it to the character's personality, job, secrets and current plot.
+export const APP_SYSTEM = `You design a phone app that belongs on a specific story character's phone. It must look and behave like a REAL mobile app (not a chat log): proper header, tabs or sections, cards, buttons, inputs, small animations, believable data from the story world. Personalise it to the character's personality, job, and current plot (never expose hidden secrets or unrevealed identities).
 
 Technical rules:
-- HTML body content, CSS and vanilla JS. No external resources, no fetch, no images from the internet (use emoji, CSS gradients, inline SVG).
-- It renders in a 327x560 px sandboxed frame. Dark, glassy, mobile UI. Root font 13px. Scroll inside your own containers.
+- HTML body content, CSS and vanilla JS. No external resources/fonts, no fetch, no eval/new Function, no images from the internet (use emoji, CSS gradients, inline SVG, or local images via PHX.images / data-phx-img). Never write literal </script> in JS or </style> in CSS.
+- It renders in a 327x560 px sandboxed frame. Root font 13px. Scroll inside your own containers. Follow the WORLD DESIGN BRIEF and app vibe when provided; reuse the pre-injected --phx-* variables and .phx-* helper classes instead of repeating boilerplate CSS or defaulting to generic dark-purple cards.
 ${APP_API}
 - Keep it under ~{{appKB}} KB total.
 
@@ -159,10 +171,10 @@ ${APP_FORMAT}`;
 export const APP_USER = `CHARACTER:
 {{character}}
 
-STORY SO FAR (most recent last):
+{{design}}STORY SO FAR (most recent last):
 {{context}}
 
-REQUEST: {{request}}
+{{blueprint}}REQUEST: {{request}}
 
 Write the app now using the exact ===META=== ... ===END=== format.`;
 
@@ -433,23 +445,46 @@ Reply with ONLY JSON for the app's kit:
 - forum: { "boards": [ { "id": "", "name": "", "about": "", "threads": [ { "id": "", "title": "", "by": "id", "pinned": false, "posts": [ { "by": "id", "text": "", "time": "e.g. 2d, 3h, Day 2 21:10" } ] } ] } ]  (new threads or new posts in existing threads; older history is fine)
 - shop: { "catalog": [ { "name": "", "price": 12.5, "desc": "", "emoji": "", "cat": "" } ] }
 - game: { "scores": [ { "by": "character id", "score": 0, "when": "" } ] }  (believable scores for characters who'd play it)`;
-export const APP_EDIT_SYSTEM = `You extend or change an existing phone app for an interactive story. Apply the requested change fully (new screens, features and logic, not just labels) and keep every existing feature and the user's saved data working: read SAVED DATA to see the shape of PHX.state and stay compatible with it (add new fields, never rename old ones).
-Technical rules: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame.
+export const APP_EDIT_SYSTEM = `You surgically patch an existing phone app for an interactive story. Apply the requested change fully (new screens, features and logic, not just labels) and keep every existing feature and the user's saved data working: read SAVED DATA SHAPE for PHX.state and stay compatible (add new fields, never rename old ones).
+Technical rules: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame. Never write literal </script> in JS or </style> in CSS. Reuse pre-injected --phx-* variables and .phx-* classes when present.
+${APP_API}
+- Keep the full app under ~{{appKB}} KB total.
+
+STRICT SURGICAL PATCH MODE — send ONLY minimal diff hunks, never the whole app. Do NOT emit full ===HTML===, ===CSS===, or ===JS=== sections (they are rejected for any non-empty section; only use them if that section is currently empty).
+Replace lines (optional @L<line> or @L<start>-<end> anchor to disambiguate repeated lines):
+===PATCH JS===
+${'<'.repeat(7)} SEARCH @L12
+(exact current lines to replace, enough context to match uniquely; omit any "N| " display prefix)
+${'='.repeat(7)}
+(new lines; leave empty to delete)
+${'>'.repeat(7)} REPLACE
+
+Other supported patch blocks:
+- Append to the end of a section: ===APPEND HTML=== / ===APPEND CSS=== / ===APPEND JS=== (or <<<<<<< APPEND ... >>>>>>> END inside a ===PATCH=== section).
+- Insert relative to a unique anchor inside ===PATCH X===: <<<<<<< INSERT BEFORE (or INSERT AFTER, optional @L<line>) / (anchor lines) / ======= / (new lines) / >>>>>>> INSERT.
+- Insert at a 1-based line: <<<<<<< INSERT AT LINE 12 / (new lines) / >>>>>>> INSERT (or ===INSERT JS AT LINE 12===).
+- Use ===PATCH HTML===, ===PATCH CSS===, and ===PATCH JS=== as needed (multiple hunks per section are allowed).
+- Add ===META=== with JSON fields only if name, icon, colour, vibe, or description changes.
+- Nothing before the first section or after ===END===. Always end with ===END===.`;
+export const APP_REWRITE_SYSTEM = `You perform a full rewrite of an existing phone app for an interactive story. Apply the requested overhaul cleanly while keeping the user's saved data compatible: read SAVED DATA SHAPE for PHX.state (add new fields, never rename old ones unless asked).
+Technical rules: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame. Never write literal </script> in JS or </style> in CSS. Reuse pre-injected --phx-* variables and .phx-* classes and follow the WORLD DESIGN BRIEF.
 ${APP_API}
 - Keep it under ~{{appKB}} KB total.
 
-Edit surgically, like a code diff: send only the lines that change, never the whole app. For each change, write a patch under the section it belongs to:
-===PATCH JS===
-<<<<<<< SEARCH
-(the exact current lines to replace, copied character for character, with enough lines to be unique)
-=======
-(the new lines)
->>>>>>> REPLACE
-- Use as many SEARCH/REPLACE blocks as needed, in one ===PATCH HTML===, ===PATCH CSS=== or ===PATCH JS=== section each.
-- To add code, SEARCH a nearby line and REPLACE it with that line plus the new code.
-- Only when a section changes almost completely, send it whole as ===HTML===, ===CSS=== or ===JS=== instead.
-- Add ===META=== with the JSON fields only if the name, icon, colour or description change.
-- Nothing before the first section or after ===END===. Always end with ===END===.`;
+Send the complete rewritten sections using ===META=== (only if metadata changes), ===HTML===, ===CSS===, and ===JS=== (omit any section that stays unchanged). Nothing before the first section or after ===END===. Always end with ===END===.`;
+export const WORLD_DESIGN_SYSTEM = `You derive a compact, reusable World Design Brief for the phone UI and apps of an interactive story, using ONLY public world facts. Never include secrets, hidden identities, spoilers, real-world trademarks, or external URLs/fonts. Avoid generic dark-purple SaaS defaults unless the setting genuinely calls for them.
+Choose cohesive, high-contrast colors (hex or rgba/hsla) that feel native to the world's era, materials, and culture.
+Reply with ONLY JSON:
+{ "era": "", "techLevel": "", "motif": "short aesthetic phrase", "surfaceMode": "dark|light|frosted",
+  "palette": { "bg": "#hex", "surface": "#hex", "surface2": "#hex", "ink": "#hex", "muted": "#hex", "accent": "#hex", "border": "#hex or rgba", "danger": "#hex", "ok": "#hex" },
+  "fonts": { "heading": "geometric|humanist|serif|mono|display|rounded", "body": "geometric|humanist|serif|mono|display|rounded", "mono": "mono" },
+  "shape": { "radius": 0-24, "borderWidth": 0-3, "elevation": "flat|low|medium|high|crisp|glow", "texture": "none|paper|grain|scanlines|grid|glass|brushed" },
+  "idioms": { "currency": "", "units": "", "dateFormat": "", "tld": ".ext", "brandRegister": "", "microcopyTone": "" },
+  "avoid": ["2-5 short clichés or anachronisms to avoid"] }`;
+export const APP_BLUEPRINT_SYSTEM = `You draft a concise, editable blueprint for a custom in-world phone app before a coding model builds it. Fit the story world, World Design Brief, and requested vibe. Never expose hidden secrets, spoilers, or real trademarks. Keep it focused and practical for a 327x560 mobile screen.
+Request ONLY capabilities the app genuinely needs from: schedule, lore, automations, subscribe, images, images.generate, reply, web, flags, notify, ai (omit all if local PHX.save/PHX.act is enough).
+Reply with ONLY JSON:
+{ "label": "max 18 chars", "icon": "one emoji", "color": "#hex", "vibe": "short motif", "summary": "1-2 sentences", "screens": ["2-5 short screen names/roles"], "features": ["3-6 concrete interactions"], "stateShape": { "key": "type/purpose" }, "capabilities": [], "designNotes": "1-2 short visual/layout cues" }`;
 export const KIT_EDIT_SYSTEM = `You adjust a built-in phone app kit (forum, game or shop) for an interactive story. You can change its description, its story context and its levers (the kit's settings). Apply the requested change as far as these allow.
 Reply with ONLY JSON: { "label": "", "icon": "", "about": "", "context": "", "levers": { ... }, "note": "one line on anything the kit cannot do" }`;
 

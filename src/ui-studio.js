@@ -7,6 +7,7 @@ import { arcLinkedMysteries } from './arcs.js';
 import { ruleUsesAi } from './rules.js';
 import { STYLE_DIALS } from './style.js';
 import { IMAGE_USES } from './images.js';
+import { isSubscriptionCadence, appSourceIdOf } from './app-bridge.js';
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
@@ -402,6 +403,18 @@ export const SETTINGS_CATALOG = [
     cat('ai.contextMessages', 'Story messages sent', 'settings', 'api', 'Recent story messages included in phone AI calls', 'Higher values give better continuity at higher input token cost.'),
     cat('ai.maxTokens', 'Max reply tokens', 'settings', 'api', 'Default output token ceiling for phone AI calls', 'Per-kind caps live in Cost Center → Calls & Caps.'),
     cat('ai.appTokens', 'Max tokens for building apps', 'apps', 'apps', 'Output token cap for creating or editing custom apps', 'Larger custom apps need more tokens; also editable in Phone AI & API.', { globalSub: 'api' }),
+    cat('', 'Coding tier (Custom apps API)', 'settings', 'costs', 'Dedicated API tier, context caps, pricing, and 429 fallback for building and editing custom apps', 'Inherits Strong (then default Phone AI) when unset.', { costSub: 'routing', selector: '[data-cc-set="ai.tiers.coding.source"]' }),
+    cat('apps.limits.maxTokensPerCall', 'Custom apps: max tokens per AI call', 'apps', 'apps', 'Default output token ceiling for PHX.ai.ask and PHX.reply calls', 'Each app can override this under its own AI & rate limits.', { globalSub: 'api' }),
+    cat('apps.limits.maxPromptChars', 'Custom apps: max prompt chars', 'apps', 'apps', 'Default prompt character cap for in-app AI calls', 'Prevents oversized custom-app prompts.', { globalSub: 'api' }),
+    cat('apps.limits.maxCallsPerTurn', 'Custom apps: max AI calls per turn', 'apps', 'apps', 'Default per-turn limit on runtime AI calls per custom app', '0 blocks runtime AI calls for the turn.', { globalSub: 'api' }),
+    cat('apps.limits.cooldownSec', 'Custom apps: AI cooldown (seconds)', 'apps', 'apps', 'Minimum seconds between runtime AI calls from the same custom app', 'Helps prevent rapid-click or timer loops.', { globalSub: 'api' }),
+    cat('apps.limits.requireUserGesture', 'Custom apps: require user gesture for AI', 'apps', 'apps', 'Block silent onload or timer-driven AI calls inside custom apps', 'Requires a recent click or tap inside the app before running AI.', { globalSub: 'api' }),
+    cat('apps.limits.maxAutomations', 'Custom apps: max automations', 'apps', 'apps', 'Default cap on events and IF/THEN rules created by one custom app', '', { globalSub: 'api' }),
+    cat('apps.limits.maxSubscriptions', 'Custom apps: max subscriptions', 'apps', 'apps', 'Default cap on recurring newsletters or subscriptions per custom app', '', { globalSub: 'api' }),
+    cat('apps.limits.maxBookings', 'Custom apps: max bookings', 'apps', 'apps', 'Default cap on active scheduled bookings owned by one custom app', '0 blocks new bookings from custom apps.', { globalSub: 'api' }),
+    cat('apps.limits.maxNotifyPerMin', 'Custom apps: max notifications per minute', 'apps', 'apps', 'Default rate limit on PHX.notify calls per custom app', '', { globalSub: 'api' }),
+    cat('apps.limits.maxLoreEntries', 'Custom apps: max lore entries', 'apps', 'apps', 'Default cap on Lore Inbox drafts owned by one custom app', '', { globalSub: 'api' }),
+    cat('apps.allowedFlags', 'Custom apps: allowed story flags', 'apps', 'apps', 'Comma-separated global story flags custom apps may read or write', 'Apps always have isolated app:<appId>:* flags; app: and fired: prefixes are reserved.', { globalSub: 'api' }),
     cat('ai.temperature', 'Temperature (custom)', 'settings', 'api', 'Sampling temperature for custom OpenAI-compatible endpoints'),
     cat('ai.replies', 'Contacts answer texts', 'settings', 'api', 'Contacts reply when you text from the phone', 'One phone AI call per sent message.'),
     cat('ai.calls', 'Contacts pick up calls', 'settings', 'api', 'Contacts can answer when you call them', 'One phone AI call per call turn.'),
@@ -612,11 +625,11 @@ export function searchStudio(query, api, { hasChat = null, limit = 24 } = {}) {
         if (sc > 0) {
             const h = HUB_BY_ID[hub];
             const sb = h && h.subs.find(x => x.id === sub);
-            push(sc + 2, {
+            push(sc + 2, Object.assign({
                 kind: 'setting', icon: '⚙', label: it.label,
                 meta: `${sb ? sb.label : sub}${it.path ? ' · ' + it.path : ''}`,
                 hub, sub, path: it.path || '', selector: it.selector || (it.path ? `[data-s="${it.path}"]` : ''),
-            });
+            }, it.costSub ? { costSub: it.costSub } : {}));
         }
     }
 
@@ -690,14 +703,20 @@ export function searchStudio(query, api, { hasChat = null, limit = 24 } = {}) {
         }
         for (const cd of Array.isArray(m.appCadence) ? m.appCadence : []) {
             if (!cd || typeof cd !== 'object') continue;
+            const isSub = isSubscriptionCadence(cd);
+            const cdAbout = hiddenMysteryIds(m, [cd.target, cd.owner, cd.who]);
             const space = String(cd.space || 'app');
             const who = cd.who && cd.who !== 'ai' ? String(cd.who) : '';
-            if (hasSpoil(space) || (who && hasSpoil(who))) continue;
-            const label = `${space}${who ? ' · ' + who : ''}`;
-            if (hasSpoil(label)) continue;
-            const safeId = cd.id && !hasSpoil(cd.id) ? String(cd.id) : '';
-            const sc = scoreMatch(tokens, label, `${safeId} cadence app activity`);
-            if (sc > 0) push(sc + 1, { kind: 'automation', icon: '🔁', label, meta: `App activity · ${cd.enabled ? 'on' : 'off'}`, hub: 'plot', sub: 'events', event: '__cadence' });
+            if (isSub && cdAbout.length) continue;
+            if (hasSpoil(space, cdAbout) || (who && hasSpoil(who, cdAbout))) continue;
+            const label = isSub ? String(cd.name || cd.label || space) : `${space}${who ? ' · ' + who : ''}`;
+            if (hasSpoil(label, cdAbout)) continue;
+            const safeId = cd.id && !hasSpoil(cd.id, cdAbout) ? String(cd.id) : '';
+            const srcApp = appSourceIdOf(cd) || '';
+            const safeApp = srcApp && !hasSpoil(srcApp, cdAbout) ? srcApp : '';
+            const on = !!cd.enabled && !cd.paused;
+            const sc = scoreMatch(tokens, label, `${safeId} ${safeApp} ${isSub ? 'newsletter subscription' : ''} cadence app activity`);
+            if (sc > 0) push(sc + 1, { kind: 'automation', icon: isSub ? '📬' : '🔁', label, meta: `${isSub ? 'Newsletter' : 'App activity'} · ${on ? 'on' : cd.paused ? 'paused' : 'off'}`, hub: 'plot', sub: 'events', event: '__cadence' });
         }
         for (const [id, c] of Object.entries(m.cast || {})) {
             if (!c || typeof c !== 'object' || BAD_KEYS.has(id) || !c.outreach) continue;
@@ -715,6 +734,9 @@ export function searchStudio(query, api, { hasChat = null, limit = 24 } = {}) {
         // 6. Apps
         push(scoreMatch(tokens, 'Home screen: names & icons', 'app skins rename theme'), {
             kind: 'app', icon: '🏠', label: 'Home screen: names & icons', meta: 'Apps', hub: 'apps', sub: 'apps', app: '__home',
+        });
+        push(scoreMatch(tokens, 'World Design Brief', 'palette motif fonts tokens aesthetic texture theme apps'), {
+            kind: 'app', icon: '🎨', label: 'World Design Brief', meta: 'Apps', hub: 'apps', sub: 'apps', app: '__design',
         });
         if (typeof api.appProfiles === 'function') {
             let apps = []; try { apps = api.appProfiles() || []; } catch (e) { apps = []; }
@@ -899,8 +921,14 @@ export function explainAutomation(api, kind, id) {
         capKind = 'cadence';
         const c = (m.appCadence || []).find(x => x && x.id === id);
         if (!c) return { ok: false, title: 'App activity not found', summary: 'Row no longer exists.', reasons, triggers, triggerMode, deferred, capKind };
-        title = `${c.space || 'app'}${c.who && c.who !== 'ai' ? ' · ' + c.who : ''}`;
-        add(!!c.enabled, c.enabled ? 'This app activity row is on' : 'This app activity row is off');
+        const isSub = isSubscriptionCadence(c);
+        const isDay = c.unit === 'days' || c.unit === 'day' || c.unit === 'storyDays';
+        const cdAbout = hiddenMysteryIds(m, [c.target, c.owner, c.who]);
+        title = isSub
+            ? `Newsletter: ${redactForAuthor(m, c.name || c.label || c.id, { aboutId: cdAbout, includeSecretNames: true })}`
+            : `${c.space || 'app'}${c.who && c.who !== 'ai' ? ' · ' + c.who : ''}`;
+        add(!!c.enabled, c.enabled ? `This ${isSub ? 'subscription' : 'app activity row'} is on` : `This ${isSub ? 'subscription' : 'app activity row'} is off`);
+        if (c.paused) add(false, `This ${isSub ? 'subscription' : 'app activity row'} is paused`);
         const row = dry && (dry.cadences || []).find(x => x.id === id);
         if (row) {
             itemOk = !!row.due; summary = row.why || ''; deferred = !!row.deferred;
@@ -908,8 +936,14 @@ export function explainAutomation(api, kind, id) {
         } else {
             const every = Number(c.every) || 0;
             const turn = m.turn || 0;
-            if (!c.enabled || !(every > 0)) summary = 'off';
-            else if (c.last == null) summary = `starts counting next turn (every ${every})`;
+            const curDay = m.clock && m.clock.day != null ? Number(m.clock.day) : null;
+            if (!c.enabled || c.paused || !(every > 0)) summary = c.paused ? 'paused' : 'off';
+            else if (isDay) {
+                if (curDay == null) summary = 'waiting on story day';
+                else if (c.lastDay == null) summary = `starts counting next day (every ${every})`;
+                else if (curDay - c.lastDay < every) summary = `in ${every - (curDay - c.lastDay)} day(s)`;
+                else { itemOk = true; summary = 'due now'; }
+            } else if (c.last == null) summary = `starts counting next turn (every ${every})`;
             else if (turn - c.last < every) summary = `in ${every - (turn - c.last)} turn(s)`;
             else { itemOk = true; summary = 'due now'; }
         }

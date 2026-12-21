@@ -2,6 +2,7 @@
 // groups, plot, automations, continuity, apps, pictures, budget & global settings).
 import { esc, slug, safeColor, GROUP_VIBES } from './engine.js';
 import { emptyMemory, sanitizeJsonObject } from './memory.js';
+import { validateAppCode } from './app-patch.js';
 import { renderWorldTab, renderEventsTab } from './ui-plot.js';
 import { renderQuestsTab, renderLoreTab } from './ui-lore.js';
 import { renderImagesTab } from './ui-images.js';
@@ -26,12 +27,13 @@ import {
     drawerHtml, apiSettingsHtml, styleNarratorHtml, weatherSettingsHtml, displaySettingsHtml,
     integrationsSettingsHtml, libraryDataHtml, automationsSettingsHtml, autosHtml,
     memoriesSettingsHtml, namesSecretsHtml, npcAdvHtml, appsSettingsHtml, picturesSettingsHtml,
-    themeStudioSlotHtml, syncSettingsContainer, bindProfileDropdowns, bindSettingsEvents,
+    themeStudioSlotHtml, syncSettingsContainer, markOverridesIn, bindProfileDropdowns, bindSettingsEvents,
 } from './ui-settings.js';
 
 const ctx = () => SillyTavern.getContext();
 let API = null;
 let activeStudio = null;
+const openStudios = new Set();
 let _studioSeq = 0;
 
 const FX = ['RAIN', 'SNOW', 'TEARS', 'BROKEN', 'HACK', 'GLITCH', 'EMO', 'FIGHT', 'LOWBATT', 'NOSIGNAL'];
@@ -93,9 +95,18 @@ function collapseSections(root) {
     }, true);
 }
 
+function refreshStudiosOnOverrideClear(key = '') {
+    for (const st of [...openStudios]) {
+        if (st && typeof st.onOverrideClear === 'function') { try { st.onOverrideClear(key); } catch (e) { /* */ } }
+    }
+}
+
 /** Re-read every drawer and open-Studio settings control from `api.S()`. */
 export function syncSettingsUi() {
     if (!API) return;
+    for (const st of [...openStudios]) {
+        if (st && typeof st.checkChat === 'function') { try { st.checkChat(); } catch (e) { /* */ } }
+    }
     const wrap = typeof document !== 'undefined' ? document.getElementById('phx-settings-root') : null;
     if (wrap) syncSettingsContainer(wrap, API);
     if (activeStudio && activeStudio.root) syncSettingsContainer(activeStudio.root, API);
@@ -116,7 +127,7 @@ export async function initSettingsUi(api) {
         if (target) target.innerHTML = autosHtml(api);
     };
     API.redrawAutos = autosDraw;
-    bindSettingsEvents(wrap, api, { onSync: syncSettingsUi, onOpenManager: openManager, onAutosDraw: autosDraw });
+    bindSettingsEvents(wrap, api, { onSync: syncSettingsUi, onOpenManager: openManager, onAutosDraw: autosDraw, onOverrideClear: refreshStudiosOnOverrideClear });
     bindTooltips(wrap);
     const budgetDraw = mountBudgetStrip(wrap.querySelector('#phx-budget'), api, { onOpen: sub => openManager(null, { tab: 'costs', costSub: sub }) });
     API.redrawBudget = (opts = {}) => {
@@ -152,6 +163,9 @@ export function wipeChatMemory(api) {
         if (api.state.scriptCache && typeof api.state.scriptCache.clear === 'function') api.state.scriptCache.clear();
         if (Array.isArray(api.state.undo)) api.state.undo = api.state.undo.filter(x => x && x.chatId && x.chatId !== chatId);
         if (api.state.pop) Object.assign(api.state.pop, { pov: '', ckey: null, key: null, screen: null, activeScreen: null });
+    }
+    for (const st of [...openStudios]) {
+        if (st && typeof st.cleanupHost === 'function') { try { st.cleanupHost(); } catch (e) { /* */ } }
     }
     M.save();
     api.rebuildEngine();
@@ -308,9 +322,15 @@ export async function openManager(focusId, opts = {}) {
     let revealTimer = null;
     const openMap = new Map();
     const dirty = new Set();
+    let hostCleanup = null;
+    const runHostCleanup = () => {
+        const fn = hostCleanup;
+        hostCleanup = null;
+        if (typeof fn === 'function') { try { fn(); } catch (e) { /* */ } }
+    };
 
     const setDirty = (k, on) => { if (on) dirty.add(k); else dirty.delete(k); };
-    const clearChatDirty = () => { dirty.delete('group'); dirty.delete('app-code'); dirty.delete('app-data'); gdraft = null; };
+    const clearChatDirty = () => { dirty.delete('group'); dirty.delete('app-code'); dirty.delete('app-data'); dirty.delete('app-draft'); dirty.delete('app-blueprint'); gdraft = null; };
     const captureLibDraft = () => {
         if (!dirty.has('library JSON')) return null;
         const ta = root.querySelector('[data-libjson]');
@@ -403,8 +423,17 @@ export async function openManager(focusId, opts = {}) {
     const plotUi = {
         focusEvent: opts.event, costSub: initRoute.costSub, arcSub: initRoute.arcSub,
         appSel: opts.app, focusPhoto: opts.photo, picView: opts.picView, questSel: opts.questId,
-        hideCombineBox: true, openMap, get simple() { return uiMode === 'simple'; },
+        hideCombineBox: true, openMap, idSuffix, get simple() { return uiMode === 'simple'; },
         setDirty, confirmLeave, refreshBadges,
+        setCleanup: fn => {
+            if (hostCleanup && hostCleanup !== fn) runHostCleanup();
+            hostCleanup = typeof fn === 'function' ? fn : null;
+        },
+        markOverrides: el => {
+            markOverridesIn(root, api);
+            if (el && el !== root && (typeof root.contains !== 'function' || !root.contains(el))) markOverridesIn(el, api);
+        },
+        bindProfiles: el => { if (root.isConnected) bindProfileDropdowns(el || root, api, { onSync: syncSettingsUi }); },
         openProfile: (id, extra = {}) => { navigate(Object.assign({ hub: 'cast', sub: 'cast', charId: id }, extra)); },
         openTab: (t, extra, more = null) => {
             const req = Object.assign({}, more && typeof more === 'object' ? more : {}, { tab: t });
@@ -455,7 +484,9 @@ export async function openManager(focusId, opts = {}) {
         const curEpoch = api.state.chatEpoch;
         const chatChanged = curMem !== lastChatMem || curEpoch !== lastChatEpoch;
         if (chatChanged) {
+            runHostCleanup();
             openMap.clear();
+            clearChatDirty();
             lastChatMem = curMem;
             lastChatEpoch = curEpoch;
         }
@@ -475,6 +506,8 @@ export async function openManager(focusId, opts = {}) {
         const castListTop = prevCastList ? (Number(prevCastList.scrollTop) || 0) : 0;
         lastViewKey = viewKey;
         plotUi.redrawEvents = null;
+        plotUi.redrawCosts = null;
+        plotUi.refreshAppsRouting = null;
 
         const s = api.S();
         const m = hasChat ? M.mem : null;
@@ -607,9 +640,13 @@ export async function openManager(focusId, opts = {}) {
             body = '<div data-plot-host></div>';
         }
 
+        runHostCleanup();
         root.innerHTML = `${header}<div class="phx-mbody" data-hub-pane="${esc(hub)}" data-sub-pane="${esc(sub)}">${body}</div>`;
         const ph = root.querySelector('[data-plot-host]');
-        if (ph && HOST_RENDERERS[sub]) HOST_RENDERERS[sub](ph, api, plotUi);
+        if (ph && HOST_RENDERERS[sub]) {
+            const ret = HOST_RENDERERS[sub](ph, api, plotUi);
+            if (!hostCleanup && ret && typeof ret.destroy === 'function') hostCleanup = () => ret.destroy();
+        }
         bindDetailsMemory(root, openMap, { apply: true });
         syncSettingsContainer(root, api);
         if (root.isConnected) bindProfileDropdowns(root, api, { onSync: syncSettingsUi });
@@ -668,6 +705,7 @@ export async function openManager(focusId, opts = {}) {
         onRedraw: draw,
         onAutosDraw: () => { const el = root.querySelector('#phx-autos'); if (el) el.innerHTML = autosHtml(api); },
         onEventsRedraw: () => { if (sub === 'events' && typeof plotUi.redrawEvents === 'function') plotUi.redrawEvents(); },
+        onOverrideClear: refreshStudiosOnOverrideClear,
     });
 
     root.addEventListener('input', e => {
@@ -803,11 +841,38 @@ export async function openManager(focusId, opts = {}) {
         }
         const ed = t.closest('[data-app-edit]');
         if (ed && sel) {
-            const ph = M.phone(sel); const ap = ph.apps[+ed.dataset.appEdit]; if (!ap) return;
+            const idx = +ed.dataset.appEdit;
+            const ph = M.phone(sel); const ap = ph.apps[idx]; if (!ap) return;
+            const rawSlug = slug(ap.id || '');
+            const appKey = rawSlug ? ((ap.html || ap.js || ap.kit) ? 'x-' + rawSlug : rawSlug) : '';
             const ta = document.createElement('div');
             ta.innerHTML = `<label>Label <input class="text_pole" data-k="label" value="${esc(ap.label)}"></label><label>Icon <input class="text_pole" data-k="icon" value="${esc(ap.icon)}"></label><label>Color <input class="text_pole" data-k="color" value="${esc(ap.color)}"></label><label>HTML<textarea class="text_pole phx-mono" rows="10" data-k="html">${esc(ap.html || '')}</textarea></label><label>CSS<textarea class="text_pole phx-mono" rows="6" data-k="css">${esc(ap.css || '')}</textarea></label><label>JS<textarea class="text_pole phx-mono" rows="6" data-k="js">${esc(ap.js || '')}</textarea></label>`;
             const ok = await ctx().callGenericPopup(ta, ctx().POPUP_TYPE.CONFIRM, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: 'Save', cancelButton: 'Cancel' });
-            if (ok && alive()) { ta.querySelectorAll('[data-k]').forEach(x => { ap[x.dataset.k] = x.value; }); save(); draw(); }
+            if (!ok || !alive() || ph.apps[idx] !== ap) return;
+            const g = k => ta.querySelector(`[data-k="${k}"]`)?.value ?? '';
+            const code = { html: g('html'), css: g('css'), js: g('js') };
+            const meta = { label: g('label'), icon: g('icon'), color: g('color') };
+            if (appKey.startsWith('x-') && typeof api.saveAppCode === 'function') {
+                const res = api.saveAppCode(appKey, code);
+                if (!res || !res.ok) {
+                    toastr.error((res && res.error) || 'Could not save app code.', 'Phone Sim', { escapeHtml: true });
+                    return;
+                }
+                if (typeof api.saveAppProfile === 'function') api.saveAppProfile(appKey, meta);
+                draw();
+                return;
+            }
+            const valFn = (api.APP_PATCH && typeof api.APP_PATCH.validateAppCode === 'function') ? api.APP_PATCH.validateAppCode : validateAppCode;
+            const val = valFn(code);
+            if (!val || !val.ok || (Array.isArray(val.breakouts) && val.breakouts.length)) {
+                const msg = (val && val.breakouts && val.breakouts[0] && val.breakouts[0].message)
+                    || (val && val.errors && val.errors[0] && val.errors[0].message)
+                    || 'Could not save app code.';
+                toastr.error(msg, 'Phone Sim', { escapeHtml: true });
+                return;
+            }
+            Object.assign(ap, meta, code);
+            save(); draw();
             return;
         }
         const del = t.closest('[data-app-del]');
@@ -990,6 +1055,7 @@ export async function openManager(focusId, opts = {}) {
                 const j = JSON.parse(await t.files[0].text());
                 if (!alive()) return;
                 if (!isPlain(j)) throw new Error('Expected a JSON object.');
+                const hasAppPerms = isPlain(j.appProfiles) || (isPlain(j.settingsOverride) && isPlain(j.settingsOverride.apps));
                 const libDraft = captureLibDraft();
                 if (typeof api.migrateImportedMemory === 'function') {
                     if (!api.migrateImportedMemory(j, M.mem)) throw new Error('Expected a JSON object.');
@@ -1008,7 +1074,7 @@ export async function openManager(focusId, opts = {}) {
                 openMap.clear(); clearChatDirty();
                 save(); syncSettingsUi(); api.updateInjection({ skipBadge: true }); if (api.updateBadge) api.updateBadge();
                 draw(); restoreLibDraft(libDraft); refreshBadges();
-                toastr.success('Memory imported.', 'Phone Sim');
+                toastr.success(hasAppPerms ? 'Memory imported. Custom-app permissions were reset to safe defaults (Ask / Off).' : 'Memory imported.', 'Phone Sim');
             } catch (err) { if (alive()) toastr.error(String(err.message || err), 'Phone Sim', { escapeHtml: true }); }
             return;
         }
@@ -1074,7 +1140,22 @@ export async function openManager(focusId, opts = {}) {
         mo = new MutationObserver(() => { clearTimeout(aiT); aiT = setTimeout(() => enhanceAssist(root, api), 60); });
         try { mo.observe(root, { childList: true, subtree: true }); } catch (e) { mo = null; }
     }
-    activeStudio = { root, navigate, draw };
+    const studioEntry = {
+        root, navigate, draw,
+        cleanupHost: () => { runHostCleanup(); clearChatDirty(); },
+        checkChat: () => {
+            if ((M && M.mem) !== lastChatMem || api.state.chatEpoch !== lastChatEpoch) {
+                runHostCleanup();
+                clearChatDirty();
+            }
+        },
+        onOverrideClear: () => {
+            if (sub === 'costs' && typeof plotUi.redrawCosts === 'function') plotUi.redrawCosts();
+            else if (sub === 'apps' && typeof plotUi.refreshAppsRouting === 'function') plotUi.refreshAppsRouting();
+        },
+    };
+    openStudios.add(studioEntry);
+    activeStudio = studioEntry;
     try {
         draw();
         await ctx().callGenericPopup(root, ctx().POPUP_TYPE.TEXT, '', {
@@ -1082,6 +1163,8 @@ export async function openManager(focusId, opts = {}) {
             onClosing: () => (dirty.size ? confirmLeave() : true),
         });
     } finally {
+        runHostCleanup();
+        openStudios.delete(studioEntry);
         clearTimeout(aiT);
         clearTimeout(mountTimer);
         clearTimeout(revealTimer);
@@ -1089,7 +1172,9 @@ export async function openManager(focusId, opts = {}) {
         tipsCtrl.destroy();
         detailsCtrl.destroy();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('beforeunload', onBeforeUnload);
-        if (activeStudio && activeStudio.root === root) activeStudio = prevStudio;
+        if (activeStudio && activeStudio.root === root) {
+            activeStudio = (prevStudio && openStudios.has(prevStudio)) ? prevStudio : ([...openStudios].pop() || null);
+        }
         syncSettingsUi();
     }
 }

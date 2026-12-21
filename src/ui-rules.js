@@ -4,10 +4,13 @@ import { newRule, ruleSummary, ruleUsesAi, RULE_ACTIONS, OFTEN_MODES, SCOPES, WE
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { estBadge, estTitle } from './ui-budget.js';
 import { captureUiState, restoreUiState, getByPath } from './ui-helpers.js';
-import { explainAutomation, explainAutomationHtml, isHiddenMystery, redactForAuthor } from './ui-studio.js';
+import { appSourceIdOf } from './app-bridge.js';
+import { explainAutomation, explainAutomationHtml, isHiddenMystery, containsHiddenSpoiler, hiddenMysteryIds, redactForAuthor } from './ui-studio.js';
 
 const ctx = () => SillyTavern.getContext();
-const badNum = t => String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
+const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const REDACTED_TEXT = '[Hidden — spoiler-safe mystery]';
+const badNum = t => !!(t && t.validity && t.validity.badInput) || String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
 
 /** Shared HTML for the recent photo-shares log with 1-click undo. */
 export function recentPhotoSharesHtml(m) {
@@ -44,11 +47,20 @@ export function renderRulesTab(host, api, ui) {
     const sel = (attr, opts, cur) => `<select class="text_pole" ${attr}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
     const people = () => Object.values(m.cast).sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
     const apps = () => { const s = api.buildStory(); return (s.apps || []).filter(a => !['chats', 'contacts', 'settings'].includes(a.type)).map(a => [a.id, a.label]); };
+    const ruleAbout = r => hiddenMysteryIds(m, [r && r.scope && r.scope.kind === 'profile' ? r.scope.id : '', r && r.source && r.source.owner]);
     const editor = r => {
         const w = r.when, t = r.then, o = r.often;
+        const isApp = !!appSourceIdOf(r);
+        const about = isApp ? ruleAbout(r) : [];
+        const nameHid = isApp && containsHiddenSpoiler(m, r.name || '', { aboutId: about, includeSecretNames: true });
+        const safeName = nameHid ? REDACTED_TEXT : (r.name || '');
+        const textHid = isApp && containsHiddenSpoiler(m, t.text || '', { aboutId: about, includeSecretNames: true });
+        const safeText = textHid ? REDACTED_TEXT : (t.text || '');
+        const promptHid = isApp && containsHiddenSpoiler(m, t.prompt || '', { aboutId: about, includeSecretNames: true });
+        const safePrompt = promptHid ? REDACTED_TEXT : (t.prompt || '');
         const scopeTargets = r.scope.kind === 'profile' ? people().map(c => [c.id, c.name || c.id]) : r.scope.kind === 'network' ? (m.networks || []).map(n => [n.id, n.name]) : r.scope.kind === 'app' ? apps() : [];
         return `<div class="phx-rule-ed" data-rid="${esc(r.id)}">
-        <div class="phx-grid2"><label>Name <input class="text_pole" data-r="name" value="${esc(r.name)}"></label>
+        <div class="phx-grid2"><label>Name <input class="text_pole" data-r="name"${nameHid ? ' data-r-redacted="1"' : ''} value="${esc(safeName)}"></label>
           <label>Belongs to <span class="phx-row">${sel('data-r="scope.kind"', SCOPES, r.scope.kind)}${scopeTargets.length ? sel('data-r="scope.id"', [['', '(pick)'], ...scopeTargets], r.scope.id) : ''}</span></label></div>
         <h4>WHEN</h4>${triggersBlock('rule:' + r.id, r, Object.assign(triggerOptions(api), { hint: 'Shared triggers (weather, dates, relationships, phone activity…). The fields below still work too.' }))}
         <details class="phx-sec" data-dkey="rule-more-${esc(r.id)}" ${['keywords', 'present', 'network', 'kind', 'timeFrom', 'weekdays', 'date', 'location', 'weather', 'flag', 'notFlag', 'quest', 'event', 'app'].some(k => Array.isArray(w[k]) ? w[k].length : w[k]) ? 'open' : ''}><summary><small>More conditions (all filled ones must hold) and chance</small></summary>
@@ -90,8 +102,8 @@ export function renderRulesTab(host, api, ui) {
           })() : ''}
           ${t.action === 'event' ? `<label>Event ${sel('data-r="then.eventId"', [['', '(pick)'], ...(m.events || []).map(e => [e.id, e.name])], t.eventId)}</label>` : ''}
           ${t.action === 'flag' ? `<label>Flag <input class="text_pole" data-r="then.flag" value="${esc(t.flag)}"></label><label class="checkbox_label"><input type="checkbox" data-r="then.unset" ${t.unset ? 'checked' : ''}> clear it instead</label>` : ''}
-          ${t.action === 'notify' ? `<label>App name <input class="text_pole" data-r="then.app" value="${esc(t.app)}"></label><label>Text <input class="text_pole" data-r="then.text" value="${esc(t.text)}"></label>` : ''}
-          ${!['flag', 'notify'].includes(t.action) ? `<label class="phx-span2">${t.action === 'photo' ? 'Caption / mood <small>(optional; blank = the phone AI writes it in the sender\'s voice)</small>' : 'What happens <small>(optional direction)</small>'}<textarea class="text_pole" rows="2" data-r="then.prompt">${esc(t.prompt)}</textarea></label>` : ''}
+          ${t.action === 'notify' ? `<label>App name <input class="text_pole" data-r="then.app" value="${esc(t.app)}"></label><label>Text <input class="text_pole" data-r="then.text"${textHid ? ' data-r-redacted="1"' : ''} value="${esc(safeText)}"></label>` : ''}
+          ${!['flag', 'notify'].includes(t.action) ? `<label class="phx-span2">${t.action === 'photo' ? 'Caption / mood <small>(optional; blank = the phone AI writes it in the sender\'s voice)</small>' : 'What happens <small>(optional direction)</small>'}<textarea class="text_pole" rows="2" data-r="then.prompt"${promptHid ? ' data-r-redacted="1"' : ''}>${esc(safePrompt)}</textarea></label>` : ''}
         </div>
         <h4>HOW OFTEN</h4>
         <div class="phx-grid2"><label>${sel('data-r="often.mode"', OFTEN_MODES, o.mode)}</label>${['everyN', 'perDay'].includes(o.mode) ? `<label>N <input class="text_pole" type="number" min="1" max="100" data-r="often.n" value="${esc(o.n)}"></label>` : ''}
@@ -103,32 +115,63 @@ export function renderRulesTab(host, api, ui) {
     const draw = () => {
         const snap = captureUiState(host);
         const nm = names();
-        if (ui.onlyRule) { const r = m.rules.find(x => x.id === ui.onlyRule); host.innerHTML = r ? `<div data-rid="${esc(r.id)}"><div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-ron="${esc(r.id)}" ${r.enabled ? 'checked' : ''}> On</label><b>⚡ ${esc(r.name)}</b><small class="phx-dim">${esc(api.ruleStatus(r))}</small></div><small>${esc(ruleSummary(r, nm))}</small>${editor(r)}</div>` : '<small>Rule not found.</small>'; restoreUiState(host, snap); return; }
+        const rRed = (r, txt) => appSourceIdOf(r) ? redactForAuthor(m, txt, { aboutId: ruleAbout(r), includeSecretNames: true }) : String(txt ?? '');
+        const rAppBadge = r => {
+            const appId = appSourceIdOf(r);
+            if (!appId) return '';
+            const safeApp = redactForAuthor(m, appId, { aboutId: ruleAbout(r), includeSecretNames: true });
+            const cap = Number(r.maxTokens) > 0 ? ` <span class="phx-badge phx-badge-est" title="Hard token cap">≤${esc(Math.round(Number(r.maxTokens)))} tok</span>` : '';
+            return ` <span class="phx-badge phx-badge-app" data-app-badge="${esc(safeApp)}" title="Created by custom app ${esc(safeApp)}">📲 ${esc(safeApp)}</span>${cap}`;
+        };
+        if (ui.onlyRule) { const r = m.rules.find(x => x.id === ui.onlyRule); host.innerHTML = r ? `<div data-rid="${esc(r.id)}"><div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-ron="${esc(r.id)}" ${r.enabled ? 'checked' : ''}> On</label><b>⚡ ${esc(rRed(r, r.name))}</b>${rAppBadge(r)}<small class="phx-dim">${esc(api.ruleStatus(r))}</small></div><small>${esc(rRed(r, ruleSummary(r, nm)))}</small>${editor(r)}</div>` : '<small>Rule not found.</small>'; restoreUiState(host, snap); return; }
         host.innerHTML = `<small>Rules say <b>when</b>, <b>how</b> and <b>how often</b> people, entities, networks and apps show up in shared phone spaces, and when non-character content (ads, system alerts, app updates) appears. They run before your turns, after events and outreach.</small>
       <div class="phx-row"><button class="menu_button" data-ra="new">＋ New rule</button><input class="text_pole" data-rsp placeholder="Direction for ideas (optional)"><button class="menu_button" data-ra="suggest" title="${esc(estTitle(api, 'suggest'))}">✨ Suggest rules</button></div>
       ${recentPhotoSharesHtml(m)}
-      ${m.rules.map(r => `<details class="phx-sec" data-rid="${esc(r.id)}" ${ui.openRule === r.id ? 'open' : ''}><summary><label class="checkbox_label" style="display:inline-flex"><input type="checkbox" data-ron="${esc(r.id)}" ${r.enabled ? 'checked' : ''}></label> <b>${esc(r.name)}</b> <small>${esc(ruleSummary(r, nm))}${r.scope.kind !== 'chat' ? ` · on ${esc(r.scope.kind)} ${esc(nm[r.scope.id] || r.scope.id || '?')}` : ''}</small></summary>${ui.openRule === r.id ? editor(r) : ''}</details>`).join('') || '<small>No rules yet. Add one, or let the AI suggest some from the story.</small>'}`;
+      ${m.rules.map(r => `<details class="phx-sec" data-rid="${esc(r.id)}" ${ui.openRule === r.id ? 'open' : ''}><summary><label class="checkbox_label" style="display:inline-flex"><input type="checkbox" data-ron="${esc(r.id)}" ${r.enabled ? 'checked' : ''}></label> <b>${esc(rRed(r, r.name))}</b>${rAppBadge(r)} <small>${esc(rRed(r, ruleSummary(r, nm)))}${r.scope.kind !== 'chat' ? ` · on ${esc(r.scope.kind)} ${esc(rRed(r, nm[r.scope.id] || r.scope.id || '?'))}` : ''}</small></summary>${ui.openRule === r.id ? editor(r) : ''}</details>`).join('') || '<small>No rules yet. Add one, or let the AI suggest some from the story.</small>'}`;
         if (snap && snap.details) {
             for (const k of Object.keys(snap.details)) if (k.startsWith('r:')) delete snap.details[k];
         }
         restoreUiState(host, snap);
     };
     const rule = el => { const d = el.closest('[data-rid]'); return d && m.rules.find(r => r.id === d.dataset.rid); };
-    const set = (r, path, v) => { const ks = path.split('.'); let o = r; while (ks.length > 1) o = o[ks.shift()]; o[ks[0]] = v; };
+    const set = (r, path, v) => {
+        const ks = String(path || '').split('.');
+        if (!ks.length || ks.some(k => !k || BAD_KEYS.has(k))) return false;
+        let o = r;
+        while (ks.length > 1) {
+            const k = ks.shift();
+            if (!o || typeof o !== 'object' || !Object.prototype.hasOwnProperty.call(o, k)) return false;
+            o = o[k];
+        }
+        if (!o || typeof o !== 'object') return false;
+        o[ks[0]] = v;
+        return true;
+    };
     host.addEventListener('toggle', e => { const d = e.target; if (!d.matches || !d.matches('details[data-rid]')) return; if (d.open && ui.openRule !== d.dataset.rid) { ui.openRule = d.dataset.rid; draw(); } }, true);
     host.addEventListener('change', e => {
         e.stopPropagation(); const t = e.target; const r = rule(t); if (!r) return;
-        if (t.dataset.ron) r.enabled = t.checked;
+        let touched = false;
+        if (t.dataset.ron) { r.enabled = t.checked; touched = true; }
         else if (t.dataset.r) {
+            if (t.dataset.rRedacted === '1' && t.value === REDACTED_TEXT) return;
             if (t.type === 'number' && badNum(t)) { t.value = getByPath(r, t.dataset.r) ?? ''; return; }
-            const p = t.dataset.r; set(r, p, t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value); if (p === 'scope.kind') r.scope.id = ''; if (p === 'then.photo') { const it = api.state.media.byKey.get(t.value); r.then.photoLabel = it ? String(it.desc).replace(/^[^:]*:\s*/, '') : ''; } if (p === 'then.action' && t.value === 'photo' && r.then.who === 'scope') r.then.who = 'owner';
+            const p = t.dataset.r;
+            if (!set(r, p, t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value)) return;
+            delete t.dataset.rRedacted;
+            touched = true;
+            if (p === 'scope.kind') r.scope.id = '';
+            if (p === 'then.photo') { const it = api.state.media.byKey.get(t.value); r.then.photoLabel = it ? String(it.desc).replace(/^[^:]*:\s*/, '') : ''; }
+            if (p === 'then.action' && t.value === 'photo' && r.then.who === 'scope') r.then.who = 'owner';
         }
-        else if (t.dataset.rpresent) { const s = new Set(r.when.present || []); t.checked ? s.add(t.dataset.rpresent) : s.delete(t.dataset.rpresent); r.when.present = [...s]; }
-        else if (t.dataset.rwd) { const s = new Set(r.when.weekdays || []); t.checked ? s.add(t.dataset.rwd) : s.delete(t.dataset.rwd); r.when.weekdays = WEEKDAYS.filter(d => s.has(d)); }
-        else if (t.dataset.rto) { const s = new Set(r.then.sendTo || []); t.checked ? s.add(t.dataset.rto) : s.delete(t.dataset.rto); r.then.sendTo = [...s]; }
-        else if (t.dataset.rnever) { const s = new Set(r.then.never || []); t.checked ? s.add(t.dataset.rnever) : s.delete(t.dataset.rnever); r.then.never = [...s]; }
-        else if (t.dataset.rwho) { const s = new Set(r.then.whoIds || []); t.checked ? s.add(t.dataset.rwho) : s.delete(t.dataset.rwho); r.then.whoIds = [...s]; }
+        else if (t.dataset.rpresent) { const s = new Set(r.when.present || []); t.checked ? s.add(t.dataset.rpresent) : s.delete(t.dataset.rpresent); r.when.present = [...s]; touched = true; }
+        else if (t.dataset.rwd) { const s = new Set(r.when.weekdays || []); t.checked ? s.add(t.dataset.rwd) : s.delete(t.dataset.rwd); r.when.weekdays = WEEKDAYS.filter(d => s.has(d)); touched = true; }
+        else if (t.dataset.rto) { const s = new Set(r.then.sendTo || []); t.checked ? s.add(t.dataset.rto) : s.delete(t.dataset.rto); r.then.sendTo = [...s]; touched = true; }
+        else if (t.dataset.rnever) { const s = new Set(r.then.never || []); t.checked ? s.add(t.dataset.rnever) : s.delete(t.dataset.rnever); r.then.never = [...s]; touched = true; }
+        else if (t.dataset.rwho) { const s = new Set(r.then.whoIds || []); t.checked ? s.add(t.dataset.rwho) : s.delete(t.dataset.rwho); r.then.whoIds = [...s]; touched = true; }
+        if (!touched) return;
+        if (appSourceIdOf(r)) r.userEdited = true;
         M.save();
+        if ((t.dataset.ron || t.dataset.r === 'then.action') && api.redrawBudget) { try { api.redrawBudget(); } catch (_e) { /* */ } }
         if (t.tagName === 'SELECT' || t.type === 'checkbox') { const y = host.scrollTop; draw(); host.scrollTop = y; }
     });
     host.addEventListener('focusout', e => {
@@ -156,6 +199,9 @@ export function renderRulesTab(host, api, ui) {
         if (a === 'dup') { const x = newRule(Object.assign(JSON.parse(JSON.stringify(r)), { id: undefined, name: r.name + ' (copy)', state: { armedTurn: m.turn || 0 } })); x.id = 'ru' + Date.now().toString(36); m.rules.push(x); ui.openRule = x.id; M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule('rule:' + x.id); return; } draw(); }
         if (a === 'del' && await ctx().callGenericPopup(`Delete the rule “${esc(r.name)}”?`, ctx().POPUP_TYPE.CONFIRM)) { m.rules = m.rules.filter(x => x !== r); M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule(null); return; } draw(); }
     });
-    bindTriggers(host, key => ({ holder: key.startsWith('rule:') ? m.rules.find(x => x.id === key.slice(5)) : null, save: () => M.save(), redraw: draw }));
+    bindTriggers(host, key => {
+        const holder = key.startsWith('rule:') ? m.rules.find(x => x.id === key.slice(5)) : null;
+        return { holder, save: () => { if (holder && appSourceIdOf(holder)) holder.userEdited = true; M.save(); }, redraw: draw };
+    });
     draw();
 }

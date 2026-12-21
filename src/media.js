@@ -379,6 +379,10 @@ export class MediaLibrary {
                 status: owner ? 'matched' : (r.src === 'folder' || r.src === 'phonesim') ? 'inbox' : 'other', manual: !!(o.owner != null || o.kind || o.desc), hidden: !!o.hidden || kind === 'ignore' || (o.notIn || []).includes(this.chatKey) || (!!this.legacyKey && (o.notIn || []).includes(this.legacyKey)), notHere: (o.notIn || []).includes(this.chatKey) || (!!this.legacyKey && (o.notIn || []).includes(this.legacyKey)),
                 tidiedTo: tidied[it.key] || '',
                 holders: Array.isArray(o.holders) ? o.holders : [], released: !!o.released, notBefore: o.notBefore || null, keepOriginal: !!o.keepOriginal,
+                appId: typeof o.appId === 'string' ? o.appId : (o.source && typeof o.source === 'object' && typeof o.source.appId === 'string' ? o.source.appId : ''),
+                source: o.source && typeof o.source === 'object' && !Array.isArray(o.source) ? { appId: String(o.source.appId || ''), owner: String(o.source.owner || '') } : null,
+                assetId: typeof o.assetId === 'string' ? o.assetId : '',
+                aliases: Array.isArray(o.aliases) ? o.aliases.map(String).slice(0, 16) : [],
                 hash: ((this.store.files || {})[it.key] || {}).hash || '', size: ((this.store.files || {})[it.key] || {}).size || 0, circuit: this.circuitOf(it.key),
             });
             const dWords = o.desc ? wordsOf(String(o.desc).replace(/^[^:]*:\s*/, '').replace(/\(.*\)/, '')) : (it.descWords && it.descWords.length ? it.descWords : words.filter(w => !situation.includes(w)));

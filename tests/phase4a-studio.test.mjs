@@ -432,9 +432,11 @@ function makeChat() {
     return m;
 }
 
-test('manifest version bumped to 4.43.0', () => {
+test('manifest version is >= 4.43.0', () => {
     const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-    assert.equal(manifest.version, '4.43.0');
+    const [maj, min, pat] = String(manifest.version || '').split('.').map(Number);
+    assert.ok([maj, min, pat].every(Number.isInteger), `invalid semver: ${manifest.version}`);
+    assert.ok(maj > 4 || (maj === 4 && (min > 43 || (min === 43 && pat >= 0))), `expected >= 4.43.0, got ${manifest.version}`);
 });
 
 test('thin drawer keeps essentials only, calls ensureWandMenu, and orphans zero data-s keys', async () => {
