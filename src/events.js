@@ -40,8 +40,36 @@ export const EVENT_TEMPLATES = [
     { name: 'Morning group chat', type: 'time', reach: 'private', outputs: ['group'], chance: 40, timing: { kind: 'timeOfDay', from: '06:30', to: '09:30' }, recurring: true, cooldownTurns: 6, prompt: 'Morning chatter in a group chat the POV is in: plans, complaints, memes, one detail that matters to today.' },
 ];
 
-const toMin = t => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ''); return m ? +m[1] * 60 + +m[2] : null; };
-export const storyMinutes = clock => (clock && clock.day ? (clock.day - 1) * 1440 + (toMin(clock.time) || 0) : null);
+/** Parse strict 24h ("14:30", "9:05") or 12h ("2:30 PM", "12:00am") time strings into minutes 0..1439. */
+export function parseTimeMin(t) {
+    if (typeof t !== 'string') return null;
+    const s = t.trim();
+    if (!s) return null;
+    const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([ap])\.?\s*m\.?)?$/i.exec(s);
+    if (!m) return null;
+    let hh = +m[1];
+    const mm = +m[2];
+    const ss = m[3] != null ? +m[3] : 0;
+    if (mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
+    const ap = m[4] ? m[4].toLowerCase() : '';
+    if (ap) {
+        if (hh < 1 || hh > 12) return null;
+        hh = ap === 'a' ? (hh === 12 ? 0 : hh) : (hh === 12 ? 12 : hh + 12);
+    } else if (hh < 0 || hh > 23) {
+        return null;
+    }
+    return hh * 60 + mm;
+}
+const toMin = parseTimeMin;
+export const storyMinutes = clock => {
+    if (!clock || typeof clock !== 'object') return null;
+    const rawDay = clock.day;
+    if (typeof rawDay !== 'number' && typeof rawDay !== 'string') return null;
+    if (typeof rawDay === 'string' && !rawDay.trim()) return null;
+    const day = Number(rawDay);
+    if (!Number.isFinite(day) || day < 1) return null;
+    return (day - 1) * 1440 + (parseTimeMin(clock.time) ?? 0);
+};
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const MONTHS_FULL = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
 
@@ -232,13 +260,18 @@ export const TRIGGER_TYPES = [
     ['phone', '📱 Something happens on a phone'],
 ];
 export const SEASONS = [['spring', 'Spring'], ['summer', 'Summer'], ['autumn', 'Autumn'], ['winter', 'Winter']];
-export const newTrigger = type => Object.assign({ type, id: 't' + Math.random().toString(36).slice(2, 7) }, {
-    every: { n: 5 }, weekday: { days: [] }, date: { when: '' }, storyDay: { op: 'gte', n: 1 }, time: { from: '07:00', to: '09:00' },
-    weather: { conds: [] }, weatherChange: { from: '', to: '' }, season: { season: 'summer' }, temp: { op: 'above', deg: 25, unit: 'C' },
-    location: { words: '' }, present: { ids: [], mode: 'any' }, absent: { ids: [] }, keywords: { words: '', mode: 'any' },
-    rel: { a: '', b: '', field: 'trust', op: 'above', value: 50 }, knows: { a: '', b: '', words: '' }, network: { a: '', net: '', change: 'joins' },
-    fired: { id: '' }, flag: { flag: '', not: false }, quest: { quest: '', stage: 1 }, phone: { what: 'text', who: '', to: '', app: '' },
-}[type] || {});
+export const newTrigger = type => {
+    const defs = {
+        every: { n: 5 }, weekday: { days: [] }, date: { when: '' }, storyDay: { op: 'gte', n: 1 }, time: { from: '07:00', to: '09:00' },
+        weather: { conds: [] }, weatherChange: { from: '', to: '' }, season: { season: 'summer' }, temp: { op: 'above', deg: 25, unit: 'C' },
+        location: { words: '' }, present: { ids: [], mode: 'any' }, absent: { ids: [] }, keywords: { words: '', mode: 'any' },
+        rel: { a: '', b: '', field: 'trust', op: 'above', value: 50 }, knows: { a: '', b: '', words: '' }, network: { a: '', net: '', change: 'joins' },
+        fired: { id: '' }, flag: { flag: '', not: false }, quest: { quest: '', stage: 1 },
+        phone: { what: 'text', who: '', to: '', app: '', number: '', target: '', status: '', hotlineId: '', op: '' },
+    };
+    const extra = typeof type === 'string' && Object.prototype.hasOwnProperty.call(defs, type) ? defs[type] : {};
+    return Object.assign({ type, id: 't' + Math.random().toString(36).slice(2, 7) }, extra);
+};
 const seasonOf = (dateIso, lat = 1) => { const mo = Number(String(dateIso || '').slice(5, 7)); if (!mo) return ''; const s = mo <= 2 || mo === 12 ? 'winter' : mo <= 5 ? 'spring' : mo <= 8 ? 'summer' : 'autumn'; return lat < 0 ? { winter: 'summer', summer: 'winter', spring: 'autumn', autumn: 'spring' }[s] : s; };
 const DOW = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 /**
@@ -317,7 +350,40 @@ export function triggerHolds(t, env, st = {}) {
         case 'fired': return !!t.id && env.flags.has('fired:' + t.id);
         case 'flag': return !!t.flag && (t.not ? !env.flags.has(t.flag) : env.flags.has(t.flag));
         case 'quest': { const q = (env.quests || []).find(x => x.id === t.quest); return !!q && (Number(q.stage) || 0) + 1 >= (Number(t.stage) || 1); }
-        case 'phone': return (env.acts || []).some(a => a.what === t.what && (!t.who || a.who === t.who) && (!t.to || (a.to || []).includes(t.to)) && (!t.app || String(a.app || '').toLowerCase() === String(t.app).toLowerCase()));
+        case 'phone': {
+            if (!t.what || typeof t.what !== 'string') return false;
+            return (env.acts || []).some(a => {
+                if (!a || typeof a !== 'object' || a.what !== t.what) return false;
+                if (t.who && a.who !== t.who) return false;
+                if (t.app && String(a.app || '').toLowerCase() !== String(t.app).toLowerCase()) return false;
+                if (t.hotlineId && String(a.hotlineId || '') !== String(t.hotlineId)) return false;
+                if (t.op && String(a.op || '') !== String(t.op)) return false;
+                const toList = Array.isArray(a.to) ? a.to : (a.to ? [a.to] : []);
+                const isDial = t.what === 'dial';
+                const actNum = isDial ? normalizeDialNumber(a.number || '') : '';
+                if (t.to) {
+                    const wantTo = String(t.to);
+                    const direct = toList.includes(wantTo) || (isDial && !!a.hotlineId && a.hotlineId === wantTo);
+                    const wantNum = (isDial && isPhoneShaped(wantTo)) ? normalizeDialNumber(wantTo) : '';
+                    const numHit = !!(isDial && wantNum && (actNum ? actNum === wantNum : toList.some(x => isPhoneShaped(x) && normalizeDialNumber(x) === wantNum)));
+                    if (!direct && !numHit) return false;
+                }
+                if (t.number) {
+                    const wantNum = normalizeDialNumber(t.number);
+                    const aNum = normalizeDialNumber(a.number || '');
+                    const numMatch = aNum ? aNum === wantNum : (isDial && toList.some(x => isPhoneShaped(x) && normalizeDialNumber(x) === wantNum));
+                    if (!wantNum || !numMatch) return false;
+                }
+                if (t.target) {
+                    const want = String(t.target);
+                    const wantNum = (isDial && isPhoneShaped(want)) ? normalizeDialNumber(want) : '';
+                    const hit = a.target === want || a.hotlineId === want || toList.includes(want) || !!(isDial && wantNum && actNum && actNum === wantNum);
+                    if (!hit) return false;
+                }
+                if (t.status && String(a.status || '') !== String(t.status)) return false;
+                return true;
+            });
+        }
     }
     return false;
 }
@@ -335,7 +401,61 @@ export function explainTriggers(list, mode, env, st = {}, nameFn = x => x) {
     return { ok, mode: m, items };
 }
 
-export const PHONE_ACTS = [['text', 'sends a text'], ['call', 'makes a call'], ['post', 'posts on social'], ['search', 'searches the web'], ['photo', 'takes a photo'], ['app', 'uses an app']];
+const DIAL_LETTERS = { a: '2', b: '2', c: '2', d: '3', e: '3', f: '3', g: '4', h: '4', i: '4', j: '5', k: '5', l: '5', m: '6', n: '6', o: '6', p: '7', q: '7', r: '7', s: '7', t: '8', u: '8', v: '8', w: '9', x: '9', y: '9', z: '9' };
+/** True when a value looks like a dialed phone number (not an alpha char ID or `hl_*` identifier). */
+function isPhoneShaped(raw) {
+    if (typeof raw === 'number') return Number.isFinite(raw) && !/e/i.test(String(raw));
+    if (typeof raw !== 'string') return false;
+    const s = raw.trim();
+    if (!s || s.includes('_') || /^hl_/i.test(s)) return false;
+    if (!/^[+(*#\d][0-9A-Za-z\s().+*#-]{0,63}$/.test(s)) return false;
+    return /[0-9]/.test(s);
+}
+/** Normalize a dialed phone number (keeps leading +, digits, *, #; maps A-Z via keypad; requires at least one digit). */
+export function normalizeDialNumber(raw) {
+    if (typeof raw === 'number') {
+        if (!Number.isFinite(raw) || /e/i.test(String(raw))) return '';
+    } else if (typeof raw !== 'string') {
+        return '';
+    }
+    const s = String(raw).trim().slice(0, 64);
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (ch === '+' && !out) { out += '+'; continue; }
+        if ((ch >= '0' && ch <= '9') || ch === '*' || ch === '#') { out += ch; continue; }
+        const low = ch.toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(DIAL_LETTERS, low)) out += DIAL_LETTERS[low];
+    }
+    const res = out.slice(0, 32);
+    return /[0-9]/.test(res) ? res : '';
+}
+
+export const PHONE_ACTS = [
+    ['text', 'sends a text'],
+    ['call', 'makes a call'],
+    ['post', 'posts on social'],
+    ['search', 'searches the web'],
+    ['photo', 'takes or views a photo'],
+    ['app', 'uses an app'],
+    ['like', 'likes a post'],
+    ['follow', 'follows an account'],
+    ['save', 'saves an item'],
+    ['vote', 'votes on a thread'],
+    ['job', 'updates a job'],
+    ['block', 'blocks or unblocks a contact'],
+    ['mail', 'sends an email'],
+    ['bookmark', 'bookmarks a page'],
+    ['note', 'edits a note'],
+    ['share', 'shares an item'],
+    ['dial', 'dials a number'],
+    ['transfer', 'makes a transfer'],
+    ['comment', 'posts a comment'],
+    ['forum', 'posts on the forum'],
+    ['voicemail', 'leaves a voicemail'],
+    ['calendar', 'updates the calendar'],
+];
+const PHONE_ACT_LABELS = Object.assign(Object.create(null), Object.fromEntries(PHONE_ACTS));
 export const REL_FIELDS = [['trust', 'Trust'], ['warmth', 'Warmth'], ['tension', 'Tension'], ['type', 'Relationship type']];
 /** Snapshot of the things "change" triggers compare against (taken after each message's automations). */
 export function triggerSnapshot(cast, weatherCond) {
@@ -379,7 +499,20 @@ export function triggerText(t, n = x => x) {
         case 'fired': return `after “${n(t.id) || 'an automation'}” fires`;
         case 'flag': return `flag ${t.not ? 'not ' : ''}set: ${t.flag || '?'}`;
         case 'quest': return `quest ${n(t.quest) || '?'} reaches stage ${t.stage}`;
-        case 'phone': return `${n(t.who) || 'anyone'} ${(Object.fromEntries(PHONE_ACTS))[t.what] || t.what}${t.to ? ' to ' + n(t.to) : ''}${t.app ? ' in ' + t.app : ''}`;
+        case 'phone': {
+            const what = typeof t.what === 'string' ? t.what.trim() : '';
+            const actLabel = what
+                ? (Object.prototype.hasOwnProperty.call(PHONE_ACT_LABELS, what) ? PHONE_ACT_LABELS[what] : what)
+                : 'does something on a phone';
+            const details = [];
+            if (t.number) details.push(String(t.number));
+            if (t.target) details.push(String(t.target));
+            if (t.hotlineId && String(t.hotlineId) !== String(t.target || '')) details.push(`hotline: ${t.hotlineId}`);
+            if (t.status) details.push(`status: ${t.status}`);
+            if (t.op) details.push(`op: ${t.op}`);
+            const extra = details.length ? ` (${details.join(', ')})` : '';
+            return `${n(t.who) || 'anyone'} ${actLabel}${t.to ? ' to ' + n(t.to) : ''}${t.app ? ' in ' + t.app : ''}${extra}`;
+        }
     }
     return L[t.type] || t.type;
 }

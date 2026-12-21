@@ -8,7 +8,7 @@ import { newRule } from './rules.js';
 import { isSubscriptionCadence, appSourceIdOf, MIN_AUTOMATION_TOKENS, MAX_AUTOMATION_TOKENS, MIN_SUB_TURNS, MIN_SUB_DAYS } from './app-bridge.js';
 import { estBadge, estTitle } from './ui-budget.js';
 import { captureUiState, restoreUiState } from './ui-helpers.js';
-import { explainAutomation, explainAutomationHtml, confirmDialog, redactForAuthor, containsHiddenSpoiler, hiddenMysteryIds, hostAliveGuard } from './ui-studio.js';
+import { explainAutomation, explainAutomationHtml, confirmDialog, parseJump, redactForAuthor, containsHiddenSpoiler, hiddenMysteryIds, hostAliveGuard } from './ui-studio.js';
 import { safeOwnerRef } from './ui-app-preview.js';
 import { openAiPropose, makeAlive, safeToast } from './ui-propose.js';
 
@@ -32,6 +32,7 @@ const appBadgeHtml = (appId, isSub = false, maxTokens = 0, m = null, about = [])
 export function renderWorldTab(host, api, ui) {
     const M = api.state.memory;
     const alive = makeAlive(api, hostAliveGuard(host, ui));
+    const sfx = String((ui && ui.idSuffix) || '').replace(/[^a-zA-Z0-9_-]/g, '');
     const sheet = api.worldSheet(); const src = sheet.sources;
     let preview = ui.worldPreview || null;
     const books = (() => { try { return ctx().getWorldInfoNames() || []; } catch (e) { return []; } })();
@@ -45,7 +46,7 @@ export function renderWorldTab(host, api, ui) {
         <label>Story messages to read <input class="text_pole" type="number" min="0" max="200" data-wsrc="messages" value="${esc(src.messages)}" style="width:80px"></label>
         <div><small>Lorebooks:</small><div class="phx-chipsrow">${books.map(b => `<label class="checkbox_label"><input type="checkbox" data-wlore="${esc(b)}" ${src.lore.includes(b) ? 'checked' : ''}>${esc(b)}${active.has(b) ? ' <small>(active)</small>' : ''}</label>`).join('') || '<small>none</small>'}</div></div>
       </details>
-      <div class="phx-row"><button class="menu_button" data-w="pull" title="${esc(estTitle(api, 'world'))}">🌍 Pull world details</button><button class="menu_button" data-w="refresh" title="${esc(estTitle(api, 'world'))}">➕ Refresh (only add new facts)</button>${estBadge(api, 'world')}</div>
+      <div class="phx-row"><button class="menu_button" data-w="pull" title="${esc(estTitle(api, 'world'))}">🌍 Pull world details</button><button class="menu_button" data-w="refresh" title="${esc(estTitle(api, 'world'))}">➕ Refresh (only add new facts)</button>${estBadge(api, 'world')}<button type="button" class="menu_button phx-mini" data-jump="plot:hotlines">📞 Hotlines</button><button type="button" class="menu_button phx-mini" data-jump="settings:weather:weather-pins${esc(sfx)}">🌤 Weather pins</button></div>
       ${preview ? `<div class="phx-wprev"><b>Preview</b> <small>tick what to keep</small>${WORLD_SECTIONS.filter(([k]) => preview[k]).map(([k, l]) => `<label class="checkbox_label"><input type="checkbox" data-wkeep="${k}" ${sheet.sections[k].locked ? 'disabled' : 'checked'}><span><b>${esc(l)}</b>${sheet.sections[k].locked ? ' <small>(locked)</small>' : ''}<br><small>${esc(Array.isArray(preview[k]) ? preview[k].join('; ') : preview[k])}</small></span></label>`).join('')}
         <div class="phx-row"><button class="menu_button" data-w="accept">✔ Accept ticked</button><button class="menu_button" data-w="discard">✕ Discard</button></div></div>` : ''}
       ${WORLD_SECTIONS.map(([k, l]) => { const sec = sheet.sections[k]; const isOff = k === 'offlimits'; const isHid = isOff || !!sec.hidden; return `<div class="phx-wsec ${isHid ? 'is-hidden' : ''}">
@@ -55,7 +56,17 @@ export function renderWorldTab(host, api, ui) {
         <div class="phx-uses"><small>Used by:</small>${WORLD_USES.map(([u, ul]) => `<label><input type="checkbox" data-wsec="${k}" data-wuse="${u}" ${sec.uses.includes(u) ? 'checked' : ''}>${esc(ul)}</label>`).join('')}</div></div>`; }).join('')}`;
     };
     host.onclick = async e => {
-        const b = e.target.closest('[data-w]'); if (!b) return;
+        const t = e && e.target;
+        if (!t || typeof t.closest !== 'function') return;
+        const jp = t.closest('[data-jump]');
+        if (jp) {
+            e.preventDefault(); e.stopPropagation();
+            const spec = jp.dataset.jump;
+            if (ui && typeof ui.jump === 'function') ui.jump(spec);
+            else if (api && typeof api.openManager === 'function') api.openManager(null, parseJump(spec));
+            return;
+        }
+        const b = t.closest('[data-w]'); if (!b) return;
         const a = b.dataset.w;
         if (a === 'pull' || a === 'refresh') { const j = await api.pullWorld({ preview: true }); if (!alive()) return; if (j) { preview = ui.worldPreview = Object.assign(j, { _refresh: a === 'refresh' }); draw(); } }
         if (a === 'accept' && preview) { const only = [...host.querySelectorAll('[data-wkeep]:checked')].map(x => x.dataset.wkeep); mergePulled(sheet, preview, { refresh: !!preview._refresh, only }); preview = ui.worldPreview = null; M.save(); draw(); toastr.success('World sheet updated.', 'Phone Sim'); api.draftLore('world', api.worldLoreFacts(only), { knowers: ['public'], ref: 'world' }); }

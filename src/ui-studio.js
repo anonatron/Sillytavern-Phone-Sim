@@ -9,6 +9,7 @@ import { STYLE_DIALS } from './style.js';
 import { IMAGE_USES } from './images.js';
 import { isSubscriptionCadence, appSourceIdOf } from './app-bridge.js';
 import { resolveAssetOwner, resolveAssetSubjects, resolveCharRef, getPhotoState } from './asset-manifest.js';
+import { MAX_STORM_STREAK } from './weather.js';
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
@@ -54,6 +55,7 @@ export const STUDIO_HUBS = [
         subs: [
             { id: 'quests', label: '🧩 Plot Arcs & Timeline' },
             { id: 'events', label: '⚡ Automations' },
+            { id: 'hotlines', label: '📞 Hotlines' },
             { id: 'copilot', label: '🧭 Co-pilot' },
         ],
     },
@@ -118,6 +120,8 @@ const LEGACY_ROUTES = Object.assign(Object.create(null), {
     automations: { hub: 'plot', sub: 'events' },
     feeds: { hub: 'plot', sub: 'events', dkey: 'auto-feeds' },
     offscreen: { hub: 'plot', sub: 'events', dkey: 'auto-offscreen' },
+    hotlines: { hub: 'plot', sub: 'hotlines' },
+    hotline: { hub: 'plot', sub: 'hotlines' },
     copilot: { hub: 'plot', sub: 'copilot' },
     continuity: { hub: 'continuity', sub: 'ledger' },
     ledger: { hub: 'continuity', sub: 'ledger' },
@@ -410,18 +414,38 @@ export function redactForAuthor(m, text, opts = {}) {
     return containsHiddenSpoiler(m, raw, opts) ? '[Hidden — spoiler-safe mystery]' : raw;
 }
 
-/** Decode percent-encoded text safely (up to two passes), returning the last valid string. */
+function decodePercentRun(run) {
+    try { return decodeURIComponent(run); } catch (_e) { /* fall through to byte-safe scan */ }
+    let out = '';
+    for (let p = 0; p < run.length;) {
+        let decoded = false;
+        for (let n = 4; n >= 1; n--) {
+            const end = p + n * 3;
+            if (end > run.length) continue;
+            try {
+                out += decodeURIComponent(run.slice(p, end));
+                p = end;
+                decoded = true;
+                break;
+            } catch (_e2) { /* try shorter UTF-8 sequence */ }
+        }
+        if (!decoded) {
+            out += run.slice(p, p + 3);
+            p += 3;
+        }
+    }
+    return out;
+}
+
+/** Decode percent-encoded text safely (up to two passes), preserving bare `%` and invalid byte sequences. */
 export function safeDecodeText(raw) {
     let cur = String(raw == null ? '' : raw);
     for (let i = 0; i < 2; i++) {
         if (!cur.includes('%')) break;
-        try {
-            const next = decodeURIComponent(cur);
-            if (next === cur) break;
-            cur = next;
-        } catch (_e) {
-            break;
-        }
+        const escaped = cur.replace(/%(?![0-9a-fA-F]{2})/g, '%25');
+        const next = escaped.replace(/(?:%[0-9a-fA-F]{2})+/g, decodePercentRun);
+        if (next === cur) break;
+        cur = next;
     }
     return cur;
 }
@@ -540,9 +564,12 @@ export const SETTINGS_CATALOG = [
     cat('weather.ahead', 'Forecast days ahead', 'settings', 'weather', 'Days ahead included in the narrator weather note'),
     cat('weather.units', 'Weather units', 'settings', 'weather', 'Celsius (°C) or Fahrenheit (°F)'),
     cat('weather.climate', 'Climate', 'settings', 'weather', 'Auto, temperate, coastal, continental, desert, tropical, or subarctic'),
-    cat('weather.hemisphere', 'Hemisphere', 'settings', 'weather', 'Northern or Southern hemisphere for season triggers'),
+    cat('weather.hemisphere', 'Hemisphere', 'settings', 'weather', 'Northern or Southern hemisphere for seasons, forecast, and season triggers', '', { globalSub: 'weather' }),
+    cat('weather.multiDayStorms', 'Multi-day storms & monsoons', 'settings', 'weather', `Allow rain, storms, snow, and inclement weather to persist for up to ${MAX_STORM_STREAK} consecutive days`, `Off prevents back-to-back inclement days. On allows up to ${MAX_STORM_STREAK}-day storm or monsoon streaks with zero AI calls.`, { globalSub: 'weather' }),
     cat('weather.askStart', 'Ask for story start date', 'settings', 'weather', 'Prompt for MM-DD, 24 h time, and weekday when a chat has none'),
     cat('', 'Story start date', 'settings', 'weather', 'Set MM-DD, time, weekday, and year for this chat', '', { selector: '[data-ui="setstart"]' }),
+    cat('', 'Pin / override weather days', 'settings', 'weather', 'Author-pin or override forecast days, areas, temperatures, notes, and advisories (0 tokens)', 'Pinned days survive forecast refreshes, climate changes, and DES updates. Open a chat to edit.', { globalSub: 'weather', selector: '[data-wx-pins]' }),
+    cat('', 'Custom genre weather conditions', 'settings', 'weather', 'Add, edit, or remove up to 24 custom fantasy, sci-fi, or world weather conditions alongside 8 built-in genre conditions', 'Zero AI tokens. Open a chat to edit.', { globalSub: 'weather', selector: '[data-wx-custom]' }),
     // Display & Notifications
     cat('showLauncher', 'Show send-bar phone launcher', 'settings', 'display', 'Keep the 📱 launcher visible next to the Send button even when Story Queue is off'),
     cat('dateStamps', 'Date stamps between messages', 'settings', 'display', 'Story day and date, day only, date only, or off'),
@@ -664,6 +691,7 @@ export const SETTINGS_CATALOG = [
     cat('', 'Export pictures as nested ZIP', 'apps', 'images', 'Download chat or library pictures organized by virtual folder tree with optional manifest.json', 'Zero-dependency store-only ZIP archive.', { selector: '[data-mi="exportzip"]' }),
     cat('', '✨ Story Setup Wizard', 'overview', 'inbox', 'Non-blocking 5-step guided setup for start date, style, API-mix preset, world, cast, social, and apps', 'Zero AI calls until you click Propose.', { globalSub: 'weather', selector: '[data-storysetup]' }),
     cat('', 'API-mix & Budget presets', 'settings', 'costs', 'Free / Low-Context, Hybrid, and Full Quality presets with optional per-tier Connection Manager profiles, preview, and undo', 'Zero AI tokens; preserves API keys and custom URLs.', { costSub: 'routing', selector: '[data-apimix-panel]' }),
+    cat('', 'Hotlines & secret plot numbers', 'plot', 'hotlines', 'Dialable in-world phone numbers, zero-token scripted hotlines, secret or unlisted plot numbers, story flags, and linked events', 'Dialing a hotline uses 0 tokens unless a linked AI event fires. Pair with phone → dial triggers.', { selector: '[data-hotlines-panel]' }),
 ];
 
 /* ------------------------------------------------------------------ Quick Search */

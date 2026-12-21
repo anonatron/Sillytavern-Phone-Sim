@@ -3,9 +3,10 @@
 import { esc } from './engine.js';
 import { parseLockedThread } from './epistemic.js';
 import { HINT_LEVELS, defaultMystery } from './profiles.js';
+import { condCatalog, parseIso } from './weather.js';
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { estBadge } from './ui-budget.js';
-import { arcHiddenMysteryIds, hostAliveGuard } from './ui-studio.js';
+import { arcHiddenMysteryIds, hostAliveGuard, parseJump } from './ui-studio.js';
 import { findMediaItem, isAssetOwnerHidden, hasHiddenSubject, photoAboutIds, hasStorageSpoiler } from './ui-images-meta.js';
 import { openAiPropose, hasOverriddenApiMethod, makeAlive, safeText, safeToast } from './ui-propose.js';
 import {
@@ -89,6 +90,7 @@ export function renderQuestsTab(host, api, ui = {}) {
     const m = M.mem;
     const alive = makeAlive(api, hostAliveGuard(host, ui));
     const idSuffix = (ui && ui.idSuffix) || '';
+    const sfx = String(idSuffix).replace(/[^a-zA-Z0-9_-]/g, '');
     const isAbort = err => !!(err && (err.chatChanged || err.aborted || err.name === 'AbortError'));
     if (!m) { host.innerHTML = '<small>Open a chat first.</small>'; return; }
     m.quests = Array.isArray(m.quests) ? m.quests : [];
@@ -150,7 +152,7 @@ export function renderQuestsTab(host, api, ui = {}) {
         return `<details class="phx-sec" data-arcsec="${esc(key)}" ${isOpen ? 'open' : ''}><summary>${summaryHtml}</summary>${bodyHtml}</details>`;
     };
     const safeTrigOpts = () => {
-        try { return triggerOptions(api); } catch (e) { return { people: castList().map(c => [c.id, nm(c.id)]), networks: [], automations: [], quests: [], apps: [] }; }
+        try { return triggerOptions(api); } catch (e) { return { people: castList().map(c => [c.id, nm(c.id)]), networks: [], automations: [], quests: [], apps: [], m }; }
     };
     const jumpToEvents = target => {
         if (ui && typeof ui.openTab === 'function') ui.openTab('events', target);
@@ -166,6 +168,28 @@ export function renderQuestsTab(host, api, ui = {}) {
         else if (typeof api.openManager === 'function') api.openManager(null, { tab: 'images', photo: ref });
     };
     const photoJumpRefs = new Map();
+    const wxJumpToTok = new Map();
+    const wxJumpToRef = new Map();
+    let wxTokSeq = 0;
+    const parseWxRef = raw => {
+        const rest = String(raw || '');
+        if (!rest) return { date: '', area: '' };
+        const colon = rest.lastIndexOf(':');
+        if (colon >= 0) return { area: rest.slice(0, colon), date: rest.slice(colon + 1) };
+        return { date: rest, area: '' };
+    };
+    const tokWxJump = it => {
+        const rk = typeof it.refKey === 'string' && it.refKey.startsWith('wx:') ? it.refKey.slice(3) : '';
+        const parsed = rk ? parseWxRef(rk) : { date: '', area: '' };
+        const date = String(it.date || parsed.date || '');
+        const area = String(it.area != null ? it.area : parsed.area || '');
+        const key = `${area}\u0000${date}`;
+        if (wxJumpToTok.has(key)) return wxJumpToTok.get(key);
+        const tok = `__w${wxTokSeq++}`;
+        wxJumpToTok.set(key, tok);
+        wxJumpToRef.set(tok, { date, area });
+        return tok;
+    };
 
     /* ------------------------------------------------------------ sub-tab: Arcs */
     const renderArcs = () => {
@@ -409,7 +433,10 @@ export function renderQuestsTab(host, api, ui = {}) {
     /* ------------------------------------------------------------ sub-tab: Timeline */
     const renderTimeline = () => {
         const [back, ahead] = String(tlState.range || '6:14').split(':').map(n => Number(n) || 0);
-        const tl = api.storyTimeline({ back, ahead, includeDisabled: !!tlState.showDisabled, includeUnscheduled: true });
+        const tl = api.storyTimeline({
+            back, ahead, includeDisabled: !!tlState.showDisabled, includeUnscheduled: true,
+            weatherConds: condCatalog(m && m.weather && m.weather.customConditions),
+        });
         const active = new Set(tlState.layers || []);
         photoJumpRefs.clear();
         let photoTokSeq = 0;
@@ -441,6 +468,7 @@ export function renderQuestsTab(host, api, ui = {}) {
                 }
                 return '';
             }
+            if (it.layer === 'weather') return `wx:${tokWxJump(it)}`;
             if (it.layer === 'beat' && it.arcId) return `arc:${it.arcId}:${it.stageId || ''}`;
             if (it.eventId) {
                 const eid = String(it.eventId);
@@ -456,25 +484,40 @@ export function renderQuestsTab(host, api, ui = {}) {
         };
         const itemHtml = (it, prefix = '') => {
             const isPhoto = it.layer === 'photo';
+            const isWx = it.layer === 'weather';
             const pm = isPhoto ? photoMetaOf(it) : null;
             const jmp = jumpAttr(it, pm);
             const rawTitle = it.title || it.t || '';
             const rawSub = it.sub || '';
-            const title = isPhoto && (pm.hid || hasStorageSpoiler(m, rawTitle, pm.about)) ? REDACTED_PHOTO : rawTitle;
-            const subTxt = isPhoto && rawSub && (pm.hid || hasStorageSpoiler(m, rawSub, pm.about)) ? REDACTED_PHOTO : rawSub;
-            const badge = isPhoto ? ` <span class="phx-badge ${it.status === 'fired' ? 'phx-badge-est' : 'phx-badge-app'}">${esc(it.status || 'armed')}</span>` : '';
+            const rawArea = isWx ? String(it.area || '') : '';
+            const areaSpoil = isWx && !!rawArea && hasStorageSpoiler(m, rawArea);
+            const title = isPhoto && (pm.hid || hasStorageSpoiler(m, rawTitle, pm.about))
+                ? REDACTED_PHOTO
+                : (isWx && ((!it.title && areaSpoil) || hasStorageSpoiler(m, rawTitle)) ? REDACTED_PHOTO : rawTitle);
+            const subTxt = isPhoto && rawSub && (pm.hid || hasStorageSpoiler(m, rawSub, pm.about))
+                ? REDACTED_PHOTO
+                : (isWx && rawSub && (areaSpoil || hasStorageSpoiler(m, rawSub)) ? REDACTED_PHOTO : rawSub);
+            const itemIcon = (isWx && it.icon && hasStorageSpoiler(m, it.icon)) ? '🌦' : (it.icon || '');
+            const isWxPinned = isWx && (it.status === 'pinned' || it.src === 'user' || it.pinned === true);
+            const badge = isPhoto
+                ? ` <span class="phx-badge ${it.status === 'fired' ? 'phx-badge-est' : 'phx-badge-app'}">${esc(it.status || 'armed')}</span>`
+                : (isWxPinned ? ' <span class="phx-badge phx-badge-pin" data-tl-wx-pinned>Pinned</span>' : '');
             const cls = ['phx-tl-item', `l-${esc(it.layer || 'history')}`, jmp ? 'is-link' : '', it.disabled ? 'is-off' : '', it.status === 'overdue' ? 'is-overdue' : ''].filter(Boolean).join(' ');
             return `<div class="${cls}"${jmp ? ` data-tljump="${esc(jmp)}" title="Click to open"` : ''}>
               ${prefix ? `<small class="phx-dim">${esc(prefix)}</small>` : ''}
-              <span>${esc(it.icon || '')} <b>${esc(title)}</b>${badge}</span>
+              <span>${esc(itemIcon)} <b>${esc(title)}</b>${badge}</span>
               ${subTxt ? `<small class="phx-dim">${esc(subTxt)}</small>` : ''}
             </div>`;
         };
         const dayRows = (tl.days || []).map(d => {
             const items = (d.items || []).filter(it => active.has(it.layer));
-            if (tlState.hideEmpty && !items.length && !d.today && !(d.weather && d.weather.pinned)) return '';
             const wx = d.weather;
-            const wxHtml = wx ? `<span class="phx-tl-wx ${wx.pinned ? 'is-pinned' : ''}" title="${esc((wx.pinned ? 'Author-pinned: ' : '') + wx.label)}">${wx.pinned ? '📌 ' : ''}${esc(wx.icon)} ${esc(wx.tempText || wx.label)}</span>` : '';
+            const wxPinned = !!(wx && (wx.pinned || wx.src === 'user'));
+            if (tlState.hideEmpty && !items.length && !d.today && !wxPinned) return '';
+            const wxLabel = wx ? (hasStorageSpoiler(m, wx.label || '') ? REDACTED_PHOTO : String(wx.label || '')) : '';
+            const wxIcon = wx ? (hasStorageSpoiler(m, wx.icon || '') ? '🌦' : String(wx.icon || '')) : '';
+            const wxTemp = (wx && wx.tempText) ? (hasStorageSpoiler(m, wx.tempText) ? REDACTED_PHOTO : String(wx.tempText)) : '';
+            const wxHtml = wx ? `<span class="phx-tl-wx ${wxPinned ? 'is-pinned' : ''}" title="${esc((wxPinned ? 'Author-pinned: ' : '') + wxLabel)}">${wxPinned ? '📌 ' : ''}${esc(wxIcon)} ${esc(wxTemp || wxLabel)}${wxPinned ? ' <span class="phx-badge phx-badge-pin" data-tl-wx-pinned>Pinned</span>' : ''}</span>` : '';
             return `<div class="phx-tl-day ${d.today ? 'is-today' : ''} ${d.past ? 'is-past' : ''} ${items.length ? '' : 'is-empty'}">
               <div class="phx-tl-head">
                 <div><b>Day ${esc(d.day)}</b>${d.today ? ' <span class="phx-badge phx-badge-act">today</span>' : ''}</div>
@@ -679,6 +722,22 @@ export function renderQuestsTab(host, api, ui = {}) {
             else if (raw.startsWith('cad:')) jumpToEvents('__cadence');
             else if (raw.startsWith('prof:')) jumpToProfile(raw.slice(5));
             else if (raw.startsWith('photo:')) { const tok = raw.slice(6); if (photoJumpRefs.has(tok)) jumpToPhoto(photoJumpRefs.get(tok)); }
+            else if (raw.startsWith('wx:')) {
+                const rest = raw.slice(3);
+                let ref = null;
+                if (rest.startsWith('__w')) {
+                    if (!wxJumpToRef.has(rest)) return;
+                    ref = wxJumpToRef.get(rest);
+                } else {
+                    ref = parseWxRef(rest);
+                }
+                if (ui && typeof ui === 'object' && ref && ref.date && parseIso(ref.date)) {
+                    ui.wxFocus = { date: ref.date, area: String(ref.area || '') };
+                }
+                const spec = `settings:weather:weather-pins${sfx}`;
+                if (ui && typeof ui.jump === 'function') ui.jump(spec);
+                else if (api && typeof api.openManager === 'function') api.openManager(null, parseJump(spec));
+            }
             return;
         }
 
@@ -1160,4 +1219,11 @@ export function renderQuestsTab(host, api, ui = {}) {
         });
     }
     draw();
+    return {
+        destroy() {
+            wxJumpToTok.clear();
+            wxJumpToRef.clear();
+            photoJumpRefs.clear();
+        },
+    };
 }

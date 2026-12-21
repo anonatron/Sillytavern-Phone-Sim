@@ -9,6 +9,8 @@ import { AI_TIERS, defaultTierConfig, resolveAiRoute } from './budget.js';
 import { DEFAULT_APP_LIMITS, APP_LIMIT_BOUNDS, normalizeAllowedFlags, appSourceIdOf, isSubscriptionCadence } from './app-bridge.js';
 import { DEFAULT_PHONE_LOOK } from './phone-theme.js';
 import { POP_MODES, parseShortcut } from './phone-shell.js';
+import { MAX_STORM_STREAK, parseIso } from './weather.js';
+import { isSafeKey, isPlain } from './phone-interactions.js';
 import { estBadge, estTitle } from './ui-budget.js';
 import { tip, advGroup, setAdvBadge, resetBtn, getByPath, setByPath, countChanged, valuesEqual } from './ui-helpers.js';
 import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump, redactForAuthor, redactPathForAuthor, hiddenMysteryIds, recoveredBackupBannerHtml } from './ui-studio.js';
@@ -291,15 +293,19 @@ export function weatherSettingsHtml(s, api, { simple = false, openMap = null, ha
         ${chk(`<input type="checkbox" data-s="weather.inject" ${w.inject !== false ? 'checked' : ''}>`, 'Tell the narrator today’s weather &amp; forecast', rst('weather.inject'))}
         ${fld(pfx, 'weather.units', 'Units', `<select class="text_pole" data-s="weather.units">${opt('C', w.units, '°C')}${opt('F', w.units, '°F')}</select>`, rst('weather.units'))}
         ${fld(pfx, 'weather.climate', 'Climate', `<select class="text_pole" data-s="weather.climate">${[['auto', 'Guess from the location'], ['temperate', 'Temperate'], ['coastal', 'Coastal / mild'], ['continental', 'Continental (cold winters)'], ['desert', 'Desert'], ['tropical', 'Tropical'], ['subarctic', 'Subarctic']].map(([v, l]) => opt(v, w.climate, l)).join('')}</select>`, rst('weather.climate'))}
+        ${chk(`<input type="checkbox" data-s="weather.multiDayStorms" ${w.multiDayStorms ? 'checked' : ''}>`, 'Allow multi-day storms &amp; monsoons', `${tip(`Allows rain, storms, snow, and other inclement weather to persist for up to ${MAX_STORM_STREAK} consecutive days. When off, inclement weather never occurs on back-to-back days.`, { cost: '0 tokens' })} ${rst('weather.multiDayStorms')}`, { cls: 'phx-span2' })}
         ${chk(`<input type="checkbox" data-s="weather.askStart" ${w.askStart !== false ? 'checked' : ''}>`, 'Ask for the story’s start date (MM-DD, 24 h time, weekday) when a chat has none', rst('weather.askStart'), { cls: 'phx-span2' })}
       </div>
       ${advGroup('weather-adv', 'Advanced forecast cadence & hemisphere', `
         <div class="phx-grid2">
           ${fld(pfx, 'weather.every', 'Update every (turns)', `<input class="text_pole" type="number" min="1" max="50" data-s="weather.every" value="${esc(w.every ?? 1)}">`, rst('weather.every'))}
           ${fld(pfx, 'weather.ahead', 'Days ahead in narrator note', `<input class="text_pole" type="number" min="0" max="6" data-s="weather.ahead" value="${esc(w.ahead ?? 3)}">`, rst('weather.ahead'))}
-          ${fld(pfx, 'weather.hemisphere', 'Hemisphere <small>(season triggers)</small>', `<select class="text_pole" data-s="weather.hemisphere">${opt('north', w.hemisphere, 'Northern')}${opt('south', w.hemisphere, 'Southern')}</select>`, rst('weather.hemisphere'))}
+          ${fld(pfx, 'weather.hemisphere', 'Hemisphere <small>(seasons &amp; forecast)</small>', `<select class="text_pole" data-s="weather.hemisphere">${opt('north', w.hemisphere, 'Northern')}${opt('south', w.hemisphere, 'Southern')}</select>`, rst('weather.hemisphere'))}
         </div>
       `, { changed: countChanged(s, D, ['weather.every', 'weather.ahead', 'weather.hemisphere']), openMap, simple })}
+      ${hasChat
+          ? '<div data-weather-tools-host></div>'
+          : '<div class="phx-note phx-wt-empty" data-weather-tools-host data-wx-pins data-wx-custom><small class="phx-dim">📌 <b>Pinned forecast days &amp; custom genre conditions:</b> Open a chat to pin per-day weather overrides or add custom weather conditions for that story.</small></div>'}
     </div>`;
 }
 
@@ -960,7 +966,44 @@ export function bindProfileDropdowns(wrap, api, { onSync = null } = {}) {
     wrap.querySelectorAll('[data-profile-sel]').forEach(el => bindOne(el, el.dataset && el.dataset.profileSel));
 }
 
-export function applySettingSideEffects(key, api, wrap, { onPhoneLookChange = null } = {}) {
+function pruneNonUserWeather(api) {
+    const M = api && api.state && api.state.memory;
+    const m0 = M && M.mem;
+    if (!m0 || !isPlain(m0.weather)) return;
+    const prevDays = m0.weather.days;
+    const kept = {};
+    if (isPlain(prevDays)) {
+        for (const dk of Object.keys(prevDays)) {
+            if (!isSafeKey(dk) || !parseIso(dk) || !hasOwn(prevDays, dk)) continue;
+            const rec = prevDays[dk];
+            if (isPlain(rec) && rec.src === 'user') kept[dk] = rec;
+        }
+    }
+    m0.weather.days = kept;
+    if (hasOwn(m0.weather, 'areaDays')) {
+        const prevAreas = m0.weather.areaDays;
+        const keptAreas = {};
+        if (isPlain(prevAreas)) {
+            for (const ak of Object.keys(prevAreas)) {
+                if (!isSafeKey(ak) || !hasOwn(prevAreas, ak)) continue;
+                const bucket = prevAreas[ak];
+                if (!isPlain(bucket)) continue;
+                const keptBucket = {};
+                for (const dk of Object.keys(bucket)) {
+                    if (!isSafeKey(dk) || !parseIso(dk) || !hasOwn(bucket, dk)) continue;
+                    const rec = bucket[dk];
+                    if (isPlain(rec) && rec.src === 'user') keptBucket[dk] = rec;
+                }
+                if (Object.keys(keptBucket).length) keptAreas[ak] = keptBucket;
+            }
+        }
+        m0.weather.areaDays = keptAreas;
+    }
+    m0.weather.climate = null;
+    if (typeof M.save === 'function') M.save();
+}
+
+export function applySettingSideEffects(key, api, wrap, { onPhoneLookChange = null, onWeatherChange = null } = {}) {
     const s = api.S();
     if (key === 'ai.source' || /^vision\./.test(key)) showSrcIn(wrap, api);
     if (/^style\./.test(key)) styleNoteIn(wrap, api);
@@ -993,14 +1036,10 @@ export function applySettingSideEffects(key, api, wrap, { onPhoneLookChange = nu
     if (key === 'fx') { api.decorateAll(); api.refreshPopout(); }
     if (/^weather\./.test(key)) {
         if (key === 'weather.climate' || key === 'weather.enabled') {
-            const M = api.state.memory;
-            const m0 = M && M.mem;
-            if (m0 && m0.weather) {
-                m0.weather.days = {}; m0.weather.climate = null;
-                if (typeof M.save === 'function') M.save();
-            }
+            pruneNonUserWeather(api);
         }
         api.runWeather(true); api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout();
+        if (typeof onWeatherChange === 'function') onWeatherChange(key);
     }
     if (key === 'phoneLook.shortcut') { syncShortcutHints(wrap, api); }
     else if (key === 'phoneLook.popMode') { api.refreshPopout(); api.placePopout?.(); }
@@ -1020,9 +1059,9 @@ export function applySettingSideEffects(key, api, wrap, { onPhoneLookChange = nu
  * Bind single-fire settings, scope, reset (`data-sreset`), and automation-runner
  * handlers on either the Thin Drawer or the Studio root.
  */
-export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = null, onOpenManager = () => {}, onJump = null, onRedraw = null, onAutosDraw = null, onEventsRedraw = null, onOverrideClear = null, onPhoneLookChange = null } = {}) {
+export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = null, onOpenManager = () => {}, onJump = null, onRedraw = null, onAutosDraw = null, onEventsRedraw = null, onOverrideClear = null, onPhoneLookChange = null, onWeatherChange = null } = {}) {
     if (!wrap || typeof wrap.addEventListener !== 'function') return;
-    const fxOpts = { onPhoneLookChange };
+    const fxOpts = { onPhoneLookChange, onWeatherChange };
     const runSetPopMode = mode => {
         const before = typeof syncToken === 'function' ? syncToken() : null;
         api.setPopMode(mode);
@@ -1220,9 +1259,15 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
                 const d = wrap.querySelector('[data-lib-dirty]');
                 if (ta && (!d || d.hidden)) ta.value = JSON.stringify(api.S().customLibrary || api.DEFAULT_LIBRARY, null, 1);
             }
+            const isWxKey = /^weather(\.|$)/.test(key);
+            if (key === 'weather.climate' || key === 'weather.enabled' || key === 'weather') {
+                pruneNonUserWeather(api);
+            }
+            if (isWxKey && typeof api.runWeather === 'function') api.runWeather(true);
             onSync();
             if (typeof onOverrideClear === 'function') onOverrideClear(key);
             api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
+            if (isWxKey && typeof onWeatherChange === 'function') onWeatherChange(key);
             if (key === 'phoneLook.popMode' || key === 'phoneLook') api.placePopout?.();
             if (/^phoneLook(\.|$)/.test(key) && key !== 'phoneLook.shortcut' && key !== 'phoneLook.popMode' && typeof onPhoneLookChange === 'function') onPhoneLookChange(key);
             if (api.redrawBudget) api.redrawBudget();
@@ -1335,7 +1380,27 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
             const ovPl = m0.settingsOverride && m0.settingsOverride.phoneLook;
             const hadPopModeOv = !!(ovPl && hasOwn(ovPl, 'popMode'));
             const hadPhoneLookOv = !!(ovPl && typeof ovPl === 'object');
+            const ovWx = m0.settingsOverride && m0.settingsOverride.weather;
+            const hadWeatherOv = !!(ovWx && typeof ovWx === 'object');
+            const hadWeatherResetOv = !!(hadWeatherOv && (hasOwn(ovWx, 'climate') || hasOwn(ovWx, 'enabled')));
+            const prevWxClimate = getByPath(api.S(), 'weather.climate');
+            const prevWxEnabled = getByPath(api.S(), 'weather.enabled');
+            const prevWxUnits = getByPath(api.S(), 'weather.units');
+            const prevWxHemi = getByPath(api.S(), 'weather.hemisphere');
+            const prevWxStorms = getByPath(api.S(), 'weather.multiDayStorms');
             api.ovClear([]);
+            const nextWxClimate = getByPath(api.S(), 'weather.climate');
+            const nextWxEnabled = getByPath(api.S(), 'weather.enabled');
+            const wxChanged = hadWeatherOv
+                || prevWxClimate !== nextWxClimate
+                || prevWxEnabled !== nextWxEnabled
+                || prevWxUnits !== getByPath(api.S(), 'weather.units')
+                || prevWxHemi !== getByPath(api.S(), 'weather.hemisphere')
+                || prevWxStorms !== getByPath(api.S(), 'weather.multiDayStorms');
+            if (hadWeatherResetOv || prevWxClimate !== nextWxClimate || prevWxEnabled !== nextWxEnabled) {
+                pruneNonUserWeather(api);
+            }
+            if (wxChanged && typeof api.runWeather === 'function') api.runWeather(true);
             if (typeof api.syncSharedReadToggle === 'function') {
                 for (const [k, prev] of beforeShared) {
                     const next = !!getByPath(api.S(), k);
@@ -1350,6 +1415,7 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
             api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
             if (hadPopModeOv || prevPopMode !== getByPath(api.S(), 'phoneLook.popMode')) api.placePopout?.();
             if (hadPhoneLookOv && typeof onPhoneLookChange === 'function') onPhoneLookChange('');
+            if (wxChanged && typeof onWeatherChange === 'function') onWeatherChange('');
             if (api.redrawBudget) api.redrawBudget();
             toastr.info('This chat uses the all-chats settings again.', 'Phone Sim');
             return;

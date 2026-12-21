@@ -2317,9 +2317,21 @@ export function pruneOrphanAppHistory(m, slugFn = cleanSlug) {
 
 /* ---------- app export / import (.json) ---------- */
 
+function stripBoardPassphrases(boards) {
+    if (!Array.isArray(boards)) return boards;
+    return boards.map(b => {
+        if (!isPlain(b) || !hasOwn(b, 'passphrase')) return b;
+        const cp = Object.assign({}, b);
+        if (typeof cp.passphrase === 'string' && cp.passphrase.trim()) cp.gated = true;
+        delete cp.passphrase;
+        return cp;
+    });
+}
+
 function buildDataTemplate(kit, data, includeData) {
     if (!isPlain(data)) return null;
     const clean = sanitizeJsonClone(data, { stripSecrets: true });
+    if (Array.isArray(clean.boards)) clean.boards = stripBoardPassphrases(clean.boards);
     if (includeData) return clean;
     if (kit === 'shop') {
         return { catalog: Array.isArray(clean.catalog) ? clean.catalog : [], orders: [] };
@@ -2397,6 +2409,7 @@ export function exportAppPackage(app, { includeData = false, includeState = fals
     const permissions = sanitizePermissions(app.permissions, { capabilities, allowAllow: false, offCaps: DEFAULT_OFF_CAPS });
     const warnings = scanAppWarnings({ html, css, js });
     const levers = isPlain(app.levers) ? sanitizeJsonClone(app.levers, { stripSecrets: true }) : {};
+    if (hasOwn(levers, 'passphrase')) delete levers.passphrase;
     if (!includeData && hasOwn(levers, 'activeIds')) levers.activeIds = '';
 
     const pkg = {

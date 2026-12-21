@@ -43,7 +43,7 @@ const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const GLOBAL_AREA_RE = /^(global|world|national|everywhere)$/;
 const SCREEN_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
 const CKEY_RE = /^(?:D:[a-zA-Z0-9_+.-]{1,158}|G:[a-zA-Z0-9_+.-]{0,158})$/;
-const DETAIL_SUFFIX_RE = /-(?:t-\d+|b-\d+|u-\d+|me|\d+)$/;
+const DETAIL_SUFFIX_RE = /-(?:t-\d+|b-\d+|u-\d+|s-\d+|d-\d+|c-\d+|me|new|compose|reader|\d+)$/;
 
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -1468,8 +1468,8 @@ export function sanitizeCkey(raw) {
 export function baseAppOfScreen(screen, knownAppIds = null) {
     const s = sanitizeScreen(screen);
     if (!s || s === 'apps' || s === 'lock' || s === 'phxsearch') return '';
-    if (s === 'chat' || s === 'chats' || /^convo-\d+$/.test(s)) return 'chats';
-    if (s === 'contacts' || /^contact-\d+$/.test(s)) return 'contacts';
+    if (s === 'chat' || s === 'chats' || s === 'chats-new' || /^convo-\d+$/.test(s)) return 'chats';
+    if (s === 'contacts' || s === 'contact-new' || /^contact-(?:c-)?\d+$/.test(s)) return 'contacts';
     const known = knownAppIds instanceof Set ? knownAppIds : (Array.isArray(knownAppIds) ? new Set(knownAppIds) : null);
     if (known && known.has(s)) return s;
     if (s.startsWith('x-')) return s;

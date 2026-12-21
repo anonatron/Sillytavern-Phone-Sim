@@ -35,6 +35,7 @@ import {
 } from './ui-theme.js';
 import { openAiPropose, renderUndoBarHtml, bindUndoBar, hasOverriddenApiMethod, safeText, safeToast } from './ui-propose.js';
 import { openStorySetup, setupBannerHtml, handleSetupBannerClick } from './ui-setup.js';
+import { renderWeatherTools, renderHotlinesPanel } from './ui-world-tools.js';
 
 const ctx = () => SillyTavern.getContext();
 let API = null;
@@ -119,6 +120,12 @@ function refreshStudiosThemePreview() {
     }
 }
 
+function refreshStudiosWeather() {
+    for (const st of [...openStudios]) {
+        if (st && typeof st.refreshWeather === 'function') { try { st.refreshWeather(); } catch (e) { /* */ } }
+    }
+}
+
 /** Re-read every drawer and open-Studio settings control from `api.S()`. */
 export function syncSettingsUi() {
     if (!API) return;
@@ -153,7 +160,7 @@ export async function initSettingsUi(api) {
         if (target) target.innerHTML = autosHtml(api);
     };
     API.redrawAutos = autosDraw;
-    bindSettingsEvents(wrap, api, { onSync: syncSettingsUi, syncToken: () => _syncSeq, onOpenManager: openManager, onAutosDraw: autosDraw, onOverrideClear: refreshStudiosOnOverrideClear, onPhoneLookChange: refreshStudiosThemePreview });
+    bindSettingsEvents(wrap, api, { onSync: syncSettingsUi, syncToken: () => _syncSeq, onOpenManager: openManager, onAutosDraw: autosDraw, onOverrideClear: refreshStudiosOnOverrideClear, onPhoneLookChange: refreshStudiosThemePreview, onWeatherChange: refreshStudiosWeather });
     bindTooltips(wrap);
     enhanceAssist(wrap, api);
     const budgetDraw = mountBudgetStrip(wrap.querySelector('#phx-budget'), api, { onOpen: sub => openManager(null, { tab: 'costs', costSub: sub }) });
@@ -362,7 +369,8 @@ export async function openManager(focusId, opts = {}) {
     const idSuffix = prevStudio ? '_' + (++_studioSeq) : '';
     let lastChatMem = M && M.mem;
     let lastChatEpoch = api.state.chatEpoch;
-    let pendingReveal = initRoute.dkey ? { dkey: initRoute.dkey } : null;
+    const initDkey = (initRoute.dkey === 'weather-pins' && idSuffix) ? `weather-pins${idSuffix}` : initRoute.dkey;
+    let pendingReveal = initDkey ? { dkey: initDkey } : null;
     let searchHits = [];
     let leavePromise = null;
     let mountTimer = null;
@@ -372,6 +380,7 @@ export async function openManager(focusId, opts = {}) {
     let closed = false;
     let hostCleanup = null;
     let themeCtrl = null;
+    let weatherCtrl = null;
     let lastPreviewLook = '';
     const snapPhoneLook = () => {
         try { const cur = api.S(); return JSON.stringify((cur && cur.phoneLook) || null); } catch (_e) { return ''; }
@@ -380,6 +389,7 @@ export async function openManager(focusId, opts = {}) {
         const fn = hostCleanup;
         hostCleanup = null;
         themeCtrl = null;
+        weatherCtrl = null;
         lastPreviewLook = '';
         if (typeof fn === 'function') { try { fn(); } catch (e) { /* */ } }
     };
@@ -387,6 +397,7 @@ export async function openManager(focusId, opts = {}) {
     const setDirty = (k, on) => { if (on) dirty.add(k); else dirty.delete(k); };
     const clearChatDirty = () => {
         dirty.delete('group'); dirty.delete('app-code'); dirty.delete('app-data'); dirty.delete('app-draft'); dirty.delete('app-blueprint');
+        dirty.delete('weather-pin'); dirty.delete('weather-cond'); dirty.delete('hotline');
         for (const k of [...dirty]) {
             if (k === 'theme-css' || k.startsWith('theme-css-')) dirty.delete(k);
         }
@@ -412,7 +423,17 @@ export async function openManager(focusId, opts = {}) {
         if (leavePromise) return leavePromise;
         leavePromise = (async () => {
             const ok = await confirmDialog(`You have unsaved changes (${esc([...dirty].join(', '))}). Discard them and leave?`, { okButton: 'Discard', cancelButton: 'Stay' });
-            if (ok) { dirty.clear(); gdraft = null; }
+            if (ok) {
+                if ((dirty.has('weather-pin') || dirty.has('weather-cond')) && plotUi.wxState) {
+                    if (dirty.has('weather-pin')) plotUi.wxState.pin = null;
+                    if (dirty.has('weather-cond')) plotUi.wxState.cond = null;
+                }
+                if (dirty.has('hotline') && plotUi.hlState) {
+                    plotUi.hlState.selId = '';
+                    plotUi.hlState.draft = null;
+                }
+                dirty.clear(); gdraft = null;
+            }
             return ok;
         })();
         try { return await leavePromise; }
@@ -544,6 +565,7 @@ export async function openManager(focusId, opts = {}) {
         world: renderWorldTab,
         quests: renderQuestsTab,
         events: renderEventsTab,
+        hotlines: renderHotlinesPanel,
         copilot: renderCopilotTab,
         ledger: renderLedgerTab,
         lore: renderLoreTab,
@@ -578,6 +600,9 @@ export async function openManager(focusId, opts = {}) {
         plotUi.amxState = null;
         plotUi.homeThemeTarget = null;
         plotUi.themeOwner = null;
+        plotUi.wxState = null;
+        plotUi.hlState = null;
+        plotUi.wxFocus = null;
         if (plotUi.themeScope === 'phone' || (!curMem && plotUi.themeScope === 'chat')) plotUi.themeScope = null;
         if (plotUi.shRecoverNotice && (plotUi.shRecoverNotice.mem !== curMem || plotUi.shRecoverNotice.epoch !== curEpoch)) {
             plotUi.shRecoverNotice = null;
@@ -765,6 +790,13 @@ export async function openManager(focusId, opts = {}) {
                 lastPreviewLook = snapPhoneLook();
             }
             if (!hostCleanup && ret && typeof ret.destroy === 'function') hostCleanup = () => ret.destroy();
+        } else if (sub === 'weather' && hasChat) {
+            const wh = root.querySelector('[data-weather-tools-host]');
+            if (wh) {
+                const ret = renderWeatherTools(wh, api, plotUi);
+                if (ret && typeof ret.refresh === 'function') weatherCtrl = ret;
+                if (!hostCleanup && ret && typeof ret.destroy === 'function') hostCleanup = () => ret.destroy();
+            }
         } else if (sub === 'display' && !hasChat) {
             const th = root.querySelector('[data-theme-studio-host]');
             if (th) {
@@ -837,6 +869,7 @@ export async function openManager(focusId, opts = {}) {
         onEventsRedraw: () => { if (sub === 'events' && typeof plotUi.redrawEvents === 'function') plotUi.redrawEvents(); },
         onOverrideClear: refreshStudiosOnOverrideClear,
         onPhoneLookChange: refreshStudiosThemePreview,
+        onWeatherChange: refreshStudiosWeather,
     });
 
     root.addEventListener('input', e => {
@@ -1199,6 +1232,7 @@ export async function openManager(focusId, opts = {}) {
                 const libDraft = captureLibDraft();
                 wipeChatMemory(api);
                 sel = null; gsel = null; clearChatDirty();
+                plotUi.wxState = null; plotUi.hlState = null; plotUi.wxFocus = null;
                 draw(); restoreLibDraft(libDraft); refreshBadges();
                 toastr.info('Chat phone memory wiped.', 'Phone Sim');
             }
@@ -1381,6 +1415,7 @@ export async function openManager(focusId, opts = {}) {
                 }
                 clearProposalUndo(api);
                 openMap.clear(); clearChatDirty();
+                plotUi.wxState = null; plotUi.hlState = null; plotUi.wxFocus = null;
                 save(); syncSettingsUi(); api.updateInjection({ skipBadge: true }); if (api.updateBadge) api.updateBadge();
                 draw(); restoreLibDraft(libDraft); refreshBadges();
                 toastr.success(hasAppPerms ? 'Memory imported. Custom-app permissions were reset to safe defaults (Ask / Off).' : 'Memory imported.', 'Phone Sim', { escapeHtml: true });
@@ -1491,12 +1526,19 @@ export async function openManager(focusId, opts = {}) {
                 plotUi.amxState = null;
                 plotUi.homeThemeTarget = null;
                 plotUi.themeOwner = null;
+                plotUi.wxState = null;
+                plotUi.hlState = null;
+                plotUi.wxFocus = null;
                 if (plotUi.themeScope === 'phone' || (!curMem && plotUi.themeScope === 'chat')) plotUi.themeScope = null;
                 pruneAssistUndo(root);
                 const uSlot = root.querySelector('[data-st-aiundo]');
                 if (uSlot) uSlot.innerHTML = renderUndoBarHtml(api, { dkey: 'st-ai-undo', compact: true });
-                if (!closed && hub === 'settings' && sub === 'display' && hadChat !== hasChat) draw();
+                if (!closed && ((hub === 'settings' && ((sub === 'display' && hadChat !== hasChat) || sub === 'weather')) || (hub === 'plot' && sub === 'hotlines'))) draw();
             }
+        },
+        refreshWeather: () => {
+            if (closed || !weatherCtrl || typeof weatherCtrl.refresh !== 'function') return;
+            weatherCtrl.refresh();
         },
         refreshThemePreview: () => {
             if (closed || !themeCtrl || typeof themeCtrl.refreshPreview !== 'function') return;

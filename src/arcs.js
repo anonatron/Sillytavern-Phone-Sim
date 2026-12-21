@@ -1261,7 +1261,7 @@ export function buildStoryTimeline(m, opts = {}) {
         return { today, todayDate, startDay, endDay, days, beyond, unscheduled, recurring: [], note: '', counts };
     }
 
-    // 1. Pinned weather days (src === 'user')
+    // 1. Pinned weather days (src === 'user'), including per-area overrides
     for (const [iso, rawWx] of Object.entries(wxDays)) {
         if (!rawWx || rawWx.src !== 'user') continue;
         const wc = hasOwn(weatherConds, rawWx.cond) ? weatherConds[rawWx.cond] : null;
@@ -1273,6 +1273,31 @@ export function buildStoryTimeline(m, opts = {}) {
             title: `${icon} ${label}${temps}`, t: `📌 ${icon} ${label}${temps}`,
             sub: 'Author-pinned weather', status: 'pinned',
         }, { allowPast: true });
+    }
+    const wxAreaDays = (m.weather && m.weather.areaDays && typeof m.weather.areaDays === 'object' && !Array.isArray(m.weather.areaDays)) ? m.weather.areaDays : null;
+    if (wxAreaDays) {
+        const badArea = new Set([
+            '__proto__', 'constructor', 'prototype', 'tostring', 'valueof',
+            'hasownproperty', 'isprototypeof', 'propertyisenumerable', 'tolocalestring',
+            '__definegetter__', '__definesetter__', '__lookupgetter__', '__lookupsetter__',
+        ]);
+        for (const [areaKey, bucket] of Object.entries(wxAreaDays)) {
+            const ak = String(areaKey || '').trim();
+            if (!ak || badArea.has(ak.toLowerCase()) || (ak in Object.prototype)) continue;
+            if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
+            for (const [iso, rawWx] of Object.entries(bucket)) {
+                if (!rawWx || typeof rawWx !== 'object' || Array.isArray(rawWx) || rawWx.src !== 'user' || !parseIsoUtc(iso)) continue;
+                const wc = hasOwn(weatherConds, rawWx.cond) ? weatherConds[rawWx.cond] : null;
+                const label = (wc && wc.label) || rawWx.cond || 'Pinned weather';
+                const icon = (wc && wc.icon) || '🌦';
+                const temps = rawWx.hi != null ? ` (${fmtTemp(rawWx.hi)}${rawWx.lo != null ? '/' + fmtTemp(rawWx.lo) : ''})` : '';
+                placeBySpec(iso, {
+                    layer: 'weather', k: 'weather', icon: '📌', refKey: `wx:${ak}:${iso}`,
+                    title: `${icon} ${label}${temps}`, t: `📌 ${icon} ${label}${temps} · ${ak}`,
+                    sub: `Author-pinned weather · ${ak}`, status: 'pinned', area: ak, date: iso,
+                }, { allowPast: true });
+            }
+        }
     }
 
     // 2. PHX.schedule / m.appSchedule bookings (track evIds to dedupe backing events)

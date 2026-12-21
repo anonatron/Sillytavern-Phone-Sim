@@ -396,7 +396,7 @@ function scrollKey(el, counts) {
     return `${base}#${occ}`;
 }
 
-const FOCUS_ATTRS = ['data-focus-key', 'data-s', 'data-path', 'data-f', 'data-r', 'data-ui', 'data-dkey', 'data-sreset', 'data-aperm', 'data-alim', 'data-wd', 'data-wd-hex', 'data-ae', 'data-cc-set', 'data-cc-optprice', 'data-cc-optint', 'data-cc-temp', 'data-cc-tier', 'data-th-path', 'data-th-hex', 'data-th-range', 'data-th-icon-url', 'data-th-icon-sel', 'data-th-list', 'data-th-reset', 'data-th-pack', 'data-th-scope', 'data-th-screen', 'data-th-act', 'data-pl-th', 'data-pl-th-hex', 'data-pl-treset', 'data-pl-act', 'data-pl-dev', 'data-pl-home', 'data-pl-widget', 'data-su-pack', 'name'];
+const FOCUS_ATTRS = ['data-focus-key', 'data-s', 'data-path', 'data-f', 'data-r', 'data-ui', 'data-dkey', 'data-sreset', 'data-aperm', 'data-alim', 'data-wd', 'data-wd-hex', 'data-ae', 'data-cc-set', 'data-cc-optprice', 'data-cc-optint', 'data-cc-temp', 'data-cc-tier', 'data-th-path', 'data-th-hex', 'data-th-range', 'data-th-icon-url', 'data-th-icon-sel', 'data-th-list', 'data-th-reset', 'data-th-pack', 'data-th-scope', 'data-th-screen', 'data-th-act', 'data-pl-th', 'data-pl-th-hex', 'data-pl-treset', 'data-pl-act', 'data-pl-dev', 'data-pl-home', 'data-pl-widget', 'data-su-pack', 'data-alv', 'data-alv-clear', 'data-wx-f', 'data-wx-act', 'data-wx-clr', 'data-wx-edit', 'data-wx-unpin', 'data-wxc-f', 'data-wxc-act', 'data-wxc-clr', 'data-wxc-edit', 'data-wxc-del', 'data-hl-f', 'data-hl-act', 'data-hl-clr', 'data-hl-sel', 'data-hl-del', 'data-hl-reveal', 'data-hl-toggle', 'name'];
 const attrToDataset = attr => attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 function readAttr(el, attr) {
     if (!el) return '';

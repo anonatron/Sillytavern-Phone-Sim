@@ -503,7 +503,18 @@ export class MediaLibrary {
                 aliases: Array.isArray(o.aliases) ? o.aliases.map(String).filter(x => x && !BAD_KEYS.has(x)).slice(0, 32) : [],
                 hash, sha256: hash, size, bytes: size, circuit,
             });
-            const dWords = o.desc ? wordsOf(String(o.desc).replace(/^[^:]*:\s*/, '').replace(/\(.*\)/, '')) : (it.descWords && it.descWords.length ? it.descWords : words.filter(w => !situation.includes(w)));
+            const rawDesc = typeof o.desc === 'string' ? o.desc.trim() : '';
+            const dWords = rawDesc
+                ? (() => {
+                    let cleaned = rawDesc;
+                    const low = cleaned.toLowerCase();
+                    if (ownerName && low.startsWith(ownerName.toLowerCase() + ':')) cleaned = cleaned.slice(ownerName.length + 1).trim();
+                    else if (owner && low.startsWith(String(owner).toLowerCase() + ':')) cleaned = cleaned.slice(String(owner).length + 1).trim();
+                    cleaned = cleaned.replace(/\([^)]*\)/g, ' ');
+                    const ws = wordsOf(cleaned);
+                    return ws.length ? ws : wordsOf(rawDesc);
+                })()
+                : (it.descWords && it.descWords.length ? it.descWords : words.filter(w => !situation.includes(w)));
             it.schemaName = schemaName({ kind: it.kind, eventId, situation, owner, desc: dWords });
             const ext0 = String(r.file || '').split('.').pop().toLowerCase();
             const canonHash = hash || (parsedDrop && parsedDrop.hash) || '';
@@ -513,9 +524,31 @@ export class MediaLibrary {
                 it.canonicalName = '';
             }
             // no words that say what the picture shows (IMG_1234.png): it is never renamed until you or vision describe it
-            it.needsDesc = !o.desc && !(dWords && dWords.length) && (r.src === 'folder' || r.src === 'phonesim') && !['profile', 'wallpaper', 'expression'].includes(it.kind);
-            const norm = x => String(x || '').toLowerCase().replace(/[\s_-]+/g, '_');
-            it.named = !!it.canonical || norm(String(fileRest || '').replace(EXT_RE, '')) === norm(it.schemaName);
+            it.needsDesc = !rawDesc && !(dWords && dWords.length) && (r.src === 'folder' || r.src === 'phonesim') && !['profile', 'wallpaper', 'expression'].includes(it.kind);
+            const norm = x => String(x || '').toLowerCase().split('__').map(p => p.replace(/[\s_-]+/g, '_').replace(/^_+|_+$/g, '')).filter(Boolean).join('__');
+            const rawStem = String(r.file || '').replace(EXT_RE, '');
+            const restStem = String(fileRest || '').replace(EXT_RE, '');
+            const rawParts = rawStem.split('__');
+            const prefixMatchesOwner = prefix => {
+                if (!owner || !prefix) return false;
+                const pOwner = tagOwner(String(prefix).toLowerCase());
+                if (pOwner === owner) return true;
+                return !!(this.renamed && hasOwn(this.renamed, pOwner) && this.renamed[pOwner] === owner && !castIds.has(pOwner));
+            };
+            const hasOwnerPrefix = rawParts.length > 2 && prefixMatchesOwner(rawParts[0]);
+            const canTrustRest = restStem === rawStem || (rawParts.length > 1 && prefixMatchesOwner(rawParts[0]));
+            const strippedStem = hasOwnerPrefix ? rawParts.slice(1).join('__') : rawStem;
+            const wantSchema = norm(it.schemaName);
+            const schemaMatch = !it.needsDesc && !!wantSchema && (
+                norm(rawStem) === wantSchema
+                || (canTrustRest && norm(restStem) === wantSchema)
+                || (hasOwnerPrefix && norm(strippedStem) === wantSchema)
+            );
+            const canonStem = it.canonicalName ? norm(String(it.canonicalName).replace(EXT_RE, '')) : '';
+            const normRaw = norm(rawStem);
+            const hasCanonOverride = !!(rawDesc || o.kind || o.bucket || o.owner != null);
+            const canonMatch = !!it.canonical && !it.needsDesc && (!hasCanonOverride || (!!canonStem && (normRaw === canonStem || normRaw.startsWith(canonStem))));
+            it.named = canonMatch || schemaMatch;
             items.push(it);
         }
         // one id per picture: PhoneSim copies win over the originals they were tidied from

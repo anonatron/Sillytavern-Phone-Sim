@@ -8,7 +8,14 @@ import {
     resolveAssetOwner, resolveAssetSubjects, resolveCharRef, uidForChar,
 } from './asset-manifest.js';
 import { TRIGGER_TYPES, SEASONS, PHONE_ACTS, REL_FIELDS, newTrigger, triggerText } from './events.js';
-import { CONDS } from './weather.js';
+import { condCatalog } from './weather.js';
+import { JOB_STATUSES, BAD_KEYS, isSafeKey } from './phone-interactions.js';
+import {
+    JOB_STATUS_OPTIONS, PHOTO_OPS, PHOTO_OP_OPTIONS,
+    PHONE_NUMBER_MAX, PHONE_HOTLINE_ID_MAX, PHONE_TARGET_MAX,
+    PHONE_TARGET_ACTS, phoneTargetPlaceholder,
+    isHiddenHotlineRef, maskPhoneTriggerForDisplay,
+} from './ui-triggers.js';
 import { tip, advGroup } from './ui-helpers.js';
 import { isHiddenMystery, hiddenMysteryIds, arcHiddenMysteryIds, safeDecodeText, containsPathSpoiler } from './ui-studio.js';
 import { openAiPropose, safeToast } from './ui-propose.js';
@@ -17,7 +24,7 @@ export const REDACTED = '[Hidden — spoiler-safe mystery]';
 export const HIDDEN_MYSTERY_LABEL = 'Hidden mystery';
 export const HIDDEN_KEEP = '__hidden_keep__';
 export const MAX_PHOTO_TRIGGERS = 20;
-export const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export { BAD_KEYS };
 export const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const PM_TOK_PREFIX = '__pm_';
 const _pmTokenMaps = new WeakMap();
@@ -51,7 +58,7 @@ const ACTION_LABELS = Object.assign(Object.create(null), {
 const DAYS = [['sun', 'Sun'], ['mon', 'Mon'], ['tue', 'Tue'], ['wed', 'Wed'], ['thu', 'Thu'], ['fri', 'Fri'], ['sat', 'Sat']];
 const TRIG_LABEL = Object.assign(Object.create(null), Object.fromEntries(TRIGGER_TYPES));
 const TRIG_TYPES_SET = new Set(TRIGGER_TYPES.map(([k]) => k));
-const TRIG_FIELDS = new Set(['n', 'when', 'op', 'from', 'to', 'season', 'deg', 'unit', 'words', 'mode', 'a', 'b', 'field', 'value', 'change', 'net', 'id', 'flag', 'not', 'quest', 'stage', 'who', 'what', 'app']);
+const TRIG_FIELDS = new Set(['n', 'when', 'op', 'from', 'to', 'season', 'deg', 'unit', 'words', 'mode', 'a', 'b', 'field', 'value', 'change', 'net', 'id', 'flag', 'not', 'quest', 'stage', 'who', 'what', 'app', 'number', 'status', 'target', 'hotlineId']);
 const TRIG_ARR_FIELDS = new Set(['days', 'conds', 'ids']);
 const OV_FIELDS = new Set(['enabled', 'flag', 'knows', 'knowsAbout', 'eventId', 'beat', 'once', 'onceGlobal']);
 const PM_FIELDS = new Set(['bucket', 'share', 'revealState', 'owner', 'arcId', 'stage', 'tags', 'narrativeNote', 'virtualPath', 'appId', 'defaultRevealState', 'triggerMatch', 'triggerAction', 'triggerEventId', 'triggerOnce']);
@@ -548,12 +555,12 @@ function charChipsHtml(api, m, field, currentList, { useUid = false, isLibrary =
 }
 
 function triggerFieldHtml(t, i, m, about, o) {
-    const sel = (f, list, cur) => `<select class="text_pole" data-ptg-i="${i}" data-ptg-f="${f}">${list.map(([v, l]) => opt(v, cur, l)).join('')}</select>`;
-    const inp = (f, v, ph = '', type = 'text', w = '') => {
+    const sel = (f, list, cur, extra = '') => `<select class="text_pole" data-ptg-i="${i}" data-ptg-f="${f}"${extra ? ' ' + extra : ''}>${list.map(([v, l]) => opt(v, cur, l)).join('')}</select>`;
+    const inp = (f, v, ph = '', type = 'text', w = '', extra = '', forceHid = false) => {
         const isText = type === 'text';
-        const hid = isText && hasStorageSpoiler(m, v, about);
+        const hid = isText && (forceHid || hasStorageSpoiler(m, v, about));
         const val = hid ? REDACTED : (v ?? '');
-        return `<input class="text_pole" type="${type}" data-ptg-i="${i}" data-ptg-f="${f}"${hid ? ' data-pm-redacted="1"' : ''} value="${esc(val)}" placeholder="${esc(ph)}"${w ? ` style="width:${w}"` : ''}>`;
+        return `<input class="text_pole" type="${type}" data-ptg-i="${i}" data-ptg-f="${f}"${hid ? ' data-pm-redacted="1"' : ''} value="${esc(val)}" placeholder="${esc(ph)}"${w ? ` style="width:${w}"` : ''}${extra ? ' ' + extra : ''}>`;
     };
     const chips = (f, list, cur) => `<span class="phx-chips">${list.map(([v, l]) => `<label class="checkbox_label"><input type="checkbox" data-ptg-i="${i}" data-ptg-arr="${f}" value="${esc(v)}" ${(cur || []).includes(v) ? 'checked' : ''}>${esc(l)}</label>`).join('')}</span>`;
     const personSel = (f, cur, blankLabel = '(pick)') => {
@@ -572,8 +579,8 @@ function triggerFieldHtml(t, i, m, about, o) {
         case 'date': return inp('when', t.when, '02-14 · Feb 14 · Day 3');
         case 'storyDay': return `${sel('op', [['gte', 'from day'], ['eq', 'on day'], ['lte', 'up to day']], t.op || 'gte')} ${inp('n', t.n, '1', 'number', '70px')}`;
         case 'time': return `${inp('from', t.from, '', 'time')} to ${inp('to', t.to, '', 'time')}`;
-        case 'weather': return chips('conds', o.conds, t.conds);
-        case 'weatherChange': return `from ${sel('from', [['', 'anything'], ...o.conds], t.from)} to ${sel('to', [['', 'anything else'], ...o.conds], t.to)}`;
+        case 'weather': return chips('conds', o.conds, (Array.isArray(t.conds) ? t.conds : []).map(x => o.tokOf(x)));
+        case 'weatherChange': return `from ${sel('from', [['', 'anything'], ...o.conds], o.tokOf(t.from))} to ${sel('to', [['', 'anything else'], ...o.conds], o.tokOf(t.to))}`;
         case 'season': return sel('season', SEASONS, t.season);
         case 'temp': {
             const hasDeg = t.deg != null && t.deg !== '';
@@ -593,7 +600,26 @@ function triggerFieldHtml(t, i, m, about, o) {
         case 'fired': return sel('id', [['', '(pick an automation)'], ...o.automations], o.tokOf(t.id));
         case 'flag': return `${inp('flag', t.flag, 'flag name')} <label class="checkbox_label"><input type="checkbox" data-ptg-i="${i}" data-ptg-f="not" ${t.not ? 'checked' : ''}> is NOT set</label>`;
         case 'quest': return `${sel('quest', [['', '(arc / quest)'], ...o.quests], o.tokOf(t.quest))} reaches stage (1-based) ${inp('stage', t.stage, '1', 'number', '64px')}`;
-        case 'phone': return `${personSel('who', t.who, 'anyone')} ${sel('what', PHONE_ACTS, t.what)} ${t.what === 'text' || t.what === 'call' ? 'to ' + personSel('to', t.to, 'anyone') : ''} ${t.what === 'app' || t.what === 'post' ? 'in ' + sel('app', [['', 'any app'], ...o.apps], o.tokOf(t.app)) : ''}`;
+        case 'phone': {
+            const what = t.what || 'text';
+            const parts = [
+                personSel('who', t.who, 'anyone'),
+                sel('what', PHONE_ACTS, what),
+            ];
+            if (what === 'text' || what === 'call') parts.push('to ' + personSel('to', t.to, 'anyone'));
+            if (what === 'app' || what === 'post') parts.push('in ' + sel('app', [['', 'any app'], ...o.apps], o.tokOf(t.app)));
+            if (what === 'dial') {
+                parts.push(inp('number', t.number || '', 'number (e.g. 555-0199)', 'text', '150px', `maxlength="${PHONE_NUMBER_MAX}" autocomplete="off" data-no-assist="1" aria-label="Phone number"`, isHiddenHotlineRef(m, t.number, { isNumber: true })));
+                parts.push(inp('hotlineId', t.hotlineId || '', 'hotline ID (optional)', 'text', '140px', `maxlength="${PHONE_HOTLINE_ID_MAX}" autocomplete="off" data-no-assist="1" aria-label="Hotline ID"`, isHiddenHotlineRef(m, t.hotlineId)));
+                if (t.to) {
+                    parts.push(inp('to', t.to, 'legacy recipient (optional)', 'text', '140px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Legacy dial recipient"`, isHiddenCharRef(m, t.to) || isHiddenHotlineRef(m, t.to)));
+                }
+            }
+            if (what === 'job') parts.push(sel('status', JOB_STATUS_OPTIONS, t.status || '', 'aria-label="Job status"'));
+            if (what === 'photo') parts.push(sel('op', PHOTO_OP_OPTIONS, t.op || '', 'aria-label="Photo action"'));
+            if (PHONE_TARGET_ACTS.has(what)) parts.push(inp('target', t.target || '', phoneTargetPlaceholder(what), 'text', '150px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Target ID"`, isHiddenCharRef(m, t.target) || isHiddenHotlineRef(m, t.target)));
+            return parts.join(' ');
+        }
         default: return '';
     }
 }
@@ -604,7 +630,11 @@ function buildTriggerOpts(api, m, tokId) {
     const people = visibleCastIds(api, m)
         .map(id => { const lbl = safeCharLabel(api, m, id); addName(id, lbl); return [tokId(id), lbl]; })
         .sort((a, b) => a[1].localeCompare(b[1]));
-    const conds = Object.entries(CONDS).map(([k, v]) => [k, `${v.icon} ${v.label}`]);
+    const conds = Object.entries(condCatalog(m && m.weather && m.weather.customConditions)).map(([k, v]) => {
+        const ic = (v.custom && hasStorageSpoiler(m, v.icon)) ? '🌦' : v.icon;
+        const lbl = (v.custom && hasStorageSpoiler(m, v.label)) ? REDACTED : v.label;
+        return [v.custom ? tokId(k) : k, `${ic} ${lbl}`];
+    });
     const networks = (Array.isArray(m.networks) ? m.networks : [])
         .filter(n => n && n.id)
         .map(n => { const lbl = redactStorageText(m, n.name || n.id); addName(n.id, lbl); return [tokId(n.id), lbl]; });
@@ -804,18 +834,25 @@ export function photoMetaEditorHtml(it, api, ui = {}) {
             ? '<span class="phx-badge phx-badge-app">⚡ armed</span>'
             : '<span class="phx-badge phx-badge-act">✓ fired</span>';
     const trigRows = triggers.map((t, i) => {
-        const tLabel = (t && t.type && hasOwn(TRIG_LABEL, t.type)) ? TRIG_LABEL[t.type] : String((t && t.type) || 'trigger');
+        if (!t || typeof t !== 'object' || Array.isArray(t)) return '';
+        const tLabel = (t.type && hasOwn(TRIG_LABEL, t.type)) ? TRIG_LABEL[t.type] : String(t.type || 'trigger');
         const tRefs = [
             ['rel', 'knows', 'network'].includes(t.type) ? t.a : '',
             ['rel', 'knows'].includes(t.type) ? t.b : '',
             t.type === 'phone' ? t.who : '',
             t.type === 'phone' ? t.to : '',
+            t.type === 'phone' ? t.target : '',
             ...(['present', 'absent'].includes(t.type) && Array.isArray(t.ids) ? t.ids : []),
         ].filter(Boolean).map(r => resolveCharRef(m, r) || r);
         const tAbout = [...new Set([...about, ...hiddenMysteryIds(m, tRefs)])];
+        const dispT = maskPhoneTriggerForDisplay(m, t, {
+            isHiddenChar: id => isHiddenCharRef(m, id),
+            hiddenCharLabel: HIDDEN_MYSTERY_LABEL,
+            redactedText: REDACTED,
+        });
         let sum = '';
         try {
-            sum = triggerText(t, id => {
+            sum = triggerText(dispT, id => {
                 if (isHiddenCharRef(m, id)) return HIDDEN_MYSTERY_LABEL;
                 if (id && !BAD_KEYS.has(id) && hasOwn(trigOpts.names, id)) return trigOpts.names[id];
                 return safeCharLabel(api, m, id);
@@ -1050,8 +1087,8 @@ export async function handlePhotoMetaChange(ev, api, ui, { alive, after }) {
     const resolvedArrVal = dsPmArr ? untok(String(rawVal || '').trim()) : null;
     const resolvedArrCid = dsPmArr && dsCid ? untok(String(dsCid).trim()) : '';
     const resolvedOvVal = (dsPmOv === 'eventId' || (dsPmOv === 'knowsAbout' && rawVal !== HIDDEN_KEEP)) ? untok(rawVal) : rawVal;
-    const resolvedPtgArrVal = dsPtgArr === 'ids' ? untok(String(rawVal || '').trim()) : String(rawVal || '').trim();
-    const isTokPtgF = dsPtgF && ['a', 'b', 'who', 'to', 'net', 'id', 'quest', 'app'].includes(dsPtgF);
+    const resolvedPtgArrVal = (dsPtgArr === 'ids' || dsPtgArr === 'conds') ? untok(String(rawVal || '').trim()) : String(rawVal || '').trim();
+    const isTokPtgF = dsPtgF && ['a', 'b', 'who', 'from', 'to', 'net', 'id', 'quest', 'app'].includes(dsPtgF);
     const resolvedPtgFVal = (isTokPtgF && rawVal !== HIDDEN_KEEP) ? untok(rawVal) : rawVal;
 
     const recognized = !!(dsPm || dsPmArr || dsPmOv || dsPtgAdd !== undefined || (dsPtgI !== undefined && (dsPtgArr || dsPtgF)));
@@ -1184,6 +1221,7 @@ export async function handlePhotoMetaChange(ev, api, ui, { alive, after }) {
                 const list = JSON.parse(JSON.stringify(Array.isArray(meta.triggers) ? meta.triggers : []));
                 if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) return;
                 const tr = list[idx];
+                if (!tr || typeof tr !== 'object' || Array.isArray(tr)) return;
                 if (dsPtgArr) {
                     if (!TRIG_ARR_FIELDS.has(dsPtgArr) || resolvedPtgArrVal === null) return;
                     const val = resolvedPtgArrVal;
@@ -1205,9 +1243,9 @@ export async function handlePhotoMetaChange(ev, api, ui, { alive, after }) {
                 if (dsPtgF) {
                     const tf = dsPtgF;
                     if (!TRIG_FIELDS.has(tf)) return;
-                    const isPersonField = tf === 'a' || tf === 'b' || tf === 'who' || (tf === 'to' && tr.type === 'phone');
+                    const isPersonField = tf === 'a' || tf === 'b' || tf === 'who' || (tf === 'to' && tr.type === 'phone' && tr.what !== 'dial');
                     if (rawVal === HIDDEN_KEEP && isPersonField) return;
-                    const useResolved = isPersonField || ['net', 'id', 'quest', 'app'].includes(tf);
+                    const useResolved = isPersonField || ['net', 'id', 'quest', 'app'].includes(tf) || (tr.type === 'weatherChange' && (tf === 'from' || tf === 'to'));
                     const nextVal = useResolved ? resolvedPtgFVal : rawVal;
                     if (useResolved && nextVal === null) return;
                     if (inputType === 'number') {
@@ -1252,6 +1290,37 @@ export async function handlePhotoMetaChange(ev, api, ui, { alive, after }) {
                         tr.what = nextVal;
                         if (nextVal !== 'text' && nextVal !== 'call') tr.to = '';
                         if (nextVal !== 'app' && nextVal !== 'post') tr.app = '';
+                        if (nextVal !== 'dial') { delete tr.number; delete tr.hotlineId; }
+                        if (nextVal !== 'job') delete tr.status;
+                        if (nextVal !== 'photo') delete tr.op;
+                        if (!PHONE_TARGET_ACTS.has(nextVal)) delete tr.target;
+                    } else if (tr.type === 'phone' && tf === 'status') {
+                        const sv = String(nextVal || '');
+                        if (sv && !JOB_STATUSES.includes(sv)) {
+                            t.value = (tr.status && JOB_STATUSES.includes(tr.status)) ? tr.status : '';
+                            return;
+                        }
+                        if (sv) tr.status = sv; else delete tr.status;
+                    } else if (tr.type === 'phone' && tf === 'op') {
+                        const ov = String(nextVal || '');
+                        if (ov && !PHOTO_OPS.includes(ov)) {
+                            t.value = (tr.op && PHOTO_OPS.includes(tr.op)) ? tr.op : '';
+                            return;
+                        }
+                        if (ov) tr.op = ov; else delete tr.op;
+                    } else if (tr.type === 'phone' && (tf === 'number' || tf === 'target' || tf === 'hotlineId' || (tf === 'to' && tr.what === 'dial'))) {
+                        const max = tf === 'number' ? PHONE_NUMBER_MAX : tf === 'hotlineId' ? PHONE_HOTLINE_ID_MAX : PHONE_TARGET_MAX;
+                        const rawTrim = String(nextVal || '').trim();
+                        const trimmed = rawTrim.slice(0, max);
+                        if (tf !== 'number' && trimmed && (!isSafeKey(rawTrim, Math.max(max, rawTrim.length)) || !isSafeKey(trimmed, max))) {
+                            const prev = String(tr[tf] || '');
+                            const prevHid = wasRedacted || !!(prev && (isHiddenCharRef(m, prev) || isHiddenHotlineRef(m, prev) || hasStorageSpoiler(m, prev, about)));
+                            t.value = prevHid ? REDACTED : prev;
+                            return;
+                        }
+                        if (tf === 'to') tr.to = trimmed;
+                        else if (trimmed) tr[tf] = trimmed;
+                        else delete tr[tf];
                     } else {
                         tr[tf] = nextVal;
                     }

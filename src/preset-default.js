@@ -76,7 +76,7 @@ export const DEFAULT_LIBRARY = {
   },
   {
    "id": "jobs",
-   "icon": "⚔️",
+   "icon": "💼",
    "label": "Jobs",
    "color": "#d97706",
    "type": "board"
@@ -224,7 +224,7 @@ export const DEFAULT_LIBRARY = {
    [
     [
      "t",
-     "notes from today pls 🙏"
+     "can you send me that link from earlier?"
     ],
     [
      "m",
@@ -232,11 +232,11 @@ export const DEFAULT_LIBRARY = {
     ],
     [
      "t",
-     "my eternal loyalty"
+     "coffee next time"
     ],
     [
      "m",
-     "fine"
+     "deal"
     ]
    ],
    [
@@ -250,21 +250,21 @@ export const DEFAULT_LIBRARY = {
     ],
     [
      "t",
-     "same. training was brutal"
+     "same. today was exhausting"
     ]
    ],
    [
     [
      "m",
-     "karaoke friday??"
+     "free friday evening?"
     ],
     [
      "t",
-     "i will destroy you at karaoke"
+     "should be, what did you have in mind"
     ],
     [
      "m",
-     "bring it"
+     "food and catching up"
     ]
    ],
    [
@@ -324,7 +324,7 @@ export const DEFAULT_LIBRARY = {
     ],
     [
      "t",
-     "Thank you. Briefing at 0900."
+     "Thank you. Meeting at 9:00."
     ]
    ],
    [
@@ -340,7 +340,7 @@ export const DEFAULT_LIBRARY = {
    [
     [
      "t",
-     "Clearance level updated. Do not share credentials."
+     "Access updated. Please keep your login details private."
     ],
     [
      "m",
@@ -360,7 +360,7 @@ export const DEFAULT_LIBRARY = {
     ],
     [
      "t",
-     "tch. never mind"
+     "forget it. never mind"
     ]
    ],
    [
@@ -396,7 +396,7 @@ export const DEFAULT_LIBRARY = {
     ],
     [
      "t",
-     "It is not a punishment. Get some sleep."
+     "Nothing to worry about. Just a quick check-in."
     ]
    ],
    [
@@ -412,6 +412,69 @@ export const DEFAULT_LIBRARY = {
      "t",
      "That was a compliment. Do not make it weird."
     ]
+   ]
+  ],
+  "partner": [
+   [
+    ["t", "picking up dinner on my way back. any requests?"],
+    ["m", "anything warm. thank you"],
+    ["t", "on it. see you soon"]
+   ],
+   [
+    ["m", "you left your jacket on the chair again"],
+    ["t", "consider it a reason to come back"],
+    ["m", "you already live here in spirit"]
+   ],
+   [
+    ["t", "miss you today"],
+    ["m", "miss you too. almost done here"]
+   ]
+  ],
+  "ex": [
+   [
+    ["t", "found a box of your things in the closet"],
+    ["m", "leave it by the door and I will grab it saturday"],
+    ["t", "works for me"]
+   ],
+   [
+    ["m", "hey, quick question about the old account"],
+    ["t", "I already switched it over"],
+    ["m", "thanks. take care"]
+   ],
+   [
+    ["t", "heard you were doing well"],
+    ["m", "keeping busy. hope you are too"]
+   ]
+  ],
+  "crush": [
+   [
+    ["t", "saw something today that reminded me of what you said"],
+    ["m", "oh? good or bad?"],
+    ["t", "definitely good"]
+   ],
+   [
+    ["m", "had a really nice time earlier"],
+    ["t", "me too. we should do it again soon"],
+    ["m", "I would like that"]
+   ],
+   [
+    ["t", "are you going this weekend?"],
+    ["m", "maybe. are you?"],
+    ["t", "thinking about it"]
+   ]
+  ],
+  "enemy": [
+   [
+    ["t", "stay out of my way"],
+    ["m", "stop giving me a reason not to"]
+   ],
+   [
+    ["m", "we are not finished talking about this"],
+    ["t", "we are. do not contact me again"]
+   ],
+   [
+    ["t", "you know what you did"],
+    ["m", "keep it on record if you are going to accuse me"]
    ]
   ],
   "group": [
@@ -432,7 +495,7 @@ export const DEFAULT_LIBRARY = {
    [
     [
      "t",
-     "did anyone finish the assignment?"
+     "did anyone finish their part yet?"
     ],
     [
      "t",
@@ -446,7 +509,7 @@ export const DEFAULT_LIBRARY = {
    [
     [
      "t",
-     "who left the rice cooker on"
+     "who left the lights on"
     ],
     [
      "t",
@@ -475,187 +538,43 @@ export const DEFAULT_LIBRARY = {
  },
  "flavorPairs": {},
  "emojiBank": {
-  "happy": [
-   "😊",
-   "(˶ᵔ ᵕ ᵔ˶)",
-   "😁",
-   "(＾▽＾)",
-   "(*´꒳`*)",
-   "٩(ˊᗜˋ*)و"
-  ],
-  "sad": [
-   "😢",
-   "😞",
-   "🥺",
-   "(´；ω；`)",
-   "*(>_<)*",
-   "(っ´ω`)💧"
-  ],
-  "sob": [
-   ".·°՞(≧□≦)՞°·.",
-   "( ;´꒳`;)",
-   "🥀",
-   "(இ﹏இ`｡)",
-   "ಥ﹏ಥ"
-  ],
-  "playful": [
-   "(*´з`)ノ～♡",
-   "(´³`)ノ～♡",
-   "(っ˘з(˘⌣˘ )",
-   "💋",
-   "(づ￣ ³￣)づ♡",
-   "(´ε｀ )♡",
-   "( ˶˘ ³˘)♡"
-  ],
-  "angry": [
-   "😡",
-   "(╬ Ò﹏Ó)",
-   "(ﾉಥ益ಥ）ﾉ ┻━┻",
-   "(¬_¬\")",
-   "(｡•̀ ⤙ •́ ｡ꐦ) !!!"
-  ],
-  "strong": [
-   "( ◡̀_◡́)ᕤ",
-   "( • ̀ω•́ )੭ ✧´-"
-  ],
-  "shrug": [
-   "¯\\_(ツ)_/¯",
-   "┐(´ー｀)┌",
-   "╮(ᵕ—ᴗ—)╭",
-   "┐(´～｀;)┌"
-  ],
-  "thumbsup": [
-   "✧(˶^ᗜ^˶)",
-   "(👍ᐛ )👍",
-   "(☆｀• ω •´)ｂ"
-  ],
-  "fucku": [
-   "凸( •̀_•́ )凸",
-   "( ◡̀_◡́)-o",
-   "凸(◣ 益 ◢)凸",
-   "🖕(◡̀.◡́)🖕"
-  ],
-  "beg": [
-   "(,,>﹏<,,)👉👈",
-   "(ㅅ´ ˘ `)",
-   "(੭ ˊ^ˋ)੭ ♡",
-   "(ㅅ•́ ₃•̀)"
-  ],
-  "dead": [
-   "( -_•) 🔫",
-   "(҂ ꒦ິヮ꒦ິ)",
-   "(⌣_⌣) ~ ︵ ┻━┻",
-   "💀"
-  ],
-  "why": [
-   "(ง ͠ಥ_ಥ)ง",
-   "ಇ(˵ಥ_ಥ˵)ಇ",
-   "( ≖ ‿  ≖ )",
-   "(˶°ㅁ°)!!"
-  ],
-  "joke": [
-   "😏",
-   "🤣",
-   "(｀▽´)",
-   "(￣▽￣)ノ",
-   "✧(≖ ◡ ≖✿)",
-   "🥀🪦⚰️"
-  ],
-  "teasing": [
-   "😏",
-   "😜",
-   "(＾艸＾)",
-   "(￣ω￣;)",
-   "ᕕ( ᐛ )ᕗ"
-  ],
-  "hug": [
-   "(つ´ω`)つ",
-   "(つ≧▽≦)つ",
-   "(っ´ω`)づ",
-   "(つ• ⌣ •)つ"
-  ],
-  "love": [
-   "❤️",
-   "💕",
-   "(´｡• ᵕ •｡`) ♡",
-   "(˘ ³˘)♥(˘ ε˘ʃ)",
-   "(ღ˘⌣˘ღ)",
-   "(*ﾉ▽ﾉ)♡"
-  ],
-  "comfort": [
-   "(つ´∀｀)つ",
-   "(´・ω・)つ旦",
-   "🫂",
-   "(•́ ‿ •̀｡)"
-  ],
-  "despair": [
-   "(╯︵╰,)",
-   "(ノ_<。)",
-   "ಥ_ಥ",
-   "🕳️👤",
-   "(；￣Д￣)"
-  ],
-  "annoyed": [
-   "(눈_눈)",
-   "(ーー;)",
-   "😑",
-   "😒",
-   "ಠ_ಠ"
-  ],
-  "embarrassed": [
-   "(///▽///)",
-   "(⁄ ⁄>⁄ ▽ ⁄<⁄ ⁄)",
-   "😳",
-   "(〃ﾉωﾉ)",
-   "(／≧ω＼)"
-  ],
-  "eager": [
-   "٩(๑•̀ω•́๑)۶",
-   "(๑˃̵ᴗ˂̵)و",
-   "✨(๑•̀ㅂ•́)و✧",
-   "😤"
-  ],
-  "aware": [
-   "👀",
-   "(￢‿￢ )",
-   "( ͡° ͜ʖ ͡°)",
-   "🧐"
-  ],
-  "determined": [
-   "( ๑•̀ㅂ•́)و✧",
-   "(ง •̀_•́)ง",
-   "🔥",
-   "💪(˘︶˘💪)"
-  ],
-  "innocent": [
-   "(*´ω`*)",
-   "(๑˃̵‿˂̵)",
-   "😇",
-   "(´･ω･`)?"
-  ],
-  "tired": [
-   "(-_-) zzz",
-   "(－ω－) zzZ",
-   "(´-﹏-`；)",
-   "_(´ཀ`」 ∠) _"
-  ],
-  "panic": [
-   "(((；ﾟДﾟ)))",
-   "(；´Д｀)",
-   "😱",
-   "💦"
-  ],
-  "awkward": [
-   "(；￣Д￣)",
-   "(￣▽￣;)",
-   "😅",
-   "(´-ω-`;)ゞ"
-  ]
+  "happy": ["😊", "😄", "🙂"],
+  "laugh": ["😂", "🤣", "💀"],
+  "sad": ["😔", "😢", "🥺"],
+  "sob": ["😭", "😢", "💔"],
+  "playful": ["😉", "😜", "😘"],
+  "angry": ["😤", "😠", "🙄"],
+  "strong": ["💪", "🔥"],
+  "shrug": ["🤷", "😐"],
+  "thumbsup": ["👍", "👌", "✅"],
+  "ok": ["👍", "👌", "✅"],
+  "shock": ["😮", "😳", "🤯"],
+  "fucku": ["🖕", "🙄"],
+  "beg": ["🙏", "🥺"],
+  "dead": ["💀", "😵", "⚰️"],
+  "why": ["😩", "❓", "🤔"],
+  "joke": ["😂", "🤣", "💀"],
+  "teasing": ["😏", "😜", "😉"],
+  "hug": ["🫂", "🤗"],
+  "love": ["❤️", "🥰", "💕"],
+  "comfort": ["🫂", "💛", "☕"],
+  "despair": ["😩", "😞", "🫠"],
+  "annoyed": ["😑", "😒", "🙄"],
+  "embarrassed": ["😳", "🙈", "😅"],
+  "eager": ["✨", "🙌", "😄"],
+  "aware": ["👀", "🧐", "🤔"],
+  "determined": ["🔥", "💪", "😤"],
+  "innocent": ["😇", "🙂"],
+  "tired": ["😴", "😮‍💨", "🥱"],
+  "panic": ["😱", "😰", "💦"],
+  "awkward": ["😅", "😬", "🫠"]
  },
  "emojiTriggers": {
   "happy": "happy",
   "joy": "happy",
   "yay": "happy",
+  "laugh": "laugh",
+  "shock": "shock",
   "sad": "sad",
   "cry": "sad",
   "upset": "sad",
@@ -742,9 +661,9 @@ export const DEFAULT_LIBRARY = {
  "memes": [],
  "overlayFiles": {},
  "txtt": {
-  "typingMs": 180000,
-  "messageMs": 180000,
-  "interMs": 30000
+  "typingMs": 1800,
+  "messageMs": 60000,
+  "interMs": 2200
  },
  "signatureTags": {}
 };

@@ -3,7 +3,8 @@
 // permissions/limits/subscriptions/activity, and in-tab 327x560 live preview.
 import { esc, safeColor, slug } from './engine.js';
 import { sanitizeJsonObject } from './memory.js';
-import { KITS, KIT_LEVERS, kitCode } from './appkits.js';
+import { KITS, KIT_LEVERS, FORUM_PRESETS, GAME_VARIANTS, kitCode } from './appkits.js';
+import { BAD_KEYS, isBadKey, safeCopy } from './phone-interactions.js';
 import { getKindCap, tokGuess } from './budget.js';
 import { APP_SECTIONS, MAX_APP_PACKAGE_BYTES, scanAppWarnings, validateAppCode } from './app-patch.js';
 import { APP_LIMIT_BOUNDS, appSourceIdOf, isSubscriptionCadence } from './app-bridge.js';
@@ -22,10 +23,85 @@ import {
     historyHtml, permissionsHtml, limitsHtml, subscriptionsHtml, activityHtml,
 } from './ui-apps-studio.js';
 
-const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
-const LEVER_LABELS = { postsPerFill: 'Posts per fill', activeIds: 'Active posters (ids, comma)', tone: 'Tone', title: 'Game title', seconds: 'Round length (seconds)', npcScores: 'Characters post scores', difficulty: 'Difficulty (easy, normal, hard)', currency: 'Currency', priceLevel: 'Price level', delivery: 'Delivery time', itemsPerFill: 'Items per fill' };
+const REDACTED_LEVER = '[Hidden — spoiler-safe mystery]';
+const LEVER_LABELS = {
+    postsPerFill: 'Posts per fill', activeIds: 'Active posters (ids, comma)', tone: 'Tone',
+    preset: 'Board preset', allowAnon: 'Allow anonymous posting', gateLabel: 'Gate prompt label', passphrase: 'Gate passphrase',
+    title: 'Game title', seconds: 'Round length (seconds)', npcScores: 'Characters post scores', difficulty: 'Difficulty', variant: 'Default mini-game',
+    currency: 'Currency', priceLevel: 'Price level', delivery: 'Delivery time', itemsPerFill: 'Items per fill',
+};
+const FORUM_PRESET_LABELS = Object.assign(Object.create(null), {
+    club: 'Private Club', guild: 'Guild Hall', darknet: 'Hidden Relay (darknet)', custom: 'Custom',
+});
+const GAME_VARIANT_LABELS = Object.assign(Object.create(null), {
+    tap: 'Tap Rush', cipher: 'Cipher', dice: 'Dice Duel',
+});
+const GAME_DIFFICULTIES = ['easy', 'normal', 'hard'];
+const GAME_DIFFICULTY_LABELS = Object.assign(Object.create(null), {
+    easy: 'Easy', normal: 'Normal', hard: 'Hard',
+});
+const clampGameSeconds = raw => {
+    if (raw === '' || raw == null) return 15;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.max(5, Math.min(60, Math.round(n))) : 15;
+};
 const ll = k => (hasOwn(LEVER_LABELS, k) ? LEVER_LABELS[k] : k);
+function isAppFillable(sel, api) {
+    if (!sel || typeof sel !== 'object') return false;
+    if (sel.canFill === false) return false;
+    if (api && typeof api.canFillApp === 'function') return !!api.canFillApp(sel);
+    const isKit = !!(sel.kit && hasOwn(KIT_LEVERS, sel.kit));
+    if (!isKit) {
+        const id = String(sel.id || '').trim().toLowerCase();
+        const kind = String(sel.kind || sel.type || '').trim().toLowerCase();
+        if (sel.source === 'custom' || id.startsWith('x-')) return false;
+        if (!id && !kind) return false;
+        if (id === 'phxsettings' || id === 'phxplot') return false;
+    }
+    if (sel.canFill !== undefined) return !!sel.canFill;
+    return isKit;
+}
+function renderLeverControl(kit, k, v, idPfx, m = null) {
+    if (!k || isBadKey(k) || !hasOwn(KIT_LEVERS, kit) || !hasOwn(KIT_LEVERS[kit], k)) return '';
+    const fid = `${idPfx}-${String(k).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    const label = esc(ll(k));
+    const selOpts = (vals, cur, labels = null) => vals.map(x => `<option value="${esc(x)}" ${String(cur ?? '').toLowerCase() === String(x).toLowerCase() ? 'selected' : ''}>${esc((labels && labels[x]) || x)}</option>`).join('');
+    if (kit === 'forum' && k === 'preset') {
+        const cur = FORUM_PRESETS.includes(String(v || '').toLowerCase()) ? String(v).toLowerCase() : 'club';
+        return appFld(fid, label, `<select class="text_pole" data-alv="preset">${selOpts(FORUM_PRESETS, cur, FORUM_PRESET_LABELS)}</select>`);
+    }
+    if (kit === 'forum' && k === 'allowAnon') {
+        return appChk(`<input type="checkbox" data-alv="allowAnon" ${v !== false ? 'checked' : ''}>`, label, tip('Lets members post threads and replies with an optional anonymous handle.'));
+    }
+    if (kit === 'forum' && k === 'gateLabel') {
+        const raw = String(v ?? '');
+        const red = !!(raw && m && hasTextSpoiler(m, raw, { includeSecretNames: true }));
+        const clr = red ? `<button type="button" class="menu_button phx-mini" data-alv-clear="gateLabel" title="Clear hidden gate prompt label" aria-label="Clear gate prompt label">Clear</button>` : '';
+        return appFld(fid, label, `<input class="text_pole" type="text" data-alv="gateLabel"${red ? ' data-alv-redacted="1" data-no-assist="1"' : ''} maxlength="60" placeholder="${esc(red ? REDACTED_LEVER : 'e.g. Guild seal required')}" value="${esc(red ? '' : raw)}">`, clr);
+    }
+    if (k === 'passphrase') {
+        const isSet = String(v ?? '').trim().length > 0;
+        const ph = isSet ? 'Set — enter new to replace' : 'Blank = open board';
+        const clr = isSet ? ` <button type="button" class="menu_button phx-mini" data-alv-clear="passphrase" title="Remove gate passphrase" aria-label="Clear gate passphrase">Clear</button>` : '';
+        return appFld(fid, label, `<input class="text_pole" type="password" name="passphrase" data-alv="passphrase"${isSet ? ' data-alv-set="1"' : ''} data-no-assist="1" autocomplete="off" maxlength="120" placeholder="${esc(ph)}" value="">`, `${tip('Optional passphrase to lock this board (case-insensitive; hashed inside the phone frame). Leave blank for no gate.')}${clr}`);
+    }
+    if (kit === 'game' && k === 'variant') {
+        const cur = GAME_VARIANTS.includes(String(v || '').toLowerCase()) ? String(v).toLowerCase() : 'tap';
+        return appFld(fid, label, `<select class="text_pole" data-alv="variant">${selOpts(GAME_VARIANTS, cur, GAME_VARIANT_LABELS)}</select>`);
+    }
+    if (kit === 'game' && k === 'difficulty') {
+        const cur = GAME_DIFFICULTIES.includes(String(v || '').toLowerCase()) ? String(v).toLowerCase() : 'normal';
+        return appFld(fid, label, `<select class="text_pole" data-alv="difficulty">${selOpts(GAME_DIFFICULTIES, cur, GAME_DIFFICULTY_LABELS)}</select>`);
+    }
+    if (kit === 'game' && k === 'seconds') {
+        return appFld(fid, label, `<input class="text_pole" type="number" min="5" max="60" data-alv="seconds" value="${esc(clampGameSeconds(v))}">`);
+    }
+    if (typeof v === 'boolean') {
+        return `<label class="checkbox_label"><input type="checkbox" data-alv="${esc(k)}" ${v ? 'checked' : ''}> ${label}</label>`;
+    }
+    return `<label>${label} <input class="text_pole" ${typeof v === 'number' ? 'type="number"' : ''} data-alv="${esc(k)}" value="${esc(v ?? '')}"></label>`;
+}
 const kindOfP = c => (c && c.kind) || 'character';
 const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 const badNum = t => !!(t && t.validity && t.validity.badInput) || String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
@@ -594,11 +670,20 @@ export function renderAppsTab(host, api, ui = {}) {
             <small class="phx-dim">Optional two-step <b>Blueprint → Build</b> drafts a cheap editable spec and capability list before spending coding-tier tokens, or click <b>Build directly</b> in one step. Kit apps get their first content straight away.</small>
             ${newState.blueprint ? blueprintCardHtml(newState.blueprint, api, { runWith: newState.runWith, m, idSuffix, busy: newBusy }) : ''}`;
         } else if (sel) {
-            const lv = sel.kit ? Object.assign({}, hasOwn(KIT_LEVERS, sel.kit) ? KIT_LEVERS[sel.kit] : {}, isPlain(sel.levers) ? sel.levers : {}) : null;
+            let lv = null;
+            if (sel.kit && hasOwn(KIT_LEVERS, sel.kit)) {
+                lv = Object.create(null);
+                const defs = KIT_LEVERS[sel.kit];
+                const savedLv = isPlain(sel.levers) ? sel.levers : null;
+                for (const lk of Object.keys(defs)) {
+                    if (isBadKey(lk)) continue;
+                    lv[lk] = (savedLv && hasOwn(savedLv, lk)) ? savedLv[lk] : defs[lk];
+                }
+            }
             const inst = installedOwners(sel, safeOwners);
             const canOpen = !sel.disabled && inst.length > 0;
             const openTitle = sel.disabled ? 'Enable this app first to open it on a phone' : !inst.length ? 'Install this app on at least one phone first' : 'Open this app on the pop-out phone';
-            const canFill = sel.canFill !== undefined ? !!sel.canFill : (typeof api.canFillApp === 'function' ? !!api.canFillApp(sel) : false);
+            const canFill = isAppFillable(sel, api);
             const isCustomCode = sel.source === 'custom' && String(sel.id || '').startsWith('x-');
             const hasCode = !!(sel.html || sel.js || sel.kit || isCustomCode);
             const isCustomOrKit = !!(sel.source === 'custom' || hasCode);
@@ -630,7 +715,7 @@ export function renderAppsTab(host, api, ui = {}) {
               <label>Conditions <input class="text_pole" data-ap="conditions" value="${esc(sel.conditions || '')}" placeholder="e.g. only after the guild exam"></label>
             </div>
             <div class="phx-fld"><div class="phx-fld-head"><span>Installed on <small>(characters and NPCs with phones; entities can't install apps)</small></span></div><span class="phx-chips">${safeOwners.map(o => `<label><input type="checkbox" data-ainst="${esc(o.id)}" ${installedFor(sel, m).includes(o.id) ? 'checked' : ''}>${esc(o.label)}</label>`).join('') || '<small>No phones yet.</small>'}</span></div>
-            ${lv ? `<details class="phx-sec" data-dkey="app-levers:${esc(sel.id)}" open><summary><b>🎚 Levers</b> <small>${esc(sel.kit)}</small></summary><div class="phx-grid2">${Object.entries(lv).map(([k, v]) => typeof v === 'boolean' ? `<label class="checkbox_label"><input type="checkbox" data-alv="${esc(k)}" ${v ? 'checked' : ''}> ${esc(ll(k))}</label>` : `<label>${esc(ll(k))} <input class="text_pole" ${typeof v === 'number' ? 'type="number"' : ''} data-alv="${esc(k)}" value="${esc(v)}"></label>`).join('')}</div></details>` : ''}
+            ${lv ? `<details class="phx-sec" data-dkey="app-levers:${esc(sel.id)}" open><summary><b>🎚 Levers</b> <small>${esc(sel.kit)}</small></summary><div class="phx-grid2">${Object.entries(lv).map(([k, v]) => renderLeverControl(sel.kit, k, v, `phx-alv${idSuffix}-${String(sel.id || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`, m)).join('')}</div></details>` : ''}
             ${canFill ? `<div class="phx-row"><input class="text_pole" data-afill placeholder="${sel.kit === 'forum' ? 'e.g. a heated thread about the finale' : sel.kit === 'shop' ? 'e.g. late-night snacks' : 'Direction (optional)'}"><button type="button" class="menu_button" data-aa="fill">🔄 Fill content</button><span data-afill-est>${estBadge(api, 'appfill')}</span></div>` : ''}
             ${hasCode ? renderEditStudio(sel, profiles) : ''}
             ${hasCode ? `<details class="phx-sec" data-dkey="app-code:${esc(sel.id)}"><summary><b>Code</b> <small>edit by hand</small>${codeWarns.length ? ` <span class="phx-badge phx-badge-warn" data-acode-warn-badge>${esc(codeWarns.length)} warning${codeWarns.length === 1 ? '' : 's'}</span>` : ''} <small data-acode-dirty class="phx-warn" hidden>● unsaved</small></summary>
@@ -702,10 +787,36 @@ export function renderAppsTab(host, api, ui = {}) {
     const cur = () => (m ? api.appProfiles().find(p => p.id === ui.appSel) : null);
     const restoreLever = t => {
         const k = t.dataset.alv;
-        if (!k || BAD_KEYS.has(k)) return;
-        const p = cur(); if (!p) return;
-        const lv = Object.assign({}, hasOwn(KIT_LEVERS, p.kit) ? KIT_LEVERS[p.kit] : {}, isPlain(p.levers) ? p.levers : {});
-        t.value = hasOwn(lv, k) ? (lv[k] ?? '') : '';
+        if (!k || isBadKey(k)) return;
+        const p = cur();
+        if (!p || !p.kit || !hasOwn(KIT_LEVERS, p.kit) || !hasOwn(KIT_LEVERS[p.kit], k)) return;
+        const defs = KIT_LEVERS[p.kit];
+        const raw = (isPlain(p.levers) && hasOwn(p.levers, k)) ? p.levers[k] : defs[k];
+        if (p.kit === 'forum' && k === 'preset') {
+            const low = String(raw || '').toLowerCase();
+            t.value = FORUM_PRESETS.includes(low) ? low : 'club';
+            return;
+        }
+        if (p.kit === 'game' && k === 'variant') {
+            const low = String(raw || '').toLowerCase();
+            t.value = GAME_VARIANTS.includes(low) ? low : 'tap';
+            return;
+        }
+        if (p.kit === 'game' && k === 'difficulty') {
+            const low = String(raw || '').toLowerCase();
+            t.value = GAME_DIFFICULTIES.includes(low) ? low : 'normal';
+            return;
+        }
+        if (p.kit === 'game' && k === 'seconds') {
+            t.value = String(clampGameSeconds(raw));
+            return;
+        }
+        if (k === 'passphrase') { t.value = ''; return; }
+        if (p.kit === 'forum' && k === 'gateLabel' && raw && m && hasTextSpoiler(m, String(raw), { includeSecretNames: true })) {
+            t.value = '';
+            return;
+        }
+        t.value = raw ?? '';
     };
     const restoreLimit = t => {
         const p = cur(); if (!p || typeof api.getAppLimits !== 'function') return;
@@ -1042,10 +1153,55 @@ export function renderAppsTab(host, api, ui = {}) {
         }
         if (t.dataset.alv) {
             const k = t.dataset.alv;
-            if (BAD_KEYS.has(k)) return;
+            if (isBadKey(k) || !p.kit || !hasOwn(KIT_LEVERS, p.kit) || !hasOwn(KIT_LEVERS[p.kit], k)) return;
             if (t.type === 'number' && badNum(t)) { restoreLever(t); return; }
-            const lv = Object.assign({}, isPlain(p.levers) ? p.levers : {}, { [k]: t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value });
+            let nextVal = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;
+            let needRedraw = false;
+            if (p.kit === 'forum' && k === 'preset') {
+                const low = String(nextVal || '').toLowerCase();
+                if (!FORUM_PRESETS.includes(low)) { restoreLever(t); return; }
+                nextVal = low;
+                if (t.value !== low) t.value = low;
+            } else if (p.kit === 'forum' && k === 'gateLabel') {
+                const raw = String(nextVal ?? '');
+                const trimmed = raw.trim();
+                const wasRed = t.dataset.alvRedacted === '1';
+                if (wasRed && (!trimmed || trimmed === REDACTED_LEVER)) { t.value = ''; return; }
+                if (trimmed === REDACTED_LEVER) { restoreLever(t); return; }
+                nextVal = raw.slice(0, 60);
+                if (t.value !== nextVal) t.value = nextVal;
+                const nowRed = !!(nextVal && m && hasTextSpoiler(m, nextVal, { includeSecretNames: true }));
+                if (wasRed || nowRed) needRedraw = true;
+            } else if (k === 'passphrase') {
+                const trimmed = String(nextVal ?? '').trim().slice(0, 120);
+                const prevSet = isPlain(p.levers) && String(p.levers.passphrase ?? '').trim().length > 0;
+                t.value = '';
+                if (!trimmed && prevSet) return;
+                nextVal = trimmed;
+                needRedraw = true;
+            } else if (p.kit === 'game' && k === 'variant') {
+                const low = String(nextVal || '').toLowerCase();
+                if (!GAME_VARIANTS.includes(low)) { restoreLever(t); return; }
+                nextVal = low;
+                if (t.value !== low) t.value = low;
+            } else if (p.kit === 'game' && k === 'difficulty') {
+                const low = String(nextVal || '').toLowerCase();
+                if (!GAME_DIFFICULTIES.includes(low)) { restoreLever(t); return; }
+                nextVal = low;
+                if (t.value !== low) t.value = low;
+            } else if (p.kit === 'game' && k === 'seconds') {
+                if (badNum(t)) { restoreLever(t); return; }
+                nextVal = Math.max(5, Math.min(60, Math.round(Number(t.value))));
+                t.value = String(nextVal);
+            }
+            const lv = safeCopy(p.levers);
+            lv[k] = nextVal;
+            if (k === 'passphrase' && hasOwn(lv, 'passHash')) delete lv.passHash;
             api.saveAppProfile(p.id, { levers: lv });
+            if (needRedraw) {
+                draw({ keepCode: true, keepData: true });
+                return;
+            }
             const fresh = cur() || p;
             preview.updateApp(fresh);
             refreshEditEst(fresh);
@@ -1064,6 +1220,20 @@ export function renderAppsTab(host, api, ui = {}) {
             return;
         }
         if (t.closest('[data-theme-studio-host]')) return;
+        const alvClr = t.closest('[data-alv-clear]');
+        if (alvClr) {
+            e.preventDefault(); e.stopPropagation();
+            const k = alvClr.dataset.alvClear;
+            const cp = cur();
+            if (!cp || !cp.kit || isBadKey(k) || !hasOwn(KIT_LEVERS, cp.kit) || !hasOwn(KIT_LEVERS[cp.kit], k)) return;
+            if (k !== 'passphrase' && !(cp.kit === 'forum' && k === 'gateLabel')) return;
+            const lv = safeCopy(cp.levers);
+            lv[k] = '';
+            if (k === 'passphrase' && hasOwn(lv, 'passHash')) delete lv.passHash;
+            api.saveAppProfile(cp.id, { levers: lv });
+            draw({ keepCode: true, keepData: true });
+            return;
+        }
         const s1 = e.target.closest('[data-asel]');
         if (s1) {
             e.stopPropagation();
@@ -1386,10 +1556,10 @@ export function renderAppsTab(host, api, ui = {}) {
             return;
         }
         if (a === 'fill') {
-            if (b.disabled) return;
+            if (b.disabled || !isAppFillable(p, api)) return;
             const targetId = p.id;
             if (dataDirty && !(await confirmWithBtn(b, 'You have unsaved app data changes. Discard them and fill content?', { okButton: 'Discard & fill', cancelButton: 'Cancel' }))) return;
-            if (!alive() || ui.appSel !== targetId) return;
+            if (!alive() || ui.appSel !== targetId || !isAppFillable(cur(), api)) return;
             b.disabled = true;
             try { await api.fillApp(targetId, (host.querySelector('[data-afill]')?.value || '').trim()); }
             finally { b.disabled = false; }

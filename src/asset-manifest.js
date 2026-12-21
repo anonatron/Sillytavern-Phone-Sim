@@ -1207,6 +1207,20 @@ export function mergeMemoryApps(mem, appsDoc) {
     return mem;
 }
 
+function hasMeaningfulAppStateValue(v, depth = 0) {
+    if (v == null || v === false || v === '' || v === 0) return false;
+    if (typeof v === 'boolean' || typeof v === 'string') return true;
+    if (typeof v === 'number') return Number.isFinite(v);
+    if (Array.isArray(v)) return v.length > 0;
+    if (isPlain(v) && depth < 6) {
+        for (const [k, val] of Object.entries(v)) {
+            if (!isSafeKey(k)) continue;
+            if (hasMeaningfulAppStateValue(val, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
 /** True when `mem` holds real chat data (prevents overwriting a good backup with an empty shell). */
 export function isMeaningfulMemory(mem) {
     if (!isPlain(mem)) return false;
@@ -1214,7 +1228,13 @@ export function isMeaningfulMemory(mem) {
     for (const k of ['cast', 'blocks', 'appProfiles', 'appHistory', 'images', 'photoState', 'minds', 'appFlags', 'loreMap', 'phoneTheme', 'phoneThemes']) {
         if (isPlain(mem[k]) && Object.keys(mem[k]).length > 0) return true;
     }
-    for (const k of ['events', 'eventLog', 'rules', 'quests', 'notes', 'queue', 'threads', 'groups', 'networks', 'flags', 'photoSuggestions', 'appActivity']) {
+    if (isPlain(mem.appState) && hasMeaningfulAppStateValue(mem.appState, 0)) return true;
+    if (isPlain(mem.weather)) {
+        if (Array.isArray(mem.weather.customConditions) && mem.weather.customConditions.length > 0) return true;
+        if (isPlain(mem.weather.days) && Object.values(mem.weather.days).some(d => isPlain(d) && d.src === 'user')) return true;
+        if (isPlain(mem.weather.areaDays) && Object.values(mem.weather.areaDays).some(b => isPlain(b) && Object.values(b).some(d => isPlain(d) && d.src === 'user'))) return true;
+    }
+    for (const k of ['events', 'eventLog', 'rules', 'quests', 'notes', 'queue', 'threads', 'groups', 'networks', 'flags', 'photoSuggestions', 'appActivity', 'hotlines', 'socialStories']) {
         if (Array.isArray(mem[k]) && mem[k].length > 0) return true;
     }
     if ((isPlain(mem.worldSheet) && Object.keys(mem.worldSheet).length > 0) || (isPlain(mem.worldDesign) && Object.keys(mem.worldDesign).length > 0)) return true;

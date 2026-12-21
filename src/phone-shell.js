@@ -10,6 +10,12 @@ import {
 import { safeDesignColor, sliceGraphemes } from './world-design.js';
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const BAD_PROTO_KEYS = new Set([
+    '__proto__', 'constructor', 'prototype', 'toString', 'valueOf',
+    'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', 'toLocaleString',
+    '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__',
+]);
+const BAD_PROTO_LOWER = new Set([...BAD_PROTO_KEYS].map(k => k.toLowerCase()));
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v)
     && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
@@ -20,6 +26,13 @@ const esc = s => String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const slugId = s => String(s || '').toLowerCase().replace(/['"]/g, '').replace(/[^a-z0-9]+/g, '').slice(0, 40);
+const isBadBlockedId = raw => {
+    if (typeof raw !== 'string') return true;
+    const t = raw.trim();
+    if (!t || BAD_PROTO_KEYS.has(t) || BAD_PROTO_LOWER.has(t.toLowerCase()) || (t in Object.prototype)) return true;
+    const id = slugId(t);
+    return !id || BAD_PROTO_KEYS.has(id) || BAD_PROTO_LOWER.has(id);
+};
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 const safeCol = (c, dflt = '#64748b') => safeDesignColor(String(c == null ? '' : c), dflt);
 const cleanStr = (v, max) => sliceGraphemes(String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim(), max).trim();
@@ -64,6 +77,18 @@ function hash32(str) {
 /** Deterministic non-cryptographic hash for diegetic lock-screen passcode comparison (story prop only). */
 export function passcodeHash(code) {
     return hash32('phx-pin:' + String(code == null ? '' : code));
+}
+
+/** Host-side constant-time-style verification for a device passcode (empty passcode allows). */
+export function verifyDevicePasscode(passcode, candidate) {
+    const want = typeof passcode === 'string' ? passcode : String(passcode == null ? '' : passcode);
+    if (!want) return true;
+    if (typeof candidate !== 'string' && typeof candidate !== 'number') return false;
+    const got = String(candidate).trim();
+    if (got.length !== want.length) return false;
+    let diff = 0;
+    for (let i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ got.charCodeAt(i);
+    return diff === 0;
 }
 
 /* ------------------------------------------------------------------ Constants */
@@ -114,11 +139,18 @@ export const BEZEL_LABELS = Object.freeze({
 const WEATHER_ICONS = Object.freeze({
     sunny: '☀️', partly: '⛅', cloudy: '☁️', fog: '🌫️', windy: '🌬️', drizzle: '🌦️',
     rain: '🌧️', storm: '⛈️', snow: '🌨️', sleet: '🌨️', hail: '🧊', heat: '🥵', cold: '🥶',
+    acid_rain: '☣️', ashfall: '🌋', mana_storm: '🔮', eclipse: '🌑',
+    blood_moon: '🩸', dust_storm: '🏜️', aurora: '🌌', aether_fog: '✨',
+});
+const WEATHER_NIGHT_ICONS = Object.freeze({
+    sunny: '🌙', partly: '☁️', drizzle: '🌧️',
 });
 const WEATHER_LABELS = Object.freeze({
     sunny: 'Sunny', partly: 'Partly cloudy', cloudy: 'Cloudy', fog: 'Foggy', windy: 'Windy',
     drizzle: 'Drizzle', rain: 'Rain', storm: 'Storms', snow: 'Snow', sleet: 'Sleet',
     hail: 'Hail', heat: 'Hot', cold: 'Cold',
+    acid_rain: 'Acid rain', ashfall: 'Ashfall', mana_storm: 'Mana storm', eclipse: 'Eclipse',
+    blood_moon: 'Blood moon', dust_storm: 'Dust storm', aurora: 'Aurora', aether_fog: 'Aether fog',
 });
 
 /* ------------------------------------------------------------------ Persistent Device State */
@@ -200,8 +232,9 @@ export function normalizeDeviceState(raw, ownerId = '') {
     if (Array.isArray(raw.blocked)) {
         const seen = new Set();
         for (const x of raw.blocked) {
+            if (isBadBlockedId(x)) continue;
             const id = slugId(x);
-            if (id && !BAD_KEYS.has(id) && id !== oid && !seen.has(id)) {
+            if (id && id !== oid && !seen.has(id)) {
                 seen.add(id);
                 if (seen.size >= MAX_BLOCKED) break;
             }
@@ -350,11 +383,15 @@ export function setDeviceStateWith(host, ownerId, patch, opts = {}) {
     if (clearedDamage && !Array.isArray(patch.fx) && Array.isArray(merged.fx)) {
         merged.fx = merged.fx.filter(t => String(t || '').trim().toUpperCase() !== 'GLITCH');
     }
+    const wasLocked = deviceFxTokens(cur).includes('LOCK');
     const next = normalizeDeviceState(merged, oid);
     m.deviceState[oid] = next;
+    const nowLocked = deviceFxTokens(next).includes('LOCK');
+    const hadUnlocked = (nowLocked && (patch.locked === true || !wasLocked)) ? notifyDeviceLocked(host, oid) : false;
+    const forceRefresh = hadUnlocked && slugId(host?.state?.pop?.pov || '') === oid && (typeof host?.isPopoutOpen !== 'function' || host.isPopoutOpen());
     if (o.save !== false && typeof host?.saveMemory === 'function') host.saveMemory();
     if (o.rebuild && typeof host?.rebuildEngine === 'function') host.rebuildEngine();
-    if (o.refresh !== false && typeof host?.refreshPopout === 'function') host.refreshPopout();
+    if ((o.refresh !== false || forceRefresh) && typeof host?.refreshPopout === 'function') host.refreshPopout();
     else if ((hasOwn(patch, 'locked') || hasOwn(patch, 'fx')) && typeof host?.syncChrome === 'function' && slugId(host?.state?.pop?.pov || '') === oid) host.syncChrome(oid);
     if (o.decorate && typeof host?.decorateAll === 'function') host.decorateAll();
     return next;
@@ -382,17 +419,51 @@ export function syncDeviceFxWith(host, ownerId, tags, opts = {}) {
         replaceAmbient: !!o.replaceAmbient,
         batteryFlag: o.batteryFlag ?? null,
     });
+    const wasLocked = deviceFxTokens(cur).includes('LOCK');
     m.deviceState = isPlain(m.deviceState) ? m.deviceState : {};
     m.deviceState[oid] = next;
+    const nowLocked = deviceFxTokens(next).includes('LOCK');
+    const explicitLock = (Array.isArray(tags) ? tags : (typeof tags === 'string' ? tags.split(/[\s,:]+/) : []))
+        .some(t => String(t || '').trim().toUpperCase().replace(/[^A-Z_]/g, '') === 'LOCK');
+    const hadUnlocked = (nowLocked && (!wasLocked || explicitLock)) ? notifyDeviceLocked(host, oid) : false;
+    const forceRefresh = hadUnlocked && slugId(host?.state?.pop?.pov || '') === oid && (typeof host?.isPopoutOpen !== 'function' || host.isPopoutOpen());
     if (o.save !== false && typeof host?.saveMemory === 'function') host.saveMemory();
-    if (o.refresh && typeof host?.refreshPopout === 'function') host.refreshPopout();
+    if ((o.refresh || forceRefresh) && typeof host?.refreshPopout === 'function') host.refreshPopout();
     return next;
+}
+
+function hasUnlockedNotesFor(host, oid) {
+    const map = host?.state?.unlockedNotes;
+    if (!map || typeof map !== 'object' || !hasOwn(map, oid)) return false;
+    const v = map[oid];
+    return v instanceof Set ? v.size > 0 : (Array.isArray(v) ? v.length > 0 : !!v);
+}
+
+function hasUnlockedHiddenFor(host, oid) {
+    const map = host?.state?.unlockedHidden;
+    return !!(map && typeof map === 'object' && hasOwn(map, oid) && map[oid]);
+}
+
+function hasUnlockedSecretsFor(host, oid) {
+    return hasUnlockedNotesFor(host, oid) || hasUnlockedHiddenFor(host, oid);
+}
+
+function notifyDeviceLocked(host, oid) {
+    const had = hasUnlockedSecretsFor(host, oid);
+    if (typeof host?.onDeviceLock === 'function') {
+        try { host.onDeviceLock(oid); } catch (e) { /* ignore */ }
+    } else {
+        if (hasUnlockedNotesFor(host, oid)) delete host.state.unlockedNotes[oid];
+        if (hasUnlockedHiddenFor(host, oid)) delete host.state.unlockedHidden[oid];
+    }
+    return had;
 }
 
 export function setContactBlockedWith(host, ownerId, targetId, blocked = true, opts = {}) {
     const oid = normOwner(host, ownerId);
+    if (!oid || isBadBlockedId(targetId)) return null;
     const tid = slugId(targetId);
-    if (!oid || !tid || tid === oid || BAD_KEYS.has(tid)) return null;
+    if (!tid || tid === oid) return null;
     const cur = getDeviceStateWith(host, oid);
     const set = new Set(cur.blocked);
     if (blocked) set.add(tid); else set.delete(tid);
@@ -448,7 +519,7 @@ export function handleDeviceStateMessage(host, ownerId, msg) {
     if (effLocked) {
         // While locked, only allow explicit re-lock or a passcode-verified unlock (no piggybacked mutations).
         if (!hasLockPatch) return null;
-        if (msg.patch.locked === false && cur.passcode && String(msg.code ?? '').trim() !== cur.passcode) return null;
+        if (msg.patch.locked === false && cur.passcode && !verifyDevicePasscode(cur.passcode, msg.code)) return null;
         patch.locked = msg.patch.locked;
         if (patch.locked === false && cur.fx.includes('LOCK')) patch.fx = cur.fx.filter(t => t !== 'LOCK');
     } else {
@@ -467,9 +538,9 @@ export function handleDeviceStateMessage(host, ownerId, msg) {
             if (nextDis) patch.dismissed = nextDis;
         }
         if (msg.clearDismissed === true) patch.dismissed = [];
-        if (isPlain(msg.block) && typeof msg.block.cid === 'string') {
+        if (isPlain(msg.block) && typeof msg.block.cid === 'string' && !isBadBlockedId(msg.block.cid)) {
             const tid = slugId(msg.block.cid);
-            if (tid && tid !== oid && !BAD_KEYS.has(tid)) {
+            if (tid && tid !== oid) {
                 const set = new Set(cur.blocked);
                 if (msg.block.on) set.add(tid); else set.delete(tid);
                 patch.blocked = [...set].slice(0, MAX_BLOCKED);
@@ -481,7 +552,7 @@ export function handleDeviceStateMessage(host, ownerId, msg) {
     if (typeof patch.locked === 'boolean') {
         if (host?.state?.pop) host.state.pop.bypassLock = patch.locked === false ? extLocked : false;
         if (patch.locked === false && effLocked && (cur.passcode || cur.dnd)) shouldRefresh = true;
-        if (patch.locked === true && cur.passcode) shouldRefresh = true;
+        if (patch.locked === true && (cur.passcode || hasUnlockedSecretsFor(host, oid))) shouldRefresh = true;
     }
     const res = setDeviceStateWith(host, oid, patch, { refresh: shouldRefresh });
     if (typeof patch.locked === 'boolean' && typeof host?.syncChrome === 'function' && (!shouldRefresh || !(typeof host?.isPopoutOpen === 'function' && host.isPopoutOpen()))) {
@@ -717,9 +788,54 @@ export function renderStatusBar({
         + `</div></div>`;
 }
 
+const isDeletedOrPurged = it => !!(it && typeof it === 'object' && (
+    it.deleted === true || it.deletedAt != null || it.status === 'deleted' || it.purged === true
+));
+const isNoteBlocked = it => !!(it && typeof it === 'object' && (
+    it.locked || it.hideFromMe || it.hidden || isDeletedOrPurged(it)
+));
+const noteLegacyHash = n => {
+    const title = (n && typeof n === 'object' && !Array.isArray(n) ? n.title : (Array.isArray(n) ? n[0] : '')) || '';
+    const body = (n && typeof n === 'object' && !Array.isArray(n) ? n.body : (Array.isArray(n) ? n[1] : (typeof n === 'string' ? n : ''))) || '';
+    return hash32(String(title) + '|' + String(body));
+};
+function mergeNotesFeed(extraList, thList, { notesModel = null, blockedNoteIds = null } = {}) {
+    const ex = Array.isArray(extraList) ? extraList : [];
+    const thl = Array.isArray(thList) ? thList : [];
+    if (!thl.length) return ex.slice();
+    const blocked = new Set();
+    const addNote = n => {
+        if (!n || typeof n !== 'object' || Array.isArray(n)) return;
+        if (n.id) blocked.add(String(n.id));
+        if (n.legacyKey) blocked.add('lk:' + String(n.legacyKey));
+        blocked.add('lk:' + noteLegacyHash(n));
+    };
+    if (blockedNoteIds) {
+        for (const id of blockedNoteIds) if (id) blocked.add(String(id));
+    }
+    for (const n of ex) if (isNoteBlocked(n)) addNote(n);
+    if (isPlain(notesModel)) {
+        if (Array.isArray(notesModel.items)) for (const n of notesModel.items) if (isNoteBlocked(n)) addNote(n);
+        if (Array.isArray(notesModel.deleted)) for (const n of notesModel.deleted) addNote(n);
+    }
+    if (!blocked.size) return [...ex, ...thl];
+    const filteredTh = thl.filter(n => {
+        if (!n) return false;
+        if (typeof n === 'object' && !Array.isArray(n)) {
+            if (isNoteBlocked(n)) return false;
+            if (n.id && blocked.has(String(n.id))) return false;
+            if (n.legacyKey && (blocked.has(String(n.legacyKey)) || blocked.has('lk:' + String(n.legacyKey)))) return false;
+        }
+        const lk = noteLegacyHash(n);
+        return !blocked.has(lk) && !blocked.has('lk:' + lk) && !blocked.has('nt_' + lk);
+    });
+    return [...ex, ...filteredTh];
+}
+
 function isPhotoSafe(p, ownerId, { canSee = null, isNeverFor = null } = {}) {
     if (!p || typeof p !== 'object' || !p.img) return false;
-    if (p.hideFromMe === true || p.locked === true || p.hidden === true || p.unseen === true) return false;
+    if (p.hideFromMe === true || p.locked === true || p.hidden === true || p.userHidden === true || p.unseen === true) return false;
+    if (isDeletedOrPurged(p) || p.album === 'hidden' || p.album === 'deleted') return false;
     if (p.revealState === 'locked' || p.revealState === 'hidden' || p.revealState === 'held') return false;
     if (typeof isNeverFor === 'function' && isNeverFor(p.img, ownerId)) return false;
     if (typeof canSee === 'function') {
@@ -735,7 +851,7 @@ export function renderHomeWidgets({
     widgets = DEFAULT_WIDGETS, time = '', dateText = '', loc = '',
     story = {}, owner = {}, extraFeeds = {}, th = null, photoRoll = null,
     device = {}, allApps = [], canSee = null, isNeverFor = null,
-    photoUrl = null, hasSpoiler = null,
+    photoUrl = null, hasSpoiler = null, notesModel = null, blockedNoteIds = null,
 } = {}) {
     const enabled = Array.isArray(widgets) ? widgets : DEFAULT_WIDGETS;
     if (!enabled.length) return '';
@@ -763,10 +879,28 @@ export function renderHomeWidgets({
             const wx = isPlain(story.weather) ? story.weather : {};
             const td = Array.isArray(wx.week) ? wx.week.find(d => d && d.today && d.cond) : null;
             const fmtT = f => f == null ? '' : (wx.units === 'C' ? Math.round((f - 32) * 5 / 9) + '°' : Math.round(f) + '°');
-            const wxIc = td && hasOwn(WEATHER_ICONS, td.cond) ? WEATHER_ICONS[td.cond] : '🌤️';
-            const wxLb = td ? (hasOwn(WEATHER_LABELS, td.cond) ? WEATHER_LABELS[td.cond] : String(td.cond)) : '';
+            const condKey = td && typeof td.cond === 'string' && !BAD_KEYS.has(td.cond) && !(td.cond in Object.prototype) ? td.cond : '';
+            const wxNight = wx.isNight === true;
+            const customCond = (condKey && isPlain(wx.conditions) && hasOwn(wx.conditions, condKey) && isPlain(wx.conditions[condKey])) ? wx.conditions[condKey] : null;
+            const wxIc = td ? cleanStr(
+                (customCond && ((wxNight && customCond.nightIcon) || customCond.icon))
+                || (wxNight && condKey && hasOwn(WEATHER_NIGHT_ICONS, condKey) ? WEATHER_NIGHT_ICONS[condKey] : '')
+                || (condKey && hasOwn(WEATHER_ICONS, condKey) ? WEATHER_ICONS[condKey] : '')
+                || (typeof td.icon === 'string' ? td.icon : '')
+                || (wxNight ? '🌙' : '🌤️'),
+                12,
+            ) || (wxNight ? '🌙' : '🌤️') : '🌤️';
+            const wxLb = td ? cleanStr(
+                (customCond && ((wxNight && customCond.nightLabel) || customCond.label))
+                || (wxNight && condKey === 'sunny' ? 'Clear' : '')
+                || (condKey && hasOwn(WEATHER_LABELS, condKey) ? WEATHER_LABELS[condKey] : '')
+                || (typeof td.label === 'string' ? td.label : '')
+                || String(td.cond || ''),
+                40,
+            ) : '';
+            const curF = td ? (td.now != null ? td.now : (isPlain(wx.current) && wx.current.f != null ? wx.current.f : td.hi)) : null;
             const wxHtml = td
-                ? `<div class="qt-w-wx"${hasApp('weather') ? ` data-go="${esc(appIdOf('weather', 'weather'))}"` : ''}><span>${esc(wxIc)}</span><b>${esc(fmtT(td.now != null ? td.now : td.hi))}</b><small>${esc(wxLb)}</small></div>`
+                ? `<div class="qt-w-wx"${hasApp('weather') ? ` data-go="${esc(appIdOf('weather', 'weather'))}"` : ''}><span>${esc(wxIc)}</span><b>${esc(fmtT(curF))}</b><small>${esc(wxLb)}</small></div>`
                 : '';
             parts.push(`<div class="qt-widget qt-widget--clock-weather" data-widget="clock-weather"><div class="qt-home-time">${esc(time)}</div><div class="qt-home-date">${esc(dateText)}${loc ? ' · ' + esc(loc) : ''}</div>${wxHtml}</div>`);
         } else if (wid === 'next-event') {
@@ -794,11 +928,14 @@ export function renderHomeWidgets({
             const when = ev ? whenOf(ev) : '';
             parts.push(`<div class="qt-widget qt-widget--card glass" data-widget="next-event"${go}><small>📅 Next event</small>${ev ? `<b>${esc(ev.title)}</b>${when ? `<span>${esc(when)}</span>` : ''}` : '<span>No upcoming events</span>'}</div>`);
         } else if (wid === 'pinned-note') {
-            const { aid: nApp, list: rawNotes } = feedOf('notes', 'notes');
+            const nApp = appIdOf('notes', 'notes');
+            const exNotes = (extraFeeds && hasOwn(extraFeeds, nApp) && Array.isArray(extraFeeds[nApp])) ? extraFeeds[nApp] : [];
+            const thNotes = (th && th.feeds && hasOwn(th.feeds, nApp) && Array.isArray(th.feeds[nApp])) ? th.feeds[nApp] : [];
+            const rawNotes = mergeNotesFeed(exNotes, thNotes, { notesModel, blockedNoteIds });
             const notes = rawNotes.slice(-20).reverse().map((n, i) => {
                 if (typeof n === 'string') return { title: n.slice(0, 32), body: n, idx: i };
                 if (Array.isArray(n)) return { title: String(n[0] || 'Note'), body: String(n[1] || ''), idx: i };
-                if (!n || typeof n !== 'object' || n.locked || n.hideFromMe || n.hidden || !ownerOk(n)) return null;
+                if (!n || typeof n !== 'object' || isNoteBlocked(n) || !ownerOk(n)) return null;
                 return { title: String(n.title || 'Note'), body: String(n.body || ''), pinned: !!n.pinned, idx: i };
             }).filter(n => n && safeTxt(`${n.title} ${n.body}`));
             const pick = notes.find(n => n.pinned) || notes[0] || null;
@@ -838,6 +975,7 @@ export function renderHomeScreen({
     interactive = false, time = '', dateText = '', loc = '',
     story = {}, owner = {}, extraFeeds = {}, th = null, photoRoll = null,
     device = {}, canSee = null, isNeverFor = null, photoUrl = null, hasSpoiler = null,
+    notesModel = null, blockedNoteIds = null,
 } = {}) {
     const visible = allApps.filter(a => a && isSafeKey(a.id) && a.id !== 'phxplot' && a.type !== 'plot' && a.hidden !== true);
     const res = (layout && Array.isArray(layout.items) && Array.isArray(layout.dock) && Array.isArray(layout.widgets) && layout.launcher)
@@ -864,6 +1002,7 @@ export function renderHomeScreen({
     const widgetsHtml = renderHomeWidgets({
         widgets: res.widgets, time, dateText, loc, story, owner, extraFeeds, th,
         photoRoll, device, allApps: visible, canSee, isNeverFor, photoUrl, hasSpoiler,
+        notesModel, blockedNoteIds,
     });
     const flatOrder = [];
     for (const x of res.items) {
@@ -974,11 +1113,14 @@ export function buildNotifications({
         const list = (extraFeeds && hasOwn(extraFeeds, appId) && Array.isArray(extraFeeds[appId])) ? extraFeeds[appId] : [];
         const last = list.length ? list[list.length - 1] : null;
         if (!last) return '';
-        if (typeof last === 'string') return safe(last) ? last.slice(0, 100) : '';
-        if (typeof last !== 'object' || last.hideFromMe || last.locked || last.hidden) return '';
-        if (last.owner && (!oid || slugId(last.owner) !== oid)) return '';
         const appObj = visibleById.get(appId);
         const isMediaApp = appId === 'gallery' || appId === 'camera' || !!(appObj && (appObj.type === 'gallery' || appObj.type === 'camera'));
+        if (typeof last === 'string') {
+            if (isMediaApp && !isPhotoSafe({ img: last }, oid, { canSee, isNeverFor })) return '';
+            return safe(last) ? last.slice(0, 100) : '';
+        }
+        if (typeof last !== 'object' || last.hideFromMe || last.locked || last.hidden || last.userHidden || isDeletedOrPurged(last)) return '';
+        if (last.owner && (!oid || slugId(last.owner) !== oid)) return '';
         if ((isMediaApp || last.img) && !isPhotoSafe(last, oid, { canSee, isNeverFor })) return '';
         const raw = String(last.subject || last.title || last.text || last.body || last.caption || '');
         return safe(raw) ? raw.slice(0, 100) : '';
@@ -1122,6 +1264,7 @@ export function buildSearchIndex({
     ownerId = '', th = null, chats = [], history = [], hiddenChats = [],
     extraFeeds = {}, photoRoll = [], allApps = [], appLabelFn = (id, fb) => fb || id,
     canSee = null, isNeverFor = null, hasSpoiler = null, interactive = false,
+    notesModel = null, blockedNoteIds = null,
 } = {}) {
     const oid = slugId(ownerId) || String(ownerId || '').trim();
     if (!oid) return [];
@@ -1199,14 +1342,17 @@ export function buildSearchIndex({
         return { aid, pushed };
     };
 
-    // 2. Notes (owner's own, skipping locked/hidden).
+    // 2. Notes (owner's own, skipping locked/hidden/deleted/purged).
     if (appOk('notes', 'notes')) {
-        const { aid, pushed } = feedList('notes', 'notes');
+        const aid = appIdOf('notes', 'notes');
+        const exNotes = (extraFeeds && hasOwn(extraFeeds, aid) && Array.isArray(extraFeeds[aid])) ? extraFeeds[aid] : [];
+        const thNotes = (th && th.feeds && hasOwn(th.feeds, aid) && Array.isArray(th.feeds[aid])) ? th.feeds[aid] : [];
+        const pushed = mergeNotesFeed(exNotes, thNotes, { notesModel, blockedNoteIds });
         const lbl = appLabelFn(aid, 'Notes');
         pushed.slice(-20).reverse().forEach((n, i) => {
             if (!n) return;
             if (typeof n === 'string') { push({ kind: 'notes', appId: aid, app: lbl, icon: '📝', title: n.slice(0, 32), snippet: n, go: `${aid}-${i}` }); return; }
-            if (n.hideFromMe || n.locked || n.hidden || (n.owner && slugId(n.owner) !== oid)) return;
+            if (isNoteBlocked(n) || (n.owner && slugId(n.owner) !== oid)) return;
             push({ kind: 'notes', appId: aid, app: lbl, icon: '📝', title: n.title || 'Note', snippet: n.body || '', go: `${aid}-${i}` });
         });
     }
@@ -1216,7 +1362,7 @@ export function buildSearchIndex({
         const { aid, pushed } = feedList('mail', 'mail');
         const lbl = appLabelFn(aid, 'Mail');
         pushed.slice(-20).reverse().forEach((m, i) => {
-            if (!m || typeof m !== 'object' || m.hideFromMe || m.locked || m.hidden) return;
+            if (!m || typeof m !== 'object' || m.hideFromMe || m.locked || m.hidden || isDeletedOrPurged(m)) return;
             if (m.owner && slugId(m.owner) !== oid) return;
             push({ kind: 'mail', appId: aid, app: lbl, icon: '✉️', title: m.subject || m.title || '(no subject)', snippet: [m.from || m.by, m.body].filter(Boolean).join(' · '), go: `${aid}-${i}` });
         });
@@ -1229,7 +1375,7 @@ export function buildSearchIndex({
         pushed.slice(-20).reverse().forEach((a, i) => {
             if (!a) return;
             if (typeof a === 'string') { push({ kind: 'news', appId: aid, app: lbl, icon: '📰', title: a, snippet: '', go: `${aid}-${i}` }); return; }
-            if (a.hideFromMe || a.hidden || a.locked) return;
+            if (a.hideFromMe || a.hidden || a.locked || isDeletedOrPurged(a)) return;
             push({ kind: 'news', appId: aid, app: lbl, icon: '📰', title: a.title || a.text || '', snippet: [a.source, a.body].filter(Boolean).join(' · '), go: `${aid}-${i}` });
         });
     }
@@ -1248,7 +1394,7 @@ export function buildSearchIndex({
         };
         const posts = pushed.map(asForumObj).filter(p => p && p.title).slice().reverse();
         posts.slice(0, 40).forEach((p, i) => {
-            if (p.hideFromMe || p.hidden || p.locked) return;
+            if (p.hideFromMe || p.hidden || p.locked || isDeletedOrPurged(p)) return;
             push({ kind: 'forum', appId: aid, app: lbl, icon: '🗨️', title: p.title, snippet: [p.community, p.body].filter(Boolean).join(' · '), go: `${aid}-t-${i}` });
         });
     }
@@ -1257,8 +1403,8 @@ export function buildSearchIndex({
     if (appOk('gallery', 'gallery')) {
         const aid = appIdOf('gallery', 'gallery');
         const lbl = appLabelFn(aid, 'Photos');
-        for (const p of (Array.isArray(photoRoll) ? photoRoll : []).slice(0, 60)) {
-            if (!isPhotoSafe(p, oid, { canSee, isNeverFor })) continue;
+        const safePhotos = (Array.isArray(photoRoll) ? photoRoll : []).filter(p => isPhotoSafe(p, oid, { canSee, isNeverFor })).slice(0, 60);
+        for (const p of safePhotos) {
             const cap = typeof p.caption === 'string' ? p.caption : '';
             if (!cap.trim()) continue;
             push({ kind: 'photos', appId: aid, app: lbl, icon: '🖼️', title: cap, snippet: [p.tag, p.stamp].filter(Boolean).join(' · '), go: aid, photo: String(p.img) });
@@ -1485,7 +1631,7 @@ export function renderSettingsApp({ owner, avatarHtml = '', model = null, carrie
     return `<div class="qz"><div class="qz-me">${avatarHtml}<div><b>${esc((owner && owner.name) || '')}</b><small>${esc(sub)}</small></div></div>${secs}</div>`;
 }
 
-const safeWallpaper = v => {
+export const safeWallpaper = v => {
     if (v != null && typeof v !== 'string') return undefined;
     const t = String(v || '').trim().slice(0, 500);
     if (/[\u0000-\u001f\u007f\\]/.test(t) || t.startsWith('//')) return undefined;
