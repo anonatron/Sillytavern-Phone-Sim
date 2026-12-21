@@ -43,7 +43,8 @@ const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const GLOBAL_AREA_RE = /^(global|world|national|everywhere)$/;
 const SCREEN_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
 const CKEY_RE = /^(?:D:[a-zA-Z0-9_+.-]{1,158}|G:[a-zA-Z0-9_+.-]{0,158})$/;
-const DETAIL_SUFFIX_RE = /-(?:t-\d+|b-\d+|u-\d+|s-\d+|d-\d+|c-\d+|me|new|compose|reader|\d+)$/;
+const DETAIL_SUFFIX_RE = /-(?:t-\d+|b-\d+|u-\d+|s-\d+|d-\d+|c-\d+|p-\d+|m-\d+|e-\d+|a-\d+|tx-\d+|pl-\d+|st-\d+|cd-\d+|me|new|compose|reader|detail|\d+)$/;
+const EXTRA_APP_SCREEN_RE = /^(?:(wallet)-(?:send|transfer|passes|inventory)|(maps)-(?:pins|places)|(voicememos)-player|(music)-(?:player|radio|podcasts|playlists)|(clock)-(?:alarms|zones|countdowns))$/;
 
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -1473,7 +1474,8 @@ export function baseAppOfScreen(screen, knownAppIds = null) {
     const known = knownAppIds instanceof Set ? knownAppIds : (Array.isArray(knownAppIds) ? new Set(knownAppIds) : null);
     if (known && known.has(s)) return s;
     if (s.startsWith('x-')) return s;
-    const stripped = s.replace(DETAIL_SUFFIX_RE, '');
+    const em = EXTRA_APP_SCREEN_RE.exec(s);
+    const stripped = em ? (em[1] || em[2] || em[3] || em[4] || em[5]) : s.replace(DETAIL_SUFFIX_RE, '');
     if (!isSafeKey(stripped)) return '';
     if (known && known.size && !known.has(stripped)) return s;
     return stripped;

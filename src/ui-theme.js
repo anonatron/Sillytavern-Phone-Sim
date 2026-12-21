@@ -17,7 +17,7 @@ import {
     sliceGraphemes, resolveTheme, mergeThemeLayer, patchFromPath, listLayerPaths,
     sanitizeCustomCss, sanitizeTld, sanitizeIconImageRef,
     isIconAssetId, isChatScopedIconImage, isSafeLocalRasterUrl, resolveIconImage,
-    inspectThemePack, buildThemePreviewDoc,
+    inspectThemePack, buildThemePreviewDoc, isExternalFontsEnabled,
 } from './phone-theme.js';
 import {
     LAUNCHER_MODES, DEFAULT_LAUNCHER, WIDGET_IDS, WIDGET_META, DEFAULT_WIDGETS,
@@ -1518,9 +1518,18 @@ export function renderThemeStudio(host, api, ui = {}, opts = {}) {
         const origin = currentOrigin();
         const curLookJson = snapshotPhoneLook(s);
         const lookChanged = curLookJson !== lastPhoneLookJson;
-        const effPhoneLook = (lookChanged && s && isPlain(s.phoneLook))
-            ? Object.assign({}, lastModel.phoneLook || {}, s.phoneLook)
-            : lastModel.phoneLook;
+        let effPhoneLook = lastModel.phoneLook;
+        if (lookChanged) {
+            if (s && isPlain(s.phoneLook)) {
+                effPhoneLook = Object.assign({}, lastModel.phoneLook || {}, s.phoneLook);
+                if (!Object.prototype.hasOwnProperty.call(s.phoneLook, 'externalFonts') || s.phoneLook.externalFonts === undefined) {
+                    delete effPhoneLook.externalFonts;
+                }
+            } else if (lastModel.phoneLook && typeof lastModel.phoneLook === 'object') {
+                effPhoneLook = Object.assign({}, lastModel.phoneLook);
+                delete effPhoneLook.externalFonts;
+            }
+        }
         const resolveAssetFn = makeResolveAssetFn(api);
         const isChatIcon = ref => isChatScopedIconImage(ref, { resolveAsset: resolveAssetFn, origin });
         const viewer = st.scope === 'phone' ? st.ownerId : null;
@@ -1545,12 +1554,18 @@ export function renderThemeStudio(host, api, ui = {}, opts = {}) {
         const safeOwnerName = ownerEntry ? cleanProse(m, s, ownerEntry.label) : '';
         const owner = ownerEntry ? { id: ownerEntry.id, name: (!safeOwnerName || safeOwnerName === REDACTED_TEXT) ? 'Character' : safeOwnerName } : null;
         const buildFn = (api && typeof api.buildThemePreviewDoc === 'function') ? api.buildThemePreviewDoc : buildThemePreviewDoc;
+        const rawExtFonts = lookChanged
+            ? (s && isPlain(s.phoneLook) ? s.phoneLook.externalFonts : undefined)
+            : ((effPhoneLook && effPhoneLook.externalFonts !== undefined)
+                ? effPhoneLook.externalFonts
+                : (s && isPlain(s.phoneLook) ? s.phoneLook.externalFonts : undefined));
         const buildArgs = {
             theme: pvTheme,
             owner,
             apps: baseApps,
             screen: st.screen,
             sample: buildPreviewSample(m),
+            externalFonts: isExternalFontsEnabled(rawExtFonts),
             resolveIcon: ref => toPreviewIconUrl(resolveIconWithApi(api, ref, viewer, resolveAssetFn)),
         };
         if (origin) buildArgs.origin = origin;

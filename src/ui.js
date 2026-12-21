@@ -36,6 +36,10 @@ import {
 import { openAiPropose, renderUndoBarHtml, bindUndoBar, hasOverriddenApiMethod, safeText, safeToast } from './ui-propose.js';
 import { openStorySetup, setupBannerHtml, handleSetupBannerClick } from './ui-setup.js';
 import { renderWeatherTools, renderHotlinesPanel } from './ui-world-tools.js';
+import {
+    renderImmersionPanel, renderOptInAppsPanel, phoneOptInSectionHtml, phoneLockedAppsSectionHtml,
+    handlePhoneOptInChange, handlePhoneOptInClick,
+} from './ui-immersion.js';
 
 const ctx = () => SillyTavern.getContext();
 let API = null;
@@ -126,6 +130,14 @@ function refreshStudiosWeather() {
     }
 }
 
+function refreshStaleStudios(except = null) {
+    for (const st of [...openStudios]) {
+        if (st && st !== except && typeof st.redrawIfStale === 'function') {
+            try { st.redrawIfStale(); } catch (e) { /* */ }
+        }
+    }
+}
+
 /** Re-read every drawer and open-Studio settings control from `api.S()`. */
 export function syncSettingsUi() {
     if (!API) return;
@@ -160,7 +172,7 @@ export async function initSettingsUi(api) {
         if (target) target.innerHTML = autosHtml(api);
     };
     API.redrawAutos = autosDraw;
-    bindSettingsEvents(wrap, api, { onSync: syncSettingsUi, syncToken: () => _syncSeq, onOpenManager: openManager, onAutosDraw: autosDraw, onOverrideClear: refreshStudiosOnOverrideClear, onPhoneLookChange: refreshStudiosThemePreview, onWeatherChange: refreshStudiosWeather });
+    bindSettingsEvents(wrap, api, { onSync: syncSettingsUi, syncToken: () => _syncSeq, onOpenManager: openManager, onRedraw: () => refreshStaleStudios(null), onAutosDraw: autosDraw, onOverrideClear: refreshStudiosOnOverrideClear, onPhoneLookChange: refreshStudiosThemePreview, onWeatherChange: refreshStudiosWeather });
     bindTooltips(wrap);
     enhanceAssist(wrap, api);
     const budgetDraw = mountBudgetStrip(wrap.querySelector('#phx-budget'), api, { onOpen: sub => openManager(null, { tab: 'costs', costSub: sub }) });
@@ -274,6 +286,8 @@ export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix =
             </div>
             <label>Always-on screen effects <span class="phx-chips">${[...FX, ...Object.keys(lib.overlayFiles || {})].filter((v, i, a) => a.indexOf(v) === i).map(f => `<label><input type="checkbox" data-fx="${esc(f)}" ${(c.overlays || []).includes(f) ? 'checked' : ''}>${esc(f)}</label>`).join('')}</span></label>
             ${phoneLookSectionHtml(sel, api, { idSuffix, openMap })}
+            ${phoneOptInSectionHtml(sel, api, { idSuffix, openMap })}
+            ${phoneLockedAppsSectionHtml(sel, api, { idSuffix, openMap })}
             <div class="phx-row" style="margin-top:8px"><h4 style="margin:0;flex:1">Apps on ${esc(full.name)}’s phone</h4><button type="button" class="menu_button phx-mini" data-jump="apps:apps">📲 Open Apps Studio</button></div>
             ${installedChips(api, sel)}
             <div class="phx-apps">${(ph.apps || []).map((a, i) => `<div class="phx-app-row"><span class="phx-app-ic" style="background:${esc(safeColor(a.color, '#64748b'))}">${esc(a.icon)}</span><b>${esc(a.label)}</b><small>${esc(a.about || (a.html ? 'AI app' : a.type || ''))}</small>
@@ -333,6 +347,7 @@ export function buildOpenTabRequest(t, extra, more = null) {
         if (r.sub === 'costs') req.costSub = extra;
         else if (r.sub === 'events') req.event = extra;
         else if (r.sub === 'quests') req.arcSub = extra;
+        else if (r.sub === 'immersion') req.immSub = extra;
         else if (r.sub === 'apps') req.app = extra;
         else if (r.sub === 'images') req.picView = extra;
         else req.sub = extra;
@@ -381,6 +396,7 @@ export async function openManager(focusId, opts = {}) {
     let hostCleanup = null;
     let themeCtrl = null;
     let weatherCtrl = null;
+    let immCtrl = null;
     let lastPreviewLook = '';
     const snapPhoneLook = () => {
         try { const cur = api.S(); return JSON.stringify((cur && cur.phoneLook) || null); } catch (_e) { return ''; }
@@ -390,6 +406,7 @@ export async function openManager(focusId, opts = {}) {
         hostCleanup = null;
         themeCtrl = null;
         weatherCtrl = null;
+        immCtrl = null;
         lastPreviewLook = '';
         if (typeof fn === 'function') { try { fn(); } catch (e) { /* */ } }
     };
@@ -398,6 +415,7 @@ export async function openManager(focusId, opts = {}) {
     const clearChatDirty = () => {
         dirty.delete('group'); dirty.delete('app-code'); dirty.delete('app-data'); dirty.delete('app-draft'); dirty.delete('app-blueprint');
         dirty.delete('weather-pin'); dirty.delete('weather-cond'); dirty.delete('hotline');
+        dirty.delete('burner'); dirty.delete('clue');
         for (const k of [...dirty]) {
             if (k === 'theme-css' || k.startsWith('theme-css-')) dirty.delete(k);
         }
@@ -432,6 +450,10 @@ export async function openManager(focusId, opts = {}) {
                     plotUi.hlState.selId = '';
                     plotUi.hlState.draft = null;
                 }
+                if ((dirty.has('burner') || dirty.has('clue')) && plotUi.immState) {
+                    if (dirty.has('burner')) { plotUi.immState.bnSelId = ''; plotUi.immState.bnDraft = null; }
+                    if (dirty.has('clue')) { plotUi.immState.clSelId = ''; plotUi.immState.clDraft = null; }
+                }
                 dirty.clear(); gdraft = null;
             }
             return ok;
@@ -462,6 +484,7 @@ export async function openManager(focusId, opts = {}) {
         const subChanging = !!(
             (next.costSub && next.costSub !== plotUi.costSub)
             || (next.arcSub && next.arcSub !== plotUi.arcSub)
+            || (next.immSub && next.immSub !== plotUi.immSub)
             || (target && target.event !== undefined)
             || (nextApp !== undefined && nextApp !== plotUi.appSel)
             || (nextThemeScope !== undefined && nextThemeScope !== plotUi.themeScope)
@@ -487,6 +510,7 @@ export async function openManager(focusId, opts = {}) {
         hub = next.hub; sub = next.sub; lastSubByHub[hub] = sub;
         if (next.costSub) plotUi.costSub = next.costSub;
         if (next.arcSub) plotUi.arcSub = next.arcSub;
+        if (next.immSub) plotUi.immSub = next.immSub;
         if (target && target.event !== undefined) plotUi.focusEvent = target.event;
         if (nextApp !== undefined) plotUi.appSel = nextApp;
         if (nextThemeScope !== undefined) plotUi.themeScope = nextThemeScope;
@@ -519,8 +543,14 @@ export async function openManager(focusId, opts = {}) {
         if (uSlot) uSlot.innerHTML = renderUndoBarHtml(api, { dkey: 'st-ai-undo', compact: true });
     };
 
+    const redrawKeepingLib = () => {
+        if (closed) return;
+        const libDraft = captureLibDraft();
+        draw();
+        restoreLibDraft(libDraft);
+    };
     const plotUi = {
-        focusEvent: opts.event, costSub: initRoute.costSub, arcSub: initRoute.arcSub,
+        focusEvent: opts.event, costSub: initRoute.costSub, arcSub: initRoute.arcSub, immSub: initRoute.immSub,
         appSel: opts.app !== undefined ? opts.app : initRoute.app,
         themeScope: initRoute.themeScope,
         themeOwner: initRoute.themeOwner || (hasChatNow() ? (focusId || '') : ''),
@@ -528,12 +558,7 @@ export async function openManager(focusId, opts = {}) {
         hideCombineBox: true, openMap, idSuffix, get simple() { return uiMode === 'simple'; },
         get isClosed() { return closed; },
         setDirty, confirmLeave, refreshBadges,
-        redrawStudio: () => {
-            if (closed) return;
-            const libDraft = captureLibDraft();
-            draw();
-            restoreLibDraft(libDraft);
-        },
+        redrawStudio: redrawKeepingLib,
         setCleanup: fn => {
             if (hostCleanup && hostCleanup !== fn) runHostCleanup();
             hostCleanup = typeof fn === 'function' ? fn : null;
@@ -566,6 +591,7 @@ export async function openManager(focusId, opts = {}) {
         quests: renderQuestsTab,
         events: renderEventsTab,
         hotlines: renderHotlinesPanel,
+        immersion: renderImmersionPanel,
         copilot: renderCopilotTab,
         ledger: renderLedgerTab,
         lore: renderLoreTab,
@@ -603,6 +629,10 @@ export async function openManager(focusId, opts = {}) {
         plotUi.wxState = null;
         plotUi.hlState = null;
         plotUi.wxFocus = null;
+        plotUi.immState = null;
+        plotUi.optInState = null;
+        plotUi.evAlertRevealed = null;
+        plotUi.ruleAlertRevealed = null;
         if (plotUi.themeScope === 'phone' || (!curMem && plotUi.themeScope === 'chat')) plotUi.themeScope = null;
         if (plotUi.shRecoverNotice && (plotUi.shRecoverNotice.mem !== curMem || plotUi.shRecoverNotice.epoch !== curEpoch)) {
             plotUi.shRecoverNotice = null;
@@ -633,6 +663,7 @@ export async function openManager(focusId, opts = {}) {
             : sub === 'apps' ? String(plotUi.appSel ?? '')
             : sub === 'events' ? String(plotUi.focusEvent ?? plotUi.eventSel ?? '')
             : sub === 'quests' ? String(plotUi.questSel ?? '')
+            : sub === 'immersion' ? String(plotUi.immSub ?? '')
             : '';
         const viewKey = `${hub}:${sub}:${subKey}`;
         const sameView = !chatChanged && viewKey === lastViewKey;
@@ -789,6 +820,7 @@ export async function openManager(focusId, opts = {}) {
                 themeCtrl = ret;
                 lastPreviewLook = snapPhoneLook();
             }
+            if (sub === 'immersion' && ret && typeof ret.refresh === 'function') immCtrl = ret;
             if (!hostCleanup && ret && typeof ret.destroy === 'function') hostCleanup = () => ret.destroy();
         } else if (sub === 'weather' && hasChat) {
             const wh = root.querySelector('[data-weather-tools-host]');
@@ -805,6 +837,12 @@ export async function openManager(focusId, opts = {}) {
                     themeCtrl = ret;
                     lastPreviewLook = snapPhoneLook();
                 }
+                if (!hostCleanup && ret && typeof ret.destroy === 'function') hostCleanup = () => ret.destroy();
+            }
+        } else if (sub === 'api' && !hasChat) {
+            const oh = root.querySelector('[data-optin-apps-host]');
+            if (oh) {
+                const ret = renderOptInAppsPanel(oh, api, plotUi);
                 if (!hostCleanup && ret && typeof ret.destroy === 'function') hostCleanup = () => ret.destroy();
             }
         }
@@ -864,7 +902,10 @@ export async function openManager(focusId, opts = {}) {
         syncToken: () => _syncSeq,
         onOpenManager: (fid, o = {}) => navigate(Object.assign({}, o, fid ? { charId: fid } : {})),
         onJump: spec => navigate(parseJump(spec)),
-        onRedraw: draw,
+        onRedraw: () => {
+            redrawKeepingLib();
+            refreshStaleStudios(studioEntry);
+        },
         onAutosDraw: () => { const el = root.querySelector('#phx-autos'); if (el) el.innerHTML = autosHtml(api); },
         onEventsRedraw: () => { if (sub === 'events' && typeof plotUi.redrawEvents === 'function') plotUi.redrawEvents(); },
         onOverrideClear: refreshStudiosOnOverrideClear,
@@ -1052,6 +1093,18 @@ export async function openManager(focusId, opts = {}) {
             }
             return;
         }
+        const coiClick = t.closest('[data-char-optin]');
+        if (coiClick && t.closest('[data-oi-inherit],[data-oi-fill]')) {
+            const origSel = sel;
+            const ownerAttr = coiClick.dataset && coiClick.dataset.charOptin;
+            const ownerObj = (origSel && M.mem && M.mem.cast && hasOwn(M.mem.cast, origSel)) ? M.mem.cast[origSel] : null;
+            if (sub !== 'cast' || !origSel || !ownerAttr || ownerAttr !== origSel || !ownerObj || isHiddenMystery(ownerObj) || ownerObj.hideFromMe === true) return;
+            const coiAlive = () => alive() && hasOwn(M.mem.cast, origSel) && !!M.mem.cast[origSel] && !isHiddenMystery(M.mem.cast[origSel]) && M.mem.cast[origSel].hideFromMe !== true;
+            const changed = await handlePhoneOptInClick(t, origSel, api, { alive: coiAlive });
+            if (coiAlive() && changed && sub === 'cast' && sel === origSel && charTab === 'phone') draw();
+            return;
+        }
+        if (t.closest('.phx-oi-char,.phx-la-char') && t.closest('[data-oi-inherit],[data-oi-fill]')) return;
         const up = t.closest('[data-up]');
         if (up && sel) {
             const field = up.dataset.up;
@@ -1233,6 +1286,7 @@ export async function openManager(focusId, opts = {}) {
                 wipeChatMemory(api);
                 sel = null; gsel = null; clearChatDirty();
                 plotUi.wxState = null; plotUi.hlState = null; plotUi.wxFocus = null;
+                plotUi.immState = null; plotUi.optInState = null; plotUi.evAlertRevealed = null;
                 draw(); restoreLibDraft(libDraft); refreshBadges();
                 toastr.info('Chat phone memory wiped.', 'Phone Sim');
             }
@@ -1416,6 +1470,7 @@ export async function openManager(focusId, opts = {}) {
                 clearProposalUndo(api);
                 openMap.clear(); clearChatDirty();
                 plotUi.wxState = null; plotUi.hlState = null; plotUi.wxFocus = null;
+                plotUi.immState = null; plotUi.optInState = null; plotUi.evAlertRevealed = null;
                 save(); syncSettingsUi(); api.updateInjection({ skipBadge: true }); if (api.updateBadge) api.updateBadge();
                 draw(); restoreLibDraft(libDraft); refreshBadges();
                 toastr.success(hasAppPerms ? 'Memory imported. Custom-app permissions were reset to safe defaults (Ask / Off).' : 'Memory imported.', 'Phone Sim', { escapeHtml: true });
@@ -1446,6 +1501,18 @@ export async function openManager(focusId, opts = {}) {
             return;
         }
 
+        const coiChange = t.closest ? t.closest('[data-char-optin],[data-char-locked-apps]') : null;
+        if (coiChange) {
+            const origSel = sel;
+            const ownerAttr = (coiChange.dataset && (coiChange.dataset.charOptin || coiChange.dataset.charLockedApps)) || '';
+            const ownerObj = (origSel && M.mem && M.mem.cast && hasOwn(M.mem.cast, origSel)) ? M.mem.cast[origSel] : null;
+            if (sub !== 'cast' || !origSel || !ownerAttr || ownerAttr !== origSel || !ownerObj || isHiddenMystery(ownerObj) || ownerObj.hideFromMe === true) return;
+            const coiAlive = () => alive() && hasOwn(M.mem.cast, origSel) && !!M.mem.cast[origSel] && !isHiddenMystery(M.mem.cast[origSel]) && M.mem.cast[origSel].hideFromMe !== true;
+            const changed = await handlePhoneOptInChange(t, origSel, api, { alive: coiAlive });
+            if (coiAlive() && changed && sub === 'cast' && sel === origSel && charTab === 'phone') draw();
+            return;
+        }
+        if (t.closest && t.closest('.phx-oi-char,.phx-la-char')) return;
         const c = sub === 'cast' && sel && hasOwn(M.mem.cast, sel) ? M.mem.cast[sel] : null;
         if (!c) return;
         const snap = JSON.parse(JSON.stringify(c)); const pinNow = () => pinDiff(c, snap);
@@ -1529,16 +1596,36 @@ export async function openManager(focusId, opts = {}) {
                 plotUi.wxState = null;
                 plotUi.hlState = null;
                 plotUi.wxFocus = null;
+                plotUi.immState = null;
+                plotUi.optInState = null;
+                const hadRevealedAlert = !!(
+                    (plotUi.evAlertRevealed instanceof Set && plotUi.evAlertRevealed.size)
+                    || (plotUi.ruleAlertRevealed instanceof Set && plotUi.ruleAlertRevealed.size)
+                );
+                plotUi.evAlertRevealed = null;
+                plotUi.ruleAlertRevealed = null;
                 if (plotUi.themeScope === 'phone' || (!curMem && plotUi.themeScope === 'chat')) plotUi.themeScope = null;
                 pruneAssistUndo(root);
                 const uSlot = root.querySelector('[data-st-aiundo]');
                 if (uSlot) uSlot.innerHTML = renderUndoBarHtml(api, { dkey: 'st-ai-undo', compact: true });
-                if (!closed && ((hub === 'settings' && ((sub === 'display' && hadChat !== hasChat) || sub === 'weather')) || (hub === 'plot' && sub === 'hotlines'))) draw();
+                const needRedraw = (hub === 'settings' && (((sub === 'display' || sub === 'library') && hadChat !== hasChat) || (sub === 'api' && (hadChat !== hasChat || !hasChat)) || sub === 'weather'))
+                    || (hub === 'plot' && (sub === 'hotlines' || sub === 'immersion' || (sub === 'events' && hadRevealedAlert)))
+                    || (hub === 'apps' && ((sub === 'apps' && plotUi.appSel === '__optin') || sub === 'images'));
+                if (!closed && needRedraw) redrawKeepingLib();
+                else if (!closed) {
+                    root.querySelectorAll('[data-cb-preview-out]').forEach(el => { el.innerHTML = ''; el.hidden = true; });
+                }
             }
         },
+        redrawIfStale: () => {
+            if (closed) return;
+            const curMem = M && M.mem;
+            if (curMem !== lastChatMem || api.state.chatEpoch !== lastChatEpoch) redrawKeepingLib();
+        },
         refreshWeather: () => {
-            if (closed || !weatherCtrl || typeof weatherCtrl.refresh !== 'function') return;
-            weatherCtrl.refresh();
+            if (closed) return;
+            if (weatherCtrl && typeof weatherCtrl.refresh === 'function') weatherCtrl.refresh();
+            if (immCtrl && typeof immCtrl.refresh === 'function') immCtrl.refresh();
         },
         refreshThemePreview: () => {
             if (closed || !themeCtrl || typeof themeCtrl.refreshPreview !== 'function') return;

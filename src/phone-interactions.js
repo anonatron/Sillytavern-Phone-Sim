@@ -2,7 +2,7 @@
 // zero-token local web search, and POV-safe view-model builders for the 15 base apps.
 // Zero circular imports: depends only on events, world, weather, and world-design.
 
-import { normalizeDialNumber, storyMinutes, parseTimeMin, PHONE_ACTS } from './events.js';
+import { normalizeDialNumber, storyMinutes, parseTimeMin, ALL_PHONE_ACTS } from './events.js';
 import { WORLD_SECTIONS } from './world.js';
 import { sanitizeWeatherStore, condCatalog, condMeta, parseIso } from './weather.js';
 import { sliceGraphemes, safeDesignColor } from './world-design.js';
@@ -171,6 +171,7 @@ export const STORE_CAPS = Object.freeze({
     photos: 500,
     photosDeleted: 200,
     voicemails: 100,
+    deletedVoicemails: 200,
     callLogs: 100,
     callTurns: 30,
     discoveredHotlines: 200,
@@ -178,7 +179,7 @@ export const STORE_CAPS = Object.freeze({
     socialStories: 120,
 });
 
-const PHONE_ACT_SET = new Set(PHONE_ACTS.map(x => x[0]));
+const PHONE_ACT_SET = new Set(ALL_PHONE_ACTS.map(x => x[0]));
 
 /** Zero-token pagination helper (default 20 items per page, supports `Load more` beyond 20). */
 export function paginateItems(list, { page = null, offset = 0, limit = FEED_PAGE_SIZE } = {}) {
@@ -639,10 +640,19 @@ export async function triggerWalletPayout(job, { m = null, mem = null, ownerId, 
     const run = (async () => {
         try {
             await Promise.resolve();
-            const res = await hook(payload);
+            const res = await hook(payload, { m: memObj });
             if (res === false || (res && typeof res === 'object' && res.ok === false)) {
                 clearPaid();
                 return { ok: false, paid: false, hooked: true, alreadyPaid: false, paidVia: '', payoutCredited: false, error: cleanLine((res && res.error) || 'Wallet payout declined.', 160) };
+            }
+            if (res && typeof res === 'object' && res.paid === false) {
+                const rawVia = typeof res.paidVia === 'string' ? res.paidVia.trim().toLowerCase() : '';
+                if (!rawVia || rawVia === 'unlinked') {
+                    stampPaid('unlinked', false);
+                    return { ok: true, paid: false, hooked: false, alreadyPaid: false, paidAt: ts, paidVia: 'unlinked', payoutCredited: false, result: res };
+                }
+                clearPaid();
+                return { ok: true, paid: false, hooked: true, alreadyPaid: false, paidVia: '', payoutCredited: false, result: res };
             }
             stampPaid('wallet', true);
             return { ok: true, paid: true, hooked: true, alreadyPaid: false, paidAt: ts, paidVia: 'wallet', payoutCredited: true, result: res };
@@ -721,6 +731,7 @@ const KNOWN_SCOPES = new Set([
     'social', 'news', 'forum', 'mail', 'work', 'voicemail', 'jobs', 'board',
     'calendar', 'notes', 'browser', 'gallery', 'photo', 'camera', 'chats',
     'chat', 'phone', 'contacts', 'weather',
+    'wallet', 'maps', 'voicememos', 'music', 'clock',
 ]);
 const splitScoped = (str, defaultKind) => {
     const idx = str.indexOf(':');
@@ -933,11 +944,11 @@ function normMail(raw) {
         for (const s of raw.sent.slice(-STORE_CAPS.mailSent)) {
             if (!isPlain(s)) continue;
             const id = cleanId(s.id, 64) || stableItemId('mail', s);
-            out.sent.push({
+            const sentRow = {
                 id,
                 to: cleanLine(s.to, 120),
                 toName: cleanLine(s.toName, 80),
-                from: cleanLine(s.from, 80),
+                from: cleanLine(s.from, 120),
                 subject: cleanLine(s.subject, 160),
                 body: cleanText(s.body, 6000),
                 replyTo: cleanId(s.replyTo, 96),
@@ -947,7 +958,10 @@ function normMail(raw) {
                 day: cleanNum(s.day, null),
                 date: typeof s.date === 'string' && parseIso(s.date) ? s.date : '',
                 at: cleanNum(s.at, 0) || 0,
-            });
+            };
+            if (s.anon === true) sentRow.anon = true;
+            if (s.burner === true) sentRow.burner = true;
+            out.sent.push(sentRow);
         }
     }
     if (isPlain(raw.replyTo)) {
@@ -1223,6 +1237,52 @@ function normPhotos(raw) {
     return out;
 }
 
+/** Normalize a voicemail transcript identically to thread-line dedupe (quote-stripping and 400-char DSL cap). */
+export function normalizeVoicemailTranscript(raw) {
+    if (typeof raw !== 'string' && !(typeof raw === 'number' && Number.isFinite(raw))) return '';
+    return String(raw)
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400)
+        .replace(/[|\[\]"“”'‘’]+/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+const cleanVmPeer = raw => cleanLine(raw, 64).replace(/\|+/g, '').trim();
+
+/** Deterministic, non-plaintext tombstone key for matching a deleted voicemail against thread-line `ev_*` items. */
+export function voicemailTombstoneKey(peer, transcript) {
+    const nTx = normalizeVoicemailTranscript(transcript);
+    if (!nTx) return '';
+    const p = cleanVmPeer(peer);
+    return `vmt:${hash32(`${p}|${hash32(nTx)}`)}`;
+}
+
+/** Build internal tombstone entries (ID plus rewritable `vm:<peer>|<txHash>`, never plaintext transcript). */
+export function voicemailTombstoneEntries(vm, id = '') {
+    const out = [];
+    const push = v => { const s = cleanId(v, 96); if (s && !out.includes(s)) out.push(s); };
+    if (id) {
+        const sid = cleanId(id, 96);
+        if (sid && !sid.startsWith('vm:')) push(sid);
+    }
+    if (isPlain(vm)) {
+        if (vm.id) {
+            const vid = cleanId(vm.id, 96);
+            if (vid && !vid.startsWith('vm:')) push(vid);
+        }
+        const nTx = normalizeVoicemailTranscript(vm.transcript || vm.text || '');
+        if (nTx) {
+            const txHash = hash32(nTx);
+            const who = cleanVmPeer(vm.direction === 'out' ? (vm.to || '') : (vm.from || ''));
+            const num = cleanVmPeer(vm.number || '');
+            if (who && !isBadKey(who)) push(`vm:${who}|${txHash}`);
+            if (num && num !== who && !isBadKey(num)) push(`vm:${num}|${txHash}`);
+            if (!who && !num) push(`vm:|${txHash}`);
+        }
+    }
+    return out;
+}
+
+const VM_TOMB_RE = /^vm:([^|]{0,64})\|([0-9a-f]{8})$/;
+
 function normVoicemail(raw) {
     if (!isPlain(raw)) return null;
     const transcript = cleanText(raw.transcript || raw.text, 2000);
@@ -1300,6 +1360,7 @@ export function emptyOwnerAppState() {
         notes: { items: [], deleted: [], purged: [] },
         photos: { favorites: [], hidden: [], deleted: [], purged: [], captions: {} },
         voicemails: [],
+        deletedVoicemails: [],
         callLogs: [],
         discoveredHotlines: [],
         weatherUnit: '',
@@ -1406,6 +1467,7 @@ export function normalizeOwnerAppState(raw, ownerId = '') {
             if (vm) out.voicemails.push(vm);
         }
     }
+    out.deletedVoicemails = normStrList(raw.deletedVoicemails, STORE_CAPS.deletedVoicemails, 96);
     if (Array.isArray(raw.callLogs)) {
         for (const c of raw.callLogs.slice(-STORE_CAPS.callLogs)) {
             const cl = normCallLog(c);
@@ -1575,7 +1637,15 @@ export function publicHotlinesFor(m, ownerId, { hasSpoiler = null, snooping = fa
 
 export function normalizeSocialStory(raw) {
     if (!isPlain(raw)) return null;
-    const by = safeOwnerId(raw.by);
+    const isAnon = raw.anon === true || raw.burner === true;
+    let by = '';
+    if (isAnon) {
+        const h = typeof raw.by === 'string' ? cleanLine(raw.by, 48) : '';
+        const hs = slugId(h);
+        if (h && !isBadKey(h) && (!hs || !isBadKey(hs))) by = h;
+    } else {
+        by = safeOwnerId(raw.by);
+    }
     const text = cleanText(raw.text, 500);
     const img = cleanId(raw.img, 160);
     if (!by || (!text && !img)) return null;
@@ -1585,9 +1655,9 @@ export function normalizeSocialStory(raw) {
     const expiresStoryMin = cleanNum(raw.expiresStoryMin, sMin != null ? sMin + STORY_TTL_MINUTES : null);
     const expiresAt = cleanNum(raw.expiresAt, createdAt > 0 ? createdAt + STORY_TTL_MS : null);
     const viewedBy = Array.isArray(raw.viewedBy)
-        ? [...new Set(raw.viewedBy.map(safeOwnerId).filter(v => v && v !== by))].slice(0, 200)
+        ? [...new Set(raw.viewedBy.map(safeOwnerId).filter(v => v && (isAnon || v !== by)))].slice(0, 200)
         : [];
-    return {
+    const out = {
         id: cleanId(raw.id, 64) || stableItemId('st', { by, text, img, time: createdAt }),
         by,
         text,
@@ -1603,6 +1673,9 @@ export function normalizeSocialStory(raw) {
         viewedBy,
         hideFromMe: !!raw.hideFromMe,
     };
+    if (raw.anon === true) out.anon = true;
+    if (raw.burner === true) out.burner = true;
+    return out;
 }
 
 export function normalizeSocialStories(raw) {
@@ -1658,10 +1731,13 @@ export function publicStoriesFor(m, ownerId, { clock = null, now = Date.now(), c
     for (const raw of m.socialStories) {
         const s = normalizeSocialStory(raw);
         if (!s || s.hideFromMe || !isStoryActive(s, ck, now)) continue;
-        const isMine = s.by === oid;
+        const isAnon = s.anon === true || s.burner === true;
+        const isMine = !isAnon && s.by === oid;
         if (!isMine) {
-            if (isBlockedEitherWay(m, oid, s.by) || muted.has(s.by)) continue;
-            if (hasOwn(cast, s.by) && isHiddenChar(cast[s.by])) continue;
+            const bySlug = safeOwnerId(s.by);
+            if ((!isAnon && isBlockedEitherWay(m, oid, s.by)) || muted.has(s.by) || muted.has(s.by.toLowerCase()) || (bySlug && muted.has(bySlug))) continue;
+            if (!isAnon && hasOwn(cast, s.by) && isHiddenChar(cast[s.by])) continue;
+            if (isAnon && (containsArcPremise(m, s.by) || (typeof hasSpoiler === 'function' && hasSpoiler(s.by)))) continue;
         }
         let img = s.img;
         if (img && typeof canSeeImg === 'function' && !canSeeImg(img, oid, { isPublic: !isMine, by: s.by })) img = '';
@@ -1676,7 +1752,7 @@ export function publicStoriesFor(m, ownerId, { clock = null, now = Date.now(), c
             time: s.time,
             storyMin: s.storyMin,
             at: s.createdAt > 0 ? s.createdAt : null,
-            _row: {
+            _row: Object.assign({
                 id: s.id,
                 by: s.by,
                 text: s.text,
@@ -1691,7 +1767,7 @@ export function publicStoriesFor(m, ownerId, { clock = null, now = Date.now(), c
                 viewCount: showViewers ? safeViewers.length : undefined,
                 viewedBy: showViewers ? safeViewers : undefined,
                 stamp: storyClockTimestamp(s, ck).label,
-            },
+            }, s.anon ? { anon: true } : {}, s.burner ? { burner: true } : {}),
         });
     }
     return sortFeedChronological(wrapped).map(x => x._row);
@@ -1743,12 +1819,12 @@ export function mergeLegacyNotes(st, legacyList) {
 }
 
 /** Project a note for `srcdoc`: NEVER includes `pin`; redacts body/checklist/img/tags/folder while locked out. */
-export function publicNoteFor(note, { unlocked = false, canSeeImg = null, ownerId = '', isDeleted = false, snooping = false } = {}) {
+export function publicNoteFor(note, { unlocked = false, canSeeImg = null, ownerId = '', isDeleted = false, snooping = false, snoopUnlocked = false } = {}) {
     if (isPlain(note) && note.hideFromMe) return null;
     const n = normalizeNote(note, { allowDeleted: isDeleted });
     if (!n) return null;
     const hasPin = !!n.pin;
-    const effUnlocked = !snooping && !!unlocked;
+    const effUnlocked = snooping ? !!snoopUnlocked : !!unlocked;
     const isLockedOut = n.locked && !effUnlocked;
     if (isDeleted && isLockedOut && snooping) return null;
     let img = isLockedOut ? '' : n.img;
@@ -1819,7 +1895,7 @@ export function syncNotesFeed(ph, notesKey, st) {
 }
 
 /** Project an owner's `appState` safely for `srcdoc` (never includes `pin`, `ownAnonIds`, `paidJobs`, or `*.purged`). */
-export function publicAppStateFor(m, ownerId, { unlockedNotes = null, canSeeImg = null, legacyNotes = null, snooping = false } = {}) {
+export function publicAppStateFor(m, ownerId, { unlockedNotes = null, canSeeImg = null, legacyNotes = null, snooping = false, snoopSession = null } = {}) {
     const oid = safeOwnerId(ownerId);
     const st = getOwnerAppState(m, oid);
     if (Array.isArray(legacyNotes) && legacyNotes.length) mergeLegacyNotes(st, legacyNotes);
@@ -1868,21 +1944,52 @@ export function publicAppStateFor(m, ownerId, { unlockedNotes = null, canSeeImg 
     out.reactions = pubReactions;
 
     out.voicemails = st.voicemails.filter(v => v && !isHiddenId(v.from) && !isHiddenId(v.to));
+    const pubVmDel = [];
+    const pubVmSeen = new Set();
+    for (const entry of st.deletedVoicemails) {
+        if (typeof entry !== 'string') continue;
+        const mm = VM_TOMB_RE.exec(entry);
+        let key = entry;
+        if (mm) {
+            if (mm[1] && isHiddenId(mm[1])) continue;
+            key = `vmt:${hash32(`${mm[1]}|${mm[2]}`)}`;
+        } else if (entry.startsWith('vm:')) {
+            continue;
+        }
+        if (key && !pubVmSeen.has(key)) { pubVmSeen.add(key); pubVmDel.push(key); }
+    }
+    out.deletedVoicemails = pubVmDel;
     out.callLogs = st.callLogs
         .filter(c => c && !isHiddenId(c.with))
         .map(c => Object.assign({}, c, { turns: c.turns.filter(t => t && !isHiddenId(t.by)) }));
 
+    const activeSnoop = !!(snooping && oid && isPlain(snoopSession) && safeOwnerId(snoopSession.targetId) === oid);
+    const snoopNoteSet = activeSnoop && Array.isArray(snoopSession.unlockedNotes) ? new Set(snoopSession.unlockedNotes.map(String)) : null;
+    const snoopAllowHidden = !!(activeSnoop && snoopSession.unlockedHidden === true);
+    const snoopAllowDeleted = !!(activeSnoop && snoopSession.allowDeleted === true);
     const hiddenPhotoSet = new Set(st.photos.hidden.map(x => x.toLowerCase()));
     const deletedPhotoSet = new Set(st.photos.deleted.map(d => d.id.toLowerCase()));
-    const snoopBlocked = id => !!snooping && (hiddenPhotoSet.has(id.toLowerCase()) || deletedPhotoSet.has(id.toLowerCase()));
+    const snoopBlocked = id => {
+        if (!snooping) return false;
+        const low = id.toLowerCase();
+        if (!snoopAllowHidden && hiddenPhotoSet.has(low)) return true;
+        if (!snoopAllowDeleted && deletedPhotoSet.has(low)) return true;
+        return false;
+    };
     const pubCaptions = {};
     for (const [k, v] of Object.entries(st.photos.captions)) {
         if (imgOk(k) && !snoopBlocked(k)) pubCaptions[k] = v;
     }
+    const showHiddenPhotos = !snooping || snoopAllowHidden;
+    const showDeletedPhotos = !snooping || snoopAllowDeleted;
     out.photos = {
         favorites: st.photos.favorites.filter(id => imgOk(id) && !snoopBlocked(id)),
-        hidden: snooping ? [] : st.photos.hidden.filter(imgOk),
-        deleted: snooping ? [] : st.photos.deleted.filter(d => imgOk(d.id)).map(d => ({ id: d.id, deletedAt: d.deletedAt })),
+        hidden: showHiddenPhotos ? st.photos.hidden.filter(imgOk) : [],
+        deleted: showDeletedPhotos
+            ? st.photos.deleted
+                .filter(d => imgOk(d.id) && (showHiddenPhotos || !hiddenPhotoSet.has(d.id.toLowerCase())))
+                .map(d => ({ id: d.id, deletedAt: d.deletedAt }))
+            : [],
         captions: pubCaptions,
     };
 
@@ -1890,9 +1997,12 @@ export function publicAppStateFor(m, ownerId, { unlockedNotes = null, canSeeImg 
         drafts: st.mail.drafts.map(scrubMailRow),
         sent: st.mail.sent.map(scrubMailRow),
     });
+    const showDeletedNotes = !activeSnoop || snoopAllowDeleted;
     out.notes = {
-        items: st.notes.items.map(n => publicNoteFor(n, { unlocked: !snooping && uSet.has(n.id), canSeeImg, ownerId: oid, snooping })).filter(Boolean),
-        deleted: st.notes.deleted.map(n => publicNoteFor(n, { unlocked: !snooping && uSet.has(n.id), canSeeImg, ownerId: oid, isDeleted: true, snooping })).filter(Boolean),
+        items: st.notes.items.map(n => publicNoteFor(n, { unlocked: !snooping && uSet.has(n.id), snoopUnlocked: !!(snoopNoteSet && snoopNoteSet.has(n.id)), canSeeImg, ownerId: oid, snooping })).filter(Boolean),
+        deleted: showDeletedNotes
+            ? st.notes.deleted.map(n => publicNoteFor(n, { unlocked: !snooping && uSet.has(n.id), snoopUnlocked: !!(snoopNoteSet && snoopNoteSet.has(n.id)), canSeeImg, ownerId: oid, isDeleted: true, snooping })).filter(Boolean)
+            : [],
     };
     return out;
 }
@@ -2033,7 +2143,18 @@ export function mergeOwnerAppState(keepRaw, dropRaw, ownerId = '') {
         purged: photoPurged,
         captions: mergeMapKeepLast(k.photos.captions, dCaptions, STORE_CAPS.photos),
     };
-    merged.voicemails = mergeById(k.voicemails, d.voicemails, STORE_CAPS.voicemails);
+    const kVmActive = new Set(k.voicemails.flatMap(v => voicemailTombstoneEntries(v, v.id)));
+    const dVmDel = d.deletedVoicemails.filter(x => !kVmActive.has(x));
+    const vmDeleted = mergeListKeepLast(k.deletedVoicemails, dVmDel, STORE_CAPS.deletedVoicemails);
+    const vmDeletedSet = new Set(vmDeleted);
+    const dVms = d.voicemails.filter(v => {
+        if (!v || !v.id) return false;
+        if (vmDeletedSet.has(v.id)) return false;
+        if (v.id.startsWith('ev_')) return !voicemailTombstoneEntries(v, v.id).some(x => vmDeletedSet.has(x));
+        return true;
+    });
+    merged.voicemails = mergeById(k.voicemails, dVms, STORE_CAPS.voicemails);
+    merged.deletedVoicemails = vmDeleted;
     merged.callLogs = mergeById(k.callLogs, d.callLogs, STORE_CAPS.callLogs);
     merged.discoveredHotlines = mergeListKeepLast(k.discoveredHotlines, d.discoveredHotlines, STORE_CAPS.discoveredHotlines);
     merged.weatherUnit = k.weatherUnit || d.weatherUnit;
@@ -2181,6 +2302,12 @@ export function rewriteInteractionsCharId(m, oldId, newId) {
             for (const t of st.work.tasks) { if (t.assignedBy === oldId) t.assignedBy = newId; }
             for (const j of Object.values(st.jobs)) { if (j.calId) j.calId = swCalId(j.calId); }
             for (const vm of st.voicemails) { if (vm.from === oldId) vm.from = newId; if (vm.to === oldId) vm.to = newId; }
+            if (Array.isArray(st.deletedVoicemails) && st.deletedVoicemails.length) {
+                st.deletedVoicemails = [...new Set(st.deletedVoicemails.map(entry => {
+                    const mm = VM_TOMB_RE.exec(entry);
+                    return (mm && mm[1] === oldId) ? `vm:${newId}|${mm[2]}` : entry;
+                }))].slice(-STORE_CAPS.deletedVoicemails);
+            }
             for (const cl of st.callLogs) {
                 if (cl.with === oldId) cl.with = newId;
                 for (const tr of cl.turns) { if (tr.by === oldId) tr.by = newId; }
@@ -2250,6 +2377,12 @@ export function pruneInteractionsChar(m, id) {
                 if (Array.isArray(st.mail.sent)) st.mail.sent = st.mail.sent.filter(s => !(s && (s.to === id || s.from === id)));
             }
             if (Array.isArray(st.voicemails)) st.voicemails = st.voicemails.filter(v => !(v && (v.from === id || v.to === id)));
+            if (Array.isArray(st.deletedVoicemails)) {
+                st.deletedVoicemails = st.deletedVoicemails.filter(entry => {
+                    const mm = typeof entry === 'string' ? VM_TOMB_RE.exec(entry) : null;
+                    return !(mm && mm[1] === id);
+                });
+            }
             if (Array.isArray(st.callLogs)) {
                 st.callLogs = st.callLogs.filter(c => !(c && c.with === id));
                 for (const c of st.callLogs) {
@@ -2346,6 +2479,7 @@ export function resetInteractionsChar(m, id, mode, { shouldDropCkey = null } = {
             if (rk && hasOwn(st.read, rk) && st.read[rk]) nextRead[rk] = true;
         }
         st.voicemails = [];
+        st.deletedVoicemails = [];
         st.callLogs = [];
         st.discoveredHotlines = [];
         st.browser.history = [];
@@ -2454,21 +2588,22 @@ export function containsArcPremise(m, text) {
 }
 
 /** Non-spoiler list of Plot Arcs for the Share Sheet `Pin as Clue` picker (never includes `premise`). */
-export function buildShareArcs(m, { hasSpoiler = null } = {}) {
+export function buildShareArcs(m, { hasSpoiler = null, excludeHidden = false } = {}) {
     if (!m || !Array.isArray(m.quests)) return [];
     const unsafe = txt => !!txt && (containsArcPremise(m, txt) || (typeof hasSpoiler === 'function' && !!hasSpoiler(txt)));
     const out = [];
     for (const q of m.quests) {
         if (!isPlain(q) || !q.id) continue;
+        if (excludeHidden && q.hideFromMe === true) continue;
         const id = cleanId(q.id, 64);
         if (!id) continue;
         if (q.status === 'archived' || q.status === 'done' || q.status === 'resolved' || q.status === 'dormant' || q.enabled === false) continue;
         if (unsafe(id) || unsafe(id.replace(/[_-]+/g, ' '))) continue;
         const locked = !!(q.locked || q.hideFromMe || q.status === 'locked' || q.lockLabel);
-        const rawLabel = locked ? (q.lockLabel || (q.hideFromMe ? '' : q.name) || 'Active arc') : (q.lockLabel || q.name || q.title || 'Arc');
+        const rawLabel = locked ? (q.lockLabel || 'Active arc') : (q.lockLabel || q.name || q.title || 'Arc');
         const label = cleanLine(rawLabel, 90);
         if (!label || unsafe(label)) continue;
-        out.push({ id, label, locked: !!(q.locked || q.hideFromMe) });
+        out.push({ id, label, locked: !!(q.locked || q.hideFromMe || q.status === 'locked') });
     }
     return out;
 }
@@ -2510,7 +2645,7 @@ function makeSnippet(text, qLow, max = 180) {
 }
 
 const GLOBAL_AREA_RE = /^(global|world|national|everywhere)$/;
-const isNearArea = (item, area) => {
+export const isNearArea = (item, area) => {
     const own = String(area || '').toLowerCase().trim();
     const a = String((item && typeof item === 'object' && item.area) || '').toLowerCase().trim();
     return !a || !own || GLOBAL_AREA_RE.test(a) || a.includes(own) || own.includes(a);

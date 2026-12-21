@@ -611,6 +611,10 @@ export function activityHtml(app, api, m, { openMap = null } = {}) {
         ? rows.map(r => {
             const ownerLabel = safeOwnerRef(m, r.owner);
             const summary = redactForAuthor(m, r.summary || r.method || '', { aboutId: r.owner || '', includeSecretNames: true });
+            const isWalletPay = String(r.method || '') === 'wallet.pay';
+            const undoTitle = isWalletPay
+                ? 'Refunds the wallet, marks a matching consumed shop order as refunded (not deleted), and leaves inventory untouched.'
+                : 'Undo this app action';
             return `<div class="phx-app-act-row${r.undone ? ' is-off' : ''}" data-act-row="${esc(r.id)}">
               <div style="flex:1;min-width:0">
                 <b class="phx-mono">${esc(r.method || '')}</b>
@@ -619,8 +623,9 @@ export function activityHtml(app, api, m, { openMap = null } = {}) {
                 ${r.undone ? ' <span class="phx-badge phx-badge-est">undone</span>' : ''}
                 ${r.at ? ` <small class="phx-dim">· ${esc(fmtStamp(r.at))}</small>` : ''}
                 <br><small class="phx-break">${esc(summary)}</small>
+                ${isWalletPay && r.undoable && !r.undone ? '<br><small class="phx-dim" data-wallet-undo-note>Note: undoing refunds the wallet, marks a matching consumed shop order as refunded (not deleted), and leaves inventory untouched.</small>' : ''}
               </div>
-              ${r.undoable && !r.undone ? `<button type="button" class="menu_button phx-mini" data-aa="act-undo" data-actid="${esc(r.id)}">↶ Undo</button>` : ''}
+              ${r.undoable && !r.undone ? `<button type="button" class="menu_button phx-mini" data-aa="act-undo" data-actid="${esc(r.id)}" title="${esc(undoTitle)}">↶ Undo</button>` : ''}
             </div>`;
         }).join('')
         : '<small class="phx-dim">No recorded PHX.* actions for this app yet.</small>';

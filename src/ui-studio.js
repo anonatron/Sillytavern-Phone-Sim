@@ -56,6 +56,7 @@ export const STUDIO_HUBS = [
             { id: 'quests', label: '🧩 Plot Arcs & Timeline' },
             { id: 'events', label: '⚡ Automations' },
             { id: 'hotlines', label: '📞 Hotlines' },
+            { id: 'immersion', label: '🕵️ Immersion' },
             { id: 'copilot', label: '🧭 Co-pilot' },
         ],
     },
@@ -122,6 +123,19 @@ const LEGACY_ROUTES = Object.assign(Object.create(null), {
     offscreen: { hub: 'plot', sub: 'events', dkey: 'auto-offscreen' },
     hotlines: { hub: 'plot', sub: 'hotlines' },
     hotline: { hub: 'plot', sub: 'hotlines' },
+    immersion: { hub: 'plot', sub: 'immersion' },
+    snoop: { hub: 'plot', sub: 'immersion', immSub: 'snoop' },
+    snooping: { hub: 'plot', sub: 'immersion', immSub: 'snoop' },
+    burners: { hub: 'plot', sub: 'immersion', immSub: 'burners' },
+    burner: { hub: 'plot', sub: 'immersion', immSub: 'burners' },
+    alerts: { hub: 'plot', sub: 'immersion', immSub: 'alerts' },
+    alert: { hub: 'plot', sub: 'immersion', immSub: 'alerts' },
+    clues: { hub: 'plot', sub: 'immersion', immSub: 'clues' },
+    clue: { hub: 'plot', sub: 'immersion', immSub: 'clues' },
+    evidence: { hub: 'plot', sub: 'immersion', immSub: 'clues' },
+    optin: { hub: 'apps', sub: 'apps', app: '__optin' },
+    series: { hub: 'settings', sub: 'library' },
+    carryforward: { hub: 'settings', sub: 'library' },
     copilot: { hub: 'plot', sub: 'copilot' },
     continuity: { hub: 'continuity', sub: 'ledger' },
     ledger: { hub: 'continuity', sub: 'ledger' },
@@ -162,6 +176,18 @@ const LEGACY_ROUTES = Object.assign(Object.create(null), {
     data: { hub: 'settings', sub: 'library' },
 });
 
+const IMM_SUB_ALIASES = Object.assign(Object.create(null), {
+    snoop: 'snoop', snooping: 'snoop',
+    burner: 'burners', burners: 'burners',
+    alert: 'alerts', alerts: 'alerts',
+    clue: 'clues', clues: 'clues', evidence: 'clues',
+});
+const normImmSub = v => {
+    if (typeof v !== 'string') return '';
+    const k = v.trim().toLowerCase();
+    return IMM_SUB_ALIASES[k] || k;
+};
+
 export const hubById = id => (typeof id === 'string' && !BAD_KEYS.has(id) ? HUB_BY_ID[id] || null : null);
 
 /** Resolve `{ hub, sub, tab, costSub, arcSub }` (including legacy tab names) to a valid Studio route. */
@@ -179,9 +205,11 @@ export function resolveRoute(opts = {}, { hasChat = true, focusId = null } = {})
         out = { hub: h.id, sub: matchSub ? matchSub.id : h.subs[0].id };
         if (rawSub && LEGACY_ROUTES[rawSub] && LEGACY_ROUTES[rawSub].hub === h.id) {
             if (LEGACY_ROUTES[rawSub].arcSub) out.arcSub = LEGACY_ROUTES[rawSub].arcSub;
+            if (LEGACY_ROUTES[rawSub].immSub) out.immSub = LEGACY_ROUTES[rawSub].immSub;
             if (LEGACY_ROUTES[rawSub].costSub) out.costSub = LEGACY_ROUTES[rawSub].costSub;
             if (LEGACY_ROUTES[rawSub].picView) out.picView = LEGACY_ROUTES[rawSub].picView;
             if (LEGACY_ROUTES[rawSub].dkey) out.dkey = LEGACY_ROUTES[rawSub].dkey;
+            if (LEGACY_ROUTES[rawSub].app) out.app = LEGACY_ROUTES[rawSub].app;
         }
     } else if (rawTab && LEGACY_ROUTES[rawTab]) {
         out = Object.assign({}, LEGACY_ROUTES[rawTab]);
@@ -191,6 +219,7 @@ export function resolveRoute(opts = {}, { hasChat = true, focusId = null } = {})
             if (ms) out.sub = ms.id;
             else if (out.sub === 'costs') out.costSub = rawSub;
             else if (out.sub === 'quests') out.arcSub = rawSub;
+            else if (out.sub === 'immersion') out.immSub = normImmSub(rawSub);
             else if (out.sub === 'images') out.picView = rawSub;
         }
     } else if (rawSub && LEGACY_ROUTES[rawSub]) {
@@ -201,6 +230,7 @@ export function resolveRoute(opts = {}, { hasChat = true, focusId = null } = {})
 
     if (o.costSub) out.costSub = o.costSub;
     if (o.arcSub) out.arcSub = o.arcSub;
+    if (o.immSub) out.immSub = normImmSub(o.immSub);
     if (o.picView) out.picView = o.picView;
     if (o.dkey) out.dkey = o.dkey;
     if (typeof o.app === 'string' && o.app) out.app = o.app;
@@ -219,6 +249,9 @@ export function resolveRoute(opts = {}, { hasChat = true, focusId = null } = {})
                 || (out.hub === 'plot' && out.sub === 'events')
                 || (out.hub === 'continuity' && out.sub === 'memories')) {
                 fallbackSub = 'api';
+                if (out.hub === 'apps' && out.sub === 'apps' && out.app === '__optin' && !fallbackDkey) {
+                    fallbackDkey = 'api-optin-apps';
+                }
             } else if ((out.hub === 'continuity' && out.sub === 'names')
                 || (out.hub === 'cast' && (out.sub === 'cast' || out.sub === 'npcs'))) {
                 fallbackSub = 'style';
@@ -248,12 +281,14 @@ export function parseJump(spec) {
         if (a === 'images' || a === 'pictures' || a === 'photos') return { tab: 'images', picView: rest };
         if (a === 'costs' || a === 'budget') return { tab: 'costs', costSub: b };
         if (a === 'quests' || a === 'arcs') return { tab: 'quests', arcSub: b };
+        if (a === 'immersion') return { tab: 'immersion', immSub: normImmSub(b) };
         return c ? { tab: a, sub: b, dkey: c } : { tab: a, sub: b };
     }
     const out = { hub: a, sub: b };
     if (c) {
         if (b === 'costs') out.costSub = c;
         else if (b === 'quests') out.arcSub = c;
+        else if (b === 'immersion') out.immSub = normImmSub(c);
         else if (b === 'events' || b === 'rules') out.event = c;
         else if (b === 'apps') out.app = c;
         else if (b === 'images') out.picView = c;
@@ -566,6 +601,7 @@ export const SETTINGS_CATALOG = [
     cat('weather.climate', 'Climate', 'settings', 'weather', 'Auto, temperate, coastal, continental, desert, tropical, or subarctic'),
     cat('weather.hemisphere', 'Hemisphere', 'settings', 'weather', 'Northern or Southern hemisphere for seasons, forecast, and season triggers', '', { globalSub: 'weather' }),
     cat('weather.multiDayStorms', 'Multi-day storms & monsoons', 'settings', 'weather', `Allow rain, storms, snow, and inclement weather to persist for up to ${MAX_STORM_STREAK} consecutive days`, `Off prevents back-to-back inclement days. On allows up to ${MAX_STORM_STREAK}-day storm or monsoon streaks with zero AI calls.`, { globalSub: 'weather' }),
+    cat('weather.autoWeatherAlerts', 'Auto weather broadcast alerts', 'settings', 'weather', 'Automatically turn warning and extreme Weather advisories into zero-token broadcast alerts (off by default)', 'Strictly opt-in and idempotent. Manage or manually sync alerts in Plot → Immersion → Alerts.', { globalSub: 'weather' }),
     cat('weather.askStart', 'Ask for story start date', 'settings', 'weather', 'Prompt for MM-DD, 24 h time, and weekday when a chat has none'),
     cat('', 'Story start date', 'settings', 'weather', 'Set MM-DD, time, weekday, and year for this chat', '', { selector: '[data-ui="setstart"]' }),
     cat('', 'Pin / override weather days', 'settings', 'weather', 'Author-pin or override forecast days, areas, temperatures, notes, and advisories (0 tokens)', 'Pinned days survive forecast refreshes, climate changes, and DES updates. Open a chat to edit.', { globalSub: 'weather', selector: '[data-wx-pins]' }),
@@ -575,7 +611,7 @@ export const SETTINGS_CATALOG = [
     cat('dateStamps', 'Date stamps between messages', 'settings', 'display', 'Story day and date, day only, date only, or off'),
     cat('phoneLook.textSize', 'Phone text size', 'settings', 'display', 'Scale factor for phone text (0.8 to 1.8; 1 = original)'),
     cat('phoneLook.frost', 'Bubble frost', 'settings', 'display', 'Opacity of frosted message bubbles (0 = clear glass, 0.9 = nearly solid)'),
-    cat('phoneLook.externalFonts', 'Allow external web fonts', 'settings', 'display', 'Opt in to loading external web fonts for phone themes (off by default for privacy and offline safety)', 'When off, themes use local/system font stacks only.', { globalSub: 'display' }),
+    cat('phoneLook.externalFonts', 'Load external Google Fonts', 'settings', 'display', 'Load open-source external Google Fonts for phones, custom apps, and theme previews (on by default)', 'Turn off to switch to offline/local system fonts only.', { globalSub: 'display' }),
     cat('phoneLook.sounds', 'Phone UI sounds', 'settings', 'display', 'Play subtle synthesized Web Audio notification and tap tones (off by default)', 'Zero network requests or audio files; respects Do Not Disturb.', { globalSub: 'display' }),
     cat('phoneLook.popMode', 'Pop-out phone layout mode', 'settings', 'display', 'Floating window, compact minimal chrome, or docked side panel', '', { globalSub: 'display' }),
     cat('phoneLook.shortcut', 'Pop-out keyboard shortcut', 'settings', 'display', 'Global hotkey to toggle the pop-out phone (e.g. Alt+P or F9; blank = off)', 'Requires Ctrl, Alt, or Meta plus a key, or F1–F24.', { globalSub: 'display' }),
@@ -686,12 +722,30 @@ export const SETTINGS_CATALOG = [
     cat('photos.scope', 'New camera-roll photo scope', 'apps', 'images', 'Save new uploads to this chat only or the shared library', '', { globalSub: 'api' }),
     cat('photos.eventScope', 'New event photo scope', 'apps', 'images', 'Save new event photos to this chat only or the shared library', '', { globalSub: 'api' }),
     cat('photos.rollLibrary', 'Photos app shows saved pictures', 'apps', 'images', 'Include each character’s saved folder photos in their Photos app', '', { globalSub: 'api' }),
+    cat('photos.callbacks.enabled', 'Photo-bank callbacks (throwbacks)', 'apps', 'images', 'Occasionally offer eligible saved or shared photos via [CALLBACK:…] with zero extra AI calls', '0 tokens when the roll misses; never triggers image generation.', { globalSub: 'api' }),
+    cat('photos.callbacks.groupChance', 'Photo callbacks: group chat chance', 'apps', 'images', 'Probability (0–1) of offering throwback photo candidates in group chats', '', { globalSub: 'api' }),
+    cat('photos.callbacks.dmChance', 'Photo callbacks: DM chance', 'apps', 'images', 'Probability (0–1) of offering throwback photo candidates in DMs and outreach', '', { globalSub: 'api' }),
+    cat('photos.callbacks.socialChance', 'Photo callbacks: Social feed chance', 'apps', 'images', 'Probability (0–1) of offering public-only throwback photos on Social refreshes', '', { globalSub: 'api' }),
+    cat('photos.callbacks.cooldownTurns', 'Photo callbacks: cooldown turns', 'apps', 'images', 'Minimum turns (0–50) before reusing a photo or surface after an emitted callback', '', { globalSub: 'api' }),
+    cat('photos.callbacks.maxPicks', 'Photo callbacks: max candidates', 'apps', 'images', 'Maximum compact candidate lines (1–3) injected when a callback roll hits', '', { globalSub: 'api' }),
+    cat('photos.callbacks.includeShared', 'Photo callbacks: include shared photos', 'apps', 'images', 'Include photos shared with or held by the sender, not only owned photos', '', { globalSub: 'api' }),
+    cat('photos.callbacks.includeMemes', 'Photo callbacks: include memes', 'apps', 'images', 'Allow meme and reaction images in photo-bank callbacks', '', { globalSub: 'api' }),
+    cat('photos.callbacks.minAgeTurns', 'Photo callbacks: minimum age (turns)', 'apps', 'images', 'Skip photos sent more recently than this many turns (0–50)', '', { globalSub: 'api' }),
+    cat('photos.callbacks.allowUnusedBank', 'Photo callbacks: allow unused bank photos', 'apps', 'images', 'Include eligible saved bank photos not yet sent in a thread', '', { globalSub: 'api' }),
+    cat('photos.callbacks.badge', 'Photo callbacks: Throwback badge', 'apps', 'images', 'Show a subtle ↩ Throwback chip on rendered callback photos and Social posts', '', { globalSub: 'api' }),
+    cat('', 'Preview photo callback candidates', 'apps', 'images', 'Read-only, zero-AI-call preview of eligible photo-bank callback candidates by sender and mode', 'Never mutates memory or records cooldowns.', { globalSub: 'api', selector: '[data-cb-preview-box]' }),
     cat('imgBase', 'Image base URL & fallback paths', 'apps', 'images', 'Custom base URL and fallback file paths under user/images/', '', { globalSub: 'api' }),
     cat('', 'Storage Health & Safe Migrate', 'apps', 'images', 'Audit duplicates, orphans, broken refs, legacy folders, manifest drift, rebuild index from disk, and rolling backup recovery', 'Dry-run preview before applying; SHA-256 write-verified before delete.', { picView: 'storage', selector: '[data-sh="audit"]' }),
     cat('', 'Export pictures as nested ZIP', 'apps', 'images', 'Download chat or library pictures organized by virtual folder tree with optional manifest.json', 'Zero-dependency store-only ZIP archive.', { selector: '[data-mi="exportzip"]' }),
     cat('', '✨ Story Setup Wizard', 'overview', 'inbox', 'Non-blocking 5-step guided setup for start date, style, API-mix preset, world, cast, social, and apps', 'Zero AI calls until you click Propose.', { globalSub: 'weather', selector: '[data-storysetup]' }),
     cat('', 'API-mix & Budget presets', 'settings', 'costs', 'Free / Low-Context, Hybrid, and Full Quality presets with optional per-tier Connection Manager profiles, preview, and undo', 'Zero AI tokens; preserves API keys and custom URLs.', { costSub: 'routing', selector: '[data-apimix-panel]' }),
     cat('', 'Hotlines & secret plot numbers', 'plot', 'hotlines', 'Dialable in-world phone numbers, zero-token scripted hotlines, secret or unlisted plot numbers, story flags, and linked events', 'Dialing a hotline uses 0 tokens unless a linked AI event fires. Pair with phone → dial triggers.', { selector: '[data-hotlines-panel]' }),
+    cat('', 'Opt-in built-in apps', 'apps', 'apps', 'Toggle Wallet, Maps, Voice Memos, Music, and Clock per card, chat, or phone with optional AI fill (Clock is 0-token)', 'All 5 start off with a zero-token core; precedence is phone > chat > card > default. Card scope is also available without an open chat.', { globalSub: 'api', app: '__optin', selector: '[data-optin-apps-panel]' }),
+    cat('', 'Snooping & borrowed-phone mode', 'plot', 'immersion', 'View another character’s phone with leave-trace toggle, author lock bypass, per-app locks, passcode hint, and audit log', 'Zero AI calls; sending and mutating apps stay blocked while snooping.', { immSub: 'snoop', selector: '[data-imm-pane="snoop"]' }),
+    cat('', 'Burner lines & alt-accounts', 'plot', 'immersion', 'Dual-SIM numbers, aliases, and alt handles linked safely to mysteries or secret names with hide-from-me masking', 'Outgoing burner sends omit the real owner ID.', { immSub: 'burners', selector: '[data-imm-pane="burners"]' }),
+    cat('', 'Emergency & broadcast alerts', 'plot', 'immersion', 'Send and manage WEA, curfew, storm, decree, lockdown, and amber alerts, and sync severe weather advisories', 'Zero AI calls; supports lock-screen, pinned, and targeted alerts.', { immSub: 'alerts', selector: '[data-imm-pane="alerts"]' }),
+    cat('', 'Clues & evidence tray', 'plot', 'immersion', 'Filter, add, edit, resolve, and link pinned clues and evidence to Plot Arcs without exposing hidden premises', 'Supports POV and author-only scopes plus hide-from-me masking.', { immSub: 'clues', selector: '[data-imm-pane="clues"]' }),
+    cat('', 'Start next book / Series carry-forward', 'settings', 'library', 'Export, inspect, and import multi-book series snapshots with cast UIDs, world, themes, lore map, arcs, apps, and library media', 'Strips API keys and resets message indices; Undo is available on import.', { globalSub: 'library', selector: '[data-series-card]' }),
 ];
 
 /* ------------------------------------------------------------------ Quick Search */
@@ -751,7 +805,7 @@ export function searchStudio(query, api, { hasChat = null, limit = 24 } = {}) {
                 kind: 'setting', icon: '⚙', label: it.label,
                 meta: `${sb ? sb.label : sub}${it.path ? ' · ' + it.path : ''}`,
                 hub, sub, path: it.path || '', selector: it.selector || (it.path ? `[data-s="${it.path}"]` : ''),
-            }, it.costSub ? { costSub: it.costSub } : {}, it.picView ? { picView: it.picView } : {}, it.app ? { app: it.app } : {}));
+            }, it.costSub ? { costSub: it.costSub } : {}, it.immSub ? { immSub: it.immSub } : {}, it.picView ? { picView: it.picView } : {}, it.app ? { app: it.app } : {}));
         }
     }
 

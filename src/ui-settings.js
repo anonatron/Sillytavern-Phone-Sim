@@ -7,15 +7,17 @@ import { STYLE_DIALS } from './style.js';
 import { NPC_DEFAULTS } from './npcs.js';
 import { AI_TIERS, defaultTierConfig, resolveAiRoute } from './budget.js';
 import { DEFAULT_APP_LIMITS, APP_LIMIT_BOUNDS, normalizeAllowedFlags, appSourceIdOf, isSubscriptionCadence } from './app-bridge.js';
-import { DEFAULT_PHONE_LOOK } from './phone-theme.js';
+import { DEFAULT_PHONE_LOOK, isExternalFontsEnabled } from './phone-theme.js';
+import { DEFAULT_PHOTO_CALLBACKS, normalizeCallbackSettings } from './photo-callbacks.js';
 import { POP_MODES, parseShortcut } from './phone-shell.js';
 import { MAX_STORM_STREAK, parseIso } from './weather.js';
-import { isSafeKey, isPlain } from './phone-interactions.js';
+import { isSafeKey, isPlain, isHiddenChar, safeOwnerId } from './phone-interactions.js';
 import { estBadge, estTitle } from './ui-budget.js';
 import { tip, advGroup, setAdvBadge, resetBtn, getByPath, setByPath, countChanged, valuesEqual } from './ui-helpers.js';
-import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump, redactForAuthor, redactPathForAuthor, hiddenMysteryIds, recoveredBackupBannerHtml } from './ui-studio.js';
-import { openAiPropose, makeAlive, safeToast } from './ui-propose.js';
+import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump, redactForAuthor, redactPathForAuthor, containsPathSpoiler, hiddenMysteryIds, recoveredBackupBannerHtml } from './ui-studio.js';
+import { openAiPropose, makeAlive, safeProseText, safeToast } from './ui-propose.js';
 import { openStorySetup } from './ui-setup.js';
+import { openSeriesCarry } from './ui-series.js';
 
 const setupPendingOf = api => {
     try { return !!(api && typeof api.setupStatus === 'function' && api.setupStatus()?.pending); }
@@ -37,6 +39,59 @@ const APP_LIMIT_PATHS = [
     'apps.allowedFlags',
 ];
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+const CB_REDACTED = '[Hidden — spoiler-safe mystery]';
+const PHOTO_CB_PATHS = [
+    'photos.callbacks.enabled', 'photos.callbacks.groupChance', 'photos.callbacks.dmChance',
+    'photos.callbacks.socialChance', 'photos.callbacks.cooldownTurns', 'photos.callbacks.maxPicks',
+    'photos.callbacks.includeShared', 'photos.callbacks.includeMemes', 'photos.callbacks.minAgeTurns',
+    'photos.callbacks.allowUnusedBank', 'photos.callbacks.badge',
+];
+const PHOTO_CB_BOUNDS = Object.assign(Object.create(null), {
+    groupChance: [0, 1, false],
+    dmChance: [0, 1, false],
+    socialChance: [0, 1, false],
+    cooldownTurns: [0, 50, true],
+    maxPicks: [1, 3, true],
+    minAgeTurns: [0, 50, true],
+});
+const cbScalar = raw => (typeof raw === 'string' ? raw : (typeof raw === 'number' && Number.isFinite(raw) ? String(raw) : ''));
+const cbSafeText = (m, raw, s) => {
+    const str = cbScalar(raw);
+    if (!str) return '';
+    if (m && containsPathSpoiler(m, str, { includeSecretNames: true })) return CB_REDACTED;
+    return safeProseText(m, str, s);
+};
+const settingDefault = (api, key) => {
+    let def = getByPath(defsOf(api), key);
+    if (def === undefined && key && key.startsWith('photos.callbacks.')) {
+        def = getByPath(DEFAULT_PHOTO_CALLBACKS, key.slice(17));
+    }
+    return def;
+};
+const settingRestoreValue = (s, api, key) => {
+    if (key && key.startsWith('photos.callbacks.')) {
+        const ck = key.slice(17);
+        const norm = normalizeCallbackSettings(s && s.photos ? s.photos.callbacks : undefined);
+        if (hasOwn(norm, ck)) return norm[ck];
+        return getByPath(DEFAULT_PHOTO_CALLBACKS, ck) ?? '';
+    }
+    return getByPath(s, key) ?? settingDefault(api, key) ?? '';
+};
+function cbSenderOptions(m, s) {
+    if (!m || !isPlain(m.cast)) return [];
+    const out = [];
+    for (const [k, c] of Object.entries(m.cast)) {
+        if (!isSafeKey(k) || !isPlain(c) || c.pending || isHiddenChar(c) || c.hideFromMe === true) continue;
+        if (c.kind === 'entity' || c.kind === 'mystery' || c.kind === 'npc' || c.hasPhone === false || c.noPhoneContent === true) continue;
+        const id = (cbScalar(c.id) || k).trim();
+        if (!isSafeKey(id) || containsPathSpoiler(m, id, { includeSecretNames: true })) continue;
+        const lbl = cbSafeText(m, cbScalar(c.name) || id, s);
+        if (!lbl || lbl === CB_REDACTED) continue;
+        out.push([id, lbl]);
+    }
+    out.sort((a, b) => a[1].localeCompare(b[1]));
+    return out;
+}
 const POP_MODE_LABELS = Object.freeze({
     float: 'Floating window',
     compact: 'Compact (minimal chrome)',
@@ -196,6 +251,7 @@ export function apiSettingsHtml(s, api, { simple = false, openMap = null, hasCha
         ${chk(`<input type="checkbox" data-s="ai.search" ${ai.search ? 'checked' : ''}>`, 'Browser searches return in-story results', rst('ai.search'))}
       `, { changed: countChanged(s, D, advPaths), openMap, simple })}
       ${!hasChat ? `<h4>📲 Global Custom App Defaults</h4>${appsSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix, includeAppTokens: false })}
+      <h4>🧩 Card Opt-in Built-in Apps</h4><details class="phx-sec" data-dkey="api-optin-apps"><summary><b>Opt-in built-in apps</b> <small>Active card/group defaults (0 tokens)</small></summary><div data-optin-apps-host></div></details>
       <h4>🎨 Global Pictures &amp; Vision</h4>${picturesSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}
       <h4>⚡ Global Automations, Feeds &amp; Off-screen Life</h4>${automationsSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}
       <h4>🧠 Global Character Memories</h4>${memoriesSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}` : ''}
@@ -294,6 +350,7 @@ export function weatherSettingsHtml(s, api, { simple = false, openMap = null, ha
         ${fld(pfx, 'weather.units', 'Units', `<select class="text_pole" data-s="weather.units">${opt('C', w.units, '°C')}${opt('F', w.units, '°F')}</select>`, rst('weather.units'))}
         ${fld(pfx, 'weather.climate', 'Climate', `<select class="text_pole" data-s="weather.climate">${[['auto', 'Guess from the location'], ['temperate', 'Temperate'], ['coastal', 'Coastal / mild'], ['continental', 'Continental (cold winters)'], ['desert', 'Desert'], ['tropical', 'Tropical'], ['subarctic', 'Subarctic']].map(([v, l]) => opt(v, w.climate, l)).join('')}</select>`, rst('weather.climate'))}
         ${chk(`<input type="checkbox" data-s="weather.multiDayStorms" ${w.multiDayStorms ? 'checked' : ''}>`, 'Allow multi-day storms &amp; monsoons', `${tip(`Allows rain, storms, snow, and other inclement weather to persist for up to ${MAX_STORM_STREAK} consecutive days. When off, inclement weather never occurs on back-to-back days.`, { cost: '0 tokens' })} ${rst('weather.multiDayStorms')}`, { cls: 'phx-span2' })}
+        ${chk(`<input type="checkbox" data-s="weather.autoWeatherAlerts" ${w.autoWeatherAlerts === true ? 'checked' : ''}>`, 'Auto-create broadcast alerts for severe weather advisories', `${tip('Off by default. When enabled, warning and extreme Weather advisories are synced into zero-token broadcast alerts (idempotent). Manage active alerts in Plot → Immersion → Alerts.', { cost: '0 tokens' })} ${rst('weather.autoWeatherAlerts')}`, { cls: 'phx-span2' })}
         ${chk(`<input type="checkbox" data-s="weather.askStart" ${w.askStart !== false ? 'checked' : ''}>`, 'Ask for the story’s start date (MM-DD, 24 h time, weekday) when a chat has none', rst('weather.askStart'), { cls: 'phx-span2' })}
       </div>
       ${advGroup('weather-adv', 'Advanced forecast cadence & hemisphere', `
@@ -328,7 +385,7 @@ export function displaySettingsHtml(s, api, { simple = false, openMap = null, ha
         ${chk(`<input type="checkbox" data-s="liveReveal" ${s.liveReveal ? 'checked' : ''}>`, 'Live delivery (texts arrive one by one)', rst('liveReveal'))}
         ${chk(`<input type="checkbox" data-s="fx" ${s.fx ? 'checked' : ''}>`, 'Screen effects (rain, cracks, glitch, buzz)', rst('fx'))}
         ${chk(`<input type="checkbox" data-s="phoneLook.sounds" ${pl.sounds ? 'checked' : ''}>`, 'Phone UI sounds', `${tip('Plays subtle synthesized Web Audio tones for phone alerts and taps (off by default, no external audio files).')} ${rst('phoneLook.sounds')}`)}
-        ${chk(`<input type="checkbox" data-s="phoneLook.externalFonts" ${pl.externalFonts ? 'checked' : ''}>`, 'Allow external web fonts in themes', `${tip('Off by default for privacy and offline use. When off, themes use local and system font stacks only.')} ${rst('phoneLook.externalFonts')}`)}
+        ${chk(`<input type="checkbox" data-s="phoneLook.externalFonts" ${isExternalFontsEnabled(pl.externalFonts) ? 'checked' : ''}>`, 'Load external Google Fonts (open-source web fonts)', `${tip('On by default. Loads open-source Google Fonts (Plus Jakarta Sans, Playfair Display, Space Grotesk, Quicksand, and JetBrains Mono) for phones, custom apps, and theme previews. Turn off to use offline/local system fonts only.')} ${rst('phoneLook.externalFonts')}`)}
         ${fld(pfx, 'dateStamps', 'Date stamps between messages', `<select class="text_pole" data-s="dateStamps">${opt('both', s.dateStamps, 'Story day and date (Day 3 · Fri, Mar 6)')}${opt('day', s.dateStamps, 'Story day only (Day 3)')}${opt('date', s.dateStamps, 'Date only (when given)')}${opt('off', s.dateStamps, 'Off')}</select>`, rst('dateStamps'))}
         ${fld(pfx, 'defaultPov', 'Default phone (POV)', `<input class="text_pole" data-s="defaultPov" placeholder="auto" value="${esc(s.defaultPov || '')}">`, rst('defaultPov'))}
         ${fld(pfx, 'phoneLook.textSize', 'Phone text size <small>(1 = original)</small>', `<input class="text_pole" type="number" min="0.8" max="1.8" step="0.05" data-s="phoneLook.textSize" value="${esc(pl.textSize ?? 1.15)}">`, rst('phoneLook.textSize'))}
@@ -430,7 +487,16 @@ export function libraryDataHtml(s, api, { hasChat = true } = {}) {
       </div>
       <small class="phx-dim phx-break" data-bk-status style="display:block;margin-top:4px"></small>
     </div>` : '<div class="phx-note"><small>Open a chat to export, import, prune, or wipe chat-specific phone memory. The global library below can still be edited.</small></div>';
-    return `<div class="phx-lib-pane">${chatBox}
+    const seriesBox = `<div class="phx-sec" style="margin-bottom:10px" data-series-card>
+      <b>📖 Start next book / carry forward</b>
+      <small class="phx-dim" style="display:block">Export a clean multi-book snapshot (cast with permanent UIDs, world, themes, relationships, knowledge &amp; lore map, unresolved arcs, custom apps, and chosen library media) and import it into a fresh chat without message backlog or API keys.</small>
+      <div class="phx-row" style="margin-top:6px">
+        ${hasChat && m
+            ? '<button type="button" class="menu_button" data-ui="seriescarry" data-series-tab="export">📖 Start next book / carry forward</button><button type="button" class="menu_button phx-mini" data-ui="seriescarry" data-series-tab="import">⬆ Import / inspect snapshot</button>'
+            : '<button type="button" class="menu_button phx-mini" data-ui="seriescarry" data-series-tab="import">🔍 Inspect snapshot</button><small class="phx-dim">Open a chat to export or import a series snapshot.</small>'}
+      </div>
+    </div>`;
+    return `<div class="phx-lib-pane">${chatBox}${seriesBox}
       <h4>📚 Story-wide library</h4>
       <small>When a story mentions someone from the library, they join that chat’s phones with their details (portraits, colors, nicknames, groups).</small>
       <label>Library <select class="text_pole" data-lib>${opt('default', s.library === 'custom' ? 'custom' : 'default', 'Default (fresh: the AI detects everyone)')}${opt('custom', s.library === 'custom' ? 'custom' : 'default', 'Custom (edit or import below)')}</select></label>
@@ -654,6 +720,10 @@ export function picturesSettingsHtml(s, api, { simple = false, openMap = null, h
     const imgPaths = ['images.enabled', 'images.backend', 'images.approval', 'images.customUrl', 'images.customModel', 'images.customKey', 'images.size', 'images.perTurn', 'images.perDay', 'images.promptMode', 'images.style', 'images.negative', 'images.queue', ...IMAGE_USES.map(([v]) => `images.uses.${v}`)];
     const visPaths = ['vision.enabled', 'vision.source', 'vision.profileId', 'vision.customUrl', 'vision.customModel', 'vision.customKey'];
     const phPaths = ['photos.offerToAI', 'photos.maxOffered', 'photos.autoScan', 'photos.scope', 'photos.eventScope', 'photos.rollLibrary', 'imgBase', 'paths'];
+    const cb = normalizeCallbackSettings(ph.callbacks);
+    const m = (hasChat && api && api.state && api.state.memory) ? api.state.memory.mem : null;
+    const cbHasChat = !!(hasChat && m);
+    const cbSenders = cbHasChat ? cbSenderOptions(m, s) : [];
     return `<div data-settings-pane="pictures" style="margin-bottom:8px">
       ${advGroup('pic-gen', '🎨 Picture generation settings', `
         <small>Uses SillyTavern’s Image Generation extension or an OpenAI-compatible image endpoint. Off by default.</small>
@@ -700,6 +770,32 @@ export function picturesSettingsHtml(s, api, { simple = false, openMap = null, h
         ${fld(pfx, 'imgBase', 'Image base URL', `<input class="text_pole" data-s="imgBase" placeholder="(auto)" value="${esc(s.imgBase || '')}">`, rst('imgBase'))}
         <div class="phx-grid2">${Object.entries(s.paths || {}).map(([k, v]) => `<label>${esc(k)} <input class="text_pole" data-path="${esc(k)}" value="${esc(v)}"></label>`).join('')}</div>
       `, { changed: countChanged(s, D, phPaths), openMap, simple })}
+      ${advGroup('pic-callbacks', '↩ Photo-bank callbacks (throwbacks)', `
+        <small class="phx-dim">Occasionally nudges the phone AI to reuse eligible saved or shared photos via <code>[CALLBACK:…]</code> with <b>0 extra AI calls</b> (0 tokens when the roll misses; never triggers image generation). Respects <code>Offer existing photos to phone AI</code>, share gates, <code>never</code> lists, and spoiler boundaries.</small>
+        <div class="phx-grid2" style="margin-top:6px">
+          ${chk(`<input type="checkbox" data-s="photos.callbacks.enabled" ${cb.enabled ? 'checked' : ''}>`, 'Enable photo-bank callbacks', `${tip('Rolls for optional throwback photo nudges in group chats, DMs, outreach, off-screen life, and Social feeds. Requires Offer existing photos to phone AI.', { cost: '0 extra AI calls; 0 tokens on miss' })} ${rst('photos.callbacks.enabled')}`, { cls: 'phx-span2' })}
+          ${fld(pfx, 'photos.callbacks.groupChance', 'Group chat chance <small>(0–1)</small>', `<input class="text_pole" type="number" min="0" max="1" step="0.05" data-s="photos.callbacks.groupChance" value="${esc(cb.groupChance)}">`, `${tip('Probability (0 to 1) of offering callback candidates on a group-chat call.', { example: '0.25 = 25%' })} ${rst('photos.callbacks.groupChance')}`)}
+          ${fld(pfx, 'photos.callbacks.dmChance', 'DM / outreach chance <small>(0–1)</small>', `<input class="text_pole" type="number" min="0" max="1" step="0.05" data-s="photos.callbacks.dmChance" value="${esc(cb.dmChance)}">`, `${tip('Probability (0 to 1) of offering callback candidates on a DM or outreach call.', { example: '0.15 = 15%' })} ${rst('photos.callbacks.dmChance')}`)}
+          ${fld(pfx, 'photos.callbacks.socialChance', 'Social feed chance <small>(0–1)</small>', `<input class="text_pole" type="number" min="0" max="1" step="0.05" data-s="photos.callbacks.socialChance" value="${esc(cb.socialChance)}">`, `${tip('Probability (0 to 1) of offering public-only callback photos when refreshing Social.', { example: '0.3 = 30%' })} ${rst('photos.callbacks.socialChance')}`)}
+          ${fld(pfx, 'photos.callbacks.cooldownTurns', 'Cooldown (turns, 0–50)', `<input class="text_pole" type="number" min="0" max="50" step="1" data-s="photos.callbacks.cooldownTurns" value="${esc(cb.cooldownTurns)}">`, `${tip('Minimum turns before the same photo or surface is offered again. Recorded only when a callback is actually emitted.')} ${rst('photos.callbacks.cooldownTurns')}`)}
+          ${fld(pfx, 'photos.callbacks.maxPicks', 'Max candidates offered <small>(1–3)</small>', `<input class="text_pole" type="number" min="1" max="3" step="1" data-s="photos.callbacks.maxPicks" value="${esc(cb.maxPicks)}">`, `${tip('How many compact candidate lines to inject when a roll hits (1 to 3).', { cost: '1–3 short lines on hit' })} ${rst('photos.callbacks.maxPicks')}`)}
+          ${fld(pfx, 'photos.callbacks.minAgeTurns', 'Min photo age (turns, 0–50)', `<input class="text_pole" type="number" min="0" max="50" step="1" data-s="photos.callbacks.minAgeTurns" value="${esc(cb.minAgeTurns)}">`, `${tip('Skip photos sent more recently than this many turns ago so throwbacks feel earned.')} ${rst('photos.callbacks.minAgeTurns')}`)}
+          ${chk(`<input type="checkbox" data-s="photos.callbacks.includeShared" ${cb.includeShared ? 'checked' : ''}>`, 'Include photos shared with sender', `${tip('Lets characters call back photos they hold or received in past visible chats, not only photos they own.')} ${rst('photos.callbacks.includeShared')}`)}
+          ${chk(`<input type="checkbox" data-s="photos.callbacks.includeMemes" ${cb.includeMemes ? 'checked' : ''}>`, 'Include memes &amp; reactions', `${tip('Allows meme and reaction images from the photo bank alongside regular photos.')} ${rst('photos.callbacks.includeMemes')}`)}
+          ${chk(`<input type="checkbox" data-s="photos.callbacks.allowUnusedBank" ${cb.allowUnusedBank ? 'checked' : ''}>`, 'Allow unused bank photos', `${tip('Includes eligible saved bank photos that have not yet appeared in a chat thread.')} ${rst('photos.callbacks.allowUnusedBank')}`)}
+          ${chk(`<input type="checkbox" data-s="photos.callbacks.badge" ${cb.badge ? 'checked' : ''}>`, 'Show “↩ Throwback” badge', `${tip('Displays a subtle throwback chip (with optional original stamp) on rendered callback photos and Social posts.')} ${rst('photos.callbacks.badge')}`)}
+        </div>
+        <div class="phx-cb-box" data-cb-preview-box>
+          <div class="phx-row">
+            ${fld(pfx, 'cb-preview-sender', 'Sender', `<select class="text_pole" data-cb-sender="1"${cbHasChat ? '' : ' disabled'}>${cbHasChat ? `<option value="">(all eligible)</option>${cbSenders.map(([id, lbl]) => opt(id, '', lbl)).join('')}` : '<option value="">(open a chat)</option>'}</select>`)}
+            ${fld(pfx, 'cb-preview-mode', 'Mode', `<select class="text_pole" data-cb-mode="1"${cbHasChat ? '' : ' disabled'}>${opt('group', 'group', 'Group chat')}${opt('dm', 'group', 'DM')}${opt('social', 'group', 'Social (public)')}</select>`)}
+            ${fld(pfx, 'cb-preview-recipient', 'DM recipient <small>(DM mode)</small>', `<select class="text_pole" data-cb-recipient="1"${cbHasChat ? '' : ' disabled'}>${cbHasChat ? `<option value="">(none / unspecified)</option>${cbSenders.map(([id, lbl]) => opt(id, '', lbl)).join('')}` : '<option value="">(open a chat)</option>'}</select>`)}
+            <button type="button" class="menu_button phx-mini" data-ui="cbpreview"${cbHasChat ? '' : ' disabled title="Open a chat first"'}>🔍 Preview candidates</button>
+          </div>
+          <small class="phx-dim">${cbHasChat ? '0 AI calls · read-only preview (ignores surface cooldown and never records usage or mutates memory).' : 'Open a chat to preview eligible photo-bank callback candidates (0 AI calls).'}</small>
+          <div class="phx-cb-preview" data-cb-preview-out role="status" aria-live="polite" hidden></div>
+        </div>
+      `, { changed: countChanged(s, D, PHOTO_CB_PATHS), openMap, simple: false })}
     </div>`;
 }
 
@@ -847,12 +943,22 @@ export function syncSettingsContainer(wrap, api) {
     if (!wrap || !api || typeof wrap.querySelectorAll !== 'function') return;
     const s = api.S();
     const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    let normCb = null;
     wrap.querySelectorAll('[data-s]').forEach(el => {
-        const v = getByPath(s, el.dataset.s);
-        if (el.type === 'checkbox') el.checked = !!v;
-        else if (ae !== el) {
+        const key = el.dataset.s;
+        let v = getByPath(s, key);
+        if (key && key.startsWith('photos.callbacks.')) {
+            if (!normCb) normCb = normalizeCallbackSettings(s && s.photos ? s.photos.callbacks : undefined);
+            const ck = key.slice(17);
+            if (hasOwn(normCb, ck)) v = normCb[ck];
+        }
+        if (el.type === 'checkbox') {
+            el.checked = key === 'phoneLook.externalFonts' ? isExternalFontsEnabled(v)
+                : key === 'weather.autoWeatherAlerts' ? v === true
+                : !!v;
+        } else if (ae !== el) {
             if (el.dataset.sList === 'flags' && Array.isArray(v)) el.value = v.join(', ');
-            else if (el.dataset.s === 'phoneLook.popMode') el.value = POP_MODES.includes(v) ? v : (DEFAULT_PHONE_LOOK.popMode || 'float');
+            else if (key === 'phoneLook.popMode') el.value = POP_MODES.includes(v) ? v : (DEFAULT_PHONE_LOOK.popMode || 'float');
             else el.value = v ?? '';
         }
     });
@@ -1047,7 +1153,7 @@ export function applySettingSideEffects(key, api, wrap, { onPhoneLookChange = nu
         api.rebuildEngine(); api.decorateAll(); api.refreshPopout();
         if (typeof onPhoneLookChange === 'function') onPhoneLookChange(key);
     }
-    if (/^(phoneLinesVisible|historyLines|readReceipts|dateStamps|liveReveal|autoWeather|autoHackFx|flavorChats|fillerMode|imgBase|inline|showChip|inlineLast|enabled|narrator\.legacyTags|photos\.rollLibrary)$/.test(key)) {
+    if (/^(phoneLinesVisible|historyLines|readReceipts|dateStamps|liveReveal|autoWeather|autoHackFx|flavorChats|fillerMode|imgBase|inline|showChip|inlineLast|enabled|narrator\.legacyTags|photos\.rollLibrary|photos\.callbacks\.badge)$/.test(key)) {
         api.rebuildEngine(); api.decorateAll(); api.refreshPopout();
     }
     if (key === 'ai.pauseBackground' || /^feeds\.|^offscreenLife\.|^memories\.|^npcs\.offscreen|^events\.|^rules\.|^outreach\.|^automations\./.test(key)) {
@@ -1096,7 +1202,7 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
         if (t.dataset.s) {
             const key = t.dataset.s;
             const cur = getByPath(s, key);
-            const def = getByPath(defsOf(api), key);
+            const def = settingDefault(api, key);
             if (key === 'phoneLook.shortcut') {
                 if (!fromChange) {
                     syncShortcutHints(wrap, api, { pendingEl: t });
@@ -1155,7 +1261,7 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
             } else if (isNum && t.tagName !== 'SELECT') {
                 const raw = String(t.value ?? '').trim();
                 if (raw === '' || !Number.isFinite(Number(raw))) {
-                    if (fromChange) t.value = cur ?? def ?? '';
+                    if (fromChange) t.value = settingRestoreValue(s, api, key);
                     return true; // never coerce cleared number input to 0
                 }
                 v = Number(raw);
@@ -1165,6 +1271,14 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
                         const [min, max] = APP_LIMIT_BOUNDS[lk];
                         if (!fromChange && (v < min || v > max)) return true;
                         v = Math.max(min, Math.min(max, Math.round(v)));
+                        if (fromChange) t.value = String(v);
+                    }
+                } else if (key.startsWith('photos.callbacks.')) {
+                    const ck = key.slice(17);
+                    if (hasOwn(PHOTO_CB_BOUNDS, ck)) {
+                        const [min, max, isInt] = PHOTO_CB_BOUNDS[ck];
+                        if (!fromChange && (v < min || v > max)) return true;
+                        v = Math.max(min, Math.min(max, isInt ? Math.round(v) : v));
                         if (fromChange) t.value = String(v);
                     }
                 }
@@ -1227,9 +1341,7 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
         const t = e && e.target;
         if (!t || !t.dataset || !t.dataset.s || t.type !== 'number') return;
         if (String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value))) {
-            const cur = getByPath(api.S(), t.dataset.s);
-            const def = getByPath(defsOf(api), t.dataset.s);
-            t.value = cur ?? def ?? '';
+            t.value = settingRestoreValue(api.S(), api, t.dataset.s);
         }
     });
 
@@ -1282,6 +1394,8 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
             if (def === undefined && k.startsWith('apps.limits.')) def = getByPath(DEFAULT_APP_LIMITS, k.slice(12));
             if (def === undefined && k === 'apps.allowedFlags') def = [];
             if (def === undefined && k.startsWith('phoneLook.')) def = getByPath(DEFAULT_PHONE_LOOK, k.slice(10));
+            if (def === undefined && k.startsWith('photos.callbacks.')) def = getByPath(DEFAULT_PHOTO_CALLBACKS, k.slice(17));
+            if (def === undefined && k === 'weather.autoWeatherAlerts') def = false;
             if (def === undefined) return;
             const copy = def && typeof def === 'object' ? JSON.parse(JSON.stringify(def)) : def;
             const hasChat = !!(api.state && api.state.memory && api.state.memory.mem);
@@ -1484,6 +1598,186 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
             const epoch = api.state.chatEpoch;
             await api.askStoryStart({ force: true });
             if (api.state.chatEpoch === epoch && onRedraw) onRedraw();
+            return;
+        }
+        if (u === 'cbpreview') {
+            e.preventDefault();
+            if (b.disabled) return;
+            const box = b.closest('[data-cb-preview-box]') || wrap;
+            const out = box.querySelector('[data-cb-preview-out]');
+            const m0 = api.state && api.state.memory ? api.state.memory.mem : null;
+            if (!out) return;
+            out.hidden = false;
+            if (!m0) {
+                out.innerHTML = '<small class="phx-dim">Open a chat to preview eligible callback candidates.</small>';
+                return;
+            }
+            if (typeof api.previewCallbackCandidates !== 'function') {
+                out.innerHTML = '<small class="phx-dim">Callback preview is unavailable.</small>';
+                return;
+            }
+            const senderEl = box.querySelector('[data-cb-sender]');
+            const modeEl = box.querySelector('[data-cb-mode]');
+            const recEl = box.querySelector('[data-cb-recipient]');
+            const curS = api.S() || s;
+            const rawSender = senderEl ? String(senderEl.value || '').trim() : '';
+            const senderOpts = cbSenderOptions(m0, curS);
+            const allowedSenders = senderOpts.map(([id]) => id);
+            const senderLabels = new Map(senderOpts);
+            if (rawSender && !allowedSenders.includes(rawSender)) {
+                out.innerHTML = '<small class="phx-warn" data-cb-stale-sender>Selected sender is no longer available in this chat. Pick another sender and try again.</small>';
+                return;
+            }
+            const sender = rawSender;
+            const modeRaw = modeEl ? String(modeEl.value || 'group') : 'group';
+            const mode = (modeRaw === 'dm' || modeRaw === 'social') ? modeRaw : 'group';
+            const isPublic = mode === 'social';
+            const rawRec = recEl ? String(recEl.value || '').trim() : '';
+            const req = {
+                mode,
+                isPublic,
+                senders: sender ? [sender] : allowedSenders,
+            };
+            if (sender) req.sender = sender;
+            let audienceNote = 'Audience: public (Social).';
+            if (!isPublic) {
+                if (mode === 'group') {
+                    req.audience = allowedSenders;
+                    audienceNote = `Audience: all ${allowedSenders.length} visible eligible phone owner${allowedSenders.length === 1 ? '' : 's'}.`;
+                } else {
+                    if (rawRec && !allowedSenders.includes(rawRec)) {
+                        out.innerHTML = '<small class="phx-warn" data-cb-stale-recipient>Selected DM recipient is no longer available in this chat. Pick another recipient and try again.</small>';
+                        return;
+                    }
+                    if (rawRec && rawRec === sender) {
+                        out.innerHTML = '<small class="phx-warn" data-cb-same-recipient>Pick a DM recipient different from the sender.</small>';
+                        return;
+                    }
+                    if (rawRec) {
+                        req.audience = [rawRec];
+                        if (!sender) req.senders = allowedSenders.filter(id => id !== rawRec);
+                        audienceNote = `Audience: DM to ${senderLabels.get(rawRec) || rawRec}.`;
+                    } else {
+                        req.audience = [];
+                        audienceNote = 'Audience: none selected (private and never-gated photos fail closed; pick a DM recipient to preview a specific peer).';
+                    }
+                }
+            }
+            let res = null;
+            try {
+                res = api.previewCallbackCandidates(req);
+            } catch (err) {
+                out.innerHTML = `<small class="phx-warn">${esc(cbSafeText(m0, (err && cbScalar(err.message)) || 'Preview failed.', curS))}</small>`;
+                return;
+            }
+            const findCastByRef = byRaw => {
+                if (!byRaw || !m0.cast || !isPlain(m0.cast)) return null;
+                if (isSafeKey(byRaw) && hasOwn(m0.cast, byRaw) && isPlain(m0.cast[byRaw])) return m0.cast[byRaw];
+                const bySlug = safeOwnerId(byRaw);
+                if (!bySlug) return null;
+                for (const [ck, cv] of Object.entries(m0.cast)) {
+                    if (!isSafeKey(ck) || !isPlain(cv)) continue;
+                    if (safeOwnerId(ck) === bySlug || (typeof cv.id === 'string' && safeOwnerId(cv.id) === bySlug)) return cv;
+                }
+                return null;
+            };
+            const isHiddenCbRow = it => {
+                if (!isPlain(it)) return true;
+                if (it.hideFromMe === true || it.hidden === true || it.userHidden === true) return true;
+                const byRaw = cbScalar(it.by).trim();
+                if (byRaw) {
+                    const byChar = findCastByRef(byRaw);
+                    if (byChar && (isHiddenChar(byChar) || byChar.hideFromMe === true)) return true;
+                }
+                return false;
+            };
+            const cbRowKey = it => {
+                if (!isPlain(it)) return '';
+                const id = cbScalar(it.id).trim().toLowerCase();
+                if (!id) return '';
+                const byRaw = cbScalar(it.by).trim();
+                const by = safeOwnerId(byRaw) || byRaw.toLowerCase();
+                return `${id}\0${by}`;
+            };
+            const picks = (res && Array.isArray(res.picks)) ? res.picks : [];
+            const pool = (res && Array.isArray(res.pool)) ? res.pool : [];
+            const visPool = pool.filter(it => !isHiddenCbRow(it));
+            const visPicks = picks.filter(it => !isHiddenCbRow(it));
+            const allRows = pool.length ? visPool : visPicks;
+            const rawTotal = res ? res.total : undefined;
+            const hasTotal = rawTotal != null && (typeof rawTotal === 'number' || (typeof rawTotal === 'string' && rawTotal.trim() !== '')) && Number.isFinite(Number(rawTotal));
+            const distinctIds = new Set(allRows.map(it => cbScalar(it.id).trim().toLowerCase()).filter(Boolean)).size;
+            const droppedHidden = pool.length > visPool.length;
+            const total = (hasTotal && !droppedHidden) ? Math.max(0, Math.trunc(Number(rawTotal))) : distinctIds;
+            const pickKeys = new Set(visPicks.map(cbRowKey).filter(Boolean));
+            const rows = allRows.slice(0, 12);
+            const surf = (res && cbScalar(res.surface)) ? cbSafeText(m0, res.surface, curS) : mode;
+            const curCb = normalizeCallbackSettings(curS && curS.photos ? curS.photos.callbacks : undefined);
+            const offReasons = [];
+            if (curS && curS.photos && curS.photos.offerToAI === false) offReasons.push('Offer existing photos to phone AI is off');
+            if (!curCb.enabled) offReasons.push('Photo-bank callbacks are off');
+            const offNote = offReasons.length
+                ? `<small class="phx-warn" data-cb-off-note>Note: ${esc(offReasons.join(' and '))}; live AI calls will not offer callbacks.</small>`
+                : '';
+            const listHtml = rows.length ? rows.map(it => {
+                const rk = cbRowKey(it);
+                const isPick = !!(rk && pickKeys.has(rk));
+                const idTxt = cbSafeText(m0, it.id, curS);
+                const descTxt = cbSafeText(m0, cbScalar(it.desc) || 'Photo', curS);
+                const kindTxt = cbSafeText(m0, cbScalar(it.kind) || 'photo', curS);
+                const stampTxt = cbScalar(it.stamp) ? cbSafeText(m0, it.stamp, curS) : '';
+                const whereTxt = cbScalar(it.where) ? cbSafeText(m0, it.where, curS) : '';
+                let byTxt = '';
+                const byRaw = cbScalar(it.by).trim();
+                if (byRaw) {
+                    const byChar = findCastByRef(byRaw);
+                    byTxt = cbSafeText(m0, byChar ? (cbScalar(byChar.name) || byRaw) : byRaw, curS);
+                }
+                return `<div class="phx-cb-row" data-cb-row>
+                  ${isPick ? '<span class="phx-badge phx-badge-act">picked</span>' : ''}
+                  <code class="phx-wt-code">${esc(idTxt)}</code>
+                  <span class="phx-badge phx-badge-est">${esc(kindTxt)}</span>
+                  ${it.shared ? '<span class="phx-badge phx-badge-est">shared</span>' : ''}
+                  <small class="phx-break" style="flex:1">${esc(descTxt)}${byTxt ? ` · by ${esc(byTxt)}` : ''}${stampTxt ? ` · ${esc(stampTxt)}` : ''}${whereTxt ? ` · ${esc(whereTxt)}` : ''}</small>
+                </div>`;
+            }).join('') : '<small class="phx-dim">No eligible callback photos for this sender and mode.</small>';
+            const rowCountNote = allRows.length !== total ? ` (${esc(allRows.length)} candidate row${allRows.length === 1 ? '' : 's'})` : '';
+            const truncNote = allRows.length > rows.length
+                ? `<small class="phx-dim">Showing ${rows.length} of ${esc(allRows.length)} candidate rows (${esc(total)} distinct photo${total === 1 ? '' : 's'}).</small>`
+                : (total > rows.length ? `<small class="phx-dim">Showing ${rows.length} of ${esc(total)}.</small>` : '');
+            out.innerHTML = `${offNote}<div class="phx-row"><small><b>${esc(total)} eligible photo${total === 1 ? '' : 's'}</b>${rowCountNote} · ${esc(visPicks.length)} sampled pick${visPicks.length === 1 ? '' : 's'} · surface: <code>${esc(surf)}</code> · 0 AI calls</small></div><small class="phx-dim" data-cb-audience>${esc(audienceNote)}</small>${listHtml}${truncNote}`;
+            return;
+        }
+        if (u === 'seriescarry') {
+            if (b.disabled) return;
+            const m0 = api.state && api.state.memory ? api.state.memory.mem : null;
+            const chatId0 = m0 ? String(m0.chatId || '') : '';
+            let expectedEpoch = api.state ? api.state.chatEpoch : 0;
+            const tab = b.dataset.seriesTab === 'import' ? 'import' : (m0 ? 'export' : 'import');
+            b.disabled = true;
+            try {
+                const res = await openSeriesCarry(api, {
+                    tab,
+                    onImported: () => {
+                        const curM = api.state && api.state.memory ? api.state.memory.mem : null;
+                        if (curM === m0 && String(curM?.chatId || '') === chatId0) {
+                            expectedEpoch = api.state ? api.state.chatEpoch : expectedEpoch;
+                        }
+                    },
+                });
+                const curM = api.state && api.state.memory ? api.state.memory.mem : null;
+                const curEp = api.state ? api.state.chatEpoch : 0;
+                if (res && res.imported && curM === m0 && String(curM?.chatId || '') === chatId0 && curEp === expectedEpoch) {
+                    onSync();
+                    if (onRedraw) onRedraw();
+                }
+            } catch (err) {
+                const curM = api.state && api.state.memory ? api.state.memory.mem : null;
+                const curEp = api.state ? api.state.chatEpoch : 0;
+                if (curM === m0 && String(curM?.chatId || '') === chatId0 && curEp === expectedEpoch) {
+                    safeToast('error', (err && err.message) || err, api);
+                }
+            } finally { b.disabled = false; }
             return;
         }
         if (u === 'storysetup') {

@@ -13,7 +13,7 @@ const normNl = s => String(s == null ? '' : s).replace(/\r\n?/g, '\n');
 const cleanSlug = s => String(s || '').toLowerCase().replace(/['"]/g, '').replace(/[^a-z0-9]+/g, '').slice(0, 40);
 
 export const APP_SECTIONS = Object.freeze(['html', 'css', 'js']);
-export const VALID_KITS = Object.freeze(['forum', 'game', 'shop']);
+export const VALID_KITS = Object.freeze(['forum', 'game', 'shop', 'wiki', 'tracker', 'bookings']);
 export const MAX_APP_REVISIONS = 10;
 export const APP_PACKAGE_SCHEMA = 'phonesim-app/v1';
 export const MAX_APP_PACKAGE_BYTES = 1024 * 1024;
@@ -2317,13 +2317,21 @@ export function pruneOrphanAppHistory(m, slugFn = cleanSlug) {
 
 /* ---------- app export / import (.json) ---------- */
 
+function hasNonEmptyGate(obj) {
+    if (!isPlain(obj)) return false;
+    return (typeof obj.passphrase === 'string' && obj.passphrase.trim() !== '')
+        || (typeof obj.passphrase === 'number' && Number.isFinite(obj.passphrase))
+        || (typeof obj.passHash === 'string' && obj.passHash.trim() !== '');
+}
+
 function stripBoardPassphrases(boards) {
     if (!Array.isArray(boards)) return boards;
     return boards.map(b => {
-        if (!isPlain(b) || !hasOwn(b, 'passphrase')) return b;
+        if (!isPlain(b) || (!hasOwn(b, 'passphrase') && !hasOwn(b, 'passHash'))) return b;
         const cp = Object.assign({}, b);
-        if (typeof cp.passphrase === 'string' && cp.passphrase.trim()) cp.gated = true;
+        if (hasNonEmptyGate(cp)) cp.gated = true;
         delete cp.passphrase;
+        delete cp.passHash;
         return cp;
     });
 }
@@ -2338,11 +2346,26 @@ function buildDataTemplate(kit, data, includeData) {
     }
     if (kit === 'forum') {
         const boards = Array.isArray(clean.boards)
-            ? clean.boards.filter(isPlain).map(b => ({ id: String(b.id || ''), name: String(b.name || ''), about: String(b.about || ''), threads: [] }))
+            ? clean.boards.filter(isPlain).map(b => Object.assign(
+                { id: String(b.id || ''), name: String(b.name || ''), about: String(b.about || ''), threads: [] },
+                b.gated ? { gated: true } : {},
+            ))
             : [];
         return { boards };
     }
     if (kit === 'game') return { scores: [] };
+    if (kit === 'wiki') {
+        return {
+            entries: Array.isArray(clean.entries) ? clean.entries.filter(e => isPlain(e) && !e.by) : [],
+            categories: Array.isArray(clean.categories) ? clean.categories.filter(c => typeof c === 'string') : [],
+        };
+    }
+    if (kit === 'tracker') {
+        return { meters: Array.isArray(clean.meters) ? clean.meters.filter(isPlain) : [], logs: [] };
+    }
+    if (kit === 'bookings') {
+        return { services: Array.isArray(clean.services) ? clean.services.filter(isPlain) : [], bookings: [] };
+    }
     return null;
 }
 
@@ -2383,6 +2406,38 @@ function validateKitDataShape(kit, data) {
     if (hasOwn(data, 'scores') && data.scores !== undefined) {
         if (!Array.isArray(data.scores) || !data.scores.every(isPlain)) return 'Package "data.scores" must be an array of objects.';
     }
+    if (kit === 'wiki') {
+        if (hasOwn(data, 'entries') && data.entries !== undefined) {
+            if (!Array.isArray(data.entries) || !data.entries.every(isPlain)) return 'Package "data.entries" must be an array of objects.';
+        }
+        if (hasOwn(data, 'categories') && data.categories !== undefined) {
+            if (!Array.isArray(data.categories) || !data.categories.every(c => typeof c === 'string')) return 'Package "data.categories" must be an array of strings.';
+        }
+    }
+    if (kit === 'tracker') {
+        if (hasOwn(data, 'meters') && data.meters !== undefined) {
+            if (!Array.isArray(data.meters) || !data.meters.every(isPlain)) return 'Package "data.meters" must be an array of objects.';
+        }
+        if (hasOwn(data, 'logs') && data.logs !== undefined) {
+            if (!Array.isArray(data.logs) || !data.logs.every(isPlain)) return 'Package "data.logs" must be an array of objects.';
+        }
+        if (hasOwn(data, 'metersByOwner') && data.metersByOwner !== undefined) {
+            if (!isPlain(data.metersByOwner)) return 'Package "data.metersByOwner" must be an object.';
+            for (const [k, v] of Object.entries(data.metersByOwner)) {
+                if (BAD_KEYS.has(k) || (k in Object.prototype) || !isPlain(v)) {
+                    return 'Package "data.metersByOwner" entries must be plain objects with safe keys.';
+                }
+            }
+        }
+    }
+    if (kit === 'bookings') {
+        if (hasOwn(data, 'services') && data.services !== undefined) {
+            if (!Array.isArray(data.services) || !data.services.every(isPlain)) return 'Package "data.services" must be an array of objects.';
+        }
+        if (hasOwn(data, 'bookings') && data.bookings !== undefined) {
+            if (!Array.isArray(data.bookings) || !data.bookings.every(isPlain)) return 'Package "data.bookings" must be an array of objects.';
+        }
+    }
     return '';
 }
 
@@ -2409,7 +2464,10 @@ export function exportAppPackage(app, { includeData = false, includeState = fals
     const permissions = sanitizePermissions(app.permissions, { capabilities, allowAllow: false, offCaps: DEFAULT_OFF_CAPS });
     const warnings = scanAppWarnings({ html, css, js });
     const levers = isPlain(app.levers) ? sanitizeJsonClone(app.levers, { stripSecrets: true }) : {};
+    const hadLeverGate = hasNonEmptyGate(levers);
     if (hasOwn(levers, 'passphrase')) delete levers.passphrase;
+    if (hasOwn(levers, 'passHash')) delete levers.passHash;
+    if (hadLeverGate && kit === 'forum') levers.gated = true;
     if (!includeData && hasOwn(levers, 'activeIds')) levers.activeIds = '';
 
     const pkg = {

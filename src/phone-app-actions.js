@@ -11,7 +11,9 @@ import * as AM from './asset-manifest.js';
 import * as AB from './app-bridge.js';
 import * as V from './vault.js';
 import { newEvent } from './events.js';
-import { GAME_VARIANTS, ORDER_STATUSES, canTransitionOrderStatus } from './appkits.js';
+import { GAME_VARIANTS, ORDER_STATUSES, BOOKING_STATUSES, canTransitionOrderStatus } from './appkits.js';
+import * as PM from './phone-mechanics.js';
+import * as PEA from './phone-extra-apps.js';
 
 const {
     hasOwn, isPlain, isBadKey, isSafeKey, slugId, safeOwnerId, hash32,
@@ -28,6 +30,8 @@ export const HANDLED_PHX = new Set([
     'share', 'chat', 'contact', 'phone', 'mail', 'news', 'social',
     'forum', 'job', 'browser', 'work', 'note', 'calendar', 'weather',
     'photo', 'camera', 'refreshfeed', 'search', 'snap', 'postattach',
+    'snoop', 'burner', 'alert', 'clue',
+    'wallet', 'maps', 'voicememos', 'music', 'clock',
 ]);
 
 /* ------------------------------------------------------------------ Transient State & Utilities */
@@ -36,8 +40,13 @@ export function resetTransientAppState(state) {
     if (!state || typeof state !== 'object') return;
     state.unlockedNotes = Object.create(null);
     state.unlockedHidden = Object.create(null);
+    state.unlockedMemos = Object.create(null);
+    state.activeBurners = Object.create(null);
     state.liveCalls = Object.create(null);
+    PM.clearSnoopForState(state, '');
 }
+
+export const clearUnlockedMemos = PEA.clearUnlockedMemos;
 
 export function clearUnlockedNotes(state, ownerId = '') {
     if (!state || typeof state !== 'object') return;
@@ -66,10 +75,25 @@ function setHiddenUnlocked(state, ownerId, on) {
     else delete state.unlockedHidden[oid];
 }
 
-/** Clear transient unlocked notes, unlocked hidden photos, and live calls (including peer `cid`) for one POV (or all). */
-export function clearTransientForPov(state, ownerId = '') {
+/** Clear transient unlocked notes, hidden photos, memos, active burner, snoop session, and live calls for one POV (or all). */
+export function clearTransientForPov(state, ownerId = '', opts = {}) {
     if (!state || typeof state !== 'object') return false;
-    if (!ownerId) { resetTransientAppState(state); return false; }
+    const preserveSession = !!(isPlain(opts) && (
+        opts.preserveSnoopSession === true
+        || (typeof opts.nextPov === 'string' && opts.nextPov && PM.getSnoopSession(state, opts.nextPov))
+    ));
+    if (!ownerId) {
+        if (preserveSession) {
+            state.unlockedNotes = Object.create(null);
+            state.unlockedHidden = Object.create(null);
+            state.unlockedMemos = Object.create(null);
+            state.activeBurners = Object.create(null);
+            state.liveCalls = Object.create(null);
+            return PM.clearSnoopForState(state, '', { preserveSession: true });
+        }
+        resetTransientAppState(state);
+        return false;
+    }
     const oid = safeOwnerId(ownerId);
     if (!oid) return false;
     let hadUnlocked = false;
@@ -82,6 +106,9 @@ export function clearTransientForPov(state, ownerId = '') {
         if (state.unlockedHidden[oid]) hadUnlocked = true;
         delete state.unlockedHidden[oid];
     }
+    if (PEA.clearUnlockedMemos(state, oid)) hadUnlocked = true;
+    if (state.activeBurners && hasOwn(state.activeBurners, oid)) delete state.activeBurners[oid];
+    if (PM.clearSnoopForState(state, oid, { preserveSession })) hadUnlocked = true;
     if (state.liveCalls && typeof state.liveCalls === 'object') {
         if (hasOwn(state.liveCalls, oid)) delete state.liveCalls[oid];
         for (const k of Object.keys(state.liveCalls)) {
@@ -98,7 +125,8 @@ export function switchPovTransient(state, nextPov) {
     const prev = safeOwnerId(state.pop.pov);
     const next = safeOwnerId(nextPov);
     if (!prev || prev === next) return false;
-    clearTransientForPov(state, prev);
+    const enteringSnoop = !!(next && PM.getSnoopSession(state, next));
+    clearTransientForPov(state, prev, enteringSnoop ? { preserveSnoopSession: true } : undefined);
     state.pop.bypassLock = false;
     state.pop.extLocked = false;
     return true;
@@ -221,7 +249,9 @@ function hasPovSpoiler(host, m, audience, text, { isPublic = false } = {}) {
     if (!s.trim() || !m) return false;
     if (containsArcPremise(m, s)) return true;
     if (isPublic) {
-        return typeof host.hasPublicSpoiler === 'function' ? !!host.hasPublicSpoiler(m, s) : false;
+        if (typeof host.hasPublicSpoiler === 'function') return !!host.hasPublicSpoiler(m, s);
+        if (typeof host.containsHiddenSpoiler === 'function' && host.containsHiddenSpoiler(m, s, { includeSecretNames: true })) return true;
+        return EPI.detectSecretLeaks(s, m.cast || {}, { audience: [], isPublic: true }).length > 0;
     }
     if (typeof host.containsHiddenSpoiler === 'function' && host.containsHiddenSpoiler(m, s, { includeSecretNames: true })) return true;
     const aud = (Array.isArray(audience) ? audience : [audience]).map(safeOwnerId).filter(Boolean);
@@ -435,12 +465,119 @@ function safePhotoUrlFor(host, rowOrRef, pov, it = null) {
         if (e && typeof e.photoUrl === 'function' && ref) cand = e.photoUrl(ref, by, pov) || '';
     } catch (e) { /* ignore */ }
     for (const u of [cand, it && it.url, it && it.key]) {
-        if (typeof u !== 'string' || !u.trim()) continue;
-        if (!AB.isSafeRasterUrl(u, { origin, allowThumbnail: false })) continue;
-        const sw = PSH.safeWallpaper(u);
-        if (sw) return sw;
+        if (typeof u !== 'string') continue;
+        const trimmed = u.trim();
+        if (!trimmed || trimmed.length > 500) continue;
+        if (!AB.isSafeRasterUrl(trimmed, { origin, allowThumbnail: false })) continue;
+        const sw = PSH.safeWallpaper(trimmed);
+        if (sw && sw === trimmed) return sw;
     }
     return '';
+}
+
+/** Resolve a bare media ID or image ref into a validated, same-origin/relative raster URL (or `''`). */
+export function resolveSafeImgUrl(host, imgRef, pov, { allowThumbnail = true, verified = false, isPublic = false, allowHidden = false, allowDeleted = false } = {}) {
+    const r = resolveMediaRef(host, imgRef);
+    if (!r || r.blocked) return '';
+    const origin = hostOrigin(host);
+    const oid = safeOwnerId(pov);
+    if (!verified && !canViewerSeeImg(host, imgRef, oid, { isPublic, allowHidden, allowDeleted })) return '';
+    let cand = '';
+    try {
+        const e = typeof host.E === 'function' ? host.E() : null;
+        if (e && typeof e.photoUrl === 'function') cand = e.photoUrl(r.raw, oid, oid) || '';
+    } catch (e) { /* ignore */ }
+    const it = r.it;
+    const keyUrl = (it && typeof it.key === 'string' && it.key.trim())
+        ? (it.key.startsWith('/') || /^user\/images\//i.test(it.key) ? it.key : `/user/images/${it.key}`)
+        : '';
+    for (const u of [cand, it && it.url, keyUrl, it && it.key, r.mImg && r.mImg.url, r.raw]) {
+        if (typeof u !== 'string') continue;
+        const trimmed = u.trim();
+        if (!trimmed || trimmed.length > 500) continue;
+        if (!AB.isSafeRasterUrl(trimmed, { origin, allowThumbnail })) continue;
+        const sw = PSH.safeWallpaper(trimmed);
+        if (sw && sw === trimmed) return sw;
+    }
+    return '';
+}
+
+function deviceStateFor(host, m, oid) {
+    if (host && typeof host.shellHost === 'function') {
+        return PSH.getDeviceStateWith(host.shellHost(), oid);
+    }
+    const raw = (m && oid && isPlain(m.deviceState) && hasOwn(m.deviceState, oid)) ? m.deviceState[oid] : null;
+    return PSH.normalizeDeviceState(raw, oid);
+}
+
+function isBaseAppLockedForSnoop(host, m, oid, appIds, dev = null) {
+    if (!m || !oid || !isSnooping(host && host.state)) return false;
+    const d = dev || deviceStateFor(host, m, oid);
+    const list = Array.isArray(appIds) ? appIds : [appIds];
+    for (const id of list) {
+        if (typeof id === 'string' && id.trim() && PM.isAppLockedForSnoop(m, host.state, oid, id.trim(), { device: d })) return true;
+    }
+    return false;
+}
+
+function resolveOutgoingBurner(host, m, pov, channel, explicitBurnerId) {
+    if (explicitBurnerId === '' || explicitBurnerId === false || explicitBurnerId === null) {
+        return { use: false, ok: true, ident: null };
+    }
+    const snooping = isSnooping(host && host.state);
+    let bid = '';
+    if (explicitBurnerId !== undefined) {
+        if (typeof explicitBurnerId !== 'string') return { use: true, ok: false, ident: null, error: 'Invalid burner.' };
+        bid = explicitBurnerId.trim();
+        if (!bid) return { use: true, ok: false, ident: null, error: 'Invalid burner.' };
+    } else {
+        bid = PM.getSelectedBurnerId(host && host.state, pov, m);
+        if (!bid) return { use: false, ok: true, ident: null };
+    }
+    const ident = PM.resolveBurnerIdentity(m, pov, bid, { channel, snooping });
+    if (!ident || !ident.ok) {
+        return { use: true, ok: false, ident: null, error: (ident && ident.error) || 'Burner unavailable.' };
+    }
+    return { use: true, ok: true, ident };
+}
+
+function buildExtCtx(host, pov, snap = null, opts = {}) {
+    const o = isPlain(opts) ? opts : {};
+    const m = host.mem();
+    const oid = safeOwnerId(pov);
+    const s = snap || capturePop(host, oid);
+    const notesId = (typeof o.notesAppId === 'string' && o.notesAppId.trim()) ? o.notesAppId.trim() : appIdForType(host, 'notes', 'notes');
+    const galleryId = (typeof o.galleryAppId === 'string' && o.galleryAppId.trim()) ? o.galleryAppId.trim() : appIdForType(host, 'gallery', 'gallery');
+    const ph = (m && oid && isPlain(m.phones) && hasOwn(m.phones, oid) && isPlain(m.phones[oid])) ? m.phones[oid] : null;
+    const legacyNotes = (ph && isPlain(ph.feeds) && hasOwn(ph.feeds, notesId) && Array.isArray(ph.feeds[notesId])) ? ph.feeds[notesId] : [];
+    const snoop = PM.getSnoopSession(host && host.state, oid);
+    const snoopViewer = snoop ? safeOwnerId(snoop.viewerId) : '';
+    const spoilerAud = snoopViewer ? [snoopViewer] : [oid];
+    const hasSpoiler = t => hasPovSpoiler(host, m, spoilerAud, t, { isPublic: false });
+    const dev = deviceStateFor(host, m, oid);
+    const sh = (host && typeof host.shellHost === 'function') ? host.shellHost() : { state: host && host.state, mem: () => m };
+    const isLocked = typeof o.isLocked === 'boolean' ? o.isLocked : PSH.isPopLockedWith(sh, oid);
+    const passLocked = typeof o.passLocked === 'boolean' ? o.passLocked : !!(isLocked && dev.passcode);
+    return {
+        post: msg => postIfSamePop(host, s, msg),
+        hasSpoiler,
+        hasPublicSpoiler: t => hasPovSpoiler(host, m, [], t, { isPublic: true }),
+        hasAudienceSpoiler: (aud, t) => hasPovSpoiler(host, m, aud, t, { isPublic: false }),
+        hasViewerSpoiler: (vid, t) => hasPovSpoiler(host, m, [vid], t, { isPublic: false }),
+        canSeeImg: (ref, vid, imgOpts) => canViewerSeeImg(host, ref, vid || oid, { isPublic: !!(imgOpts && imgOpts.isPublic), asSender: true }),
+        canSeePublicImg: (ref, vid) => canViewerSeeImg(host, ref, vid || oid, { isPublic: true, asSender: true }),
+        resolveImgUrl: (ref, vid) => resolveSafeImgUrl(host, ref, vid || oid),
+        resolveValidPeer: raw => resolveValidPeer(host, m, oid, raw, { requireCast: true }),
+        mergeStoryGroups,
+        legacyNotes,
+        notesAppId: notesId,
+        galleryAppId: galleryId,
+        isVoiceMemosEnabled: PEA.isOptInAppEnabled('voicememos', host, oid),
+        isLocked,
+        passLocked,
+        seedBlock: typeof o.seedBlock === 'string' ? o.seedBlock : '',
+        projectMemo: (memo, unlocked) => PEA.publicVoiceMemoFor(memo, { snooping: true, snoopUnlocked: !!unlocked, hasSpoiler, m }),
+    };
 }
 
 function isHiddenCastRef(m, raw) {
@@ -576,6 +713,14 @@ function validateAnonHandle(host, m, raw, { requested = false, allowAnon = true 
     const lib = host && typeof host.library === 'function' ? host.library() : null;
     if (lib && Array.isArray(lib.characters)) {
         for (const c of lib.characters) if (isPlain(c) && checkChar(c.id, c)) return { ok: false, error: 'Anonymous handle cannot match a character.' };
+    }
+    if (m && Array.isArray(m.burners)) {
+        for (const b of m.burners) {
+            if (!isPlain(b)) continue;
+            if (collides(b.handle) || collides(b.email) || collides(b.number) || collides(b.secretName)) {
+                return { ok: false, error: 'Anonymous handle cannot match a character.' };
+            }
+        }
     }
     return { ok: true, handle: h };
 }
@@ -733,6 +878,29 @@ export function handleDeviceStateMsg(host, d) {
     const pov = safeOwnerId(host.state && host.state.pop && host.state.pop.pov);
     if (!m || !pov || !isPlain(d)) return null;
     const sh = host.shellHost();
+    const snoop = PM.getSnoopSession(host.state, pov);
+    if (snoop) {
+        const cur = deviceStateFor(host, m, pov);
+        const hasHiddenAlerts = Array.isArray(m.alerts) && m.alerts.some(a => isPlain(a) && a.active !== false && a.hideFromMe !== true && a.showOnLock === false);
+        const syncIfNeeded = wantRef => {
+            if (sh && typeof sh.syncChrome === 'function' && (!wantRef || !(typeof sh.isPopoutOpen === 'function' && sh.isPopoutOpen()))) {
+                sh.syncChrome(pov);
+            }
+        };
+        if (isPlain(d.patch) && d.patch.locked === false) {
+            const wantRef = !!(cur.passcode || cur.dnd || hasHiddenAlerts) || d.refresh !== false;
+            if (host.state && host.state.pop) host.state.pop.bypassLock = false;
+            const sr = PM.handleSnoopMessage(host, { phx: 'snoop', op: 'unlockDevice', code: d.code, refresh: wantRef }, pov, buildExtCtx(host, pov));
+            if (sr && sr.ok) syncIfNeeded(wantRef);
+        } else if (isPlain(d.patch) && d.patch.locked === true) {
+            const had = clearTransientForPov(host.state, pov, { preserveSnoopSession: true });
+            if (host.state && host.state.pop) host.state.pop.bypassLock = false;
+            const wantRef = !!(cur.passcode || had) || d.refresh !== false;
+            if (wantRef) host.refreshPopout();
+            syncIfNeeded(wantRef);
+        }
+        return null;
+    }
     const wasLocked = PSH.isPopLockedWith(sh, pov);
     const tid = (!wasLocked && isPlain(d.block) && typeof d.block.cid === 'string') ? safeOwnerId(d.block.cid) : '';
     const wasBlocked = (tid && tid !== pov) ? isContactBlocked(m, pov, tid) : false;
@@ -754,7 +922,19 @@ export async function handlePhotoView(host, d) {
     const m = host.mem();
     const pov = safeOwnerId(host.state && host.state.pop && host.state.pop.pov);
     if (!m || !pov || !isPlain(d)) return { ok: false };
-    if (isSnooping(host.state)) return { ok: true, snooping: true, skipped: true };
+    if (isSnooping(host.state)) {
+        const snoop = PM.getSnoopSession(host.state, pov);
+        if (snoop && snoop.leaveTrace === true) {
+            const target = [d.id, d.key, d.src].find(x => typeof x === 'string' && x.trim())?.trim() || '';
+            const galLocked = isBaseAppLockedForSnoop(host, m, pov, [appIdForType(host, 'gallery', 'gallery'), 'gallery']);
+            if (target && !isBadKey(target) && canViewerSeeImg(host, target, pov, { allowHidden: !galLocked && snoop.unlockedHidden === true, allowDeleted: !galLocked && snoop.allowDeleted === true })) {
+                PM.recordSnoopLog(m, { targetId: pov, viewerId: snoop.viewerId, kind: 'view', detail: 'Viewed a photo', caughtRisk: 'low' }, { clock: m.clock });
+                host.saveMemory();
+                return { ok: true, snooping: true, skipped: true, logged: true };
+            }
+        }
+        return { ok: true, snooping: true, skipped: true };
+    }
     const target = [d.id, d.key, d.src].find(x => typeof x === 'string' && x.trim())?.trim() || '';
     if (!target || isBadKey(target)) return { ok: false };
     if (!canViewerSeeImg(host, target, pov, { allowHidden: isHiddenUnlocked(host.state, pov), allowDeleted: true })) {
@@ -825,34 +1005,66 @@ function passHashOf(obj) {
     const rawHash = typeof obj.passHash === 'string' ? obj.passHash.trim().toLowerCase() : '';
     return PASS_HASH_RE.test(rawHash) ? rawHash : '';
 }
+function isGateMarked(obj) {
+    if (!isPlain(obj)) return false;
+    return !!(obj.gated === true
+        || (typeof obj.passphrase === 'string' && obj.passphrase.trim())
+        || (typeof obj.passphrase === 'number' && Number.isFinite(obj.passphrase))
+        || (typeof obj.passHash === 'string' && obj.passHash.trim()));
+}
 
-/** Strip plaintext passphrases from forum kit apps before embedding into `srcdoc` (preserving trimmed FNV-1a `passHash`). */
-export function sanitizeKitAppsForRender(appsRes) {
+/** Strip plaintext passphrases from forum kit apps and scope per-owner kit data before embedding into `srcdoc`. */
+export function sanitizeKitAppsForRender(appsRes, opts = {}) {
     if (!isPlain(appsRes) || !Array.isArray(appsRes.customApps)) return appsRes;
+    const ownerId = (isPlain(opts) && hasOwn(opts, 'ownerId') && opts.ownerId) ? safeOwnerId(opts.ownerId) : '';
     let changed = false;
     const customApps = appsRes.customApps.map(app => {
-        if (!isPlain(app) || app.kit !== 'forum') return app;
+        if (!isPlain(app)) return app;
+        if ((app.kit === 'bookings' || app.kit === 'tracker' || app.kit === 'shop') && isPlain(app.data)) {
+            const dt = Object.assign({}, app.data);
+            let mod = false;
+            if (Array.isArray(dt.orders)) { dt.orders = ownerId ? dt.orders.filter(o => isPlain(o) && o.by === ownerId) : []; mod = true; }
+            if (Array.isArray(dt.bookings)) { dt.bookings = ownerId ? dt.bookings.filter(b => isPlain(b) && b.by === ownerId) : []; mod = true; }
+            if (Array.isArray(dt.logs)) { dt.logs = dt.logs.filter(l => isPlain(l) && (!l.by || (ownerId && l.by === ownerId))); mod = true; }
+            if (isPlain(dt.metersByOwner)) {
+                const mine = (ownerId && hasOwn(dt.metersByOwner, ownerId) && isPlain(dt.metersByOwner[ownerId])) ? dt.metersByOwner[ownerId] : null;
+                dt.metersByOwner = mine ? { [ownerId]: PI.safeCopy(mine) } : {};
+                mod = true;
+            }
+            if (mod) { changed = true; return Object.assign({}, app, { data: dt }); }
+            return app;
+        }
+        if (app.kit !== 'forum') return app;
         let next = app;
-        if (isPlain(app.levers) && hasOwn(app.levers, 'passphrase')) {
-            const lv = Object.assign({}, app.levers);
-            const trimmed = typeof app.levers.passphrase === 'string' ? app.levers.passphrase.trim() : '';
-            delete lv.passphrase;
-            if (trimmed) lv.passHash = hash32(trimmed.toLowerCase());
-            next = Object.assign({}, next, { levers: lv });
+        const needsGateClean = obj => isPlain(obj) && (
+            hasOwn(obj, 'passphrase')
+            || (hasOwn(obj, 'passHash') && typeof obj.passHash === 'string' && obj.passHash.trim() && (!obj.gated || !PASS_HASH_RE.test(obj.passHash.trim())))
+        );
+        const cleanGateObj = obj => {
+            const cp = Object.assign({}, obj);
+            const trimmed = typeof obj.passphrase === 'string' ? obj.passphrase.trim() : '';
+            const numPass = typeof obj.passphrase === 'number' && Number.isFinite(obj.passphrase);
+            delete cp.passphrase;
+            if (trimmed) {
+                cp.passHash = hash32(trimmed.toLowerCase());
+                cp.gated = true;
+            } else if (numPass) {
+                cp.gated = true;
+            }
+            if (typeof cp.passHash === 'string' && cp.passHash.trim()) {
+                const rh = cp.passHash.trim().toLowerCase();
+                cp.gated = true;
+                if (PASS_HASH_RE.test(rh)) cp.passHash = rh;
+                else delete cp.passHash;
+            }
+            return cp;
+        };
+        if (needsGateClean(app.levers)) {
+            next = Object.assign({}, next, { levers: cleanGateObj(app.levers) });
             changed = true;
         }
-        if (isPlain(app.data) && Array.isArray(app.data.boards) && app.data.boards.some(b => isPlain(b) && hasOwn(b, 'passphrase'))) {
-            const boards = app.data.boards.map(b => {
-                if (!isPlain(b) || !hasOwn(b, 'passphrase')) return b;
-                const cp = Object.assign({}, b);
-                const trimmed = typeof b.passphrase === 'string' ? b.passphrase.trim() : '';
-                delete cp.passphrase;
-                if (trimmed) {
-                    cp.passHash = hash32(trimmed.toLowerCase());
-                    cp.gated = true;
-                }
-                return cp;
-            });
+        if (isPlain(app.data) && Array.isArray(app.data.boards) && app.data.boards.some(needsGateClean)) {
+            const boards = app.data.boards.map(b => (needsGateClean(b) ? cleanGateObj(b) : b));
             next = Object.assign({}, next, { data: Object.assign({}, app.data, { boards }) });
             changed = true;
         }
@@ -864,15 +1076,20 @@ export function sanitizeKitAppsForRender(appsRes) {
 /** Return prompt-safe copies of kit `levers` and `data` with passphrases, hashes, orders, and anon author fields removed. */
 export function stripKitForPrompt(kit, levers, data) {
     const lv = isPlain(levers) ? Object.assign({}, levers) : {};
+    const lvGated = isGateMarked(lv);
     delete lv.passphrase;
     delete lv.passHash;
+    if (lvGated && kit === 'forum') lv.gated = true;
     const dataSummary = isPlain(data) ? Object.assign({}, data) : {};
     delete dataSummary.orders;
+    delete dataSummary.bookings;
+    delete dataSummary.logs;
+    delete dataSummary.metersByOwner;
     if (Array.isArray(dataSummary.boards)) {
         dataSummary.boards = dataSummary.boards.map(b => {
             if (!isPlain(b)) return b;
             const cp = Object.assign({}, b);
-            const isGated = !!(cp.gated || passHashOf(cp));
+            const isGated = isGateMarked(cp) || !!passHashOf(cp);
             delete cp.passphrase;
             delete cp.passHash;
             if (isGated && kit === 'forum') cp.gated = true;
@@ -969,15 +1186,43 @@ export function filterBlockedEventApps(m, apps, ev) {
     return out;
 }
 
-/** Apply Phase 6B extensions inside `onKitAction` (anon forum posts/tags/pin/gates, game variant, shop order status). */
+/** Apply kit extensions inside `onKitAction` (anon/burner forum posts, gates, game variant, shop orders, wiki, tracker, bookings). */
+function isPlainPayload(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    const pr = Object.getPrototypeOf(v);
+    if (pr === null || pr === Object.prototype) return true;
+    return Object.getPrototypeOf(pr) === null
+        && hasOwn(pr, 'constructor')
+        && typeof pr.constructor === 'function'
+        && Object.prototype.toString.call(v) === '[object Object]';
+}
+
 export function applyKitActionExtra(host, pov, p, d, x, data) {
     const m = host.mem();
-    if (!isPlain(p) || p.disabled) return { handled: true, ok: false };
+    const oid = safeOwnerId(pov);
+    if (!isPlain(p) || p.disabled || !oid || !isPlainPayload(d) || !isPlainPayload(x) || !isPlain(data)) {
+        return { handled: true, ok: false, paidVia: '' };
+    }
+    const rawDApp = (typeof d.appId === 'string' && d.appId.trim()) ? d.appId.trim() : '';
+    const rawPApp = (typeof p.id === 'string' && p.id.trim()) ? p.id.trim() : '';
+    const dKey = rawDApp ? AB.normalizeAppId(rawDApp) : '';
+    const pKey = rawPApp ? AB.normalizeAppId(rawPApp) : '';
+    const pIsAtD = !!(m && isPlain(m.appProfiles) && dKey && hasOwn(m.appProfiles, dKey) && m.appProfiles[dKey] === p);
+    const appKeyMismatch = (!!rawDApp && !dKey) || (!!rawPApp && !pKey)
+        || (!!dKey && !!pKey && dKey !== pKey && !(dKey === `x-${pKey}` && pIsAtD));
+    const kitAppKey = appKeyMismatch ? '' : (dKey || pKey);
+    if (PM.getSnoopSession(host && host.state, oid)) {
+        return { handled: true, ok: false, paidVia: '', error: 'Apps are read-only while snooping.' };
+    }
+    if (isBaseAppLockedForSnoop(host, m, oid, [kitAppKey, dKey, pKey])) {
+        return { handled: true, ok: false, locked: true, paidVia: '', error: 'Unlock this app first.' };
+    }
     if (d.kind === 'order' && x.op === 'status') {
-        const oid = cleanId(x.orderId || x.id, 64);
+        if (p.kit !== 'shop' || appKeyMismatch) return { handled: true, ok: false };
+        const ordId = cleanId(x.orderId || x.id, 64);
         const nextSt = cleanLine(x.status, 40).toLowerCase();
-        if (!oid || !ORDER_STATUSES.includes(nextSt) || !Array.isArray(data.orders)) return { handled: true, ok: false };
-        const ord = data.orders.find(o => isPlain(o) && String(o.id || '') === oid && o.by === pov);
+        if (!ordId || !ORDER_STATUSES.includes(nextSt) || !Array.isArray(data.orders)) return { handled: true, ok: false };
+        const ord = data.orders.find(o => isPlain(o) && String(o.id || '') === ordId && o.by === oid);
         if (!ord || !canTransitionOrderStatus(ord.status, nextSt)) return { handled: true, ok: false };
         ord.status = nextSt;
         host.saveMemory();
@@ -985,50 +1230,96 @@ export function applyKitActionExtra(host, pov, p, d, x, data) {
         return { handled: true, ok: true };
     }
     if (d.kind === 'post') {
+        if (appKeyMismatch) return { handled: true, ok: false };
         const allowAnon = !(isPlain(p.levers) && p.levers.allowAnon === false);
         const wantsAnon = (hasOwn(x, 'anon') && x.anon !== false && x.anon != null)
             || (hasOwn(x, 'anonHandle') && x.anonHandle !== '' && x.anonHandle != null);
         const vr = validateAnonHandle(host, m, x.anonHandle, { requested: wantsAnon, allowAnon });
         if (!vr.ok) return { handled: true, ok: false };
         const anonHandle = vr.handle;
+        const rawBid = hasOwn(x, 'burnerId') ? x.burnerId : (hasOwn(d, 'burnerId') ? d.burnerId : undefined);
+        const brn = (!anonHandle || rawBid !== undefined)
+            ? resolveOutgoingBurner(host, m, oid, 'forum', rawBid)
+            : { use: false, ok: true, ident: null };
+        if (!brn.ok) return { handled: true, ok: false, error: brn.error };
         const boardId = cleanLine(x.board, 64);
         if (!boardId || isBadKey(boardId)) return { handled: true, ok: false };
         const boards = Array.isArray(data.boards) ? data.boards : [];
         const bIdx = boards.findIndex(z => isPlain(z) && z.id === boardId);
         if (bIdx < 0) return { handled: true, ok: false };
         const b = boards[bIdx];
-        const appKey = AB.normalizeAppId(d.appId || p.id || '');
+        const appKey = kitAppKey;
         const appHash = passHashOf(p.levers);
+        const appGated = isGateMarked(p.levers);
         const bHash = passHashOf(b);
-        const isGated = !!(appHash || bHash || b.gated);
+        const bGated = isGateMarked(b);
+        const isGated = !!(appHash || appGated || bHash || bGated);
         const bUnlockKey = bHash ? `b:${b.id != null && String(b.id) !== '' ? String(b.id) : String(bIdx)}:${bHash}` : '';
         const hasUnlocked = uid => {
+            if (appGated && !appHash) return false;
+            if (bGated && !bHash) return false;
             const ph = (m && isPlain(m.phones) && hasOwn(m.phones, uid)) ? m.phones[uid] : null;
             const st = (ph && isPlain(ph.appState) && appKey && hasOwn(ph.appState, appKey)) ? ph.appState[appKey] : null;
             const list = (isPlain(st) && Array.isArray(st.unlockedBoards)) ? st.unlockedBoards.map(String) : [];
             if (appHash && !list.includes(`app:${appHash}`)) return false;
-            if (b.gated && !bHash) return false;
             if (bHash && !list.includes(bUnlockKey)) return false;
             return true;
         };
-        if (isGated && !hasUnlocked(pov)) return { handled: true, ok: false };
+        if (isGated && !hasUnlocked(oid)) return { handled: true, ok: false };
         let knowers = ['public'];
         if (isGated) {
             const unlockedIds = Object.keys((m && isPlain(m.phones)) ? m.phones : {})
                 .map(safeOwnerId)
                 .filter(uid => uid && hasUnlocked(uid) && !(m && isPlain(m.cast) && hasOwn(m.cast, uid) && isHiddenChar(m.cast[uid])));
-            if (anonHandle) {
+            if (brn.use) {
+                const others = unlockedIds.filter(uid => uid !== oid);
+                knowers = others.length ? others : ['narrator'];
+            } else if (anonHandle) {
                 knowers = unlockedIds.length > 1 ? unlockedIds : ['narrator'];
             } else {
-                knowers = unlockedIds.length ? [...new Set([pov, ...unlockedIds])] : [pov];
+                knowers = unlockedIds.length ? [...new Set([oid, ...unlockedIds])] : [oid];
             }
         }
         const tags = Array.isArray(x.tags)
-            ? [...new Set(x.tags.map(t => cleanLine(String(t || '').replace(/^#+/, ''), 20)).filter(Boolean))].slice(0, 5)
+            ? [...new Set(x.tags.filter(t => typeof t === 'string').map(t => cleanLine(t.replace(/^#+/, ''), 20)).filter(Boolean))].slice(0, 5)
             : [];
         const sample = `${typeof x.title === 'string' ? x.title : ''}\n${typeof x.text === 'string' ? x.text : ''}\n${tags.join(' ')}`;
-        const aud = isGated ? (knowers.includes('narrator') ? [pov] : knowers) : [];
+        const aud = isGated ? (knowers.includes('narrator') ? [oid] : knowers) : [];
         if (hasPovSpoiler(host, m, aud, sample, { isPublic: !isGated })) return { handled: true, ok: false };
+        if (brn.use) {
+            const threadId = cleanLine(x.thread, 64);
+            const title = cleanLine(x.title, 120);
+            const text = cleanText(x.text, 2000);
+            if (!threadId || isBadKey(threadId)) return { handled: true, ok: false };
+            if (!Array.isArray(b.threads)) b.threads = [];
+            let th = b.threads.find(z => isPlain(z) && z.id === threadId);
+            if (!th) {
+                if (!title) return { handled: true, ok: false };
+                const thBase = Object.assign({ id: threadId, title, posts: [] }, tags.length ? { tags } : {}, x.pinned === true ? { pinned: true } : {});
+                const thApp = PM.applyBurnerToPost(thBase, brn.ident);
+                if (!thApp || !thApp.item) return { handled: true, ok: false };
+                th = thApp.item;
+                b.threads.push(th);
+                if (b.threads.length > 60) b.threads = b.threads.slice(-60);
+            }
+            if (!Array.isArray(th.posts)) th.posts = [];
+            const shownTitle = title || String(th.title || '');
+            const storyText = `${brn.ident.handle} ${x.newThread === true ? 'started a thread' : 'replied'} on ${p.label || 'the board'} (“${shownTitle}”): "${text.slice(0, 140)}".`;
+            const postApp = PM.applyBurnerToPost({ text, time: 'now' }, brn.ident, {
+                storyText, knowers, kind: 'act', minor: p.feedsStory !== 'story',
+            });
+            if (!postApp || !postApp.item) return { handled: true, ok: false };
+            if (text) {
+                th.posts.push(postApp.item);
+                if (th.posts.length > 100) th.posts = th.posts.slice(-100);
+            }
+            if (p.feedsStory !== 'off' && postApp.story && typeof host.queueStory === 'function') {
+                host.queueStory(postApp.story);
+            }
+            host.saveMemory();
+            host.rebuildEngine();
+            return { handled: true, ok: true, burner: true, anonHandle: postApp.item.by, tags, pinned: x.pinned === true, knowers, isGated };
+        }
         return { handled: false, anonHandle, tags, pinned: x.pinned === true, knowers, isGated };
     }
     if (d.kind === 'score') {
@@ -1037,30 +1328,225 @@ export function applyKitActionExtra(host, pov, p, d, x, data) {
         return { handled: false, game: GAME_VARIANTS.includes(g) ? g : 'tap' };
     }
     if (d.kind === 'order') {
+        if (p.kit !== 'shop' || appKeyMismatch) return { handled: true, ok: false, paidVia: '' };
         const id = cleanId(x.id, 64) || makeUid('ord');
         if (Array.isArray(data.orders) && data.orders.some(o => isPlain(o) && String(o.id || '') === id)) {
-            return { handled: true, ok: false };
+            return { handled: true, ok: false, paidVia: '' };
         }
         const rawSt = (hasOwn(x, 'status') && x.status != null && x.status !== '') ? cleanLine(x.status, 40).toLowerCase() : 'placed';
-        if (rawSt !== 'placed') return { handled: true, ok: false };
+        if (rawSt !== 'placed') return { handled: true, ok: false, paidVia: '' };
         const hasWalletCap = AB.listCapabilityNamespaces().some(c => c && c.namespace === 'wallet');
-        const paidVia = (x.paidVia === 'wallet' && hasWalletCap) ? 'wallet' : (x.paidVia === 'unlinked' ? 'unlinked' : '');
-        return { handled: false, id, paidVia, status: 'placed' };
+        const hasExplicitReceipt = hasOwn(x, 'receiptId') && x.receiptId !== undefined && x.receiptId !== null && x.receiptId !== '';
+        let paidVia = x.paidVia === 'unlinked' ? 'unlinked' : '';
+        let verifiedReceiptId = '';
+        if (hasExplicitReceipt) {
+            const failReceipt = error => ({ handled: true, ok: false, paidVia: '', error });
+            if (typeof x.receiptId !== 'string' || !x.receiptId.trim()) return failReceipt('Invalid wallet receipt.');
+            if (x.paidVia !== 'wallet' || !hasWalletCap || !kitAppKey) return failReceipt('Wallet payment is unavailable.');
+            if (!Array.isArray(x.items) || !x.items.length || x.items.length > 30) return failReceipt('Invalid order items.');
+            const catalog = Array.isArray(data.catalog) ? data.catalog : [];
+            let itemsCents = 0;
+            for (const it of x.items) {
+                if (!isPlainPayload(it) || typeof it.name !== 'string') return failReceipt('Invalid order item.');
+                const itName = cleanLine(it.name, 100);
+                if (!itName) return failReceipt('Invalid order item.');
+                let n = 1;
+                if (hasOwn(it, 'n') && it.n !== undefined) {
+                    if (typeof it.n !== 'number' && !(typeof it.n === 'string' && it.n.trim() !== '')) return failReceipt('Invalid item quantity.');
+                    const nRaw = Number(it.n);
+                    if (!Number.isFinite(nRaw) || nRaw < 1 || nRaw > 999 || Math.round(nRaw) !== nRaw) return failReceipt('Invalid item quantity.');
+                    n = nRaw;
+                }
+                const priceCents = PEA.toCents(it.price);
+                if (priceCents === null || priceCents < 0) return failReceipt('Invalid item price.');
+                if (catalog.length) {
+                    const itId = typeof it.id === 'string' ? cleanLine(it.id, 64) : '';
+                    const catHit = (itId ? catalog.find(c => isPlain(c) && typeof c.id === 'string' && cleanLine(c.id, 64) === itId) : null)
+                        || catalog.find(c => isPlain(c) && typeof c.name === 'string' && cleanLine(c.name, 100).toLowerCase() === itName.toLowerCase())
+                        || null;
+                    if (catHit) {
+                        const catCents = PEA.toCents(catHit.price);
+                        if (catCents === null || catCents < 0 || priceCents !== catCents) return failReceipt('Order item price mismatch.');
+                    }
+                }
+                const lineCents = priceCents * n;
+                if (!Number.isSafeInteger(lineCents) || !Number.isSafeInteger(itemsCents + lineCents)) return failReceipt('Order total out of range.');
+                itemsCents += lineCents;
+            }
+            const totalCents = PEA.toCents(x.total);
+            if (totalCents === null || totalCents <= 0 || itemsCents !== totalCents) return failReceipt('Order total mismatch.');
+            const rawCur = (isPlain(p.levers) && typeof p.levers.currency === 'string') ? p.levers.currency.trim() : '';
+            const cur = (rawCur || '$').slice(0, 16);
+            const cr = PEA.consumeWalletReceipt(m, x.receiptId.trim(), { ownerId: oid, appId: kitAppKey, amount: totalCents / 100, currency: cur });
+            if (!cr.ok) return failReceipt(cr.error || 'Invalid wallet receipt.');
+            paidVia = 'wallet';
+            verifiedReceiptId = cr.receipt.receiptId;
+        }
+        return Object.assign({ handled: false, id, paidVia, status: 'placed' }, verifiedReceiptId ? { receiptId: verifiedReceiptId } : {});
+    }
+    if (d.kind === 'entry' && p.kit === 'wiki') {
+        if (isSnooping(host.state) || (isPlain(p.levers) && p.levers.allowNotes === false)) return { handled: true, ok: false };
+        const title = cleanLine(x.title, 120);
+        if (!title) return { handled: true, ok: false };
+        const body = cleanText(x.body, 2000);
+        const cat = cleanLine(x.cat || x.category, 48);
+        const meta = cleanLine(x.meta, 80);
+        const summary = cleanLine(x.summary || body, 140);
+        const tags = Array.isArray(x.tags)
+            ? [...new Set(x.tags.filter(t => typeof t === 'string').map(t => cleanLine(t.replace(/^#+/, ''), 24)).filter(Boolean))].slice(0, 6)
+            : [];
+        if (hasPovSpoiler(host, m, [], `${title}\n${cat}\n${meta}\n${summary}\n${body}\n${tags.join(' ')}`, { isPublic: true })) {
+            return { handled: true, ok: false };
+        }
+        const id = cleanId(x.id, 64) || makeUid('wk');
+        if (!Array.isArray(data.entries)) data.entries = [];
+        if (data.entries.some(e => isPlain(e) && String(e.id || '') === id)) return { handled: true, ok: false };
+        const when = typeof host.clockText === 'function' ? host.clockText() : 'now';
+        data.entries = [...data.entries, { id, title, cat, meta, summary, body, tags, by: oid, when }].slice(-200);
+        if (p.feedsStory !== 'off' && typeof host.queueStory === 'function') {
+            host.queueStory({ kind: 'act', minor: p.feedsStory !== 'story', by: oid, text: `${host.nameOf(oid)} added “${title}” to ${p.label || 'the wiki'}.`, chars: [oid], knowers: ['public'] });
+        }
+        host.saveMemory();
+        host.rebuildEngine();
+        return { handled: true, ok: true };
+    }
+    if ((d.kind === 'meter' || d.kind === 'log') && p.kit === 'tracker') {
+        if (isSnooping(host.state) || (isPlain(p.levers) && p.levers.allowEdit === false)) return { handled: true, ok: false };
+        const when = typeof host.clockText === 'function' ? host.clockText() : 'now';
+        if (d.kind === 'meter') {
+            const mid = cleanId(x.id, 48);
+            if (!mid || typeof x.value !== 'number' || !Number.isFinite(x.value)) return { handled: true, ok: false };
+            const hit = Array.isArray(data.meters) ? data.meters.find(z => isPlain(z) && String(z.id || '') === mid) : null;
+            const strictNum = (v, fb) => {
+                if (typeof v === 'number' && Number.isFinite(v)) return v;
+                if (typeof v === 'string' && v.trim() !== '') { const n = Number(v); if (Number.isFinite(n)) return n; }
+                return fb;
+            };
+            const rawMin = (hit && hit.min !== undefined) ? strictNum(hit.min, 0) : ((typeof x.min === 'number' && Number.isFinite(x.min)) ? x.min : 0);
+            const mn = Math.max(-1e6, Math.min(1e6, rawMin));
+            const defMax = Math.max(mn + 1, 100);
+            const rawMax = (hit && hit.max !== undefined) ? strictNum(hit.max, defMax) : ((typeof x.max === 'number' && Number.isFinite(x.max)) ? x.max : defMax);
+            const mx = Math.max(mn + 1, Math.min(1e6 + 1, rawMax));
+            const val = Math.max(mn, Math.min(mx, Math.round(x.value * 100) / 100));
+            if (!isPlain(data.metersByOwner)) data.metersByOwner = {};
+            let mine = (hasOwn(data.metersByOwner, oid) && isPlain(data.metersByOwner[oid])) ? data.metersByOwner[oid] : null;
+            if (!mine) {
+                if (!hasOwn(data.metersByOwner, oid) && Object.keys(data.metersByOwner).length >= STORE_CAPS.owners) {
+                    return { handled: true, ok: false };
+                }
+                mine = {};
+                data.metersByOwner[oid] = mine;
+            }
+            setCapped(mine, mid, val, 40);
+            if (isPlain(p.levers) && p.levers.sharedMeters === true && hit) hit.value = val;
+            host.saveMemory();
+            host.rebuildEngine();
+            return { handled: true, ok: true };
+        }
+        const text = cleanLine(x.text, 300);
+        if (!text) return { handled: true, ok: false };
+        const tag = cleanLine(x.tag, 32);
+        if (hasPovSpoiler(host, m, [oid], `${tag}\n${text}`)) return { handled: true, ok: false };
+        const id = cleanId(x.id, 64) || makeUid('lg');
+        if (!Array.isArray(data.logs)) data.logs = [];
+        if (data.logs.some(l => isPlain(l) && String(l.id || '') === id)) return { handled: true, ok: false };
+        data.logs = [...data.logs, { id, by: oid, text, tag, when }].slice(-120);
+        host.saveMemory();
+        host.rebuildEngine();
+        return { handled: true, ok: true };
+    }
+    if (d.kind === 'booking' && p.kit === 'bookings') {
+        if (isSnooping(host.state) || appKeyMismatch) return { handled: true, ok: false };
+        if (!Array.isArray(data.bookings)) data.bookings = [];
+        const op = cleanLine(x.op || 'create', 16).toLowerCase();
+        const id = cleanId(x.id, 64);
+        if (op === 'cancel') {
+            if (!id) return { handled: true, ok: false };
+            const hit = data.bookings.find(b => isPlain(b) && String(b.id || '') === id && b.by === oid);
+            if (!hit || hit.status === 'cancelled') return { handled: true, ok: false };
+            hit.status = 'cancelled';
+            host.saveMemory();
+            host.rebuildEngine();
+            return { handled: true, ok: true };
+        }
+        if (op !== 'create') return { handled: true, ok: false };
+        const bid = id || makeUid('bk');
+        if (data.bookings.some(b => isPlain(b) && String(b.id || '') === bid)) return { handled: true, ok: false };
+        const title = cleanLine(x.title, 80);
+        const date = (typeof x.date === 'string' && WX.parseIso(x.date.trim())) ? x.date.trim() : '';
+        const dayRaw = (typeof x.day === 'number' || (typeof x.day === 'string' && x.day.trim() !== '')) ? Number(x.day) : NaN;
+        const day = (!date && Number.isFinite(dayRaw) && dayRaw >= 1 && dayRaw <= 100000) ? Math.round(dayRaw) : null;
+        if (!title || (!date && !day)) return { handled: true, ok: false };
+        const time = cleanLine(x.time, 20);
+        const mpRaw = (isPlain(p.levers) && (typeof p.levers.maxParty === 'number' || (typeof p.levers.maxParty === 'string' && p.levers.maxParty.trim() !== '')))
+            ? Number(p.levers.maxParty)
+            : NaN;
+        const maxParty = (Number.isFinite(mpRaw) && mpRaw >= 1) ? Math.min(50, Math.round(mpRaw)) : 8;
+        const pRaw = (typeof x.party === 'number' || (typeof x.party === 'string' && x.party.trim() !== '')) ? Number(x.party) : NaN;
+        const party = Number.isFinite(pRaw) ? Math.max(1, Math.min(maxParty, Math.round(pRaw))) : 1;
+        const note = cleanLine(x.note, 240);
+        if (hasPovSpoiler(host, m, [oid], `${title}\n${time}\n${note}`)) return { handled: true, ok: false };
+        const scheduleId = cleanId(x.scheduleId, 64);
+        const schedUsed = !!(scheduleId && data.bookings.some(b => isPlain(b) && String(b.scheduleId || '') === scheduleId));
+        const hasSched = !!(scheduleId && !schedUsed && kitAppKey && Array.isArray(m && m.appSchedule) && m.appSchedule.some(sc => {
+            if (!isPlain(sc) || sc.appId !== kitAppKey || safeOwnerId(sc.owner) !== oid) return false;
+            if (String(sc.id || '') !== scheduleId || sc.status === 'cancelled') return false;
+            if (cleanLine(sc.title, 80) !== title) return false;
+            const scDate = (typeof sc.date === 'string' && WX.parseIso(sc.date.trim())) ? sc.date.trim() : '';
+            const scDayRaw = (typeof sc.day === 'number' || (typeof sc.day === 'string' && sc.day.trim() !== '')) ? Number(sc.day) : NaN;
+            const scDay = (Number.isFinite(scDayRaw) && scDayRaw >= 1) ? Math.round(scDayRaw) : null;
+            if (date) return scDate === date;
+            return day != null && scDay === day;
+        }));
+        const status = (x.status === 'booked' && hasSched && BOOKING_STATUSES.includes('booked')) ? 'booked' : 'pending';
+        const synced = status === 'booked';
+        data.bookings = [...data.bookings, {
+            id: bid, serviceId: cleanId(x.serviceId, 64), title, by: oid,
+            date, day, time, party, note, scheduleId: synced ? scheduleId : '',
+            status, synced,
+            when: typeof host.clockText === 'function' ? host.clockText() : 'now',
+        }].slice(-120);
+        if (status !== 'booked' && p.feedsStory !== 'off' && typeof host.queueStory === 'function') {
+            host.queueStory({ kind: 'act', minor: p.feedsStory !== 'story', by: oid, text: `${host.nameOf(oid)} requested “${title}” on ${p.label || 'Bookings'} (${date || 'Day ' + day}${time ? ' ' + time : ''}, party of ${party}).`, chars: [oid], knowers: [oid] });
+        }
+        host.saveMemory();
+        host.rebuildEngine();
+        return { handled: true, ok: true };
     }
     return { handled: false };
 }
 
 /** Log legacy/direct `d.phx` actions into `m.acts` (called only after auth, lock, and action gates pass). */
-export function logPhoneAct(host, d) {
+export function logPhoneAct(host, d, opts = {}) {
     const m = host.mem();
     const pov = safeOwnerId(host.state && host.state.pop && host.state.pop.pov);
     if (!m || !pov || !isPlain(d)) return null;
+    if (PM.isSnoopLeaveNoTrace(host.state, pov) || PM.getSnoopSession(host.state, pov)) return null;
+    if (isPlain(opts) && opts.isBurner === true) return null;
     const map = Object.assign(Object.create(null), { send: 'text', call: 'call', post: 'post', search: 'search', snap: 'photo', app: 'app' });
     const what = hasOwn(map, d.phx) ? map[d.phx] : '';
     if (!what) return null;
     if (what === 'app') {
         if (d.kind === 'save' || d.kind === 'console') return null;
         if (d.kind === 'post' && isPlain(d.data) && (d.data.anon || (hasOwn(d.data, 'anonHandle') && d.data.anonHandle !== '' && d.data.anonHandle != null))) return null;
+    }
+    const burnerChannel = what === 'text' ? 'chats'
+        : (what === 'call' ? 'phone'
+            : (what === 'post' ? 'social'
+                : (what === 'app' && d.kind === 'post' ? 'forum' : '')));
+    if (burnerChannel) {
+        const rawBid = (what === 'app' && isPlain(d.data) && hasOwn(d.data, 'burnerId'))
+            ? d.data.burnerId
+            : (hasOwn(d, 'burnerId') ? d.burnerId : undefined);
+        const snooping = isSnooping(host.state);
+        if (rawBid !== '' && rawBid !== false && rawBid !== null) {
+            if (typeof rawBid === 'string' && rawBid.trim()) {
+                if (PM.burnerSendAllowed(m, pov, rawBid.trim(), burnerChannel, { snooping }).ok) return null;
+            } else if (rawBid === undefined) {
+                const sel = PM.getSelectedBurnerId(host.state, pov, m);
+                if (sel && PM.burnerSendAllowed(m, pov, sel, burnerChannel, { snooping }).ok) return null;
+            }
+        }
     }
     if (what === 'search') {
         const st = getOwnerAppState(m, pov);
@@ -1377,6 +1863,9 @@ function localWebOpts(host, m, oid, opts = {}) {
             tld = (rt && ((rt.theme && rt.theme.tld) || rt.tld)) || '';
         } catch (e) { /* ignore */ }
     }
+    const snoop = PM.getSnoopSession(host && host.state, oid);
+    const snoopViewer = snoop ? safeOwnerId(snoop.viewerId) : '';
+    const spoilerAud = snoopViewer ? [oid, snoopViewer] : [oid];
     return {
         worldSheet: typeof host.worldSheet === 'function' ? host.worldSheet() : m.worldSheet,
         loreEntries: Array.isArray(o.loreEntries) ? o.loreEntries : (host.state.activeLore || []),
@@ -1385,7 +1874,7 @@ function localWebOpts(host, m, oid, opts = {}) {
         tld: tld || 'com',
         chatId: m.chatId || (host.state.memory && host.state.memory.chatId) || '',
         loreChatAllowed: host.loreChatAllowed || null,
-        hasSpoiler: t => hasPovSpoiler(host, m, [oid], t, { isPublic: false }),
+        hasSpoiler: t => hasPovSpoiler(host, m, spoilerAud, t, { isPublic: false }),
         limit: o.limit,
     };
 }
@@ -1586,10 +2075,12 @@ function scrubFeedItemImages(host, it, viewerId, { neverMap = null, isMediaFeed 
     if (!isPlain(it)) return it;
     let cp = stripAnon ? scrubForumAnon(it) : it;
     const ensureCopy = () => { if (cp === it) cp = Object.assign({}, it); return cp; };
-    if (cp.img && !imgOk(cp.img)) { ensureCopy(); delete cp.img; }
+    if (cp.img && !imgOk(cp.img)) { ensureCopy(); delete cp.img; delete cp.callback; delete cp.throwback; }
     if (isPlain(cp.shared) && cp.shared.img && !imgOk(cp.shared.img)) {
         ensureCopy();
         cp.shared = Object.assign({}, cp.shared, { img: '' });
+        delete cp.shared.callback;
+        delete cp.shared.throwback;
     }
     if (Array.isArray(cp.comments) && cp.comments.some(c => isPlain(c) && c.img)) {
         let changed = false;
@@ -1598,6 +2089,8 @@ function scrubFeedItemImages(host, it, viewerId, { neverMap = null, isMediaFeed 
             changed = true;
             const cc = Object.assign({}, c);
             delete cc.img;
+            delete cc.callback;
+            delete cc.throwback;
             return cc;
         });
         if (changed) { ensureCopy(); cp.comments = nextC; }
@@ -1705,8 +2198,15 @@ export function scrubInlineFeeds(host, pov, rawFeeds, allRoll = []) {
 export function buildPopoutAppContext(host, pov, { passLocked = false, isLocked = false, ph = null, allRoll = [], povTheme = null, appList = [], th = null } = {}) {
     const m = host.mem();
     const oid = safeOwnerId(pov);
-    if (isLocked) clearTransientForPov(host.state, oid);
+    if ((isLocked || passLocked) && oid) clearTransientForPov(host.state, oid, { preserveSnoopSession: true });
     if (!m || !oid || passLocked) {
+        const pubSpoiler = m ? (t => hasPovSpoiler(host, m, [], t, { isPublic: true })) : null;
+        const lockDev = (m && oid) ? deviceStateFor(host, m, oid) : null;
+        const rawPassSnoop = (m && oid) ? PM.publicSnoopState(m, host.state, oid, { device: lockDev, hasSpoiler: pubSpoiler }) : null;
+        const passSnoop = rawPassSnoop ? Object.assign({}, rawPassSnoop, { lockedApps: [], stillLockedApps: [] }) : null;
+        const lockAlerts = (m && oid) ? PM.activeAlertsFor(m, oid, { clock: m.clock, isLocked: true, passLocked: true, hasSpoiler: pubSpoiler }) : [];
+        const optInApps = PEA.resolveOptInApps();
+        const isBareSnooping = !!(m && oid && isSnooping(host.state));
         return {
             extraFeeds: {},
             photoRoll: [],
@@ -1723,14 +2223,27 @@ export function buildPopoutAppContext(host, pov, { passLocked = false, isLocked 
             shareTargets: [],
             shareArcs: [],
             weatherModel: null,
-            snooping: false,
+            snooping: !!passSnoop || isBareSnooping,
+            snoop: passSnoop,
+            snoopLog: [],
+            burners: [],
+            activeBurnerId: '',
+            alerts: lockAlerts,
+            clues: [],
+            optInApps,
+            extraApps: null,
             feedPageSize: PI.FEED_PAGE_SIZE,
         };
     }
     const snooping = isSnooping(host.state);
+    const snoopSession = snooping ? PM.getSnoopSession(host.state, oid) : null;
+    const dev = deviceStateFor(host, m, oid);
     const nm = host.photoNeverMap();
     const canSeeImg = (ref, vid, opts) => canViewerSeeImg(host, ref, vid || oid, { neverMap: nm, isPublic: !!(opts && opts.isPublic) });
-    const hasSpoiler = t => hasPovSpoiler(host, m, [oid], t, { isPublic: false });
+    const canSeePublicImg = (ref, vid) => canViewerSeeImg(host, ref, vid || oid, { neverMap: nm, isPublic: true });
+    const snoopViewer = snoopSession ? safeOwnerId(snoopSession.viewerId) : '';
+    const spoilerAud = snoopViewer ? [snoopViewer] : [oid];
+    const hasSpoiler = t => hasPovSpoiler(host, m, spoilerAud, t, { isPublic: false });
     const rawFeeds = (ph && isPlain(ph.feeds)) ? ph.feeds : {};
     const notesId = appIdForType(host, 'notes', 'notes');
     const socialId = appIdForType(host, 'social', 'social');
@@ -1739,6 +2252,59 @@ export function buildPopoutAppContext(host, pov, { passLocked = false, isLocked 
     const workId = appIdForType(host, 'login', 'work');
     const calId = appIdForType(host, 'calendar', 'calendar');
     const forumId = appIdForType(host, 'forum', 'forum');
+    const newsId = appIdForType(host, 'news', 'news');
+    const jobsId = appIdForType(host, 'board', 'jobs');
+    const browserId = appIdForType(host, 'browser', 'browser');
+    const phoneId = appIdForType(host, 'phone', 'phone');
+    const contactsId = appIdForType(host, 'contacts', 'contacts');
+    const chatsId = appIdForType(host, 'chats', 'chats');
+    const weatherId = appIdForType(host, 'weather', 'weather');
+
+    const appLocked = (...ids) => snooping && isBaseAppLockedForSnoop(host, m, oid, ids, dev);
+    const notesLocked = appLocked(notesId, 'notes');
+    const galleryLocked = appLocked(mf.galleryId, 'gallery');
+    const cameraLocked = appLocked(mf.cameraId, 'camera');
+    const mailLocked = appLocked(mailId, 'mail');
+    const workLocked = appLocked(workId, 'work', 'login');
+    const calLocked = appLocked(calId, 'calendar');
+    const contactsLocked = appLocked(contactsId, 'contacts');
+    const phoneLocked = appLocked(phoneId, 'phone');
+    const chatsLocked = appLocked(chatsId, 'chats');
+    const socialLocked = appLocked(socialId, 'social');
+    const forumLocked = appLocked(forumId, 'forum');
+    const newsLocked = appLocked(newsId, 'news', 'feed');
+    const jobsLocked = appLocked(jobsId, 'jobs', 'board');
+    const browserLocked = appLocked(browserId, 'browser');
+    const weatherLocked = appLocked(weatherId, 'weather');
+    const cluesLocked = appLocked('clues', 'phxclues');
+    const isFeedKeyLocked = k => {
+        if (!snooping) return false;
+        if (appLocked(k)) return true;
+        if (notesLocked && (k === notesId || k === 'notes')) return true;
+        if (galleryLocked && (k === mf.galleryId || k === 'gallery')) return true;
+        if (cameraLocked && (k === mf.cameraId || k === 'camera')) return true;
+        if (mailLocked && (k === mailId || k === 'mail')) return true;
+        if (workLocked && (k === workId || k === 'work' || k === 'login')) return true;
+        if (calLocked && (k === calId || k === 'calendar')) return true;
+        if (socialLocked && (k === socialId || k === 'social')) return true;
+        if (forumLocked && (k === forumId || k === 'forum')) return true;
+        if (newsLocked && (k === newsId || k === 'news' || k === 'feed')) return true;
+        if (jobsLocked && (k === jobsId || k === 'jobs' || k === 'board')) return true;
+        if (browserLocked && (k === browserId || k === 'browser')) return true;
+        if (weatherLocked && (k === weatherId || k === 'weather')) return true;
+        if (contactsLocked && (k === contactsId || k === 'contacts')) return true;
+        if (phoneLocked && (k === phoneId || k === 'phone')) return true;
+        if (chatsLocked && (k === chatsId || k === 'chats')) return true;
+        return false;
+    };
+    const stripScopedPrefix = (map, prefix) => {
+        if (!isPlain(map)) return {};
+        const out = {};
+        for (const [k, v] of Object.entries(map)) {
+            if (!k.startsWith(prefix)) out[k] = v;
+        }
+        return out;
+    };
 
     const rollKeys = new Set();
     for (const p of Array.isArray(allRoll) ? allRoll : []) {
@@ -1748,6 +2314,7 @@ export function buildPopoutAppContext(host, pov, { passLocked = false, isLocked 
     const extraFeeds = {};
     for (const [k, items] of Object.entries(rawFeeds)) {
         if (isBadKey(k)) continue;
+        if (isFeedKeyLocked(k)) { extraFeeds[k] = []; continue; }
         if (!Array.isArray(items)) { extraFeeds[k] = items; continue; }
         const isGal = k === mf.galleryId || k === 'gallery';
         const isMedia = mf.set.has(k);
@@ -1761,11 +2328,17 @@ export function buildPopoutAppContext(host, pov, { passLocked = false, isLocked 
         extraFeeds[k] = list;
     }
 
-    const legacyNotes = hasOwn(rawFeeds, notesId) && Array.isArray(rawFeeds[notesId]) ? rawFeeds[notesId] : [];
+    const legacyNotes = (!notesLocked && hasOwn(rawFeeds, notesId) && Array.isArray(rawFeeds[notesId])) ? rawFeeds[notesId] : [];
     const unlocked = snooping ? new Set() : unlockedSetFor(host.state, oid, false);
-    const interactions = PI.publicAppStateFor(m, oid, { unlockedNotes: unlocked, canSeeImg, legacyNotes, snooping });
-    // Ensure extraFeeds.notes has no PINs, no deleted notes, and no locked bodies (even for legacy engine.js).
-    if (interactions.notes.items.length || hasOwn(extraFeeds, notesId)) {
+    const effSnoopForState = (snoopSession && isLocked)
+        ? Object.assign({}, snoopSession, { allowDeleted: false, unlockedHidden: false, unlockedNotes: [] })
+        : snoopSession;
+    const interactions = PI.publicAppStateFor(m, oid, { unlockedNotes: unlocked, canSeeImg, legacyNotes, snooping, snoopSession: effSnoopForState });
+    if (notesLocked) {
+        interactions.notes = { items: [], deleted: [] };
+        if (hasOwn(extraFeeds, notesId)) extraFeeds[notesId] = [];
+    } else if (interactions.notes.items.length || hasOwn(extraFeeds, notesId)) {
+        // Ensure extraFeeds.notes has no PINs, no deleted notes, and no locked bodies (even for legacy engine.js).
         extraFeeds[notesId] = interactions.notes.items.map(n => Object.assign({}, n, { body: n.locked && !n.unlocked ? '' : n.body }));
     }
     if (hasOwn(extraFeeds, socialId) && Array.isArray(extraFeeds[socialId])) {
@@ -1775,73 +2348,150 @@ export function buildPopoutAppContext(host, pov, { passLocked = false, isLocked 
         extraFeeds[forumId] = extraFeeds[forumId].map(scrubForumAnon).slice(-FORUM_FEED_CAP);
     }
 
-    const dev = typeof host.shellHost === 'function' ? PSH.getDeviceStateWith(host.shellHost(), oid) : { passcode: '' };
-    const hiddenUnlocked = !snooping && !isLocked && isHiddenUnlocked(host.state, oid);
+    const snoopHiddenOk = !!(snoopSession && !isLocked && !galleryLocked && snoopSession.unlockedHidden === true);
+    const snoopDeletedOk = !!(snoopSession && !isLocked && !galleryLocked && snoopSession.allowDeleted === true);
+    const allowDeletedPhotos = !snooping || snoopDeletedOk;
+    const hiddenUnlocked = snooping ? snoopHiddenOk : (!isLocked && isHiddenUnlocked(host.state, oid));
     const hiddenLocked = !hiddenUnlocked;
-    const photoAlbums = PI.buildPhotoAlbums(allRoll);
-    const rawHidden = photoAlbums.hidden;
-    const rawHiddenCount = rawHidden.length;
-    photoAlbums.hidden = hiddenUnlocked ? rawHidden : [];
-    photoAlbums.hiddenLocked = hiddenLocked;
-    photoAlbums.hiddenUnlocked = hiddenUnlocked;
-    photoAlbums.hiddenHasPasscode = !snooping && !!dev.passcode;
-    photoAlbums.counts.hidden = snooping ? 0 : rawHiddenCount;
-    if (snooping) {
+    let photoAlbums;
+    if (galleryLocked) {
+        photoAlbums = PI.buildPhotoAlbums([]);
+        photoAlbums.hidden = [];
+        photoAlbums.hiddenLocked = true;
+        photoAlbums.hiddenUnlocked = false;
+        photoAlbums.hiddenHasPasscode = false;
+        photoAlbums.counts.hidden = 0;
         photoAlbums.deleted = [];
         photoAlbums.counts.deleted = 0;
-    } else if (hiddenLocked && Array.isArray(photoAlbums.deleted)) {
-        photoAlbums.deleted = photoAlbums.deleted.filter(p => !(p && (p.hidden || p.userHidden || p.locked)));
-        photoAlbums.counts.deleted = photoAlbums.deleted.length;
+        interactions.photos = { favorites: [], hidden: [], deleted: [], captions: {} };
+    } else {
+        photoAlbums = PI.buildPhotoAlbums(allRoll);
+        const rawHidden = photoAlbums.hidden;
+        const rawHiddenCount = rawHidden.length;
+        photoAlbums.hidden = hiddenUnlocked ? rawHidden : [];
+        photoAlbums.hiddenLocked = hiddenLocked;
+        photoAlbums.hiddenUnlocked = hiddenUnlocked;
+        photoAlbums.hiddenHasPasscode = (!snooping || !!snoopSession) && !!dev.passcode;
+        photoAlbums.counts.hidden = (snooping && !snoopSession) ? 0 : rawHiddenCount;
+        if (!allowDeletedPhotos) {
+            photoAlbums.deleted = [];
+            photoAlbums.counts.deleted = 0;
+        } else if (hiddenLocked && Array.isArray(photoAlbums.deleted)) {
+            photoAlbums.deleted = photoAlbums.deleted.filter(p => !(p && (p.hidden || p.userHidden || p.locked)));
+            photoAlbums.counts.deleted = photoAlbums.deleted.length;
+        }
+        // Keep interactions.photos aligned with hiddenLocked / snooping without leaking hidden IDs or captions before unlock.
+        const rawSt = getOwnerAppState(m, oid);
+        const hiddenAliasSet = new Set();
+        for (const h of rawSt.photos.hidden) for (const k of photoAliasKeys(host, h)) hiddenAliasSet.add(k);
+        for (const p of rawHidden) for (const k of [p.img, p.id, p.key, p.assetId]) if (k) hiddenAliasSet.add(String(k).toLowerCase());
+        const deletedAliasSet = new Set();
+        for (const d of rawSt.photos.deleted) for (const k of photoAliasKeys(host, d.id)) deletedAliasSet.add(k);
+        const isHidRef = ref => photoAliasKeys(host, ref).some(k => hiddenAliasSet.has(k));
+        const isDelRef = ref => photoAliasKeys(host, ref).some(k => deletedAliasSet.has(k));
+        const canSeePhotoMeta = ref => canViewerSeeImg(host, ref, oid, { neverMap: nm, allowHidden: hiddenUnlocked, allowDeleted: allowDeletedPhotos });
+        const metaBlocked = ref => (hiddenLocked && isHidRef(ref)) || (!allowDeletedPhotos && isDelRef(ref));
+        const pubCaps = {};
+        for (const [k, v] of Object.entries(rawSt.photos.captions)) {
+            if (!metaBlocked(k) && canSeePhotoMeta(k) && !hasSpoiler(v)) pubCaps[k] = v;
+        }
+        interactions.photos = {
+            favorites: rawSt.photos.favorites.filter(id => !metaBlocked(id) && canSeePhotoMeta(id)),
+            hidden: hiddenUnlocked ? rawSt.photos.hidden.filter(id => canViewerSeeImg(host, id, oid, { neverMap: nm, allowHidden: true })) : [],
+            deleted: !allowDeletedPhotos ? [] : rawSt.photos.deleted.filter(d => !(hiddenLocked && isHidRef(d.id)) && canViewerSeeImg(host, d.id, oid, { neverMap: nm, allowHidden: hiddenUnlocked, allowDeleted: true })).map(d => ({ id: d.id, deletedAt: d.deletedAt })),
+            captions: pubCaps,
+        };
     }
-    // Keep interactions.photos aligned with hiddenLocked / snooping without leaking hidden IDs or captions before unlock.
-    const rawSt = getOwnerAppState(m, oid);
-    const hiddenAliasSet = new Set();
-    for (const h of rawSt.photos.hidden) for (const k of photoAliasKeys(host, h)) hiddenAliasSet.add(k);
-    for (const p of rawHidden) for (const k of [p.img, p.id, p.key, p.assetId]) if (k) hiddenAliasSet.add(String(k).toLowerCase());
-    const deletedAliasSet = new Set();
-    for (const d of rawSt.photos.deleted) for (const k of photoAliasKeys(host, d.id)) deletedAliasSet.add(k);
-    const isHidRef = ref => photoAliasKeys(host, ref).some(k => hiddenAliasSet.has(k));
-    const isDelRef = ref => photoAliasKeys(host, ref).some(k => deletedAliasSet.has(k));
-    const canSeePhotoMeta = ref => canViewerSeeImg(host, ref, oid, { neverMap: nm, allowHidden: hiddenUnlocked, allowDeleted: !snooping });
-    const metaBlocked = ref => (hiddenLocked && isHidRef(ref)) || (snooping && isDelRef(ref));
-    const pubCaps = {};
-    for (const [k, v] of Object.entries(rawSt.photos.captions)) {
-        if (!metaBlocked(k) && canSeePhotoMeta(k) && !hasSpoiler(v)) pubCaps[k] = v;
-    }
-    interactions.photos = {
-        favorites: rawSt.photos.favorites.filter(id => !metaBlocked(id) && canSeePhotoMeta(id)),
-        hidden: hiddenUnlocked ? rawSt.photos.hidden.filter(id => canViewerSeeImg(host, id, oid, { neverMap: nm, allowHidden: true })) : [],
-        deleted: snooping ? [] : rawSt.photos.deleted.filter(d => !(hiddenLocked && isHidRef(d.id)) && canViewerSeeImg(host, d.id, oid, { neverMap: nm, allowHidden: hiddenUnlocked, allowDeleted: true })).map(d => ({ id: d.id, deletedAt: d.deletedAt })),
-        captions: pubCaps,
-    };
 
-    const visibleRoll = photoAlbums.all;
-    const weatherModel = getWeatherModelWith(host, { ownerId: oid });
+    if (mailLocked) {
+        interactions.mail = { meta: {}, drafts: [], sent: [], replyTo: {}, unsubscribed: [] };
+        interactions.read = stripScopedPrefix(interactions.read, 'mail:');
+    }
+    if (workLocked) {
+        interactions.work = { signedIn: false, signedInAt: null, tasks: [], taskDone: {}, shifts: [] };
+        interactions.read = stripScopedPrefix(interactions.read, 'work:');
+    }
+    if (contactsLocked) {
+        interactions.contacts = {};
+        interactions.customContacts = [];
+    }
+    if (phoneLocked) {
+        interactions.voicemails = [];
+        interactions.deletedVoicemails = [];
+        interactions.callLogs = [];
+        interactions.discoveredHotlines = [];
+        interactions.read = stripScopedPrefix(interactions.read, 'voicemail:');
+    }
+    if (chatsLocked) {
+        interactions.chats = {};
+        interactions.reactions = {};
+    }
+    if (socialLocked) {
+        interactions.mutedAuthors = [];
+        interactions.pinnedPosts = [];
+        interactions.reportedPosts = [];
+        interactions.likes = stripScopedPrefix(interactions.likes, 'social:');
+        interactions.follows = stripScopedPrefix(interactions.follows, 'social:');
+        interactions.saves = stripScopedPrefix(interactions.saves, 'social:');
+    }
+    if (forumLocked) {
+        interactions.votes = {};
+        interactions.saves = stripScopedPrefix(interactions.saves, 'forum:');
+    }
+    if (newsLocked) {
+        interactions.saves = stripScopedPrefix(interactions.saves, 'news:');
+    }
+    if (jobsLocked) {
+        interactions.jobs = {};
+    }
+    if (browserLocked) {
+        interactions.browser = { bookmarks: [], tabs: [], history: [], incognito: false };
+    }
+    if (weatherLocked) {
+        interactions.weatherUnit = '';
+        interactions.weatherArea = '';
+    }
+
+    const visibleRoll = galleryLocked ? [] : photoAlbums.all;
+    const weatherModel = weatherLocked ? null : getWeatherModelWith(host, { ownerId: oid });
     const lib = host.library ? host.library() : {};
     const groups = mergeStoryGroups(lib.groups, m.groups);
-    if (th && th.chat && th.chat.kind === 'group' && !th.chat.vibe) {
+    if (!chatsLocked && th && th.chat && th.chat.kind === 'group' && !th.chat.vibe) {
         const gHit = groups.find(g => String(g.name).toLowerCase() === String(th.chat.title || '').toLowerCase());
         if (gHit && gHit.vibe) th.chat.vibe = gHit.vibe;
     }
-    const knownIds = (th && th.chat && th.chat.kind === 'dm' && Array.isArray(th.chat.members))
+    const knownIds = (!chatsLocked && th && th.chat && th.chat.kind === 'dm' && Array.isArray(th.chat.members))
         ? th.chat.members.map(safeOwnerId).filter(x => x && x !== oid)
         : [];
-    const calendarItems = PI.buildCalendarItems(m, oid, { extraFeeds, calendarAppId: calId, weatherModel, hasSpoiler });
-    const contactsModel = PI.buildContactsModel(m, oid, { groups, photoRoll: visibleRoll, hasSpoiler, knownIds });
-    const workModel = PI.buildWorkModel(m, oid, { extraFeeds, workAppId: workId, defaultWork: (lib.world && lib.world.defaultWork) || 'Work Portal', hasSpoiler, canSeeImg });
-    const subs = typeof host.listAppSubscriptions === 'function' ? host.listAppSubscriptions({ owner: oid }) : [];
-    const mailModel = PI.buildMailModel(m, oid, { extraFeeds, mailAppId: mailId, subscriptions: subs, canSeeImg, hasSpoiler, snooping });
-    const socialStories = PI.publicStoriesFor(m, oid, { clock: m.clock, canSeeImg, hasSpoiler: t => hasPovSpoiler(host, m, [], t, { isPublic: true }), snooping });
-    const hotlines = PI.publicHotlinesFor(m, oid, { hasSpoiler, snooping });
+    const calendarItems = calLocked ? [] : PI.buildCalendarItems(m, oid, { extraFeeds, calendarAppId: calId, weatherModel, hasSpoiler });
+    const contactsModel = contactsLocked ? null : PI.buildContactsModel(m, oid, { groups, photoRoll: visibleRoll, hasSpoiler, knownIds });
+    const workModel = workLocked ? null : PI.buildWorkModel(m, oid, { extraFeeds, workAppId: workId, defaultWork: (lib.world && lib.world.defaultWork) || 'Work Portal', hasSpoiler, canSeeImg });
+    const subs = (!mailLocked && typeof host.listAppSubscriptions === 'function') ? host.listAppSubscriptions({ owner: oid }) : [];
+    const mailModel = mailLocked ? null : PI.buildMailModel(m, oid, { extraFeeds, mailAppId: mailId, subscriptions: subs, canSeeImg, hasSpoiler, snooping });
+    const socialStories = socialLocked ? [] : PI.publicStoriesFor(m, oid, { clock: m.clock, canSeeImg, hasSpoiler: t => hasPovSpoiler(host, m, [], t, { isPublic: true }), snooping });
+    const hotlines = phoneLocked ? [] : PI.publicHotlinesFor(m, oid, { hasSpoiler, snooping });
     const appTargets = PT.shareSheetTargets(povTheme, appList);
-    const shareArcs = PI.buildShareArcs(m, { hasSpoiler });
+    const shareArcs = PI.buildShareArcs(m, { hasSpoiler, excludeHidden: snooping });
     const shareTargets = [
         ...appTargets,
-        ...(shareArcs.length ? [{ id: 'clue', label: 'Pin as Clue', icon: '📌' }] : []),
+        { id: 'clue', label: 'Pin as Clue', icon: '📌' },
         { id: 'queue', label: 'Story Queue', icon: '🎭' },
         { id: 'copy', label: 'Copy', icon: '📋' },
     ];
-    const activeCall = (host.state.liveCalls && hasOwn(host.state.liveCalls, oid)) ? host.state.liveCalls[oid] : null;
+    const snoop = PM.publicSnoopState(m, host.state, oid, { device: dev, hasSpoiler });
+    const snoopLog = snooping ? [] : PM.publicSnoopLogFor(m, oid, { asAuthor: false, hasSpoiler });
+    const rawActiveBurnerId = snooping ? '' : PM.getSelectedBurnerId(host.state, oid, m);
+    const burners = PM.publicBurnersFor(m, oid, { snooping, snoopSession, hasSpoiler, activeBurnerId: rawActiveBurnerId, device: dev });
+    const activeBurnerId = (rawActiveBurnerId && burners.some(b => b && b.id === rawActiveBurnerId && b.active !== false)) ? rawActiveBurnerId : '';
+    const alerts = PM.activeAlertsFor(m, oid, { clock: m.clock, isLocked, passLocked: false, hasSpoiler });
+    const clues = cluesLocked ? [] : PM.cluesFor(m, oid, { includeAuthor: false, canSeeImg, hasSpoiler, snooping });
+    const extraApps = PEA.buildExtraAppsContext(host, oid, {
+        snooping, snoopSession, device: dev, hasSpoiler, canSeeImg, canSeePublicImg,
+        resolveImgUrl: (ref, vid) => resolveSafeImgUrl(host, ref, vid || oid),
+        calendarItems,
+    });
+    const optInApps = extraApps.enabled;
+    const activeCall = (!phoneLocked && host.state.liveCalls && hasOwn(host.state.liveCalls, oid)) ? host.state.liveCalls[oid] : null;
     const appData = {
         interactions,
         calendarItems,
@@ -1857,6 +2507,14 @@ export function buildPopoutAppContext(host, pov, { passLocked = false, isLocked 
         weather: weatherModel,
         activeCall: activeCall ? { callId: activeCall.callId, cid: activeCall.cid, name: activeCall.name, turns: activeCall.turns.slice(), maxTurns: MAX_LIVE_CALL_TURNS } : null,
         snooping,
+        snoop,
+        snoopLog,
+        burners,
+        activeBurnerId,
+        alerts,
+        clues,
+        optInApps,
+        extraApps,
         feedPageSize: PI.FEED_PAGE_SIZE,
     };
     return {
@@ -1876,26 +2534,51 @@ export function buildPopoutAppContext(host, pov, { passLocked = false, isLocked 
         shareArcs,
         weatherModel,
         snooping,
+        snoop,
+        snoopLog,
+        burners,
+        activeBurnerId,
+        alerts,
+        clues,
+        optInApps,
+        extraApps,
         feedPageSize: PI.FEED_PAGE_SIZE,
     };
 }
 
 /* ------------------------------------------------------------------ Social Publishing & Post-Attach */
 
-export function publishPublicSocial(host, pov, appId, item) {
+export function publishPublicSocial(host, pov, appId, item, opts = {}) {
     const m = host.mem();
     const oid = safeOwnerId(pov);
     if (!m || !oid || !isPlain(item)) return null;
+    if (PM.getSnoopSession(host && host.state, oid)) return null;
     const k = resolveAppKey(host, appId, 'social');
     if (!k) return null;
     if (item.text && hasPovSpoiler(host, m, [], item.text, { isPublic: true })) return null;
     if (item.img && !canViewerSeeImg(host, item.img, oid, { isPublic: true, asSender: true })) return null;
+    const o = isPlain(opts) ? opts : {};
+    const burnerIdent = isPlain(o.burnerIdentity)
+        ? o.burnerIdentity
+        : ((item.burner === true && typeof item.by === 'string' && item.by.trim()) ? { handle: item.by } : null);
+    let baseItem = item;
+    let rowBy = oid;
+    if (burnerIdent) {
+        const applied = PM.applyBurnerToPost(item, burnerIdent);
+        if (!applied || !applied.item || !applied.item.by) return null;
+        if (safeOwnerId(applied.item.by) === oid) return null;
+        if (hasPovSpoiler(host, m, [], applied.item.by, { isPublic: true })) return null;
+        baseItem = applied.item;
+        rowBy = applied.item.by;
+    } else if (item.burner === true) {
+        return null;
+    }
     const cm = clockMeta(m.clock);
     const id = cleanId(item.id || item.postId, 64) || makeUid('soc');
-    const row = Object.assign({}, item, {
+    const row = Object.assign({}, baseItem, {
         id,
         postId: cleanId(item.postId, 64) || id,
-        by: oid,
+        by: rowBy,
         day: item.day != null ? item.day : cm.day,
         date: item.date || cm.date || undefined,
         time: item.time || cm.time || undefined,
@@ -1927,7 +2610,14 @@ export async function socialPostPhotoWith(host, pov, appId, text, opts = {}) {
     const oid = safeOwnerId(pov);
     const k = resolveAppKey(host, appId, 'social');
     if (!m || !oid || !k) return null;
+    if (PM.getSnoopSession(host.state, oid) || isBaseAppLockedForSnoop(host, m, oid, [k, 'social'])) return null;
     const o = isPlain(opts) ? opts : {};
+    const rawBid = hasOwn(o, 'burnerId') ? o.burnerId : undefined;
+    let brn = resolveOutgoingBurner(host, m, oid, 'social', rawBid);
+    if (!brn.ok) {
+        toast(host, 'warning', brn.error);
+        return null;
+    }
     const snap = capturePop(host, oid);
     const cap = cleanText(text || '', 2000);
     if (cap && hasPovSpoiler(host, m, [], cap, { isPublic: true })) {
@@ -1943,29 +2633,49 @@ export async function socialPostPhotoWith(host, pov, appId, text, opts = {}) {
             stayOnCamera: true,
         }, { kind: 'post', silentShot: true, addToCamera: false });
         if (!alive(host, epoch, m)) return null;
+        if (PM.getSnoopSession(host.state, oid) || isBaseAppLockedForSnoop(host, m, oid, [k, 'social'])) return null;
         if (!up || !up.ok || !up.id) {
             if (up && up.error) toast(host, 'warning', up.error);
             return null;
         }
         imgId = up.id;
+        brn = resolveOutgoingBurner(host, m, oid, 'social', brn.use ? brn.ident.id : '');
+        if (!brn.ok) {
+            toast(host, 'warning', brn.error);
+            return null;
+        }
     }
     if (!imgId) return null;
     if (!canViewerSeeImg(host, imgId, oid, { isPublic: true, asSender: true })) {
         toast(host, 'warning', 'Only public images can be posted to Social.');
         return null;
     }
-    const name = host.E().charById(oid).name;
     const postId = makeUid('social');
-    const item = publishPublicSocial(host, oid, k, { by: oid, text: cap, likes: 0, img: imgId, postId, manual: true });
-    if (!item) return null;
-    host.queueStory({ kind: 'post', text: `${name} posted a photo on social media${item.text ? `: "${item.text}"` : ''}.`, chars: [oid], knowers: ['public'], by: oid });
+    let item;
+    let displayName;
+    if (brn.use) {
+        const applied = PM.applyBurnerToPost({ text: cap, likes: 0, img: imgId, postId, manual: true }, brn.ident, {
+            storyText: `${brn.ident.handle} posted a photo on social media${cap ? `: "${cap}"` : ''}.`,
+            knowers: ['public'], kind: 'post', minor: false,
+        });
+        if (!applied || !applied.item) return null;
+        item = publishPublicSocial(host, oid, k, applied.item, { burnerIdentity: brn.ident });
+        if (!item) return null;
+        if (applied.story) host.queueStory(applied.story);
+        displayName = brn.ident.handle;
+    } else {
+        displayName = host.E().charById(oid).name;
+        item = publishPublicSocial(host, oid, k, { by: oid, text: cap, likes: 0, img: imgId, postId, manual: true });
+        if (!item) return null;
+        host.queueStory({ kind: 'post', text: `${displayName} posted a photo on social media${item.text ? `: "${item.text}"` : ''}.`, chars: [oid], knowers: ['public'], by: oid });
+    }
     saveAndRefresh(host, { rebuild: true, refresh: o.refresh !== false, screen: k, snap });
-    toast(host, 'success', 'Posted.', '📸 ' + name, { timeOut: 1800 });
+    toast(host, 'success', 'Posted.', '📸 ' + displayName, { timeOut: 1800 });
     return item;
 }
 
 /** Strictly zero-AI photo/caption post picker; tells the frame to clear input ONLY after confirm. */
-export async function pickPostPhotoWith(host, pov, appId, text) {
+export async function pickPostPhotoWith(host, pov, appId, text, opts = {}) {
     const epoch = host.state.chatEpoch;
     const m = host.mem();
     const oid = safeOwnerId(pov);
@@ -1976,13 +2686,28 @@ export async function pickPostPhotoWith(host, pov, appId, text) {
         postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, app: '', error: 'Invalid social app.' } });
         return null;
     }
+    if (PM.getSnoopSession(host.state, oid)) {
+        postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, app: k, error: 'Social is read-only while snooping.' } });
+        return null;
+    }
+    if (isBaseAppLockedForSnoop(host, m, oid, [k, 'social'])) {
+        postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, app: k, locked: true, error: 'Unlock this app first.' } });
+        return null;
+    }
+    const rawBid = (isPlain(opts) && hasOwn(opts, 'burnerId')) ? opts.burnerId : undefined;
+    const brn0 = resolveOutgoingBurner(host, m, oid, 'social', rawBid);
+    if (!brn0.ok) {
+        postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, app: k, error: brn0.error } });
+        return null;
+    }
     const c = host.ctx();
     const e = host.E();
     const esc = host.esc;
+    const headerName = brn0.use ? brn0.ident.handle : e.charById(oid).name;
     const roll = host.photoRoll(oid).filter(p => p && p.img && canViewerSeeImg(host, p.img, oid, { isPublic: true, asSender: true })).slice(0, 80);
     const box = document.createElement('div');
     box.className = 'phx-postpick';
-    box.innerHTML = `<h3>📎 Post a photo as ${esc(e.charById(oid).name)}</h3><small>Posted exactly as you write it. No AI call, no new picture.</small>
+    box.innerHTML = `<h3>📎 Post a photo as ${esc(headerName)}</h3><small>Posted exactly as you write it. No AI call, no new picture.</small>
       <label>Caption <textarea class="text_pole" rows="2" data-pp-cap>${esc(text || '')}</textarea></label>
       <div class="phx-pp-grid">${roll.map(p => `<button class="phx-pp-cell" data-pp-img="${esc(p.img)}" title="${esc(p.caption || '')}" style="background-image:url('${esc(host.cssUrl(e.photoUrl(p.img, p.by)))}')"></button>`).join('') || '<small>No public photos on this phone yet.</small>'}</div>
       <label class="menu_button" style="display:inline-block">⬆ From my device <input type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp" data-pp-file hidden></label> <small data-pp-fname></small>`;
@@ -2008,6 +2733,15 @@ export async function pickPostPhotoWith(host, pov, appId, text) {
         postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, cancelled: true, app: k } });
         return null;
     }
+    if (PM.getSnoopSession(host.state, oid)) {
+        postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, app: k, error: 'Social is read-only while snooping.' } });
+        return null;
+    }
+    const brn = resolveOutgoingBurner(host, m, oid, 'social', brn0.use ? brn0.ident.id : '');
+    if (!brn.ok) {
+        postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, app: k, error: brn.error } });
+        return null;
+    }
     const capEl = box.querySelector('[data-pp-cap]');
     const cap = cleanText(capEl ? capEl.value : (text || ''), 2000);
     if (!chosen && !file) {
@@ -2023,24 +2757,42 @@ export async function pickPostPhotoWith(host, pov, appId, text) {
             return null;
         }
         // Strictly no-AI: publish caption verbatim to publicFeeds.
-        const name = e.charById(oid).name;
-        const item = publishPublicSocial(host, oid, k, { by: oid, text: cap, likes: 0, manual: true });
-        if (!item) {
-            postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, cancelled: false, app: k, error: 'Could not publish post.' } });
-            return null;
+        let item;
+        let displayName;
+        if (brn.use) {
+            const applied = PM.applyBurnerToPost({ text: cap, likes: 0, manual: true }, brn.ident, {
+                storyText: `${brn.ident.handle} posted on social media: "${cap}".`,
+                knowers: ['public'], kind: 'post', minor: false,
+            });
+            item = (applied && applied.item) ? publishPublicSocial(host, oid, k, applied.item, { burnerIdentity: brn.ident }) : null;
+            if (!item) {
+                postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, cancelled: false, app: k, error: 'Could not publish post.' } });
+                return null;
+            }
+            if (applied.story) host.queueStory(applied.story);
+            displayName = brn.ident.handle;
+        } else {
+            displayName = e.charById(oid).name;
+            item = publishPublicSocial(host, oid, k, { by: oid, text: cap, likes: 0, manual: true });
+            if (!item) {
+                postIfSamePop(host, snap, { phxPostAttach: { ok: false, clear: false, cancelled: false, app: k, error: 'Could not publish post.' } });
+                return null;
+            }
+            host.queueStory({ kind: 'post', text: `${displayName} posted on social media: "${cap}".`, chars: [oid], knowers: ['public'], by: oid });
+            recordAct(m, { what: 'post', who: oid, app: k, target: item.id });
         }
-        host.queueStory({ kind: 'post', text: `${name} posted on social media: "${cap}".`, chars: [oid], knowers: ['public'], by: oid });
-        recordAct(m, { what: 'post', who: oid, app: k, target: item.id });
         postIfSamePop(host, snap, { phxPostAttach: { ok: true, clear: true, app: k, id: item.id } });
         saveAndRefresh(host, { rebuild: true, refresh: true, screen: k, snap });
-        toast(host, 'success', 'Posted.', '📸 ' + name, { timeOut: 1800 });
+        toast(host, 'success', 'Posted.', '📸 ' + displayName, { timeOut: 1800 });
         return item;
     }
     try {
-        const item = await host.socialPostPhoto(oid, k, cap, { imgId: chosen, file, refresh: false });
+        const item = await host.socialPostPhoto(oid, k, cap, { imgId: chosen, file, refresh: false, burnerId: brn.use ? brn.ident.id : '' });
         if (!alive(host, epoch, m)) return null;
         if (item) {
-            recordAct(m, { what: 'post', who: oid, app: k, target: item.id || item.postId || '' });
+            if (!brn.use && item.burner !== true) {
+                recordAct(m, { what: 'post', who: oid, app: k, target: item.id || item.postId || '' });
+            }
             postIfSamePop(host, snap, { phxPostAttach: { ok: true, clear: true, app: k, id: item.id || item.postId || '' } });
             host.saveMemory();
             host.refreshPopout();
@@ -2080,6 +2832,12 @@ export async function takePhotoWith(host, pov, hint = '', opts = {}) {
     if (!m || !oid) {
         emitShot({ error: 'No active phone.' });
         sendBusy(false, 'No active phone.');
+        return null;
+    }
+    if (PM.getSnoopSession(host.state, oid)) {
+        const err = 'Camera is unavailable while snooping.';
+        emitShot({ error: err });
+        sendBusy(false, err);
         return null;
     }
     const s = host.S();
@@ -2183,6 +2941,11 @@ export async function uploadPhotoWith(host, pov, payload = {}, internalOpts = nu
         postIfSamePop(host, snap, { phxShot: Object.assign({ ok: false, uploaded: true, url: '', key: '', assetId: '', id: '', caption: '', mode: shaped.mode, facing: shaped.facing, error: '' }, res) });
     };
     if (!m || !oid) { emitShot({ error: 'No active phone.' }); return { ok: false, error: 'No active phone.' }; }
+    if (PM.getSnoopSession(host.state, oid)) {
+        const error = 'Camera is unavailable while snooping.';
+        emitShot({ error });
+        return { ok: false, error };
+    }
     const rawName = cleanLine(p.name || (p.file && p.file.name) || 'photo', 120);
     if (/\.svgz?(?:$|\.)/i.test(rawName)) {
         const error = 'SVG images are not allowed.';
@@ -2359,6 +3122,9 @@ export async function handleRefreshFeed(host, pov, d) {
     const rawKind = cleanLine(rawKindIn || rawAppIn || 'news', 40).toLowerCase();
     const fallbackId = cleanId(rawAppIn || rawKind, 48) || rawKind || 'refresh';
     return withBusy(host, 'refreshfeed', busyIdOf(d, fallbackId), async () => {
+        if (PM.getSnoopSession(host.state, pov)) {
+            return { ok: false, error: 'Feeds are read-only while snooping.' };
+        }
         if ((d.app != null && typeof d.app !== 'string') || (d.kind != null && typeof d.kind !== 'string')) {
             return { ok: false, error: 'Invalid app.' };
         }
@@ -2477,8 +3243,24 @@ export async function handleShare(host, pov, d) {
     const title = rawTitle || 'Shared item';
     const refId = cleanId(rawItem.id || rawItem.refId, 96) || stableItemId(kind, { title, body, url, img: rawImg });
     const reply = res => { postIfSamePop(host, snap, { phxShare: Object.assign({ target, id: refId }, res) }); return res; };
+    const snoop = PM.getSnoopSession(host.state, pov);
+    if (snoop && target !== 'clue') return reply({ ok: false, error: 'Sharing is disabled while snooping.' });
+    if (target === 'clue' && isSnooping(host.state)) {
+        if (!snoop || d.confirmed !== true) return reply({ ok: false, error: 'Clues are read-only while snooping.' });
+        if (snoop.unlockedDevice !== true) return reply({ ok: false, error: 'Unlock the phone first.' });
+        const srcApp = typeof d.sourceApp === 'string' ? cleanLine(d.sourceApp, 64) : '';
+        if (isBaseAppLockedForSnoop(host, m, pov, [srcApp, kind])) {
+            return reply({ ok: false, locked: true, error: 'Unlock this app first.' });
+        }
+    }
     if (!rawTitle && !body && !rawImg && !url) return reply({ ok: false, error: 'Nothing to share.' });
     if (rawImg && !canViewerSeeImg(host, rawImg, pov, { asSender: true })) return reply({ ok: false, error: 'That image cannot be shared from this phone.' });
+    if (rawImg && snoop) {
+        const vid = safeOwnerId(snoop.viewerId);
+        if (!vid || !canViewerSeeImg(host, rawImg, vid, { asSender: true })) {
+            return reply({ ok: false, error: 'That image cannot be shared from this phone.' });
+        }
+    }
 
     const allowedApps = PT.shareSheetTargets(host.resolveTheme(pov), host.homeApps(pov));
     const appAllowed = id => allowedApps.some(t => t.id === id || t.id === appIdForType(host, id, id));
@@ -2496,7 +3278,9 @@ export async function handleShare(host, pov, d) {
 
     if (target === 'dm' || target === 'group') {
         if (!appAllowed('chats')) return reply({ ok: false, error: 'Messages is disabled or hidden.' });
-        let members = []; let head = ''; let ckey = ''; let label = '';
+        const brn = resolveOutgoingBurner(host, m, pov, 'chats', hasOwn(d, 'burnerId') ? d.burnerId : undefined);
+        if (!brn.ok) return reply({ ok: false, error: brn.error });
+        let members = []; let head = ''; let ckey = ''; let label = ''; let safeGName = '';
         if (target === 'dm') {
             const to = resolveValidPeer(host, m, pov, d.to || d.cid, { requireCast: true });
             if (!to) return reply({ ok: false, error: 'Pick a valid recipient.' });
@@ -2516,7 +3300,7 @@ export async function handleShare(host, pov, d) {
             const groups = mergeStoryGroups(lib.groups, m.groups);
             const g = groups.find(x => (gName && String(x.name).toLowerCase() === gName.toLowerCase()) || (!gName && d.ckey && host.ckeyFor(pov, [], x.name) === d.ckey));
             if (!g || !Array.isArray(g.members) || !g.members.some(x => safeOwnerId(x) === pov)) return reply({ ok: false, error: 'Group not found on this phone.' });
-            const safeGName = String(g.name).replace(/[:\[\]\r\n]+/g, ' ').trim();
+            safeGName = String(g.name).replace(/[:\[\]\r\n]+/g, ' ').trim();
             if (!safeGName) return reply({ ok: false, error: 'Invalid group name.' });
             members = [...new Set(g.members.map(safeOwnerId).filter(Boolean))];
             ckey = host.ckeyFor(pov, [], g.name);
@@ -2524,6 +3308,7 @@ export async function handleShare(host, pov, d) {
             label = g.name;
         }
         const recips = members.filter(x => x !== pov);
+        if (brn.use && !recips.length) return reply({ ok: false, error: 'Pick a valid recipient.' });
         if (hasPovSpoiler(host, m, members, combined)) return reply({ ok: false, error: 'Contains restricted information that cannot be shared here.' });
         const img = rawImg;
         if (img && !recips.every(r => canViewerSeeImg(host, img, r, { isRecipient: true }))) {
@@ -2532,8 +3317,27 @@ export async function handleShare(host, pov, d) {
         const su = host.threadSummaries().find(x => x.ckey === ckey) || { lines: [] };
         const time = host.nextTime(su.lines);
         const card = safeCardLine(kind, { title, snippet, url, img, source });
-        const lines = [`[${pov}] ${time}** ${card}`];
         const noteLine = rawNote ? sanitizeOutgoingText(host, rawNote, pov, recips, 400) : '';
+        if (brn.use) {
+            const tag = cleanLine(String(brn.ident.handle || '').replace(/[\[\]:*\r\n]+/g, ' '), 40) || 'unknown';
+            const peer = recips[0];
+            const bHead = target === 'group' ? `[[PHONE:${peer.toUpperCase()}:GROUP=${safeGName}]]` : `[[PHONE:${peer.toUpperCase()}:WITH=${tag}]]`;
+            const bLines = [`[${tag}] ${time}** ${card}`];
+            if (noteLine) bLines.push(`[${tag}] ${time}** ${noteLine}`);
+            const storyText = `${brn.ident.handle} shared "${title}"${snippet ? `: ${snippet.slice(0, 120)}` : ''} in ${label}.`;
+            const applied = PM.applyBurnerToPost({}, brn.ident, { kind: 'text', minor: true, storyText, knowers: recips });
+            if (!applied || !applied.story) return reply({ ok: false, error: 'Burner unavailable.' });
+            host.addUserRecord('user', `${bHead}\n${bLines.join('\n')}`);
+            const q = host.queueStory(applied.story);
+            if (!q) {
+                for (const r of recips) host.state.memory.learn(r, applied.story.text, `share:burner:${refId}`);
+            }
+            saveAndRefresh(host, { rebuild: true, inject: true, refresh: false });
+            const out = reply({ ok: true, ckey: target === 'group' ? ckey : '', knowers: recips, burner: true });
+            if (d.refresh !== false) host.refreshPopout();
+            return out;
+        }
+        const lines = [`[${pov}] ${time}** ${card}`];
         if (noteLine) lines.push(`[${pov}] ${time}** ${noteLine}`);
         host.addUserRecord('user', `${head}\n${lines.join('\n')}`);
         const fact = `${who} shared "${title}"${snippet ? `: ${snippet.slice(0, 120)}` : ''} in ${label}.`;
@@ -2550,19 +3354,32 @@ export async function handleShare(host, pov, d) {
 
     if (target === 'social') {
         if (!appAllowed('social')) return reply({ ok: false, error: 'Social is disabled or hidden.' });
+        const brn = resolveOutgoingBurner(host, m, pov, 'social', hasOwn(d, 'burnerId') ? d.burnerId : undefined);
+        if (!brn.ok) return reply({ ok: false, error: brn.error });
         if (hasPovSpoiler(host, m, [], combined, { isPublic: true })) return reply({ ok: false, error: 'Cannot share restricted content publicly.' });
         if (rawImg && !canViewerSeeImg(host, rawImg, pov, { isPublic: true, asSender: true })) return reply({ ok: false, error: 'Only public images can be shared to Social.' });
         const text = cleanText([rawNote, title, snippet && snippet !== title ? snippet : '', url].filter(Boolean).join('\n'), 1500);
         const socId = resolveAppKey(host, '', 'social');
-        const post = socId ? publishPublicSocial(host, pov, socId, {
-            by: pov, text, likes: 0, img: rawImg || undefined, manual: true,
+        const draft = {
+            text, likes: 0, img: rawImg || undefined, manual: true,
             shared: { kind, id: refId, title, snippet, url, source, img: rawImg || '' },
-        }) : null;
-        if (!post) return reply({ ok: false, error: 'Could not publish post.' });
-        host.queueStory({ kind: 'post', minor: true, text: `${who} shared "${title}" on social media.`, chars: [pov], knowers: ['public'], by: pov });
-        recordAct(m, { what: 'share', who: pov, app: socId, target: post.id });
+        };
+        let post = null;
+        if (brn.use) {
+            const applied = PM.applyBurnerToPost(draft, brn.ident, {
+                kind: 'post', minor: true, storyText: `${brn.ident.handle} shared "${title}" on social media.`, knowers: ['public'],
+            });
+            post = (socId && applied && applied.item) ? publishPublicSocial(host, pov, socId, applied.item, { burnerIdentity: brn.ident }) : null;
+            if (!post) return reply({ ok: false, error: 'Could not publish post.' });
+            if (applied.story) host.queueStory(applied.story);
+        } else {
+            post = socId ? publishPublicSocial(host, pov, socId, Object.assign({ by: pov }, draft)) : null;
+            if (!post) return reply({ ok: false, error: 'Could not publish post.' });
+            host.queueStory({ kind: 'post', minor: true, text: `${who} shared "${title}" on social media.`, chars: [pov], knowers: ['public'], by: pov });
+            recordAct(m, { what: 'share', who: pov, app: socId, target: post.id });
+        }
         saveAndRefresh(host, { rebuild: true, refresh: false });
-        const out = reply({ ok: true, postId: post.id });
+        const out = reply(Object.assign({ ok: true, postId: post.id }, brn.use ? { burner: true } : {}));
         if (d.refresh !== false) host.refreshPopout();
         return out;
     }
@@ -2572,7 +3389,7 @@ export async function handleShare(host, pov, d) {
         if (hasPovSpoiler(host, m, [pov], combined)) return reply({ ok: false, error: 'Contains restricted content.' });
         const mailBody = [rawNote, title, body, url].filter(Boolean).join('\n\n');
         const attachments = [{ kind: 'share', name: title, url, snippet, img: rawImg }];
-        const res = await handleMail(host, pov, {
+        const mailReq = {
             op: d.send === true ? 'send' : 'saveDraft',
             to: d.to || '',
             subject: `Shared: ${title}`.slice(0, 160),
@@ -2580,9 +3397,11 @@ export async function handleShare(host, pov, d) {
             img: rawImg,
             attachments,
             refresh: false,
-        });
+        };
+        if (hasOwn(d, 'burnerId')) mailReq.burnerId = d.burnerId;
+        const res = await handleMail(host, pov, mailReq);
         if (!alive(host, snap.epoch, m)) return { ok: false, error: 'Chat changed.' };
-        if (res && res.ok) {
+        if (res && res.ok && res.burner !== true) {
             recordAct(m, { what: 'share', who: pov, to: d.to ? [String(d.to)] : [], app: 'mail', target: refId });
             host.saveMemory();
         }
@@ -2613,17 +3432,61 @@ export async function handleShare(host, pov, d) {
     }
 
     if (target === 'clue') {
-        const arcId = cleanId(d.arcId, 64);
-        if (!arcId) return reply({ ok: false, error: 'Pick a plot arc.' });
-        const arcs = PI.buildShareArcs(m, { hasSpoiler: t => hasPovSpoiler(host, m, [pov], t) });
-        if (!arcs.some(a => a.id === arcId)) return reply({ ok: false, error: 'Plot arc not found.' });
-        if (hasPovSpoiler(host, m, [pov], combined)) return reply({ ok: false, error: 'Clue contains restricted content.' });
-        const row = host.pinArcClue(arcId, { title, text: snippet || body || title, source: kind, appId: kind, refId, pinnedBy: pov, knowers: [pov] });
-        if (!row) return reply({ ok: false, error: 'Could not pin clue.' });
-        recordAct(m, { what: 'share', who: pov, app: 'arcs', target: arcId });
+        if (hasOwn(d, 'arcId') && d.arcId != null && typeof d.arcId !== 'string' && !(typeof d.arcId === 'number' && Number.isFinite(d.arcId))) {
+            return reply({ ok: false, error: 'Plot arc not found.' });
+        }
+        const rawArcStr = (hasOwn(d, 'arcId') && d.arcId != null) ? String(d.arcId).trim() : '';
+        const hasRawArc = rawArcStr !== '';
+        const arcId = hasRawArc ? cleanId(rawArcStr, 64) : '';
+        if (hasRawArc && !arcId) return reply({ ok: false, error: 'Plot arc not found.' });
+        if (!arcId && d.requireArc === true) return reply({ ok: false, error: 'Pick a plot arc.' });
+        const clueOwner = snoop ? safeOwnerId(snoop.viewerId) : pov;
+        if (!clueOwner) return reply({ ok: false, error: 'Invalid clue owner.' });
+        const sp = t => hasPovSpoiler(host, m, [clueOwner], t);
+        if (sp(combined)) return reply({ ok: false, error: 'Clue contains restricted content.' });
+        if (arcId) {
+            const arcs = PI.buildShareArcs(m, { hasSpoiler: sp, excludeHidden: !!snoop });
+            if (!arcs.some(a => a.id === arcId)) return reply({ ok: false, error: 'Plot arc not found.' });
+            const qObj = Array.isArray(m.quests) ? m.quests.find(q => isPlain(q) && q.id === arcId) : null;
+            const prevClueIds = new Set(qObj && Array.isArray(qObj.clues) ? qObj.clues.map(c => c && c.id) : []);
+            const row = host.pinArcClue(arcId, { title, text: snippet || body || title, source: kind, appId: kind, refId, pinnedBy: clueOwner, knowers: [clueOwner] });
+            if (!row) return reply({ ok: false, error: 'Could not pin clue.' });
+            const cluePayload = {
+                id: row.id, ownerId: clueOwner, scope: 'pov', arcId, kind, refId,
+                title, snippet: snippet || body || title, note: rawNote, source, img: rawImg, url,
+            };
+            let cr = PM.addClue(m, cluePayload, { clock: m.clock, hasSpoiler: sp, linkToArc: false });
+            if (!cr.ok && cr.error === 'Clue ID already exists.') {
+                const retryPayload = Object.assign({}, cluePayload);
+                delete retryPayload.id;
+                cr = PM.addClue(m, retryPayload, { clock: m.clock, hasSpoiler: sp, linkToArc: false });
+            }
+            if (!cr.ok) {
+                if (qObj && Array.isArray(qObj.clues) && row.id && !prevClueIds.has(row.id)) {
+                    qObj.clues = qObj.clues.filter(c => !(c && c.id === row.id));
+                }
+                return reply({ ok: false, error: cr.error || 'Could not pin clue.' });
+            }
+            if (!snoop) {
+                recordAct(m, { what: 'share', who: pov, app: 'arcs', target: arcId });
+                recordAct(m, { what: 'clue', who: pov, app: 'arcs', target: cr.clue.id, op: 'add' });
+            }
+            host.saveMemory();
+            toast(host, 'success', `Pinned "${title}" as a clue.`);
+            return reply({ ok: true, clueId: cr.clue.id, arcId });
+        }
+        const cr = PM.addClue(m, {
+            ownerId: clueOwner, scope: 'pov', arcId: '', kind, refId,
+            title, snippet: snippet || body || title, note: rawNote, source, img: rawImg, url,
+        }, { clock: m.clock, hasSpoiler: sp, linkToArc: false });
+        if (!cr.ok) return reply({ ok: false, error: cr.error || 'Could not pin clue.' });
+        if (!snoop) {
+            recordAct(m, { what: 'share', who: pov, app: 'clues', target: cr.clue.id });
+            recordAct(m, { what: 'clue', who: pov, app: 'clues', target: cr.clue.id, op: 'add' });
+        }
         host.saveMemory();
-        toast(host, 'success', `Pinned "${title}" as a clue.`);
-        return reply({ ok: true, clueId: row.id, arcId });
+        toast(host, 'success', `Saved "${title}" to case folder.`);
+        return reply({ ok: true, clueId: cr.clue.id, arcId: '' });
     }
 
     if (target === 'queue') {
@@ -3006,18 +3869,34 @@ async function handlePhone(host, pov, d) {
     }
 
     if (op === 'vmRead' || op === 'vmUnread' || op === 'vmDelete') {
-        const st = ensureOwnerAppState(m, pov);
-        if (!st) return { ok: false, error: 'App state limit reached.' };
         const id = cleanId(d.id, 64);
         if (!id) return { ok: false, error: 'Missing voicemail ID.' };
+        const vmSnoop = PM.getSnoopSession(host.state, pov);
+        if (vmSnoop && (op === 'vmDelete' || op === 'vmUnread')) {
+            return { ok: false, error: 'Voicemail is read-only while snooping.' };
+        }
+        if (op === 'vmRead' && PM.isSnoopLeaveNoTrace(host.state, pov)) {
+            return { ok: true, id, read: false, snooping: true };
+        }
+        const st = ensureOwnerAppState(m, pov);
+        if (!st) return { ok: false, error: 'App state limit reached.' };
         if (op === 'vmDelete') {
+            const removed = st.voicemails.filter(v => v.id === id);
+            if (!removed.length && !id.startsWith('ev_')) return { ok: false, error: 'Voicemail not found.' };
             st.voicemails = st.voicemails.filter(v => v.id !== id);
+            const tombs = removed.length
+                ? removed.flatMap(v => PI.voicemailTombstoneEntries(v, id))
+                : PI.voicemailTombstoneEntries(null, id);
+            st.deletedVoicemails = [...new Set([...(Array.isArray(st.deletedVoicemails) ? st.deletedVoicemails : []), ...tombs])].slice(-STORE_CAPS.deletedVoicemails);
             delete st.read[scopedKey('voicemail', id)];
         } else {
             const on = op === 'vmRead';
             const vm = st.voicemails.find(v => v.id === id);
             if (vm) vm.read = on;
             toggleScoped(st.read, 'voicemail', id, on, STORE_CAPS.read);
+            if (on && vmSnoop && vmSnoop.leaveTrace === true) {
+                PM.recordSnoopLog(m, { targetId: pov, viewerId: vmSnoop.viewerId, kind: 'read', detail: 'Listened to a voicemail', caughtRisk: 'medium' }, { clock: m.clock });
+            }
         }
         saveAndRefresh(host, { refresh: d.refresh !== false });
         return { ok: true, id };
@@ -3043,9 +3922,36 @@ async function handlePhone(host, pov, d) {
             if (br) { const error = blockedMessage(host, br, cid); toast(host, 'warning', error); return { ok: false, blocked: true, reason: publicBlockReason(br), error }; }
         }
         if (hasPovSpoiler(host, m, cid ? [pov, cid] : [pov], transcript)) return { ok: false, error: 'Voicemail contains restricted content.' };
+        const brn = resolveOutgoingBurner(host, m, pov, 'phone', hasOwn(d, 'burnerId') ? d.burnerId : undefined);
+        if (!brn.ok) return { ok: false, error: brn.error };
         const id = makeUid('vm');
         const words = transcript.split(/\s+/).filter(Boolean).length;
         const durationSec = Math.max(3, Math.min(180, Math.round(words / 2.2)));
+        if (brn.use) {
+            const senderLabel = brn.ident.number || brn.ident.handle;
+            const tag = cleanLine(String(brn.ident.handle || '').replace(/[\[\]:*\r\n]+/g, ' '), 40) || 'unknown';
+            const vmApp = PM.applyBurnerToPost(
+                { id, to: cid || '', number: brn.ident.number || number, transcript, durationSec, direction: 'out', read: true, time: cm.time, day: cm.day, date: cm.date, at: cm.at },
+                brn.ident,
+                {
+                    kind: 'call',
+                    storyText: cid ? `${senderLabel} left a voicemail for ${host.nameOf(cid)}: "${safeSingleLine(transcript, 200)}".` : '',
+                    knowers: (cid && cid !== pov) ? [cid] : ['__none__'],
+                },
+            );
+            if (!vmApp || !vmApp.item) return { ok: false, error: 'Burner unavailable.' };
+            const vmOut = Object.assign(vmApp.item, { from: senderLabel, fromName: brn.ident.handle });
+            st.voicemails = [...st.voicemails, vmOut].slice(-STORE_CAPS.voicemails);
+            if (cid && isPlain(m.cast) && hasOwn(m.cast, cid) && cid !== pov) {
+                const rSt = ensureOwnerAppState(m, cid);
+                if (rSt) rSt.voicemails = [...rSt.voicemails, Object.assign({}, vmOut, { direction: 'in', read: false })].slice(-STORE_CAPS.voicemails);
+                const su = host.threadSummaries().find(x => x.members.length === 2 && x.members.includes(pov) && x.members.includes(cid)) || { lines: [] };
+                host.addUserRecord('user', `[[PHONE:${cid.toUpperCase()}:WITH=${tag}]]\n[${tag}] ${host.nextTime(su.lines)}** [CALL:${cid}:voicemail|"${cleanDslToken(transcript, 400)}"]`);
+                if (vmApp.story) host.queueStory(vmApp.story);
+            }
+            saveAndRefresh(host, { rebuild: true, inject: true, refresh: d.refresh !== false });
+            return { ok: true, voicemail: vmOut, burner: true };
+        }
         const vmOut = { id, from: pov, fromName: host.nameOf(pov), to: cid || '', number, transcript, durationSec, direction: 'out', read: true, time: cm.time, day: cm.day, date: cm.date, at: cm.at };
         st.voicemails = [...st.voicemails, vmOut].slice(-STORE_CAPS.voicemails);
         if (cid && isPlain(m.cast) && hasOwn(m.cast, cid) && cid !== pov) {
@@ -3068,8 +3974,23 @@ async function handlePhone(host, pov, d) {
         const br = blockReason(m, pov, cid);
         if (br) { const error = blockedMessage(host, br, cid); toast(host, 'warning', error); return { ok: false, blocked: true, reason: publicBlockReason(br), error }; }
         if (hasPovSpoiler(host, m, [pov, cid], text)) return { ok: false, error: 'Message contains restricted content.' };
+        const brn = resolveOutgoingBurner(host, m, pov, 'phone', hasOwn(d, 'burnerId') ? d.burnerId : undefined);
+        if (!brn.ok) return { ok: false, error: brn.error };
         const ckey = host.ckeyFor(pov, [cid]);
         const su = host.threadSummaries().find(x => x.ckey === ckey) || { lines: [] };
+        if (brn.use) {
+            const tag = cleanLine(String(brn.ident.handle || '').replace(/[\[\]:*\r\n]+/g, ' '), 40) || 'unknown';
+            const applied = PM.applyBurnerToPost({}, brn.ident, {
+                kind: 'text',
+                storyText: `${brn.ident.handle} texted ${host.nameOf(cid)}: "${text}".`,
+                knowers: [cid],
+            });
+            if (!applied || !applied.story) return { ok: false, error: 'Burner unavailable.' };
+            host.addUserRecord('user', `[[PHONE:${cid.toUpperCase()}:WITH=${tag}]]\n[${tag}] ${host.nextTime(su.lines)}** ${text}`);
+            host.queueStory(applied.story);
+            saveAndRefresh(host, { rebuild: true, inject: true, refresh: d.refresh !== false });
+            return { ok: true, ckey: '', burner: true };
+        }
         host.addUserRecord('user', `[[PHONE:${pov.toUpperCase()}:WITH=${cid}]]\n[${pov}] ${host.nextTime(su.lines)}** ${text}`);
         host.queueStory({ kind: 'text', text: `${host.nameOf(pov)} texted ${host.nameOf(cid)}: "${text}".`, chars: [pov, cid], knowers: [pov, cid], by: pov });
         recordAct(m, { what: 'text', who: pov, to: [cid], app: 'phone', op: 'replyWithText' });
@@ -3382,10 +4303,14 @@ async function handleMail(host, pov, d) {
     if (op === 'markRead' || op === 'markUnread') {
         const id = cleanId(d.id, 96);
         if (!id) return { ok: false, error: 'Missing email ID.' };
-        if (op === 'markRead' && isSnooping(host.state)) return { ok: true, id, read: false, snooping: true };
+        if (op === 'markRead' && PM.isSnoopLeaveNoTrace(host.state, pov)) return { ok: true, id, read: false, snooping: true };
         const st = ensureOwnerAppState(m, pov);
         if (!st) return { ok: false, error: 'App state limit reached.' };
         toggleScoped(st.read, 'mail', id, op === 'markRead', STORE_CAPS.read);
+        if (op === 'markRead' && PM.isSnoopLeaveTrace(host.state, pov)) {
+            const sn = PM.getSnoopSession(host.state, pov);
+            if (sn) PM.recordSnoopLog(m, { targetId: pov, viewerId: sn.viewerId, kind: 'read', detail: 'Marked an email read', caughtRisk: 'medium' }, { clock: m.clock });
+        }
         saveAndRefresh(host, { refresh: d.refresh !== false });
         return { ok: true, id, read: op === 'markRead' };
     }
@@ -3498,24 +4423,55 @@ async function handleMail(host, pov, d) {
                     return { ok: false, error: 'An attachment image is restricted for this recipient.' };
                 }
             }
+            const brn = resolveOutgoingBurner(host, m, pov, 'mail', hasOwn(d, 'burnerId') ? d.burnerId : undefined);
+            if (!brn.ok) return { ok: false, error: brn.error };
             const cm = clockMeta(m.clock);
             const id = makeUid('ml');
             const toName = recip ? host.nameOf(recip) : toRaw;
-            const sentRow = { id, to: recip || toRaw, toName, from: pov, subject, body, replyTo, img, attachments, time: cm.time, day: cm.day, date: cm.date, at: cm.at };
-            st.mail.sent = [...st.mail.sent, sentRow].slice(-STORE_CAPS.mailSent);
-            if (replyTo) setCapped(st.mail.replyTo, id, replyTo, STORE_CAPS.mailReplyTo);
-            const draftId = cleanId(d.draftId, 64);
-            if (draftId) st.mail.drafts = st.mail.drafts.filter(x => x.id !== draftId);
-            if (recip && recip !== pov) {
-                host.state.memory.addFeed(recip, mailAppId, [{
-                    id, from: host.nameOf(pov), fromId: pov, by: pov, to: recip,
-                    subject, title: subject, body, replyTo: replyTo || undefined,
-                    img: img || undefined, attachments: attachments.length ? attachments : undefined,
-                    kind: 'mail', time: cm.time, day: cm.day, date: cm.date, at: cm.at,
-                }]);
+            let sentRow;
+            if (brn.use) {
+                const senderLabel = brn.ident.email || brn.ident.handle;
+                const sentApp = PM.applyBurnerToPost(
+                    { id, to: recip || toRaw, toName, subject, body, replyTo, img, attachments, time: cm.time, day: cm.day, date: cm.date, at: cm.at },
+                    brn.ident,
+                    {
+                        setFrom: true, kind: 'act',
+                        storyText: `${senderLabel} emailed ${toName} (“${subject}”).`,
+                        knowers: (recip && recip !== pov) ? [recip] : ['__none__'],
+                    },
+                );
+                if (!sentApp || !sentApp.item) return { ok: false, error: 'Burner unavailable.' };
+                sentRow = sentApp.item;
+                st.mail.sent = [...st.mail.sent, sentRow].slice(-STORE_CAPS.mailSent);
+                if (replyTo) setCapped(st.mail.replyTo, id, replyTo, STORE_CAPS.mailReplyTo);
+                const draftId = cleanId(d.draftId, 64);
+                if (draftId) st.mail.drafts = st.mail.drafts.filter(x => x.id !== draftId);
+                if (recip && recip !== pov) {
+                    const inApp = PM.applyBurnerToPost({
+                        id, to: recip, subject, title: subject, body, replyTo: replyTo || undefined,
+                        img: img || undefined, attachments: attachments.length ? attachments : undefined,
+                        kind: 'mail', time: cm.time, day: cm.day, date: cm.date, at: cm.at,
+                    }, brn.ident, { setFrom: true });
+                    if (inApp && inApp.item) host.state.memory.addFeed(recip, mailAppId, [inApp.item]);
+                }
+                if (sentApp.story) host.queueStory(sentApp.story);
+            } else {
+                sentRow = { id, to: recip || toRaw, toName, from: pov, subject, body, replyTo, img, attachments, time: cm.time, day: cm.day, date: cm.date, at: cm.at };
+                st.mail.sent = [...st.mail.sent, sentRow].slice(-STORE_CAPS.mailSent);
+                if (replyTo) setCapped(st.mail.replyTo, id, replyTo, STORE_CAPS.mailReplyTo);
+                const draftId = cleanId(d.draftId, 64);
+                if (draftId) st.mail.drafts = st.mail.drafts.filter(x => x.id !== draftId);
+                if (recip && recip !== pov) {
+                    host.state.memory.addFeed(recip, mailAppId, [{
+                        id, from: host.nameOf(pov), fromId: pov, by: pov, to: recip,
+                        subject, title: subject, body, replyTo: replyTo || undefined,
+                        img: img || undefined, attachments: attachments.length ? attachments : undefined,
+                        kind: 'mail', time: cm.time, day: cm.day, date: cm.date, at: cm.at,
+                    }]);
+                }
+                host.queueStory({ kind: 'act', text: `${host.nameOf(pov)} emailed ${toName} (“${subject}”).`, chars: aud, knowers: aud, by: pov });
+                recordAct(m, { what: 'mail', who: pov, to: [recip || toRaw], app: mailAppId, target: id });
             }
-            host.queueStory({ kind: 'act', text: `${host.nameOf(pov)} emailed ${toName} (“${subject}”).`, chars: aud, knowers: aud, by: pov });
-            recordAct(m, { what: 'mail', who: pov, to: [recip || toRaw], app: mailAppId, target: id });
             const curScr = String((host.state.pop && (host.state.pop.screen || host.state.pop.activeScreen)) || '');
             const retScreen = curScr.endsWith('-compose') ? mailAppId : '';
             saveAndRefresh(host, { rebuild: true, refresh: d.refresh !== false, screen: retScreen, snap });
@@ -3523,7 +4479,7 @@ async function handleMail(host, pov, d) {
             if (d.requestReply === true && recip && recip !== pov) {
                 aiReply = await generateMailReply(host, pov, recip, sentRow, mailAppId);
             }
-            return { ok: true, id, sent: sentRow, deliveredTo: recip || '', aiReply };
+            return Object.assign({ ok: true, id, sent: sentRow, deliveredTo: recip || '', aiReply }, brn.use ? { burner: true } : {});
         }, { op, snap });
     }
     if (op === 'aiReply') {
@@ -3547,14 +4503,18 @@ async function generateMailReply(host, pov, recip, sentRow, mailAppId) {
     if (!s.ai.enabled) return { ok: false, error: 'Phone AI is turned off.' };
     const br = blockReason(m, pov, recip);
     if (br) return { ok: false, blocked: true, reason: publicBlockReason(br), error: blockedMessage(host, br, recip) };
-    const { absent, ctxText, castText } = aiResponderContext(host, [recip], 'replies', [pov, recip]);
-    const rName = host.nameOf(recip), pName = host.nameOf(pov);
-    const sys = `You write an in-character email reply from ${rName} to ${pName}. Never reveal secrets or facts ${rName} does not know. Reply with ONLY JSON: { "subject": "...", "body": "..." }.`;
+    const isBurner = !!(sentRow && (sentRow.burner === true || sentRow.anon === true));
+    const ctxIds = isBurner ? [recip] : [pov, recip];
+    const { absent, ctxText, castText } = aiResponderContext(host, [recip], 'replies', ctxIds);
+    const rName = host.nameOf(recip);
+    const pName = isBurner ? (cleanLine(sentRow.from || sentRow.by, 120) || 'an unknown sender') : host.nameOf(pov);
+    const burnerNote = isBurner ? ` ${rName} does not know who is behind ${pName}; never guess or reveal a real identity.` : '';
+    const sys = `You write an in-character email reply from ${rName} to ${pName}.${burnerNote} Never reveal secrets or facts ${rName} does not know. Reply with ONLY JSON: { "subject": "...", "body": "..." }.`;
     const user = `CONTEXT:\n${ctxText}\n\nCAST:\n${castText}\n\nEMAIL FROM ${pName}:\nSubject: ${sentRow.subject}\n${sentRow.body}\n\nWrite the JSON reply.`;
     const raw = await host.callPhoneAI({ system: sys, user }, s, {
         maxTokens: 600, kind: 'replies', label: `email reply from ${rName}`,
         manual: true, isolated: absent, psycheIds: [recip], psycheOnly: true,
-        ids: [pov, recip], audience: [pov, recip], viewer: [recip], pov: recip,
+        ids: ctxIds, audience: ctxIds, viewer: [recip], pov: recip,
     });
     if (!alive(host, epoch, m)) return { ok: false, error: 'Chat changed.' };
     const brPost = blockReason(m, pov, recip);
@@ -3564,7 +4524,7 @@ async function generateMailReply(host, pov, recip, sentRow, mailAppId) {
     const body = cleanText(j.body || '', 4000);
     if (!body || hasPovSpoiler(host, m, [pov, recip], `${subject}\n${body}`)) return { ok: false, error: 'Reply blocked or empty.' };
     const cm = clockMeta(m.clock);
-    const reply = { id: makeUid('ml'), from: rName, fromId: recip, by: recip, to: pov, subject, title: subject, body, replyTo: sentRow.id, kind: 'mail', time: cm.time, day: cm.day, date: cm.date, at: cm.at };
+    const reply = { id: makeUid('ml'), from: rName, fromId: recip, by: recip, to: isBurner ? pName : pov, subject, title: subject, body, replyTo: sentRow.id, kind: 'mail', time: cm.time, day: cm.day, date: cm.date, at: cm.at };
     host.state.memory.addFeed(pov, mailAppId, [reply]);
     saveAndRefresh(host, { rebuild: true, refresh: true });
     return { ok: true, reply };
@@ -3707,9 +4667,14 @@ async function handleSocial(host, pov, d) {
                 return { ok: false, blocked: true, error: 'Story unavailable.' };
             }
         }
-        if (!snooping && author !== pov) {
+        const leaveTraceStory = PM.isSnoopLeaveTrace(host.state, pov);
+        if ((!snooping || leaveTraceStory) && author !== pov) {
             story.viewedBy = Array.isArray(story.viewedBy) ? story.viewedBy : [];
             if (!story.viewedBy.includes(pov)) story.viewedBy.push(pov);
+            if (leaveTraceStory) {
+                const sn = PM.getSnoopSession(host.state, pov);
+                if (sn) PM.recordSnoopLog(m, { targetId: pov, viewerId: sn.viewerId, kind: 'read', detail: 'Viewed a social story', caughtRisk: 'medium' }, { clock: m.clock });
+            }
             host.saveMemory();
         }
         return { ok: true, id, snooping };
@@ -3776,14 +4741,21 @@ async function handleSocial(host, pov, d) {
         const id = cleanId(d.id, 96);
         const text = cleanText(d.text, 800);
         if (!id || !text) return { ok: false, error: 'Missing post or comment.' };
+        const brn = resolveOutgoingBurner(host, m, pov, 'social', hasOwn(d, 'burnerId') ? d.burnerId : undefined);
+        if (!brn.ok) return { ok: false, error: brn.error };
         if (hasPovSpoiler(host, m, [], text, { isPublic: true })) return { ok: false, error: 'Comment contains restricted content.' };
         const hit = findFeedItem(m, pov, socApp, 'social', id);
         if (!hit) return { ok: false, error: 'Post not found.' };
         const cm = clockMeta(m.clock);
-        const c = { id: makeUid('sc'), by: pov, text, day: cm.day, date: cm.date, time: cm.time, at: cm.at };
+        let c = { id: makeUid('sc'), by: pov, text, day: cm.day, date: cm.date, time: cm.time, at: cm.at };
+        if (brn.use) {
+            const applied = PM.applyBurnerToPost(c, brn.ident);
+            if (!applied || !applied.item) return { ok: false, error: 'Burner unavailable.' };
+            c = applied.item;
+        }
         hit.item.id = hit.item.id || id;
         hit.item.comments = [...(Array.isArray(hit.item.comments) ? hit.item.comments : []), c].slice(-60);
-        recordAct(m, { what: 'comment', who: pov, to: hit.item.by ? [String(hit.item.by)] : [], app: socApp, target: id });
+        if (!brn.use) recordAct(m, { what: 'comment', who: pov, to: hit.item.by ? [String(hit.item.by)] : [], app: socApp, target: id });
         saveAndRefresh(host, { rebuild: true, refresh: d.refresh !== false });
         return { ok: true, comment: c };
     }
@@ -3791,17 +4763,26 @@ async function handleSocial(host, pov, d) {
         const text = cleanText(d.text, 500);
         const img = cleanId(d.img, 160);
         if (!text && !img) return { ok: false, error: 'Add text or a photo.' };
+        const brn = resolveOutgoingBurner(host, m, pov, 'social', hasOwn(d, 'burnerId') ? d.burnerId : undefined);
+        if (!brn.ok) return { ok: false, error: brn.error };
         if (text && hasPovSpoiler(host, m, [], text, { isPublic: true })) return { ok: false, error: 'Story contains restricted content.' };
         if (img && !canViewerSeeImg(host, img, pov, { isPublic: true, asSender: true })) return { ok: false, error: 'Only public images can be posted to Stories.' };
         const cm = clockMeta(m.clock);
-        const story = PI.normalizeSocialStory({
+        let rawStory = {
             id: makeUid('st'), by: pov, text, img, bg: cleanLine(d.bg, 24),
             createdAt: cm.at, storyMin: cm.storyMin, day: cm.day, date: cm.date, time: cm.time,
             expiresStoryMin: cm.storyMin != null ? cm.storyMin + PI.STORY_TTL_MINUTES : null,
             expiresAt: cm.at + PI.STORY_TTL_MS, viewedBy: [],
-        });
+        };
+        if (brn.use) {
+            const applied = PM.applyBurnerToPost(rawStory, brn.ident);
+            if (!applied || !applied.item) return { ok: false, error: 'Burner unavailable.' };
+            rawStory = applied.item;
+        }
+        const story = PI.normalizeSocialStory(rawStory);
+        if (!story) return { ok: false, error: 'Could not create story.' };
         m.socialStories = [...PI.normalizeSocialStories(m.socialStories), story].slice(-STORE_CAPS.socialStories);
-        recordAct(m, { what: 'post', who: pov, app: socApp, target: story.id, op: 'story' });
+        if (!brn.use) recordAct(m, { what: 'post', who: pov, app: socApp, target: story.id, op: 'story' });
         saveAndRefresh(host, { rebuild: true, refresh: d.refresh !== false });
         return { ok: true, story };
     }
@@ -3900,12 +4881,17 @@ async function handleForum(host, pov, d) {
         const vr = resolveAnon();
         if (!vr.ok) return { ok: false, error: vr.error };
         const anonHandle = vr.handle;
+        const rawBid = hasOwn(d, 'burnerId') ? d.burnerId : undefined;
+        const brn = (!anonHandle || rawBid !== undefined)
+            ? resolveOutgoingBurner(host, m, pov, 'forum', rawBid)
+            : { use: false, ok: true, ident: null };
+        if (!brn.ok) return { ok: false, error: brn.error };
         if (hasPovSpoiler(host, m, [], `${title}\n${body}\n${community}\n${flair}`, { isPublic: true })) return { ok: false, error: 'Thread contains restricted content.' };
         const img = cleanId(d.img, 160);
         if (img && !canViewerSeeImg(host, img, pov, { isPublic: true, asSender: true })) return { ok: false, error: 'Only public images can be posted on the forum.' };
         const cm = clockMeta(m.clock);
         const id = makeUid('ft');
-        const thread = {
+        let thread = {
             id, community, title, body, flair: flair || undefined,
             by: anonHandle || pov,
             anon: !!anonHandle,
@@ -3914,6 +4900,17 @@ async function handleForum(host, pov, d) {
             comments: [],
             day: cm.day, date: cm.date, time: cm.time, storyMin: cm.storyMin, at: cm.at,
         };
+        let burnerStory = null;
+        if (brn.use) {
+            const applied = PM.applyBurnerToPost(thread, brn.ident, {
+                kind: 'act', minor: true,
+                storyText: `${brn.ident.handle} started a forum thread in r/${community}: “${title}”.`,
+                knowers: ['public'],
+            });
+            if (!applied || !applied.item) return { ok: false, error: 'Burner unavailable.' };
+            thread = applied.item;
+            burnerStory = applied.story;
+        }
         const added = host.state.memory.addPublic(forumApp, thread);
         if (!added.length) return { ok: false, error: 'A matching thread already exists.' };
         const boards = m.forumBoards = Array.isArray(m.forumBoards) ? m.forumBoards : [];
@@ -3921,17 +4918,21 @@ async function handleForum(host, pov, d) {
             boards.push({ name: community });
             m.forumBoards = boards.slice(-40);
         }
-        if (anonHandle) st.ownAnonIds = [...st.ownAnonIds, id].slice(-STORE_CAPS.ownAnonIds);
-        host.queueStory({
-            kind: 'act', minor: true,
-            by: anonHandle ? null : pov,
-            text: anonHandle
-                ? `An anonymous user (“${anonHandle}”) started a forum thread in r/${community}: “${title}”.`
-                : `${host.nameOf(pov)} started a forum thread in r/${community}: “${title}”.`,
-            chars: anonHandle ? [] : [pov],
-            knowers: ['public'],
-        });
-        recordAct(m, { what: 'forum', who: pov, app: forumApp, target: anonHandle ? '' : id, op: 'newThread', status: anonHandle ? 'anon' : '' });
+        if (anonHandle || brn.use) st.ownAnonIds = [...st.ownAnonIds, id].slice(-STORE_CAPS.ownAnonIds);
+        if (brn.use) {
+            if (burnerStory) host.queueStory(burnerStory);
+        } else {
+            host.queueStory({
+                kind: 'act', minor: true,
+                by: anonHandle ? null : pov,
+                text: anonHandle
+                    ? `An anonymous user (“${anonHandle}”) started a forum thread in r/${community}: “${title}”.`
+                    : `${host.nameOf(pov)} started a forum thread in r/${community}: “${title}”.`,
+                chars: anonHandle ? [] : [pov],
+                knowers: ['public'],
+            });
+            recordAct(m, { what: 'forum', who: pov, app: forumApp, target: anonHandle ? '' : id, op: 'newThread', status: anonHandle ? 'anon' : '' });
+        }
         saveAndRefresh(host, { rebuild: true, refresh: d.refresh !== false, screen: forumApp });
         return { ok: true, id, thread };
     }
@@ -3942,6 +4943,11 @@ async function handleForum(host, pov, d) {
         const vr = resolveAnon();
         if (!vr.ok) return { ok: false, error: vr.error };
         const anonHandle = vr.handle;
+        const rawBid = hasOwn(d, 'burnerId') ? d.burnerId : undefined;
+        const brn = (!anonHandle || rawBid !== undefined)
+            ? resolveOutgoingBurner(host, m, pov, 'forum', rawBid)
+            : { use: false, ok: true, ident: null };
+        if (!brn.ok) return { ok: false, error: brn.error };
         if (hasPovSpoiler(host, m, [], text, { isPublic: true })) return { ok: false, error: 'Reply contains restricted content.' };
         const img = cleanId(d.img, 160);
         if (img && !canViewerSeeImg(host, img, pov, { isPublic: true, asSender: true })) return { ok: false, error: 'Only public images can be posted on the forum.' };
@@ -3951,7 +4957,7 @@ async function handleForum(host, pov, d) {
         const rawParent = cleanId(d.parentId, 64);
         const parentId = (rawParent && comments.some(c => isPlain(c) && (c.id === rawParent || stableItemId('fc', c) === rawParent))) ? rawParent : '';
         const cm = clockMeta(m.clock);
-        const reply = {
+        let reply = {
             id: makeUid('fc'),
             parentId,
             by: anonHandle || pov,
@@ -3960,10 +4966,15 @@ async function handleForum(host, pov, d) {
             img: img || undefined,
             day: cm.day, date: cm.date, time: cm.time, at: cm.at,
         };
+        if (brn.use) {
+            const applied = PM.applyBurnerToPost(reply, brn.ident);
+            if (!applied || !applied.item) return { ok: false, error: 'Burner unavailable.' };
+            reply = applied.item;
+        }
         hit.item.id = hit.item.id || id;
         hit.item.comments = [...comments, reply].slice(-100);
-        if (anonHandle) st.ownAnonIds = [...st.ownAnonIds, reply.id].slice(-STORE_CAPS.ownAnonIds);
-        recordAct(m, { what: 'forum', who: pov, app: forumApp, target: anonHandle ? '' : id, op: 'reply', status: anonHandle ? 'anon' : '' });
+        if (anonHandle || brn.use) st.ownAnonIds = [...st.ownAnonIds, reply.id].slice(-STORE_CAPS.ownAnonIds);
+        if (!brn.use) recordAct(m, { what: 'forum', who: pov, app: forumApp, target: anonHandle ? '' : id, op: 'reply', status: anonHandle ? 'anon' : '' });
         saveAndRefresh(host, { rebuild: true, refresh: d.refresh !== false });
         return { ok: true, id: reply.id, reply };
     }
@@ -4146,7 +5157,8 @@ async function handleBrowser(host, pov, d) {
         return withBusy(host, 'search', busyIdOf(d, app || 'browser'), async () => {
             if (!app) return { ok: false, error: 'Invalid browser app.' };
             const curSt = getOwnerAppState(m, pov);
-            const incog = !!(curSt.browser.incognito || d.incognito === true);
+            const brSnoop = !!PM.getSnoopSession(host.state, pov);
+            const incog = !!(brSnoop || curSt.browser.incognito || d.incognito === true);
             const q = cleanLine(d.q || d.query, 160);
             if (!q) {
                 postIfSamePop(host, snap, { phxSearch: true, app, q: '', answer: '', results: [], local: true, incognito: incog });
@@ -4155,6 +5167,7 @@ async function handleBrowser(host, pov, d) {
             if (!incog) recordAct(m, { what: 'search', who: pov, app, target: q.slice(0, 80) });
             const local = searchLocalWebWith(host, pov, q);
             if (d.useAi === true) {
+                if (brSnoop) return { ok: false, error: 'AI search is unavailable while snooping.' };
                 const aiRes = await host.phoneSearch(q, app, { incognito: incog, localResults: local });
                 if (!incog && alive(host, epoch, m)) {
                     const liveSt = ensureOwnerAppState(m, pov);
@@ -4179,6 +5192,19 @@ async function handleBrowser(host, pov, d) {
     }
 
     if (!app) return { ok: false, error: 'Invalid browser app.' };
+    if (op === 'open' && PM.getSnoopSession(host.state, pov)) {
+        const docs = PI.collectLocalWebDocs(m, pov, localWebOpts(host, m, pov));
+        const wantId = cleanId(d.id, 120);
+        const wantRef = cleanId(d.refId, 96);
+        const wantUrl = cleanLine(d.url, 240);
+        const page = docs.find(x => (wantId && x.id === wantId) || (wantRef && x.refId === wantRef && (!d.kind || x.kind === d.kind)) || (wantUrl && x.url === wantUrl)) || null;
+        if (!page) {
+            postIfSamePop(host, snap, { phxReader: { ok: false, error: 'Page not found locally.' } });
+            return { ok: false, error: 'Page not found locally.' };
+        }
+        postIfSamePop(host, snap, { phxReader: { ok: true, page, incognito: true } });
+        return { ok: true, page };
+    }
     const st = ensureOwnerAppState(m, pov);
     if (!st) return { ok: false, error: 'App state limit reached.' };
     const incog = st.browser.incognito || d.incognito === true;
@@ -4275,10 +5301,14 @@ function handleWork(host, pov, d) {
     if (op === 'markRead' || op === 'markUnread') {
         const id = cleanId(d.id, 96);
         if (!id) return { ok: false, error: 'Missing memo ID.' };
-        if (op === 'markRead' && isSnooping(host.state)) return { ok: true, id, read: false, snooping: true };
+        if (op === 'markRead' && PM.isSnoopLeaveNoTrace(host.state, pov)) return { ok: true, id, read: false, snooping: true };
         const st = ensureOwnerAppState(m, pov);
         if (!st) return { ok: false, error: 'App state limit reached.' };
         toggleScoped(st.read, 'work', id, op === 'markRead', STORE_CAPS.read);
+        if (op === 'markRead' && PM.isSnoopLeaveTrace(host.state, pov)) {
+            const sn = PM.getSnoopSession(host.state, pov);
+            if (sn) PM.recordSnoopLog(m, { targetId: pov, viewerId: sn.viewerId, kind: 'read', detail: 'Marked a work memo read', caughtRisk: 'medium' }, { clock: m.clock });
+        }
         saveAndRefresh(host, { refresh: d.refresh !== false });
         return { ok: true, id, read: op === 'markRead' };
     }
@@ -4373,6 +5403,31 @@ export function handleNote(host, pov, d) {
     if (!NOTE_OPS.has(op)) return reply({ ok: false, error: 'Unknown note operation.' });
     const k = resolveAppKey(host, d.app, 'notes');
     if (!k) return reply({ ok: false, error: 'Invalid notes app.' });
+    if (isBaseAppLockedForSnoop(host, m, pov, [k, 'notes'])) {
+        return reply({ ok: false, locked: true, unlocked: false, error: 'Unlock the Notes app first.' });
+    }
+    const snoopSess = PM.getSnoopSession(host.state, pov);
+    if (snoopSess) {
+        if (op === 'unlock') {
+            const extCtx = buildExtCtx(host, pov, snap, { notesAppId: k });
+            let noteId = cleanId(d.id, 64);
+            const snoopKey = cleanId(d.key, 64);
+            if (!noteId && snoopKey) {
+                const ro = getOwnerAppState(m, pov);
+                if (extCtx.legacyNotes.length) PI.mergeLegacyNotes(ro, extCtx.legacyNotes);
+                const matchKey = n => isPlain(n) && !n.hideFromMe && (n.id === snoopKey || (!n.locked && (n.legacyKey === snoopKey || legacyNoteKey(n) === snoopKey)));
+                const hit = ro.notes.items.find(matchKey) || (snoopSess.allowDeleted === true ? ro.notes.deleted.find(matchKey) : null);
+                if (hit) noteId = hit.id;
+            }
+            const sr = PM.handleSnoopMessage(host, { phx: 'snoop', op: 'unlockNote', id: noteId || d.id, pin: d.pin, refresh: false }, pov, extCtx);
+            const out = reply(sr.ok
+                ? Object.assign({ ok: true, id: sr.id, unlocked: true, note: sr.note }, sr.isDeleted ? { isDeleted: true } : {})
+                : Object.assign({ ok: false, id: sr.id, unlocked: false, error: sr.error }, sr.locked ? { locked: true } : {}));
+            if (sr.ok && d.refresh !== false) host.refreshPopout();
+            return out;
+        }
+        return reply({ ok: false, error: (op === 'restore' || op === 'purge') ? 'Recently Deleted is read-only while snooping.' : 'Notes are read-only while snooping.' });
+    }
     const st = ensureOwnerAppState(m, pov);
     if (!st) return reply({ ok: false, error: 'App state limit reached.' });
     const ph = host.state.memory.phone(pov);
@@ -4429,6 +5484,10 @@ export function handleNote(host, pov, d) {
         if (!PI.verifyNotePin(n, d.pin)) return reply({ ok: false, id: n.id, unlocked: false, error: 'Incorrect PIN.' });
         uSet.add(n.id);
         const pubNote = PI.publicNoteFor(n, { unlocked: true, canSeeImg, ownerId: pov, isDeleted, snooping: false });
+        if (pubNote && pubNote.img) {
+            const imgUrl = resolveSafeImgUrl(host, pubNote.img, pov);
+            if (imgUrl) pubNote.imgUrl = imgUrl;
+        }
         const out = reply(Object.assign({ ok: true, id: n.id, unlocked: true, note: pubNote }, isDeleted ? { isDeleted: true } : {}));
         if (d.refresh !== false) host.refreshPopout();
         return out;
@@ -4585,21 +5644,26 @@ function handleCalendar(host, pov, d) {
 function handleWeather(host, pov, d) {
     const m = host.mem();
     const snap = capturePop(host, pov);
+    const fail = error => {
+        const res = { ok: false, error };
+        postIfSamePop(host, snap, { phxWeather: res });
+        return res;
+    };
     const st = ensureOwnerAppState(m, pov);
-    if (!st) return { ok: false, error: 'App state limit reached.' };
+    if (!st) return fail('App state limit reached.');
     const op = cleanLine(d.op, 24);
     if (op === 'setUnit') {
         const u = cleanLine(d.unit, 4).toUpperCase();
-        if (u !== '' && u !== 'C' && u !== 'F') return { ok: false, error: 'Unit must be C, F, or empty.' };
+        if (u !== '' && u !== 'C' && u !== 'F') return fail('Unit must be C, F, or empty.');
         st.weatherUnit = u;
     } else if (op === 'setArea') {
         const area = cleanLine(d.area, 80);
         if (area && (isBadKey(area) || isBadKey(area.toLowerCase()) || hasPovSpoiler(host, m, [pov], area))) {
-            return { ok: false, error: 'Invalid weather area.' };
+            return fail('Invalid weather area.');
         }
         st.weatherArea = area;
     } else {
-        return { ok: false, error: 'Unknown weather operation.' };
+        return fail('Unknown weather operation.');
     }
     const model = getWeatherModelWith(host, { ownerId: pov });
     saveAndRefresh(host, { rebuild: true, refresh: false });
@@ -4623,6 +5687,33 @@ function handlePhoto(host, pov, d) {
     if (op === 'refresh') {
         host.refreshPopout();
         return { ok: true };
+    }
+    const galId = appIdForType(host, 'gallery', 'gallery');
+    if (op !== 'lockHidden' && isBaseAppLockedForSnoop(host, m, pov, [galId, 'gallery'])) {
+        return fail('Unlock the Photos app first.', { locked: true, unlocked: false });
+    }
+    const snoopSess = PM.getSnoopSession(host.state, pov);
+    if (snoopSess) {
+        if (op === 'unlockHidden') {
+            const sr = PM.handleSnoopMessage(host, { phx: 'snoop', op: 'unlockHidden', code: d.code ?? d.pin ?? '', refresh: false }, pov, buildExtCtx(host, pov, snap, { galleryAppId: galId }));
+            if (!sr.ok) return fail(sr.error || 'Incorrect passcode.', { unlocked: false });
+            const allRoll = host.photoRoll(pov, { includeHidden: true, includeDeleted: false });
+            const items = PI.buildPhotoAlbums(allRoll).hidden.map(p => {
+                const res = resolveMediaRef(host, p.img || p.id);
+                const u = safePhotoUrlFor(host, p, pov, res && res.it);
+                return Object.assign({}, p, { src: u, url: u });
+            });
+            postPhoto({ ok: true, unlocked: true, items });
+            if (d.refresh === true) host.refreshPopout();
+            return { ok: true, unlocked: true, items };
+        }
+        if (op === 'lockHidden') {
+            snoopSess.unlockedHidden = false;
+            postPhoto({ ok: true, unlocked: false });
+            if (d.refresh !== false) host.refreshPopout();
+            return { ok: true, unlocked: false };
+        }
+        return fail((op === 'restore' || op === 'purge') ? 'Recently Deleted is read-only while snooping.' : 'Photos are read-only while snooping.');
     }
     if (op === 'unlockHidden') {
         if (snooping) return fail('Hidden photos are unavailable while snooping.', { unlocked: false });
@@ -4783,6 +5874,11 @@ async function handleCamera(host, pov, d) {
         host.refreshPopout();
         return { ok: true };
     }
+    if (PM.getSnoopSession(host.state, pov)) {
+        const error = 'Camera is unavailable while snooping.';
+        postBusy(host, host.state.chatEpoch, 'snap', busyIdOf(d, op || 'snap'), false, error, { op: op || 'snap', snap: capturePop(host, pov) });
+        return { ok: false, error };
+    }
     if (op === 'upload' || op === 'uploadPhoto') {
         return withBusy(host, 'snap', busyIdOf(d, 'upload'), () => uploadPhotoWith(host, pov, d), { op: 'upload', pov });
     }
@@ -4801,13 +5897,141 @@ export async function handleAppMessage(host, d, { ownerOk = false } = {}) {
     const rawPov = host.state && host.state.pop ? host.state.pop.pov : '';
     const pov = safeOwnerId(rawPov);
     if (!m || !pov) return { handled: true, result: { ok: false, error: 'No active phone.' } };
-    if (PSH.isPopLockedWith(host.shellHost(), pov)) return { handled: true, result: { ok: false, error: 'Phone is locked.' } };
+    const op = cleanLine(d.op, 24);
+    const allowWhileLocked = d.phx === 'snoop' && (op === 'unlockDevice' || op === 'end');
+    if (!allowWhileLocked && PSH.isPopLockedWith(host.shellHost(), pov)) return { handled: true, result: { ok: false, error: 'Phone is locked.' } };
     // Strict ownerMatches on every handler; legacy bare `note` without `owner` stays compatible with older callers.
     const allowLegacyNote = d.phx === 'note' && !hasOwn(d, 'owner') && isLegacyBareNote(d);
     if (!ownerOk && !allowLegacyNote) return { handled: true, result: { ok: false, error: 'Owner mismatch.' } };
 
-    const op = cleanLine(d.op, 24);
+    const snap = capturePop(host, pov);
     let result;
+    if (PM.MECHANICS_PHX.has(d.phx)) {
+        result = await withBusy(host, d.phx, busyIdOf(d, op), () => PM.handleMechanicsMessage(host, d, pov, buildExtCtx(host, pov, snap)), { op, snap });
+        return { handled: true, result };
+    }
+    if (PEA.EXTRA_APPS_PHX.has(d.phx)) {
+        if (d.phx === 'voicememos' && op === 'unlock' && PM.getSnoopSession(host.state, pov)) {
+            const extCtx = buildExtCtx(host, pov, snap);
+            result = await withBusy(host, 'voicememos', busyIdOf(d, 'unlock'), () => {
+                const sr = PM.handleSnoopMessage(host, {
+                    phx: 'snoop', op: 'unlockMemo', id: d.id, pin: d.pin ?? d.code, refresh: false,
+                }, pov, extCtx);
+                const out = (sr && sr.ok)
+                    ? Object.assign({ op: 'unlock', ok: true, id: sr.id, unlocked: true }, sr.memo ? { memo: sr.memo } : {})
+                    : Object.assign(
+                        { op: 'unlock', ok: false, unlocked: false, error: (sr && sr.error) || 'Could not unlock voice memo.' },
+                        (sr && sr.id) ? { id: sr.id } : {},
+                        (sr && sr.locked) ? { locked: true } : {},
+                        (sr && sr.lockedOut) ? { lockedOut: true, retryAfterMs: sr.retryAfterMs } : {},
+                    );
+                postIfSamePop(host, snap, { phxVoiceMemos: out });
+                if (out.ok && d.refresh !== false) host.refreshPopout();
+                return out;
+            }, { op, snap });
+            return { handled: true, result };
+        }
+        if (op === 'aiFill') {
+            result = await withBusy(host, d.phx, busyIdOf(d, 'aiFill'), async () => {
+                const s = typeof host.S === 'function' ? host.S() : null;
+                const isPub = d.phx === 'music';
+                const surf = PEA.seedSurfaceForExtraApp(d.phx);
+                const canSeed = !!(surf && typeof host.questSeed === 'function' && !isSnooping(host.state)
+                    && d.shared !== true && s && s.enabled !== false && s.ai && s.ai.enabled
+                    && PEA.isOptInAppEnabled(d.phx, host, pov));
+                const seed = canSeed ? host.questSeed(surf, {
+                    targets: isPub ? [] : [pov],
+                    pov: isPub ? '' : pov,
+                    isPublic: isPub,
+                    places: isPub
+                        ? (typeof host.castAreas === 'function' ? host.castAreas() : [])
+                        : (typeof host.charPlaces === 'function' ? host.charPlaces([pov]) : []),
+                    location: typeof host.currentLocation === 'function' ? host.currentLocation() : '',
+                }) : null;
+                try {
+                    const extCtx = buildExtCtx(host, pov, snap, { seedBlock: (seed && typeof seed.text === 'string') ? seed.text : '' });
+                    const res = await PEA.handleExtraAppMessage(host, d, pov, extCtx);
+                    if (seed && typeof seed.done === 'function' && res && res.ok && res.added > 0 && alive(host, snap.epoch, m)) {
+                        seed.done(res);
+                    }
+                    return res;
+                } finally {
+                    if (seed && typeof seed.release === 'function') seed.release();
+                }
+            }, { op, snap });
+            return { handled: true, result };
+        }
+        const extCtx = buildExtCtx(host, pov, snap);
+        result = await withBusy(host, d.phx, busyIdOf(d, op), () => PEA.handleExtraAppMessage(host, d, pov, extCtx), { op, snap });
+        return { handled: true, result };
+    }
+
+    const rejectBase = (error, extra = {}) => {
+        const res = Object.assign({ ok: false, error }, extra);
+        if (d.phx === 'weather') postIfSamePop(host, snap, { phxWeather: res });
+        else if (d.phx === 'note') postIfSamePop(host, snap, { phxNote: Object.assign({ op: op || 'save' }, res) });
+        else if (d.phx === 'photo') postIfSamePop(host, snap, { phxPhoto: Object.assign({ op }, res) });
+        else if (d.phx === 'postattach') postIfSamePop(host, snap, { phxPostAttach: Object.assign({ clear: false, app: '' }, res) });
+        else if (d.phx === 'snap') postIfSamePop(host, snap, { phxShot: Object.assign({ url: '', key: '', assetId: '', id: '', caption: '' }, res) });
+        if (d.phx === 'mail' || d.phx === 'social' || d.phx === 'forum') {
+            postBusy(host, snap.epoch, d.phx, busyIdOf(d, op), false, error, { op, snap });
+        } else if (d.phx === 'refreshfeed') {
+            postBusy(host, snap.epoch, 'refreshfeed', busyIdOf(d, d.app || d.kind || 'refresh'), false, error, { op: 'refreshfeed', snap });
+        } else if (d.phx === 'snap' || d.phx === 'camera') {
+            postBusy(host, snap.epoch, 'snap', busyIdOf(d, op || 'snap'), false, error, { op: op || 'snap', snap });
+        } else if (d.phx === 'postattach') {
+            postBusy(host, snap.epoch, 'post', busyIdOf(d, d.app || 'social'), false, error, { op: 'postattach', snap });
+        } else if (d.phx === 'search' || (d.phx === 'browser' && (op === 'search' || op === 'aiRead' || !op))) {
+            postBusy(host, snap.epoch, 'search', busyIdOf(d, op === 'aiRead' ? 'reader' : (d.app || 'browser')), false, error, { op: op || 'search', snap });
+        }
+        return { handled: true, result: res };
+    };
+
+    if (isSnooping(host.state)) {
+        const lockTargets = {
+            chat: [appIdForType(host, 'chats', 'chats'), 'chats'],
+            contact: [appIdForType(host, 'contacts', 'contacts'), 'contacts'],
+            phone: [appIdForType(host, 'phone', 'phone'), 'phone'],
+            mail: [appIdForType(host, 'mail', 'mail'), 'mail'],
+            news: [appIdForType(host, 'news', 'news'), 'news', 'feed'],
+            social: [appIdForType(host, 'social', 'social'), 'social'],
+            postattach: [appIdForType(host, 'social', 'social'), 'social'],
+            forum: [appIdForType(host, 'forum', 'forum'), 'forum'],
+            job: [appIdForType(host, 'board', 'jobs'), 'jobs', 'board'],
+            browser: [appIdForType(host, 'browser', 'browser'), 'browser'],
+            search: [appIdForType(host, 'browser', 'browser'), 'browser'],
+            work: [appIdForType(host, 'login', 'work'), 'work', 'login'],
+            note: [resolveAppKey(host, d.app, 'notes') || appIdForType(host, 'notes', 'notes'), 'notes'],
+            calendar: [appIdForType(host, 'calendar', 'calendar'), 'calendar'],
+            weather: [appIdForType(host, 'weather', 'weather'), 'weather'],
+            photo: (op === 'lockHidden' || op === 'refresh') ? [] : [appIdForType(host, 'gallery', 'gallery'), 'gallery'],
+            camera: op === 'refresh' ? [] : [appIdForType(host, 'camera', 'camera'), 'camera'],
+            snap: [appIdForType(host, 'camera', 'camera'), 'camera'],
+            refreshfeed: [typeof d.app === 'string' ? d.app : '', typeof d.kind === 'string' ? d.kind : ''],
+        };
+        const ids = hasOwn(lockTargets, d.phx) ? lockTargets[d.phx] : [];
+        if (ids.length && isBaseAppLockedForSnoop(host, m, pov, ids)) {
+            return rejectBase('Unlock this app first.', { locked: true, unlocked: false });
+        }
+    }
+
+    const snoopSess = PM.getSnoopSession(host.state, pov);
+    if (snoopSess) {
+        const snoopAllowed = d.phx === 'share'
+            || d.phx === 'note'
+            || d.phx === 'photo'
+            || (d.phx === 'camera' && op === 'refresh')
+            || (d.phx === 'phone' && (op === 'vmRead' || op === 'vmUnread' || op === 'vmDelete'))
+            || (d.phx === 'mail' && op === 'markRead')
+            || (d.phx === 'work' && op === 'markRead')
+            || (d.phx === 'social' && op === 'viewStory')
+            || (d.phx === 'browser' && (op === 'open' || ((op === 'search' || !op) && d.useAi !== true)))
+            || (d.phx === 'search' && d.useAi !== true);
+        if (!snoopAllowed) {
+            return rejectBase('This phone is read-only while snooping.');
+        }
+    }
+
     switch (d.phx) {
         case 'share': result = await handleShare(host, pov, d); break;
         case 'refreshfeed': result = await handleRefreshFeed(host, pov, d); break;
@@ -4830,7 +6054,7 @@ export async function handleAppMessage(host, d, { ownerOk = false } = {}) {
         case 'snap': result = (!op || op === 'snap')
             ? await takePhotoWith(host, pov, d.hint || '', { mode: d.mode, facing: d.facing, id: d.id, busyId: d.busyId, stayOnCamera: d.stayOnCamera === true })
             : { ok: false, error: 'Unknown camera operation.' }; break;
-        case 'postattach': result = await withBusy(host, 'post', busyIdOf(d, d.app || 'social'), () => pickPostPhotoWith(host, pov, d.app, d.text), { op: 'postattach', pov }); break;
+        case 'postattach': result = await withBusy(host, 'post', busyIdOf(d, d.app || 'social'), () => pickPostPhotoWith(host, pov, d.app, d.text, hasOwn(d, 'burnerId') ? { burnerId: d.burnerId } : {}), { op: 'postattach', pov }); break;
         default: return { handled: false };
     }
     return { handled: true, result };

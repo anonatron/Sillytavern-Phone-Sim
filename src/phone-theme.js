@@ -6,12 +6,12 @@
 
 import { contrastInk } from './ui-helpers.js';
 import {
-    FONT_STACKS, SURFACE_MODES, DEFAULT_WORLD_DESIGN,
+    FONT_STACKS, GOOGLE_FONTS_URL, GOOGLE_FONTS_LINK, isExternalFontsEnabled, SURFACE_MODES, DEFAULT_WORLD_DESIGN,
     safeDesignColor, normalizeWorldDesign, sliceGraphemes,
 } from './world-design.js';
 import { PHONE_CSS_FN } from './phone-css.js';
 
-export { FONT_STACKS, SURFACE_MODES, sliceGraphemes };
+export { FONT_STACKS, GOOGLE_FONTS_URL, GOOGLE_FONTS_LINK, isExternalFontsEnabled, SURFACE_MODES, sliceGraphemes };
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
@@ -135,6 +135,7 @@ function inkFor(color, bg) {
 export const THEME_SCHEMA = 'phonesim-theme/v1';
 export const THEME_PACK_SCHEMA = 'phonesim-theme-pack/v1';
 export const THEME_PREVIEW_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-src 'none'; base-uri 'none'; form-action 'none';";
+export const THEME_PREVIEW_CSP_FONTS = "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src data: https://fonts.gstatic.com; img-src data:; frame-src 'none'; base-uri 'none'; form-action 'none';";
 export const APP_LABEL_MAX = 16;
 export const MAX_CUSTOM_CSS_BYTES = 16384;
 export const MAX_STACKED_CUSTOM_CSS_BYTES = MAX_CUSTOM_CSS_BYTES * 4 + 3;
@@ -245,6 +246,11 @@ export const DEFAULT_APP_TERMS = deepFreeze({
     gallery: { library: 'Library', albums: 'Albums', empty: 'No photos yet.' },
     calendar: { upcoming: 'coming up', earlier: 'Earlier' },
     lock: { unlock: 'Tap to unlock', noService: 'No Service', notifications: 'Notifications' },
+    wallet: { balance: 'Balance', send: 'Send', ledger: 'Activity', passes: 'Passes', inventory: 'Inventory' },
+    maps: { places: 'Places', pins: 'Pins', sharing: 'Sharing', checkIn: 'Check in' },
+    voicememos: { record: 'Record', transcript: 'Transcript', found: 'Found logs' },
+    music: { nowPlaying: 'Now Playing', playlists: 'Playlists', radio: 'Radio', podcasts: 'Podcasts' },
+    clock: { alarms: 'Alarms', world: 'World Clock', countdowns: 'Countdowns' },
 });
 
 export const DEFAULT_WEEKDAYS = Object.freeze(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
@@ -256,7 +262,7 @@ export const DEFAULT_MONTHS = Object.freeze([
 export const DEFAULT_PHONE_LOOK = Object.freeze({
     textSize: 1.15,
     frost: 0.55,
-    externalFonts: false,
+    externalFonts: true,
     sounds: false,
     popMode: 'float',
     shortcut: '',
@@ -3512,11 +3518,14 @@ const DEFAULT_PREVIEW_APPS = [
 ];
 
 /**
- * Build a zero-token, script-free, self-contained `srcdoc` preview for `<iframe sandbox="">`.
- * Strict CSP (`THEME_PREVIEW_CSP`) allows only inline styles and `data:` raster images (no network);
- * non-`data:` icon URLs are omitted in favor of the emoji fallback unless `resolveIcon` returns a `data:` URI.
+ * Build a zero-token, script-free `srcdoc` preview for `<iframe sandbox="">`
+ * (self-contained when external fonts are disabled).
+ * When `isExternalFontsEnabled(externalFonts)` is true, emits `THEME_PREVIEW_CSP_FONTS` (widened
+ * solely for Google Fonts stylesheets and font files) plus `GOOGLE_FONTS_LINK`; otherwise emits
+ * strict offline `THEME_PREVIEW_CSP` with no external links. Non-`data:` icon URLs are omitted in
+ * favor of the emoji fallback unless `resolveIcon` returns a `data:` URI.
  */
-export function buildThemePreviewDoc({ theme = null, owner = null, apps = null, screen = 'home', sample = null, resolveIcon = null, origin = '' } = {}) {
+export function buildThemePreviewDoc({ theme = null, owner = null, apps = null, screen = 'home', sample = null, resolveIcon = null, origin = '', externalFonts = true } = {}) {
     const token = (theme && typeof theme === 'object') ? RESOLVED_THEMES.get(theme) : null;
     const isTrusted = !!(token && token.cssText === theme.cssText && token.theme === theme.theme
         && isPlain(theme.theme) && isPlain(theme.theme.palette) && isPlain(theme.theme.variants));
@@ -3612,7 +3621,10 @@ export function buildThemePreviewDoc({ theme = null, owner = null, apps = null, 
     const baseCss = '*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent;display:grid;place-items:center;min-height:100%}body{font-family:var(--phx-font-body,system-ui,sans-serif);color:var(--phx-ink,#f3f4f6)}.qt-phone-frame{margin:4px auto}';
     const safeCssText = String(res.cssText || '').replace(/<!--|-->|</g, '');
     const shellTone = th.surfaceMode === 'light' ? 'day' : 'night';
-    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${THEME_PREVIEW_CSP}"><style>${baseCss}${PHONE_CSS_FN()}</style><style data-phx-theme>${safeCssText}</style>${safeCustom ? `<style data-phx-custom>${safeCustom}</style>` : ''}</head><body class="qt-phone"><div class="qt-phone-frame" data-pack="${esc(th.pack || '')}" data-surface="${esc(th.surfaceMode)}" data-bezel="${esc(th.bezel)}" data-icon-shape="${esc(th.iconShape)}" data-bubble="${esc(th.bubbleStyle)}" data-launcher="grid" data-themed="${res.surfaceOverridden ? '1' : '0'}"><div class="qt-phone-shell qt-phone-shell--${shellTone}"><div class="qt-notch"></div><div class="qt-status-bar"><div class="qt-status-side qt-status-left"><span class="qt-status-time">${esc(time)}</span><span class="qt-status-carrier">${esc(carrier)}</span></div><div class="qt-status-spacer"></div><div class="qt-status-side qt-status-right">${sig ? `<span class="qt-status-sig">${esc(sig)}</span>` : ''}<div class="qt-signal"><span></span><span></span><span></span><span></span></div><div class="qt-battery"><div class="qt-battery-body"><div class="qt-battery-level" style="width:84%"></div></div><div class="qt-battery-tip"></div><div class="qt-battery-text">84%</div></div></div></div><div class="qt-screens">${bodyHtml}</div></div></div></body></html>`;
+    const useFonts = isExternalFontsEnabled(externalFonts);
+    const csp = useFonts ? THEME_PREVIEW_CSP_FONTS : THEME_PREVIEW_CSP;
+    const fontLink = useFonts ? GOOGLE_FONTS_LINK : '';
+    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}">${fontLink}<style>${baseCss}${PHONE_CSS_FN()}</style><style data-phx-theme>${safeCssText}</style>${safeCustom ? `<style data-phx-custom>${safeCustom}</style>` : ''}</head><body class="qt-phone"><div class="qt-phone-frame" data-pack="${esc(th.pack || '')}" data-surface="${esc(th.surfaceMode)}" data-bezel="${esc(th.bezel)}" data-icon-shape="${esc(th.iconShape)}" data-bubble="${esc(th.bubbleStyle)}" data-launcher="grid" data-themed="${res.surfaceOverridden ? '1' : '0'}"><div class="qt-phone-shell qt-phone-shell--${shellTone}"><div class="qt-notch"></div><div class="qt-status-bar"><div class="qt-status-side qt-status-left"><span class="qt-status-time">${esc(time)}</span><span class="qt-status-carrier">${esc(carrier)}</span></div><div class="qt-status-spacer"></div><div class="qt-status-side qt-status-right">${sig ? `<span class="qt-status-sig">${esc(sig)}</span>` : ''}<div class="qt-signal"><span></span><span></span><span></span><span></span></div><div class="qt-battery"><div class="qt-battery-body"><div class="qt-battery-level" style="width:84%"></div></div><div class="qt-battery-tip"></div><div class="qt-battery-text">84%</div></div></div></div><div class="qt-screens">${bodyHtml}</div></div></div></body></html>`;
 }
 
 /* ------------------------------------------------------------------ aiPropose Provider */
@@ -3682,7 +3694,7 @@ export function createThemeProposeProvider(getHost = null) {
         id: 'phonesim-theme',
         label: 'Theme Packs & Styling',
         fields: PROVIDER_FIELDS,
-        promptHint({ opts, providerOpts } = {}) {
+        promptHint({ m, s, apps, opts, providerOpts } = {}) {
             const { packHint, includeStyled, includeDeep } = optFlags(opts, providerOpts);
             const parts = [
                 `Also include "theme": { "pack": one of [${THEME_PACK_IDS.join(', ')}]${packHint ? ` (prefer "${packHint}")` : ''}`,
@@ -3707,8 +3719,26 @@ export function createThemeProposeProvider(getHost = null) {
                 );
             }
             if (includeDeep) {
+                const optInIds = new Set(['wallet', 'maps', 'voicememos', 'music', 'clock']);
+                const hasOptInCtx = Array.isArray(apps) || (m && typeof m === 'object') || (s && typeof s === 'object');
+                const includeTermApp = k => {
+                    if (!optInIds.has(k) || !hasOptInCtx) return true;
+                    if (Array.isArray(apps) && apps.some(a => a && typeof a === 'object' && !a.disabled && (a.id === k || a.type === k))) return true;
+                    const hasChatFlag = !!(m && isPlain(m.optInApps) && hasOwn(m.optInApps, k));
+                    if (hasChatFlag && m.optInApps[k] === true) return true;
+                    if (m && isPlain(m.phoneOptInApps)) {
+                        for (const pm of Object.values(m.phoneOptInApps)) {
+                            if (isPlain(pm) && hasOwn(pm, k) && pm[k] === true) return true;
+                        }
+                    }
+                    if (!Array.isArray(apps) && !hasChatFlag && s && isPlain(s.optInApps) && hasOwn(s.optInApps, k) && s.optInApps[k] === true) return true;
+                    return false;
+                };
                 const vSpec = Object.entries(APP_VARIANTS).map(([k, vs]) => `"${k}": "${vs.join('|')}"`).join(', ');
-                const tSpec = Object.entries(DEFAULT_APP_TERMS).map(([k, mp]) => `${k}(${Object.keys(mp).slice(0, 5).join(',')})`).join('; ');
+                const tSpec = Object.entries(DEFAULT_APP_TERMS)
+                    .filter(([k]) => includeTermApp(k))
+                    .map(([k, mp]) => `${k}(${Object.keys(mp).slice(0, 5).join(',')})`)
+                    .join('; ');
                 parts.push(
                     `"variants": { ${vSpec} }`,
                     `"terms": { "<appId>": { "<key>": "short in-world word" } } using keys: ${tSpec}`,

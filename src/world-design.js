@@ -1,5 +1,6 @@
 // Shared World Design Brief token contract for custom apps, base apps, the OS shell,
-// App Kits, and INTERNAL cards. Pure, zero-DOM, zero external font/URL requests.
+// App Kits, and INTERNAL cards. Pure, zero-DOM; token CSS emits no external URLs,
+// and GOOGLE_FONTS_LINK is injected only by document builders when isExternalFontsEnabled(externalFonts) is true.
 import { contrastInk, parseColor } from './ui-helpers.js';
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -10,14 +11,31 @@ export const WORLD_DESIGN_VERSION = 1;
 export const SURFACE_MODES = Object.freeze(['dark', 'light', 'frosted']);
 export const WORLD_DESIGN_SOURCES = Object.freeze(['default', 'ai', 'user']);
 
-/** Local/system font stacks only — never triggers external font requests. */
+/** Coerce `externalFonts` (default-on): `undefined`/`null` -> `true`; `false`/`0`/`NaN`/`'false'`/`'0'`/`'no'`/`'off'` -> `false`. */
+export function isExternalFontsEnabled(v) {
+    if (v === undefined || v === null) return true;
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'number') return v !== 0 && !Number.isNaN(v);
+    if (typeof v === 'string') {
+        const s = v.trim().toLowerCase();
+        if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+        return true;
+    }
+    return true;
+}
+
+/** Single source of truth for open-source SIL OFL Google Fonts loaded when `isExternalFontsEnabled` is true. */
+export const GOOGLE_FONTS_URL = 'https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@0,400;0,500;0,600;0,700;1,500;1,600&family=Space+Grotesk:wght@400;500;600;700&family=Quicksand:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap';
+export const GOOGLE_FONTS_LINK = `<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="${GOOGLE_FONTS_URL}" referrerpolicy="no-referrer">`;
+
+/** Open-source web-font pairings backed by local/system fallbacks (no URLs or @import inside stacks). */
 export const FONT_STACKS = Object.freeze({
-    geometric: '"Avenir Next", Futura, "Century Gothic", "Segoe UI", system-ui, -apple-system, sans-serif',
-    humanist: 'system-ui, -apple-system, "Segoe UI", "Liberation Sans", "Noto Sans", sans-serif',
-    serif: '"Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif',
-    mono: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-    display: '"Trebuchet MS", "Gill Sans", Optima, "Avenir Next", system-ui, sans-serif',
-    rounded: 'ui-rounded, "Hiragino Maru Gothic ProN", Quicksand, Comfortaa, "Segoe UI", system-ui, sans-serif',
+    geometric: '"Space Grotesk", "Avenir Next", Futura, "Century Gothic", "Segoe UI", system-ui, -apple-system, sans-serif',
+    humanist: '"Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", "Liberation Sans", "Noto Sans", sans-serif',
+    serif: '"Playfair Display", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif',
+    mono: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+    display: '"Space Grotesk", "Trebuchet MS", "Gill Sans", Optima, "Avenir Next", system-ui, sans-serif',
+    rounded: '"Quicksand", ui-rounded, "Hiragino Maru Gothic ProN", Comfortaa, "Segoe UI", system-ui, sans-serif',
 });
 
 /** Subtle CSS-only surface textures (no url(), no external assets, no data URIs). */

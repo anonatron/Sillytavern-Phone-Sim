@@ -1216,6 +1216,7 @@ test('P6B.2B: trigger editors (ui-triggers, ui-images-meta, ui-propose-fields) r
     resetSt();
     const m = makeChat();
     assert.equal(EV.PHONE_ACTS.length, 22);
+    assert.equal(EV.ALL_PHONE_ACTS.length, 28);
     const expectedTargetActs = [
         'dial', 'job', 'like', 'follow', 'save', 'vote', 'share', 'mail',
         'comment', 'forum', 'bookmark', 'note', 'photo', 'block', 'transfer',
@@ -1229,7 +1230,7 @@ test('P6B.2B: trigger editors (ui-triggers, ui-images-meta, ui-propose-fields) r
     for (const [what] of EV.PHONE_ACTS) {
         const html = UITRIG.triggersBlock('ev:1', { triggers: [{ type: 'phone', what, who: '', to: '', app: '' }] }, tOpts);
         const n = assertCleanHtml(html, `trig:${what}`);
-        assert.equal(n.querySelectorAll('[data-tgf="what"] option').length, 22);
+        assert.equal(n.querySelectorAll('[data-tgf="what"] option').length, EV.ALL_PHONE_ACTS.length);
         assert.equal(!!n.querySelector('[data-tgf="to"]'), what === 'text' || what === 'call', `to for ${what}`);
         assert.equal(!!n.querySelector('[data-tgf="app"]'), what === 'app' || what === 'post', `app for ${what}`);
         assert.equal(!!n.querySelector('[data-tgf="number"]'), what === 'dial', `number for ${what}`);
@@ -1312,7 +1313,7 @@ test('P6B.2B: trigger editors (ui-triggers, ui-images-meta, ui-propose-fields) r
     const drawMeta = () => { mHost.innerHTML = UIMETA.photoMetaEditorHtml(photo, mApi, metaUi); };
     drawMeta();
     assertCleanTree(mHost, 'meta:dial');
-    assert.equal(mHost.querySelectorAll('[data-ptg-f="what"] option').length, 22);
+    assert.equal(mHost.querySelectorAll('[data-ptg-f="what"] option').length, EV.ALL_PHONE_ACTS.length);
     assert.equal(mHost.querySelector('[data-ptg-f="number"]').value, '555-0100');
     assert.equal(mHost.querySelector('[data-ptg-f="target"]').value, 'hl_a');
     assert.equal(mHost.querySelector('[data-ptg-f="status"]'), null);
@@ -1357,7 +1358,7 @@ test('P6B.2B: trigger editors (ui-triggers, ui-images-meta, ui-propose-fields) r
     drawPf();
     assertCleanTree(pfHost, 'pf:dial');
     const pfWhat = pfHost.querySelector('[aria-label="Action"]');
-    assert.equal(pfWhat.querySelectorAll('option').length, 22);
+    assert.equal(pfWhat.querySelectorAll('option').length, EV.ALL_PHONE_ACTS.length);
     assert.equal(pfHost.querySelector('[aria-label="Phone number"]').value, '555-0400');
     assert.equal(pfHost.querySelector('[aria-label="Target ID"]').value, 'hl_z');
     assert.equal(pfHost.querySelector('[aria-label="Job status"]'), null);

@@ -124,6 +124,7 @@ const SURFACE_ALIASES = {
     appfill: 'apps',
     'kit:forum': 'forum',
     'kit:shop': 'apps',
+    music: 'radio',
 };
 
 const surfaceRegistry = new Map();
@@ -189,7 +190,7 @@ export function surfaceForApp(profile) {
         return k && surfaceRegistry.has(k) ? k : 'apps';
     }
     const kind = String(profile.kind || profile.type || '').trim().toLowerCase();
-    if (['camera', 'weather', 'phone', 'settings', 'plot', 'contacts', 'chats'].includes(kind)) return '';
+    if (['camera', 'weather', 'phone', 'settings', 'plot', 'contacts', 'chats', 'clock'].includes(kind)) return '';
     if (kind === 'browser') return surfaceRegistry.has('browser') ? 'browser' : 'search';
     if (kind === 'feed') return 'news';
     if (surfaceRegistry.has(resolveSurfaceKey(kind))) return resolveSurfaceKey(kind);

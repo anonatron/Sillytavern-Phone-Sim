@@ -23,7 +23,91 @@ export function newEvent(p = {}) {
     ev.timing = Object.assign(newEvent.blankTiming(), ev.timing || {});
     ev.apps = Array.isArray(ev.apps) ? ev.apps : []; ev.photos = Array.isArray(ev.photos) ? ev.photos : []; ev.media = Object.assign({ generate: false, where: 'ai', prompt: '' }, ev.media || {});
     ev.state = Object.assign({ bonus: 0, lastTurn: null, lastAt: null, lastStoryMin: null, nextDue: null, armedTurn: null, delayedUntil: null, level: 0 }, ev.state || {});
+    if (Object.prototype.hasOwnProperty.call(ev, 'alert')) ev.alert = normalizeEventAlert(ev.alert);
     return ev;
+}
+export const EVENT_ALERT_KINDS = Object.freeze(['wea', 'curfew', 'storm', 'decree', 'lockdown', 'amber', 'custom']);
+export const EVENT_ALERT_SEVERITIES = Object.freeze(['info', 'advisory', 'watch', 'warning', 'extreme']);
+const ALERT_BAD_KEYS = new Set([
+    '__proto__', 'constructor', 'prototype', 'tostring', 'valueof',
+    'hasownproperty', 'isprototypeof', 'propertyisenumerable', 'tolocalestring',
+    '__definegetter__', '__definesetter__', '__lookupgetter__', '__lookupsetter__',
+]);
+const isAlertScalar = v => typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
+const cleanAlertStr = (v, max) => !isAlertScalar(v) ? '' : String(v).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+const cleanAlertId = v => {
+    if (typeof v !== 'string') return '';
+    const s = cleanAlertStr(v, 64);
+    if (!s || ALERT_BAD_KEYS.has(s.toLowerCase()) || (s in Object.prototype)) return '';
+    return s;
+};
+const cleanAlertIdList = arr => {
+    const out = [];
+    const seen = new Set();
+    for (const x of arr) {
+        const id = cleanAlertId(x);
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+        if (out.length >= 100) break;
+    }
+    return out;
+};
+/** Normalize an optional zero-token broadcast alert spec attached to an event (`ev.alert`). */
+export function normalizeEventAlert(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const proto = Object.getPrototypeOf(raw);
+    if (proto !== Object.prototype && proto !== null) return null;
+    const hasOwn = k => Object.prototype.hasOwnProperty.call(raw, k);
+    const title = cleanAlertStr(raw.title, 120);
+    const body = !isAlertScalar(raw.body) ? '' : String(raw.body).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, ' ').trim().slice(0, 600);
+    let enabled = raw.enabled !== undefined ? !!raw.enabled : !!(title || body);
+    if (!enabled && !title && !body) return null;
+    const kindRaw = cleanAlertStr(raw.kind, 24).toLowerCase();
+    const sevRaw = cleanAlertStr(raw.severity, 24).toLowerCase();
+    const expRaw = (typeof raw.expiresMin === 'number' && Number.isFinite(raw.expiresMin))
+        ? raw.expiresMin
+        : (typeof raw.expiresMin === 'string' && raw.expiresMin.trim() !== '' ? Number(raw.expiresMin.trim()) : NaN);
+    const out = {
+        enabled,
+        kind: EVENT_ALERT_KINDS.includes(kindRaw) ? kindRaw : 'wea',
+        severity: EVENT_ALERT_SEVERITIES.includes(sevRaw) ? sevRaw : 'warning',
+        title,
+        body,
+        issuer: cleanAlertStr(raw.issuer, 80),
+        area: cleanAlertStr(raw.area, 80),
+        showOnLock: raw.showOnLock !== false,
+        pinned: !!raw.pinned,
+        sound: raw.sound !== false,
+        expiresMin: Number.isFinite(expRaw) && expRaw > 0 ? Math.max(1, Math.min(525600, Math.round(expRaw))) : null,
+        hideFromMe: !!raw.hideFromMe,
+    };
+    let hadScope = false;
+    let keptScope = false;
+    if (hasOwn('targets') && raw.targets != null) {
+        if (Array.isArray(raw.targets)) {
+            if (raw.targets.length > 0) hadScope = true;
+            out.targets = cleanAlertIdList(raw.targets);
+            if (out.targets.length > 0) keptScope = true;
+        } else {
+            hadScope = true;
+            out.targets = [];
+        }
+    }
+    if (hasOwn('sendToNet') && raw.sendToNet != null) {
+        if (typeof raw.sendToNet === 'string') {
+            if (raw.sendToNet.trim()) hadScope = true;
+            out.sendToNet = cleanAlertId(raw.sendToNet);
+            if (out.sendToNet) keptScope = true;
+        } else {
+            hadScope = true;
+            out.sendToNet = '';
+        }
+    }
+    if (hadScope && !keptScope) out.enabled = false;
+    if (hasOwn('never') && Array.isArray(raw.never)) out.never = cleanAlertIdList(raw.never);
+    if (hasOwn('neverNet') && typeof raw.neverNet === 'string') out.neverNet = cleanAlertId(raw.neverNet);
+    return out;
 }
 newEvent.blankCond = () => ({ keywords: '', keywordMode: 'any', chars: [], charMode: 'present', location: '', weather: '', requires: '', sets: '', match: 'all' });
 newEvent.blankTiming = () => ({ kind: 'none', from: '07:00', to: '09:00', when: '', everyN: 2, everyUnit: 'storyDays', randMin: 5, randMax: 15 });
@@ -455,7 +539,17 @@ export const PHONE_ACTS = [
     ['voicemail', 'leaves a voicemail'],
     ['calendar', 'updates the calendar'],
 ];
-const PHONE_ACT_LABELS = Object.assign(Object.create(null), Object.fromEntries(PHONE_ACTS));
+/** Additional phone activity keys emitted by opt-in apps and immersion mechanics. */
+export const EXTRA_PHONE_ACTS = Object.freeze([
+    Object.freeze(['checkin', 'checks in at a place']),
+    Object.freeze(['alarm', 'triggers an alarm']),
+    Object.freeze(['voicememo', 'plays or records a voice memo']),
+    Object.freeze(['clue', 'pins a clue']),
+    Object.freeze(['snoop', 'snoops on a phone']),
+    Object.freeze(['alert', 'dismisses a broadcast alert']),
+]);
+export const ALL_PHONE_ACTS = Object.freeze([...PHONE_ACTS, ...EXTRA_PHONE_ACTS]);
+const PHONE_ACT_LABELS = Object.assign(Object.create(null), Object.fromEntries(ALL_PHONE_ACTS));
 export const REL_FIELDS = [['trust', 'Trust'], ['warmth', 'Warmth'], ['tension', 'Tension'], ['type', 'Relationship type']];
 /** Snapshot of the things "change" triggers compare against (taken after each message's automations). */
 export function triggerSnapshot(cast, weatherCond) {

@@ -3193,8 +3193,10 @@ test('P6A.2B T2: phoneLook.shortcut mid-typing input, aliases round-trip, chat s
     // externalFonts & sounds side effects
     IDX.state.settingsScope = 'global';
     const ef = wrap.querySelector('input[data-s="phoneLook.externalFonts"]');
-    ef.checked = true;
+    assert.equal(ef.checked, true);
+    ef.checked = false;
     await ef.dispatch('change');
+    assert.equal(IDX.rawSettings().phoneLook.externalFonts, false);
     assert.deepEqual([rebuilds, decorates, refreshes], [1, 1, 1]);
     assert.deepEqual(lookChanges, ['phoneLook.externalFonts']);
 
@@ -3279,8 +3281,10 @@ test('P6A.2B T4: no-chat routing/sanitization, display-theme-studio reveal, L9/L
             assert.ok(previewBuilds > beforeFr, 'frost change refreshes inline preview');
             const beforeEf = previewBuilds;
             const efIn = root.querySelector('input[data-s="phoneLook.externalFonts"]');
-            efIn.checked = true;
+            assert.equal(efIn.checked, true);
+            efIn.checked = false;
             await efIn.dispatch('change');
+            assert.equal(IDX.rawSettings().phoneLook.externalFonts, false);
             assert.ok(previewBuilds > beforeEf, 'externalFonts change refreshes inline preview');
 
             // L9: switching no-chat -> chat on settings:display destroys host, clears theme-css dirty, and redraws (no stale blank studio)

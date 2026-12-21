@@ -59,6 +59,9 @@ export function iframeMain() {
     return Number.isFinite(n) ? n : null;
   };
   const isSnooping = () => frame.dataset.snooping === '1';
+  const isSnoopSession = () => frame.dataset.snoopActive === '1';
+  const isSnoopLeaveTrace = () => frame.dataset.snoopTrace === '1';
+  const scalarStr = (v, fb = '') => (typeof v === 'string' ? v : (typeof v === 'number' && Number.isFinite(v) ? String(v) : fb));
   const isLockActive = () => !!$('.qt-screen.is-active[data-screen="lock"]');
   const post = (action, data) => {
     if (!interactive) return;
@@ -76,6 +79,44 @@ export function iframeMain() {
   const clearEl = el => { if (!el) return; if (typeof el.replaceChildren === 'function') el.replaceChildren(); else el.textContent = ''; };
   const clearImgSrc = im => { if (!im) return; if (typeof im.removeAttribute === 'function') im.removeAttribute('src'); else im.src = ''; };
   const parseJson = (raw, fb) => { try { const v = JSON.parse(raw || ''); return v == null ? fb : v; } catch (e) { return fb; } };
+  const snoopLockedSet = new Set((() => {
+    const arr = parseJson(frame.dataset.snoopLockedApps, []);
+    return Array.isArray(arr) ? arr.filter(x => typeof x === 'string' && x) : [];
+  })());
+  const isSnoopAppLocked = id => {
+    if (!id || !snoopLockedSet.size) return false;
+    return snoopLockedSet.has(id)
+      || (id === 'chat' && snoopLockedSet.has('chats'))
+      || (id === 'chats' && snoopLockedSet.has('chat'))
+      || (id === 'phxclues' && snoopLockedSet.has('clues'))
+      || (id === 'clues' && snoopLockedSet.has('phxclues'));
+  };
+  const DETAIL_SUFFIX_RE = /-(?:t-\d+|b-\d+|u-\d+|s-\d+|d-\d+|c-\d+|p-\d+|m-\d+|e-\d+|a-\d+|tx-\d+|pl-\d+|st-\d+|cd-\d+|me|new|compose|reader|detail|\d+)$/;
+  const EXTRA_APP_SCREEN_RE = /^(?:(wallet)-(?:send|transfer|passes|inventory)|(maps)-(?:pins|places)|(voicememos)-player|(music)-(?:player|radio|podcasts|playlists)|(clock)-(?:alarms|zones|countdowns))$/;
+  const EXTRA_SUB_SUFFIX_RE = /-(?:send|transfer|passes|inventory|pins|places|player|radio|podcasts|playlists|alarms|zones|countdowns)$/;
+  const CANON_EXTRA_SET = new Set(['wallet', 'maps', 'voicememos', 'music', 'clock']);
+  const stripScreenSuffix = raw => {
+    const s = String(raw || '');
+    const em = EXTRA_APP_SCREEN_RE.exec(s);
+    if (em) return em[1] || em[2] || em[3] || em[4] || em[5] || s;
+    return s.replace(DETAIL_SUFFIX_RE, '');
+  };
+  const disabledAppSet = new Set((() => {
+    const arr = parseJson(frame.dataset.disabledApps, []);
+    return Array.isArray(arr) ? arr.filter(x => typeof x === 'string' && x).map(x => x.toLowerCase()) : [];
+  })());
+  const isAppDisabled = name => {
+    if (!name || !disabledAppSet.size) return false;
+    const k = String(name).trim().toLowerCase();
+    if (!k) return false;
+    if (disabledAppSet.has(k)) return true;
+    if ($$('.qt-app[data-seen]').some(t => String((t.dataset && t.dataset.seen) || '').toLowerCase() === k)) return false;
+    const base = stripScreenSuffix(k);
+    if (base !== k && disabledAppSet.has(base)) return true;
+    const subBase = k.replace(EXTRA_SUB_SUFFIX_RE, '');
+    if (subBase !== k && !CANON_EXTRA_SET.has(subBase) && disabledAppSet.has(subBase)) return true;
+    return false;
+  };
   const RASTER_UPLOAD_MIMES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'];
   const RASTER_DATA_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,[a-z0-9+/=]+$/i;
   const SVG_EXT_RE = /\.svgz?(?:$|[?#&/;,])/i;
@@ -148,6 +189,7 @@ export function iframeMain() {
   };
   const fmtDur = sec => { const s = Math.max(0, Math.round(Number(sec) || 0)); return Math.floor(s / 60) + ':' + pad(s % 60); };
   const findByData = (sel, key, val, root) => $$(sel, root).find(el => el.dataset && el.dataset[key] === String(val || ''));
+  const findAllByData = (sel, key, val, root) => $$(sel, root).filter(el => el.dataset && el.dataset[key] === String(val || ''));
   const busyTimers = new Map();
   const dropBusy = el => {
     if (!el || !el.classList) return;
@@ -176,6 +218,14 @@ export function iframeMain() {
         if (!bid || eid === bid) dropBusy(el);
       }
     });
+  };
+  const clearBusyReply = (kind, r) => {
+    const bid = (isPlain(r) && typeof r.busyId === 'string') ? r.busyId.trim() : '';
+    if (bid && $$('.is-busy').some(el => el.dataset && el.dataset.busyKind === kind && el.dataset.busyId === bid)) {
+      clearBusy(kind, bid);
+      return;
+    }
+    clearBusy(kind);
   };
   cleanupFns.push(() => { busyTimers.forEach(t => cancelTimer(t)); busyTimers.clear(); });
   // Handle broken images without inline onerror handlers.
@@ -264,15 +314,24 @@ export function iframeMain() {
       });
     } catch (e) { /* audio blocked or unsupported */ }
   };
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('pagehide', () => {
-      cleanupFns.forEach(fn => { try { fn(); } catch (e) { /* ignore */ } });
-      const ctxToClose = audioCtx;
-      audioCtx = null;
-      if (ctxToClose && ctxToClose.state !== 'closed' && typeof ctxToClose.close === 'function') {
+  const pauseAll = () => {
+    try { stopAllVoice(); } catch (e) { /* ignore */ }
+    try { stopAllMemos(); } catch (e) { /* ignore */ }
+    try { stopMusicTick(); $$('[data-mu-np]').forEach(box => { if (box && box.dataset) box.dataset.playing = '0'; }); } catch (e) { /* ignore */ }
+    try { clearBusy(); } catch (e) { /* ignore */ }
+    cleanupFns.forEach(fn => { try { fn(); } catch (e) { /* ignore */ } });
+    const ctxToClose = audioCtx;
+    audioCtx = null;
+    if (ctxToClose && ctxToClose.state !== 'closed') {
+      if (typeof ctxToClose.close === 'function') {
         try { Promise.resolve(ctxToClose.close()).catch(() => {}); } catch (e) { /* ignore */ }
+      } else if (typeof ctxToClose.suspend === 'function') {
+        try { Promise.resolve(ctxToClose.suspend()).catch(() => {}); } catch (e) { /* ignore */ }
       }
-    }, { once: true });
+    }
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', pauseAll);
   }
 
   // ---- badge sync + navigation
@@ -302,7 +361,7 @@ export function iframeMain() {
     }
   };
   const wipePinInputs = () => {
-    $$('[data-hidden-pin],[data-note-pin-input],[data-note-setpin]').forEach(el => { el.value = ''; });
+    $$('[data-hidden-pin],[data-note-pin-input],[data-note-setpin],[data-snoop-app-code],[data-snoop-dev-code],[data-vm-pin],[data-vm-setpin]').forEach(el => { el.value = ''; });
   };
   function regateHiddenPhotos(notifyHost, root) {
     if (hiddenUnlockPending) { hiddenUnlockPending = false; hiddenUnlockCancelled = true; clearBusy('photo', 'unlockHidden'); }
@@ -326,7 +385,7 @@ export function iframeMain() {
       const err = $('[data-hidden-err]', sec);
       if (err) err.textContent = '';
     });
-    if (wasUnlocked && notifyHost && interactive && !isSnooping()) {
+    if (wasUnlocked && notifyHost && interactive && (!isSnooping() || isSnoopSession())) {
       post('photo', { op: 'lockHidden', refresh: false });
     }
   }
@@ -343,12 +402,20 @@ export function iframeMain() {
     closeViewer();
     closeStoryViewer();
     closeShare();
+    closeDiscSheet();
     closeMenus();
     stopAllVoice();
+    stopAllMemos();
   }
   function lockCleanup(notifyHidden) {
     abortFileReader();
     dismissOverlays();
+    stopMusicTick();
+    snoopViaNote = false;
+    snoopViaPhoto = false;
+    snoopViaMemo = false;
+    const ao = $('[data-alerts-overlay]');
+    if (ao) setHidden(ao, true);
     regateHiddenPhotos(notifyHidden);
     clearUnlockedNotes();
     wipePinInputs();
@@ -396,7 +463,7 @@ export function iframeMain() {
     if (scr && scr.dataset.app) return scr.dataset.app;
     if (name.startsWith('x-')) return name;
     if ($$('.qt-app[data-seen]').some(t => t.dataset.seen === name)) return name;
-    return name.replace(/-(?:t-\d+|b-\d+|u-\d+|s-\d+|d-\d+|c-\d+|me|new|compose|reader|\d+)$/, '');
+    return stripScreenSuffix(name);
   };
   const reportScreen = name => {
     if (!interactive || !name) return;
@@ -444,7 +511,37 @@ export function iframeMain() {
     }
     syncFolderBadges();
   };
+  const hydrateLazyScreen = name => {
+    if (!name || isAppDisabled(name)) return;
+    const base = stripScreenSuffix(name);
+    $$('template[data-lazy-screen]').forEach(tpl => {
+      if (!tpl || !tpl.dataset) return;
+      const k = tpl.dataset.lazyScreen || '';
+      if ((k !== name && k !== base) || isAppDisabled(k)) return;
+      if (!tpl.content || !tpl.parentNode || typeof tpl.parentNode.insertBefore !== 'function') return;
+      tpl.parentNode.insertBefore(tpl.content, tpl);
+      if (typeof tpl.remove === 'function') tpl.remove();
+    });
+  };
+  const mountLazyFrames = scr => {
+    if (!scr || isLockActive() || typeof scr.querySelectorAll !== 'function') return;
+    if (scr.dataset && (scr.dataset.snoopLocked === '1' || isSnoopAppLocked(scr.dataset.screen || '') || isAppDisabled(scr.dataset.screen || ''))) return;
+    Array.from(scr.querySelectorAll('iframe.qt-appframe[data-lazy-srcdoc]')).forEach(f => {
+      if (!f) return;
+      const aid = (f.dataset && f.dataset.appid) || '';
+      if (aid && (isSnoopAppLocked(aid) || isAppDisabled(aid))) return;
+      const attrDoc = typeof f.getAttribute === 'function' ? f.getAttribute('data-lazy-srcdoc') : null;
+      const doc = typeof attrDoc === 'string' ? attrDoc : (f.dataset && typeof f.dataset.lazySrcdoc === 'string' ? f.dataset.lazySrcdoc : null);
+      if (doc === null) return;
+      if (typeof f.setAttribute === 'function') f.setAttribute('srcdoc', doc);
+      else f.srcdoc = doc;
+      if (f.dataset) delete f.dataset.lazySrcdoc;
+      if (typeof f.removeAttribute === 'function') f.removeAttribute('data-lazy-srcdoc');
+    });
+  };
   function show(name, push) {
+    if (isAppDisabled(name)) return;
+    hydrateLazyScreen(name);
     if (!$$('.qt-screen').some(s => s.dataset.screen === name)) return;
     const prevScr = $('.qt-screen.is-active');
     const prevName = prevScr ? prevScr.dataset.screen : '';
@@ -457,10 +554,18 @@ export function iframeMain() {
       if (prevName !== name && ((prevScr && $('[data-albsec="hidden"]', prevScr)) || !nextScr || !$('[data-albsec="hidden"]', nextScr))) regateHiddenPhotos(true);
     }
     $$('.qt-screen').forEach(s => s.classList.toggle('is-active', s.dataset.screen === name));
+    if (name !== 'lock') {
+      const openedNow = $$('.qt-screen').find(s => s.dataset.screen === name);
+      if (openedNow) mountLazyFrames(openedNow);
+    }
     if (push !== false && stack[stack.length - 1] !== name) stack.push(name);
     if (interactive) {
       const appId = appOfScreen(name);
-      if (name === 'chat' && frame.dataset.ckey) {
+      const opened = $$('.qt-screen').find(s => s.dataset.screen === name);
+      const skipSeen = isSnoopAppLocked(appId) || isSnoopAppLocked(name)
+        || !!(opened && opened.dataset && opened.dataset.snoopLocked === '1')
+        || (isSnoopSession() && !isSnoopLeaveTrace());
+      if (!skipSeen && name === 'chat' && frame.dataset.ckey) {
         const curLi = $$('.qt-li[data-go="chat"]').find(li => li.dataset.ckey === frame.dataset.ckey);
         if (curLi && !isSnooping()) curLi.dataset.unread = '0';
         const ub = curLi && curLi.querySelector('.qt-unread');
@@ -476,7 +581,7 @@ export function iframeMain() {
         }
         const chatsScr = curLi && curLi.closest && curLi.closest('.qt-screen');
         if (chatsScr && $('[data-chat-filter="unread"].is-on', chatsScr)) applyScopeFilter(chatsScr);
-      } else if (appId && appId !== 'chats') {
+      } else if (!skipSeen && appId && appId !== 'chats') {
         const matches = $$('.qt-app[data-seen]').filter(x => x.dataset.seen === appId);
         const withBadge = matches.find(x => x.dataset.total !== '' && (+x.dataset.badge || 0) > 0);
         if (withBadge) {
@@ -485,7 +590,6 @@ export function iframeMain() {
           syncFolderBadges();
         }
       }
-      const opened = $$('.qt-screen').find(s => s.dataset.screen === name);
       const md = opened && $('[data-mail-detail]', opened);
       if (!isSnooping() && md && md.dataset.mailRead === '0' && md.dataset.mailDetail) {
         const mid = md.dataset.mailDetail;
@@ -546,7 +650,15 @@ export function iframeMain() {
     if (cb) cb(ok);
   };
   let curShareItem = null;
-  function closeShare() { const sh = $('[data-share-sheet]'); if (sh) setHidden(sh, true); curShareItem = null; }
+  function closeShare() {
+    const sh = $('[data-share-sheet]');
+    if (sh) {
+      const cChk = $('[data-share-clue-confirm]', sh);
+      if (cChk) cChk.checked = false;
+      setHidden(sh, true);
+    }
+    curShareItem = null;
+  }
   const selectShareSub = (sh, target) => {
     const tgt = String(target || '');
     const btn = tgt ? findByData('[data-act="share-pick"]', 'target', tgt, sh) : null;
@@ -598,6 +710,7 @@ export function iframeMain() {
     const mTo = $('[data-share-mail-to]', sh); if (mTo) mTo.value = '';
     const rec = $('[data-share-recip]', sh); if (rec) rec.value = '';
     const st = $('[data-share-status]', sh); if (st) st.textContent = '';
+    const cChk = $('[data-share-clue-confirm]', sh); if (cChk) cChk.checked = false;
     selectShareSub(sh, preTarget || '');
     setHidden(sh, false);
   };
@@ -607,11 +720,424 @@ export function iframeMain() {
     const noteEl = sh && $('[data-share-note]', sh);
     const st = sh && $('[data-share-status]', sh);
     if (st) st.textContent = 'Sharing…';
-    post('share', Object.assign({ ckey: '', target, note: noteEl ? noteEl.value.trim() : '', item: curShareItem }, extra || {}));
+    const payload = Object.assign({ ckey: '', target, note: noteEl ? noteEl.value.trim() : '', item: curShareItem }, extra || {});
+    const ch = (target === 'dm' || target === 'group') ? 'chats' : ((target === 'mail' || target === 'social') ? target : '');
+    post('share', ch ? withBurner(payload, ch, sh) : payload);
   };
 
   // Zero-audio timed-transcript voice bubbles (all timers cleaned on pagehide).
   const voiceTimers = new Map();
+  const memoTimers = new Map();
+  const memoMarked = new Set();
+  const memoPrevPlayed = new Map();
+  const clueImgCache = new Map();
+  const isDirectImgUrl = v => /^(?:https?:|data:|blob:|\/(?!\/))/i.test(v);
+  let musicTimer = null;
+  let musicPct = 0;
+  let snoopViaNote = false;
+  let snoopViaPhoto = false;
+  let snoopViaMemo = false;
+  let lastSnoopAppId = '';
+  let lastDismissedAlertId = '';
+  let lastVmMemoId = '';
+  let shareCluePending = false;
+  let lastExtraErr = '';
+  let pendingMusicNp = null;
+  let curMusicNp = null;
+  let hasCurMusicNp = false;
+  let prevMusicNp = null;
+  let hasPrevMusicNp = false;
+  function closeDiscSheet() {
+    const ds = $('[data-disc-sheet]');
+    if (ds) setHidden(ds, true);
+  }
+  const openDiscSheet = opts => {
+    if (!interactive || isLockActive() || !isSnoopSession()) return;
+    const ds = $('[data-disc-sheet]');
+    if (!ds) return;
+    const o = isPlain(opts) ? opts : {};
+    const kEl = $('[data-disc-kind]', ds), rEl = $('[data-disc-ref]', ds);
+    const aEl = $('[data-disc-about]', ds), tEl = $('[data-disc-text]', ds);
+    const qEl = $('[data-disc-queue]', ds), eEl = $('[data-disc-err]', ds);
+    if (kEl) kEl.value = scalarStr(o.kind, '');
+    if (rEl) rEl.value = scalarStr(o.refId, '');
+    if (aEl && o.aboutId) aEl.value = scalarStr(o.aboutId, ownerId);
+    if (tEl) tEl.value = scalarStr(o.text, '').slice(0, 200);
+    if (qEl) qEl.checked = false;
+    if (eEl) eEl.textContent = '';
+    setHidden(ds, false);
+    if (tEl && typeof tEl.focus === 'function') tEl.focus();
+  };
+  const stopMemo = card => {
+    const rec = memoTimers.get(card);
+    if (rec) { cancelEvery(rec.id); memoTimers.delete(card); }
+    if (card && card.classList) card.classList.remove('is-playing');
+    const btn = card && $('[data-act="vm-play"]', card);
+    if (btn) btn.textContent = '▶';
+  };
+  function stopAllMemos() { Array.from(memoTimers.keys()).forEach(stopMemo); }
+  const toggleMemo = card => {
+    if (!card || isLockActive()) return;
+    if (memoTimers.has(card)) { stopMemo(card); return; }
+    stopAllMemos();
+    stopAllVoice();
+    const id = card.dataset.vmCard || '';
+    const dur = Math.max(1, finiteNum(card.dataset.dur) || 10);
+    const btn = $('[data-act="vm-play"]', card);
+    const tm = $('[data-vm-time]', card);
+    const bars = $$('[data-vm-wave] i', card);
+    const lines = $$('[data-vm-line]', card);
+    let elapsed = finiteNum(card.dataset.elapsed) || 0;
+    if (elapsed >= dur) elapsed = 0;
+    card.classList.add('is-playing');
+    if (btn) btn.textContent = '⏸';
+    if (interactive && id && !memoMarked.has(id) && (card.dataset.played !== '1' || isSnoopSession())) {
+      memoMarked.add(id);
+      lastVmMemoId = id;
+      if (!isSnooping()) {
+        memoPrevPlayed.set(id, card.dataset.played || '0');
+        findAllByData('[data-vm-card]', 'vmCard', id).forEach(c => { c.dataset.played = '1'; });
+      }
+      post('voicememos', { op: 'markPlayed', id, refresh: false });
+    }
+    const paint = () => {
+      const frac = Math.min(1, elapsed / dur);
+      if (tm) tm.textContent = fmtDur(elapsed) + ' / ' + fmtDur(dur);
+      const lit = Math.round(frac * bars.length);
+      bars.forEach((b, i) => b.classList.toggle('is-lit', i < lit));
+      if (lines.length) {
+        const cur = Math.min(lines.length - 1, Math.floor(frac * lines.length));
+        lines.forEach((ln, i) => {
+          ln.classList.toggle('is-done', i < cur || frac >= 1);
+          ln.classList.toggle('is-active', frac < 1 && i === cur);
+          ln.classList.toggle('is-pending', frac < 1 && i > cur);
+        });
+      }
+    };
+    paint();
+    const tid = scheduleEvery(() => {
+      if (isLockActive()) { stopMemo(card); return; }
+      elapsed = Math.min(dur, elapsed + 0.25);
+      card.dataset.elapsed = String(elapsed);
+      paint();
+      if (elapsed >= dur) {
+        card.dataset.elapsed = '0';
+        stopMemo(card);
+      }
+    }, 250);
+    memoTimers.set(card, { id: tid });
+  };
+  function stopMusicTick() {
+    if (musicTimer !== null) { cancelEvery(musicTimer); musicTimer = null; }
+  }
+  const startMusicTick = () => {
+    stopMusicTick();
+    if (isLockActive()) return;
+    musicTimer = scheduleEvery(() => {
+      if (isLockActive()) { stopMusicTick(); return; }
+      musicPct = (musicPct + 2) % 100;
+      $$('[data-mu-prog]').forEach(el => { if (el.style) el.style.width = musicPct + '%'; });
+    }, 500);
+  };
+  const readDomNowPlaying = () => {
+    if (hasCurMusicNp) return curMusicNp ? Object.assign({}, curMusicNp) : null;
+    const box = $('[data-mu-np]');
+    const tEl = box ? $('[data-mu-title]', box) : $('[data-mu-title]');
+    const title = tEl ? String(tEl.textContent || '').trim() : '';
+    if (!title || title === 'Nothing playing') return null;
+    const sEl = box ? $('[data-mu-sub]', box) : $('[data-mu-sub]');
+    const rawSub = sEl ? String(sEl.textContent || '').trim() : '';
+    const parts = rawSub ? rawSub.split(' · ').map(s => s.trim()).filter(Boolean) : [];
+    if (parts.length && (parts[parts.length - 1] === 'Playing' || parts[parts.length - 1] === 'Paused')) parts.pop();
+    return {
+      id: '',
+      kind: '',
+      title,
+      artist: parts[0] || '',
+      album: parts.slice(1).join(' · '),
+      playing: !!(box && box.dataset && box.dataset.playing === '1'),
+    };
+  };
+  const paintNowPlaying = np => {
+    const has = isPlain(np) && !!(scalarStr(np.title) || scalarStr(np.artist));
+    const playing = !!(has && np.playing !== false);
+    const title = has ? (scalarStr(np.title) || 'Untitled') : 'Nothing playing';
+    const artist = has ? scalarStr(np.artist) : '';
+    const album = has ? scalarStr(np.album) : '';
+    curMusicNp = has ? { id: scalarStr(np.id), kind: scalarStr(np.kind), title, artist, album, playing } : null;
+    hasCurMusicNp = true;
+    const sub = has
+      ? [artist, album, playing ? 'Playing' : 'Paused'].filter(Boolean).join(' · ')
+      : 'Pick a track, station, or episode';
+    $$('[data-mu-np]').forEach(box => {
+      box.dataset.playing = playing ? '1' : '0';
+      const tEl = $('[data-mu-title]', box), sEl = $('[data-mu-sub]', box);
+      if (tEl) tEl.textContent = title;
+      if (sEl) sEl.textContent = sub;
+    });
+    const w = $('[data-widget="now-playing"]');
+    if (w) {
+      const wb = $('b', w), ws = $('small', w);
+      let wsp = $('span', w);
+      if (ws) ws.textContent = !has ? '♪ Stopped' : (playing ? '♪ Now playing' : '♪ Paused');
+      if (wb) wb.textContent = title;
+      if (has && artist) {
+        if (!wsp) { wsp = mk('span'); w.appendChild(wsp); }
+        wsp.textContent = artist;
+        setHidden(wsp, false);
+      } else if (wsp) {
+        wsp.textContent = '';
+        setHidden(wsp, true);
+      }
+    }
+    if (!has) {
+      musicPct = 0;
+      $$('[data-mu-prog]').forEach(el => { if (el.style) el.style.width = '0%'; });
+      stopMusicTick();
+    } else if (playing) {
+      startMusicTick();
+    } else {
+      stopMusicTick();
+    }
+  };
+  cleanupFns.push(() => { stopAllMemos(); stopMusicTick(); });
+  const setExtraErr = (kind, msg) => {
+    const el = findByData('[data-extra-err]', 'extraErr', kind);
+    if (el) el.textContent = scalarStr(msg, '');
+  };
+  const paintBurnerBar = sel => {
+    if (!sel) return;
+    const bar = sel.closest && sel.closest('[data-burner-bar]');
+    const val = String(sel.value || '');
+    if (!bar) return;
+    bar.classList.toggle('is-active', !!val);
+    const badge = $('[data-burner-badge]', bar);
+    if (badge) {
+      let lbl = val;
+      if (val) {
+        const opt = $$('option', sel).find(o => String(o.value || '') === val);
+        if (opt) lbl = (opt.dataset && opt.dataset.label) || String(opt.textContent || val).trim();
+      }
+      badge.classList.toggle('is-on', !!val);
+      badge.textContent = val ? ('🎭 ' + lbl) : 'SIM 1';
+    }
+  };
+  const syncBurnerSelects = activeId => {
+    const id = scalarStr(activeId, '');
+    frame.dataset.activeBurner = id;
+    $$('[data-burner-select]').forEach(sel => {
+      const has = id && $$('option', sel).some(o => String(o.value || '') === id);
+      sel.value = has ? id : '';
+      paintBurnerBar(sel);
+    });
+  };
+  const withBurner = (payload, channel, scopeEl) => {
+    if (isSnooping()) return payload;
+    const hasAny = frame.dataset.hasBurners === '1' || !!frame.dataset.activeBurner || !!$('[data-burner-select]');
+    if (!hasAny) return payload;
+    const ch = String(channel || '');
+    const pickIn = root => {
+      if (!root || typeof root.querySelectorAll !== 'function') return null;
+      return $$('[data-burner-select]', root).find(s => !ch || s.dataset.channel === ch) || null;
+    };
+    const scr = scopeEl && scopeEl.closest ? scopeEl.closest('.qt-screen') : null;
+    const sel = pickIn(scopeEl) || pickIn(scr) || pickIn(document);
+    if (sel) payload.burnerId = String(sel.value || '');
+    else payload.burnerId = '';
+    return payload;
+  };
+  const isHostDismissibleAlert = c => {
+    if (!interactive || !c || !c.dataset) return false;
+    if (!String(c.dataset.alertId || '').trim()) return false;
+    const btn = $('[data-act="alert-dismiss"]', c);
+    return !!(btn && btn.dataset && btn.dataset.local !== '1' && String(btn.dataset.id || '').trim());
+  };
+  const syncAlertsOverlay = () => {
+    const ov = $('[data-alerts-overlay]');
+    if (!ov) return;
+    const cards = $$('[data-alert-card]', ov);
+    const hostDismissible = cards.filter(isHostDismissibleAlert);
+    const allWrap = $('[data-alert-all-wrap]', ov);
+    if (allWrap) setHidden(allWrap, hostDismissible.length <= 1);
+    const hasModal = hostDismissible.some(c => c.dataset.alertSeverity === 'extreme' || c.dataset.alertSeverity === 'warning');
+    ov.classList.toggle('is-modal', hasModal);
+    const bd = $('.qt-alerts-backdrop', ov);
+    if (bd) setHidden(bd, !hasModal);
+    setHidden(ov, cards.length === 0 || isLockActive());
+  };
+  const renderCluesDom = list => {
+    const scr = findByData('.qt-screen', 'screen', 'phxclues');
+    const box = scr && $('[data-clue-list]', scr);
+    if (!scr || !box) return;
+    $$('img[data-photo-id]', box).forEach(im => {
+      const pid = im && im.dataset ? String(im.dataset.photoId || '').trim() : '';
+      if (!pid) return;
+      const rawSrc = (typeof im.getAttribute === 'function' ? im.getAttribute('src') : '') || im.src || im.dataset.src || '';
+      const cleanSrc = safeImg(rawSrc);
+      if (cleanSrc) clueImgCache.set(pid, cleanSrc);
+    });
+    const canEdit = interactive && !isSnooping();
+    const rawArcs = parseJson(scr.dataset.shareArcs, []);
+    const arcs = (Array.isArray(rawArcs) ? rawArcs : []).filter(a => isPlain(a) && !a.hideFromMe && !a.hidden && scalarStr(a.id).trim());
+    const arcMap = new Map(arcs.map(a => [scalarStr(a.id).trim(), scalarStr(a.label).trim() || 'Plot arc']));
+    const arcOpts = new Map(arcMap);
+    const tagSet = new Set();
+    const clean = (Array.isArray(list) ? list : []).filter(c => isPlain(c) && c.hideFromMe !== true && c.hidden !== true && c.scope !== 'author' && scalarStr(c.id).trim());
+    const cnt = $('[data-clue-count]', scr);
+    if (cnt) cnt.textContent = String(clean.length);
+    const rebuildFacet = (sel, emptyLabel, entries) => {
+      if (!sel) return;
+      const prev = String(sel.value || '');
+      clearEl(sel);
+      const o0 = mk('option', '', emptyLabel); o0.value = ''; sel.appendChild(o0);
+      let keep = false;
+      entries.forEach(([val, lbl]) => {
+        const op = mk('option', '', lbl); op.value = val;
+        if (val === prev) { op.selected = true; keep = true; }
+        sel.appendChild(op);
+      });
+      sel.value = keep ? prev : '';
+    };
+    clearEl(box);
+    if (!clean.length) {
+      box.appendChild(mk('div', 'qt-hint', 'No clues pinned yet.'));
+      rebuildFacet($('[data-facet="arc"]', scr), 'All arcs', Array.from(arcOpts.entries()));
+      rebuildFacet($('[data-facet="tags"]', scr), 'All tags', []);
+      applyScopeFilter(scr);
+      return;
+    }
+    clean.forEach(c => {
+      const id = scalarStr(c.id).trim();
+      const title = scalarStr(c.title).trim() || 'Clue';
+      const snippet = scalarStr(c.snippet).trim();
+      const note = scalarStr(c.note);
+      const source = scalarStr(c.source).trim();
+      const rawArcId = scalarStr(c.arcId).trim();
+      const arcLabel = rawArcId ? (scalarStr(c.arcLabel).trim() || arcMap.get(rawArcId) || '') : '';
+      const arcId = (rawArcId && arcLabel) ? rawArcId : '';
+      if (arcId && !arcOpts.has(arcId)) arcOpts.set(arcId, arcLabel);
+      const stRaw = scalarStr(c.status).trim().toLowerCase();
+      const status = (stRaw === 'open' || stRaw === 'linked' || stRaw === 'resolved') ? stRaw : (arcId ? 'linked' : 'open');
+      const tags = (Array.isArray(c.tags) ? c.tags : []).map(t => scalarStr(t).trim()).filter(Boolean).slice(0, 12);
+      tags.forEach(t => tagSet.add(t));
+      const card = mk('div', 'qcl-card is-' + status);
+      card.dataset.fitem = '';
+      card.dataset.clueId = id;
+      card.dataset.status = status;
+      card.dataset.arc = arcId;
+      card.dataset.tags = tags.join(',');
+      const hd = mk('div', 'qcl-head');
+      hd.appendChild(mk('b', '', title));
+      hd.appendChild(mk('span', 'qcl-st', status));
+      card.appendChild(hd);
+      const cDay = finiteNum(c.day);
+      const cDate = scalarStr(c.date).trim();
+      const cTime = scalarStr(c.time).trim();
+      const stampParts = [];
+      if (cDay != null) stampParts.push('Day ' + Math.round(cDay));
+      else if (cDate) stampParts.push(cDate);
+      if (cTime) stampParts.push(cTime);
+      const stampTxt = stampParts.join(' · ') || scalarStr(c.stamp).trim();
+      const meta = [arcLabel ? '🔗 ' + arcLabel : '', source, stampTxt].filter(Boolean).join(' · ');
+      if (meta) card.appendChild(mk('div', 'qa-sub', meta));
+      if (snippet) card.appendChild(mk('div', 'qa-snip', snippet));
+      const u = safeUrl(scalarStr(c.url));
+      if (u) card.appendChild(mk('div', 'qa-sub', u));
+      const imgRef = scalarStr(c.img).trim();
+      let imgSrc = '';
+      if (hasOwn(c, 'imgUrl') && c.imgUrl != null) {
+        const hostUrl = scalarStr(c.imgUrl).trim();
+        imgSrc = hostUrl ? safeImg(hostUrl) : '';
+      } else if (imgRef && clueImgCache.has(imgRef)) {
+        imgSrc = clueImgCache.get(imgRef);
+      } else if (imgRef && isDirectImgUrl(imgRef)) {
+        imgSrc = safeImg(imgRef);
+      }
+      if (imgSrc) {
+        const im = mk('img', 'qcl-img');
+        im.src = imgSrc;
+        if (typeof im.setAttribute === 'function' && (typeof im.getAttribute !== 'function' || !im.getAttribute('src'))) {
+          im.setAttribute('src', imgSrc);
+        }
+        im.alt = title; im.dataset.fallbackHide = '1';
+        im.dataset.act = 'view'; im.dataset.src = imgSrc; im.dataset.photoId = imgRef; im.dataset.cap = title;
+        card.appendChild(im);
+      }
+      if (tags.length) {
+        const tw = mk('div', 'qcl-tags');
+        tags.forEach(t => {
+          const sp = mk('span', 'qcl-tag', '#' + t);
+          if (canEdit) {
+            const db = mk('button', '', '×'); db.type = 'button';
+            db.dataset.act = 'clue-tag-del'; db.dataset.id = id; db.dataset.tag = t; db.dataset.busyKind = 'clue';
+            sp.appendChild(db);
+          }
+          tw.appendChild(sp);
+        });
+        card.appendChild(tw);
+      }
+      if (canEdit) {
+        const nr = mk('div', 'qx-row-inline');
+        const ni = mk('textarea', 'qx-in'); ni.rows = 1; ni.maxLength = 600;
+        if (typeof ni.setAttribute === 'function') { ni.setAttribute('rows', '1'); ni.setAttribute('maxlength', '600'); }
+        ni.value = note; ni.placeholder = 'Add investigation note…'; ni.dataset.clueNote = '';
+        const nb = mk('button', 'qx-mini-btn', 'Save'); nb.type = 'button'; nb.dataset.act = 'clue-save-note'; nb.dataset.id = id; nb.dataset.busyKind = 'clue';
+        nr.appendChild(ni); nr.appendChild(nb); card.appendChild(nr);
+        const tr = mk('div', 'qx-row-inline');
+        const ti = mk('input', 'qx-in'); ti.type = 'text'; ti.maxLength = 32;
+        if (typeof ti.setAttribute === 'function') ti.setAttribute('maxlength', '32');
+        ti.placeholder = 'Add tag…'; ti.dataset.clueTagIn = '';
+        const tb = mk('button', 'qx-mini-btn', '＋ Tag'); tb.type = 'button'; tb.dataset.act = 'clue-tag-add'; tb.dataset.id = id; tb.dataset.busyKind = 'clue';
+        tr.appendChild(ti); tr.appendChild(tb); card.appendChild(tr);
+        if (arcs.length) {
+          const ar = mk('div', 'qx-row-inline');
+          const sel = mk('select', 'qx-in'); sel.dataset.clueArcSel = '';
+          if (typeof sel.setAttribute === 'function') sel.setAttribute('aria-label', 'Link plot arc');
+          const inArcs = !!(arcId && arcMap.has(arcId));
+          if (arcId && !inArcs) {
+            const curOp = mk('option', '', arcLabel + ' (current)');
+            curOp.value = arcId; curOp.disabled = true; curOp.selected = true;
+            if (typeof curOp.setAttribute === 'function') curOp.setAttribute('disabled', '');
+            sel.appendChild(curOp);
+          }
+          const o0 = mk('option', '', 'No arc'); o0.value = ''; sel.appendChild(o0);
+          arcs.forEach(ac => {
+            const aid = scalarStr(ac.id).trim();
+            const op = mk('option', '', (ac.locked ? '🔒 ' : '') + (scalarStr(ac.label).trim() || 'Plot arc'));
+            op.value = aid;
+            if (aid === arcId) op.selected = true;
+            sel.appendChild(op);
+          });
+          sel.value = arcId || '';
+          const lb = mk('button', 'qx-mini-btn', 'Link'); lb.type = 'button'; lb.dataset.act = 'clue-link-arc'; lb.dataset.id = id; lb.dataset.busyKind = 'clue';
+          ar.appendChild(sel); ar.appendChild(lb);
+          if (arcId) {
+            const ub = mk('button', 'qx-mini-btn', 'Unlink'); ub.type = 'button'; ub.dataset.act = 'clue-unlink-arc'; ub.dataset.id = id; ub.dataset.busyKind = 'clue';
+            ar.appendChild(ub);
+          }
+          card.appendChild(ar);
+        } else if (arcId) {
+          const ar = mk('div', 'qx-btnrow');
+          const ub = mk('button', 'qx-mini-btn', 'Unlink arc'); ub.type = 'button'; ub.dataset.act = 'clue-unlink-arc'; ub.dataset.id = id; ub.dataset.busyKind = 'clue';
+          ar.appendChild(ub);
+          card.appendChild(ar);
+        }
+        const br = mk('div', 'qx-btnrow');
+        const isRes = status === 'resolved';
+        const sb = mk('button', 'qx-mini-btn', isRes ? '↩ Reopen' : '✔ Mark solved');
+        sb.type = 'button'; sb.dataset.act = 'clue-toggle-solved'; sb.dataset.id = id; sb.dataset.solved = isRes ? '1' : '0'; sb.dataset.busyKind = 'clue';
+        const rb = mk('button', 'qx-mini-btn is-danger', 'Remove');
+        rb.type = 'button'; rb.dataset.act = 'clue-remove'; rb.dataset.id = id; rb.dataset.busyKind = 'clue';
+        br.appendChild(sb); br.appendChild(rb); card.appendChild(br);
+      } else if (note) {
+        card.appendChild(mk('div', 'qa-snip', '📝 ' + note));
+      }
+      box.appendChild(card);
+    });
+    rebuildFacet($('[data-facet="arc"]', scr), 'All arcs', Array.from(arcOpts.entries()));
+    rebuildFacet($('[data-facet="tags"]', scr), 'All tags', Array.from(tagSet).slice(0, 20).map(t => [t, '#' + t]));
+    applyScopeFilter(scr);
+  };
   const stopVoice = box => {
     const rec = voiceTimers.get(box);
     if (rec) { cancelEvery(rec.id); voiceTimers.delete(box); }
@@ -718,7 +1244,11 @@ export function iframeMain() {
       fills.forEach((f, i) => { if (f.style) f.style.width = i < idx ? '100%' : '0%'; });
       seenIdx.add(idx);
       if (!snoop && typeof onAllViewed === 'function' && seenIdx.size >= items.length) onAllViewed();
-      if (interactive && s.id) post('social', { op: 'viewStory', app: appId, id: s.id, busyId: 'viewStory:' + s.id, snooping: snoop });
+      if (interactive && s.id) {
+        const vsMsg = { op: 'viewStory', app: appId, id: s.id, busyId: 'viewStory:' + s.id };
+        if (!isSnoopSession()) vsMsg.snooping = snoop;
+        post('social', vsMsg);
+      }
       return true;
     };
     const step = d => { if (isLockActive()) { closeStoryViewer(); return; } idx += d; if (idx < 0) idx = 0; if (idx >= items.length) { closeStoryViewer(); return; } paint(); };
@@ -751,7 +1281,7 @@ export function iframeMain() {
   };
   let draftTimer = null;
   const flushDraft = inp => {
-    if (!interactive || isLockActive() || !inp || !frame.dataset.ckey) return;
+    if (!interactive || isLockActive() || isSnoopSession() || !inp || !frame.dataset.ckey) return;
     post('chat', { op: 'draft', ckey: frame.dataset.ckey, draft: String(inp.value || '') });
   };
   cleanupFns.push(() => { if (draftTimer !== null) { cancelTimer(draftTimer); draftTimer = null; } });
@@ -769,7 +1299,7 @@ export function iframeMain() {
       const raw = b.dataset.raw || '';
       const ckey = b.dataset.ckey || frame.dataset.ckey || '';
       const isOwn = b.dataset.own === '1';
-      const isText = !/^\[(?:SOCIAL[:\-]|(?:SHARE|VOICE|LOC):)/i.test(raw);
+      const isText = !/^\[(?:SOCIAL[:\-]|CALLBACK(?:\s*[:\-]|\])|(?:SHARE|VOICE|LOC):)/i.test(raw);
       const rbar = mk('div', 'qt-msgmenu-reacts');
       (Array.isArray(reactions) ? reactions : []).slice(0, 8).forEach(em => {
         const rb = mk('button', '', em); rb.type = 'button'; rb.dataset.react = String(em);
@@ -800,7 +1330,9 @@ export function iframeMain() {
         if (op === 'quote') setQuote(b.dataset.handle || b.dataset.who || '', raw);
         else if (op === 'forward') {
           const sm = /^\[SOCIAL[:\-]\s*([^\]]+)\]$/i.exec(raw.trim());
-          openShare({ kind: 'message', title: 'Forwarded from ' + (b.dataset.handle || b.dataset.who || 'chat'), body: raw, snippet: raw.slice(0, 180), img: sm ? sm[1].trim() : '', source: 'Messages' }, 'Messages');
+          const cbBody = raw.trim().replace(/^\[QUOTE:[^|\]]*\|[^\]]*\]\s*/i, '');
+          const cm = !sm ? /^\[CALLBACK\s*[:\-]\s*([^|\]\s]+)/i.exec(cbBody) : null;
+          openShare({ kind: 'message', title: 'Forwarded from ' + (b.dataset.handle || b.dataset.who || 'chat'), body: raw, snippet: raw.slice(0, 180), img: sm ? sm[1].trim() : (cm ? cm[1].trim() : ''), source: 'Messages' }, 'Messages');
         } else if (op === 'unsend' && isOwn) post('chat', { op: 'unsend', ckey, who: b.dataset.who, raw });
         else if (op !== 'close') post('msgop', { op, ckey, who: b.dataset.who, raw, text: ta ? ta.value : null });
         m.remove();
@@ -897,6 +1429,17 @@ export function iframeMain() {
     }
   });
   document.addEventListener('change', e => {
+    const bSel = e.target && e.target.closest && e.target.closest('[data-burner-select]');
+    if (bSel) {
+      if (isLockActive() || isSnooping()) return;
+      const val = String(bSel.value || '');
+      paintBurnerBar(bSel);
+      if (interactive) {
+        setBusy(bSel, 'burner', 'select');
+        post('burner', { op: 'select', id: val, refresh: false });
+      }
+      return;
+    }
     const wxSel = e.target && e.target.closest && e.target.closest('[data-wx-area]');
     if (wxSel && !isLockActive()) { if (interactive) post('weather', { op: 'setArea', area: wxSel.value, refresh: false }); return; }
     const fac = e.target && e.target.closest && e.target.closest('[data-facet]');
@@ -982,7 +1525,8 @@ export function iframeMain() {
     playSound('lock');
     if (interactive && notifyHost) post('devicestate', { patch: { locked: false }, code: code || '', refresh: !!needRefresh });
     const want = frame.dataset.start || '';
-    const dst = (want && want !== 'lock' && $$('.qt-screen').some(s => s.dataset.screen === want)) ? want : 'chat';
+    if (want && want !== 'lock' && !isAppDisabled(want)) hydrateLazyScreen(want);
+    const dst = (want && want !== 'lock' && !isAppDisabled(want) && $$('.qt-screen').some(s => s.dataset.screen === want)) ? want : 'chat';
     stack.length = 0;
     if (interactive && needRefresh) {
       $$('.qt-folder-pop').forEach(p => p.remove());
@@ -991,6 +1535,8 @@ export function iframeMain() {
       return;
     }
     show(dst);
+    syncAlertsOverlay();
+    if ($('[data-mu-np][data-playing="1"]')) startMusicTick();
     const nc = $('.qt-nc');
     if (nc) {
       $$('[data-act="cc-toggle"],[data-act="cc-launcher"],[data-cc-range]', nc).forEach(el => { el.disabled = false; if (el.removeAttribute) el.removeAttribute('disabled'); });
@@ -999,8 +1545,21 @@ export function iframeMain() {
     }
     if (call && typeof call.restoreActive === 'function') call.restoreActive();
   };
-  const tryUnlock = () => {
+  const tryUnlock = btn => {
     const ls = $('.qt-screen[data-screen="lock"]');
+    if (isSnoopSession()) {
+      if (!interactive) return;
+      const uBtn = btn || (ls && ($('[data-act="snoop-unlock-device"]', ls) || $('[data-act="unlock"]', ls)));
+      if (uBtn && uBtn.classList && uBtn.classList.contains('is-busy')) return;
+      const inp = ls && ($('[data-snoop-dev-code]', ls) || $('[data-lock-input]', ls));
+      const err = ls && ($('[data-snoop-dev-err]', ls) || $('[data-lock-err]', ls));
+      const code = inp ? String(inp.value || '').trim() : '';
+      if (inp) inp.value = '';
+      if (err) err.textContent = '';
+      if (uBtn) setBusy(uBtn, 'snoop', 'unlockDevice');
+      post('snoop', { op: 'unlockDevice', code });
+      return;
+    }
     if (ls && ls.dataset.hasPasscode === '1') {
       const inp = $('[data-lock-input]', ls);
       const err = $('[data-lock-err]', ls);
@@ -1188,8 +1747,13 @@ export function iframeMain() {
     if (lk && !lk.classList.contains('is-on')) lk.click();
   };
   document.addEventListener('dblclick', e => {
-    const a = e.target && e.target.closest && e.target.closest('[data-act="dbl"]');
-    if (a && !isLockActive()) triggerDblLike(a);
+    if (!e.target || !e.target.closest) return;
+    if (e.target.closest('.qs-cb-view,[data-act="view"]')) return;
+    const a = e.target.closest('[data-act="dbl"]');
+    if (!a || isLockActive()) return;
+    const inner = e.target.closest('[data-act]');
+    if (inner && inner !== a && a.contains(inner)) return;
+    triggerDblLike(a);
   });
   const openMailCompose = (appId, vals) => {
     const aid = appId || (($('[data-mail-form]') || {}).dataset || {}).app || 'mail';
@@ -1687,9 +2251,31 @@ export function iframeMain() {
   };
 
   // ---- actions
-  const LOCK_ALLOWED_ACTS = new Set(['unlock', 'nc', 'cc', 'cc-lock', 'answer', 'decline', 'hangup', 'cs-close']);
+  const LOCK_ALLOWED_ACTS = new Set(['unlock', 'snoop-unlock-device', 'snoop-end', 'nc', 'cc', 'cc-lock', 'answer', 'decline', 'hangup', 'cs-close']);
   document.addEventListener('click', e => {
-    const a = e.target.closest('[data-act]'); if (!a) return; const act = a.dataset.act;
+    const a = e.target.closest('[data-act]');
+    if (!a) {
+      const mc = e.target && e.target.closest && e.target.closest('[data-map-canvas]');
+      if (mc && interactive && !isSnooping() && !isLockActive() && typeof mc.getBoundingClientRect === 'function') {
+        const rect = mc.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0 && typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+          const x = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+          const y = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+          const scr = mc.closest('.qt-screen') || document;
+          const pf = $('[data-mp-pin-form]', scr);
+          if (pf) {
+            const xEl = findByData('[data-mpf]', 'mpf', 'x', pf);
+            const yEl = findByData('[data-mpf]', 'mpf', 'y', pf);
+            if (xEl) xEl.value = x.toFixed(1);
+            if (yEl) yEl.value = y.toFixed(1);
+            const fold = $('[data-mp-pin-fold]', scr);
+            if (fold) fold.open = true;
+          }
+        }
+      }
+      return;
+    }
+    const act = a.dataset.act;
     if (isLockActive() && !LOCK_ALLOWED_ACTS.has(act)) {
       if (act === 'cc-toggle' || act === 'cc-launcher' || act === 'nc-markall' || act === 'nc-dismiss') toast('Unlock phone first');
       return;
@@ -1697,7 +2283,83 @@ export function iframeMain() {
     if (act === 'setaction') { if (!interactive) return; post('setaction', { a: a.dataset.a }); return; }
     if (act === 'editgroup') { if (!interactive) return; post('editgroup', { title: a.dataset.title || '' }); return; }
     if (act === 'older') { $$('.qt-oldwrap').forEach(w => w.classList.add('is-shown')); a.remove(); if (scroller) scroller.scrollTop = 0; return; }
-    if (act === 'unlock') { tryUnlock(); return; }
+    if (act === 'unlock' || act === 'snoop-unlock-device') { tryUnlock(a); return; }
+    if (act === 'snoop-end') {
+      if (!interactive || a.classList.contains('is-busy')) return;
+      setBusy(a, 'snoop', 'end');
+      post('snoop', { op: 'end', restorePov: true });
+      return;
+    }
+    if (act === 'snoop-unlock-app') {
+      if (!interactive || !isSnoopSession() || a.classList.contains('is-busy')) return;
+      const gate = a.closest('[data-snoop-gate]');
+      const appId = a.dataset.appId || (gate && gate.dataset.appId) || '';
+      const inp = gate && $('[data-snoop-app-code]', gate);
+      const err = gate && $('[data-snoop-app-err]', gate);
+      const code = inp ? String(inp.value || '').trim() : '';
+      if (inp) inp.value = '';
+      if (appId) {
+        findAllByData('[data-snoop-gate]', 'appId', appId).forEach(g => { const er = $('[data-snoop-app-err]', g); if (er) er.textContent = ''; });
+      } else if (err) {
+        err.textContent = '';
+      }
+      if (!appId) return;
+      lastSnoopAppId = appId;
+      setBusy(a, 'snoop', 'unlockApp:' + appId);
+      post('snoop', { op: 'unlockApp', appId, code });
+      return;
+    }
+    if (act === 'snoop-discover-open') {
+      openDiscSheet({
+        kind: a.dataset.kind || '',
+        refId: a.dataset.refId || '',
+        aboutId: a.dataset.about || ownerId,
+        text: a.dataset.text || '',
+      });
+      return;
+    }
+    if (act === 'snoop-discover-close') { closeDiscSheet(); return; }
+    if (act === 'snoop-discover-send') {
+      if (!interactive || !isSnoopSession() || a.classList.contains('is-busy')) return;
+      const ds = a.closest('[data-disc-sheet]'); if (!ds) return;
+      const tEl = $('[data-disc-text]', ds), eEl = $('[data-disc-err]', ds);
+      const text = tEl ? String(tEl.value || '').trim().slice(0, 200) : '';
+      if (!text) { if (eEl) eEl.textContent = 'Enter a discovery note.'; return; }
+      if (eEl) eEl.textContent = '';
+      const aEl = $('[data-disc-about]', ds), kEl = $('[data-disc-kind]', ds), rEl = $('[data-disc-ref]', ds), qEl = $('[data-disc-queue]', ds);
+      setBusy(a, 'snoop', 'recordDiscovery');
+      post('snoop', {
+        op: 'recordDiscovery',
+        confirmed: true,
+        text,
+        aboutId: aEl ? String(aEl.value || ownerId) : ownerId,
+        kind: kEl ? String(kEl.value || '') : '',
+        refId: rEl ? String(rEl.value || '') : '',
+        queue: !!(qEl && qEl.checked),
+      });
+      return;
+    }
+    if (act === 'alert-dismiss') {
+      if (isLockActive() || a.classList.contains('is-busy')) return;
+      const id = String(a.dataset.id || '').trim();
+      if (!interactive || !id || a.dataset.local === '1') {
+        const card = a.closest('[data-alert-card]');
+        if (card && typeof card.remove === 'function') card.remove();
+        syncAlertsOverlay();
+        return;
+      }
+      lastDismissedAlertId = id;
+      setBusy(a, 'alert', 'dismiss:' + id);
+      post('alert', { op: 'dismiss', id });
+      return;
+    }
+    if (act === 'alert-dismiss-all') {
+      if (!interactive || isLockActive() || a.classList.contains('is-busy')) return;
+      setBusy(a, 'alert', 'dismissAll');
+      post('alert', { op: 'dismissAll' });
+      return;
+    }
+    if (act === 'clues-open') { closeShare(); show('phxclues'); return; }
     if (act === 'signin') {
       const wk = a.closest('.qt-work');
       a.textContent = 'Verifying…';
@@ -1804,7 +2466,36 @@ export function iframeMain() {
       const sh = a.closest('[data-share-sheet]');
       const sel = sh && $('[data-share-arc]', sh);
       const arcId = sel ? String(sel.value || '') : '';
-      if (!arcId) { const st = sh && $('[data-share-status]', sh); if (st) st.textContent = 'Choose a plot arc.'; return; }
+      const st = sh && $('[data-share-status]', sh);
+      const allowEmpty = !!(sel && $$('option', sel).some(o => String(o.value || '') === ''));
+      if (isSnoopSession() || (!arcId && allowEmpty)) {
+        if (!curShareItem || !interactive || (isSnooping() && !isSnoopSession()) || a.classList.contains('is-busy')) return;
+        if (isSnoopSession()) {
+          const chk = sh && $('[data-share-clue-confirm]', sh);
+          if (!chk || !chk.checked) { if (st) st.textContent = 'Confirm saving to your own case folder.'; return; }
+        }
+        const noteEl = sh && $('[data-share-note]', sh);
+        const imgVal = String(curShareItem.img || '').trim();
+        shareCluePending = true;
+        if (st) st.textContent = 'Saving clue…';
+        setBusy(a, 'clue', 'add');
+        post('clue', {
+          op: 'add',
+          title: curShareItem.title || 'Clue',
+          snippet: curShareItem.snippet || curShareItem.body || '',
+          note: noteEl ? noteEl.value.trim() : '',
+          source: curShareItem.source || '',
+          img: imgVal,
+          url: curShareItem.url || '',
+          arcId,
+          kind: curShareItem.kind || '',
+          refId: curShareItem.refId || curShareItem.id || '',
+          confirmed: true,
+          refresh: !!(imgVal && !isDirectImgUrl(imgVal)),
+        });
+        return;
+      }
+      if (!arcId) { if (st) st.textContent = 'Choose a plot arc.'; return; }
       sendShare('clue', { arcId });
       return;
     }
@@ -1951,12 +2642,13 @@ export function iframeMain() {
       const inp = $('[data-hidden-pin]', sec);
       const code = inp ? String(inp.value || '').trim() : '';
       if (inp) inp.value = '';
-      if (!interactive || isSnooping() || isLockActive()) return;
+      if (!interactive || (isSnooping() && !isSnoopSession()) || isLockActive()) return;
       if (a.classList.contains('is-busy')) return;
       const err = $('[data-hidden-err]', sec);
       if (err) err.textContent = '';
       hiddenUnlockPending = true;
       hiddenUnlockCancelled = false;
+      if (isSnoopSession()) snoopViaPhoto = true;
       setBusy(a, 'photo', 'unlockHidden');
       post('photo', { op: 'unlockHidden', code });
       return;
@@ -1965,7 +2657,7 @@ export function iframeMain() {
       const sec = a.closest('[data-albsec="hidden"]');
       closeViewer();
       regateHiddenPhotos(false, sec || document);
-      if (interactive && !isSnooping()) post('photo', { op: 'lockHidden', refresh: false });
+      if (interactive && (!isSnooping() || isSnoopSession())) post('photo', { op: 'lockHidden', refresh: false });
       return;
     }
     // ---- Messages
@@ -2012,7 +2704,7 @@ export function iframeMain() {
       }
       if (!attach) return;
       setHidden(m, true);
-      post('chat', { op: 'attach', ckey: frame.dataset.ckey || '', attach });
+      post('chat', withBurner({ op: 'attach', ckey: frame.dataset.ckey || '', attach }, 'chats', a));
       return;
     }
     if (act === 'insert-emoji') {
@@ -2109,7 +2801,7 @@ export function iframeMain() {
       if (!number) { toast('Enter a number to dial.'); return; }
       const label = a.dataset.name || number;
       call.open(label, '', '', 'dial', null, { number, busyId: interactive ? 'dial' : '', timeoutMs: interactive ? 8000 : 3000 });
-      if (interactive) { setBusy(a, 'call', 'dial'); post('phone', { op: 'dial', id: 'dial', busyId: 'dial', number, refresh: false }); }
+      if (interactive) { setBusy(a, 'call', 'dial'); post('phone', withBurner({ op: 'dial', id: 'dial', busyId: 'dial', number, refresh: false }, 'phone', a)); }
       return;
     }
     if (act === 'call-with-ai') {
@@ -2121,8 +2813,8 @@ export function iframeMain() {
       const bid = number ? 'dial' : ('call:' + cid);
       call.open(meta.name || number || cid, meta.ava || '', '', 'dial', null, { cid, number, busyId: bid, timeoutMs: 30000 });
       setBusy(a, 'call', bid);
-      if (number) post('phone', { op: 'dial', id: 'dial', busyId: bid, number, useAi: true, refresh: false });
-      else post('call', { cid, busyId: bid });
+      if (number) post('phone', withBurner({ op: 'dial', id: 'dial', busyId: bid, number, useAi: true, refresh: false }, 'phone', a));
+      else post('call', withBurner({ cid, busyId: bid }, 'phone', a));
       return;
     }
     if (act === 'call-live-start') {
@@ -2131,7 +2823,7 @@ export function iframeMain() {
       const bid = 'callStart:' + cid;
       call.open(a.dataset.name || cid, a.dataset.ava || '', '', 'dial', null, { cid, live: true, busyId: bid, timeoutMs: 35000 });
       setBusy(a, 'call', bid);
-      post('phone', { op: 'callStart', cid, busyId: bid });
+      post('phone', withBurner({ op: 'callStart', cid, busyId: bid }, 'phone', a));
       return;
     }
     if (act === 'call-live-send') { call.sendTurn(a); return; }
@@ -2146,10 +2838,10 @@ export function iframeMain() {
       const ta = $('[data-qp-qtext]', box); const text = ta ? ta.value.trim() : '';
       if (!text) { toast('Write a message first.'); return; }
       if (box.dataset.mode === 'vm') {
-        post('phone', { op: 'leaveVoicemail', cid: box.dataset.cid || '', number: box.dataset.number || '', transcript: text });
+        post('phone', withBurner({ op: 'leaveVoicemail', cid: box.dataset.cid || '', number: box.dataset.number || '', transcript: text }, 'phone', box));
         toast('Voicemail sent');
       } else {
-        post('phone', { op: 'replyWithText', cid: box.dataset.cid || '', text });
+        post('phone', withBurner({ op: 'replyWithText', cid: box.dataset.cid || '', text }, 'phone', box));
         toast('Text sent');
       }
       if (ta) ta.value = '';
@@ -2208,7 +2900,7 @@ export function iframeMain() {
       setBusy(a, 'mail', 'send');
       const sMsg = { op: replyTo ? 'reply' : 'send', id: 'send', busyId: 'send', draftId, replyTo, to, subject, body, img, requestReply: useAi };
       if (attachments.length) sMsg.attachments = attachments;
-      post('mail', sMsg);
+      post('mail', withBurner(sMsg, 'mail', form));
       toast(useAi ? 'Sending & asking AI reply…' : 'Sending…');
       return;
     }
@@ -2405,7 +3097,7 @@ export function iframeMain() {
       if (!text || !interactive) return;
       inp.value = '';
       const id = a.dataset.id || '';
-      post('social', { op: 'comment', app: a.dataset.app || 'social', id, busyId: 'comment:' + id, text });
+      post('social', withBurner({ op: 'comment', app: a.dataset.app || 'social', id, busyId: 'comment:' + id, text }, 'social', a));
       return;
     }
     if (act === 'social-ai-reply') {
@@ -2423,7 +3115,7 @@ export function iframeMain() {
       const bid = 'attach:' + appId;
       const inp = findByData('[data-compose]', 'compose', appId);
       setBusy(a, 'post', bid);
-      post('postattach', { app: appId, id: appId, busyId: bid, text: inp ? inp.value.trim() : '' });
+      post('postattach', withBurner({ app: appId, id: appId, busyId: bid, text: inp ? inp.value.trim() : '' }, 'social', a));
       return;
     }
     if (act === 'post') {
@@ -2436,7 +3128,7 @@ export function iframeMain() {
       pendingPosts.set(bid, { appId, text: t });
       setBusy(a, 'post', bid);
       toast('Posting…');
-      post('post', { app: appId, id: appId, busyId: bid, text: t });
+      post('post', withBurner({ app: appId, id: appId, busyId: bid, text: t }, 'social', a));
       return;
     }
     if (act === 'story-open') {
@@ -2462,7 +3154,7 @@ export function iframeMain() {
       const te = $('[data-st-text]', f), ie = $('[data-st-img]', f), bgEl = $('[data-act="story-bg"].is-on', f);
       const text = te ? te.value.trim() : '', img = ie ? ie.value : '';
       if (!text && !img) { toast('Add text or a photo.'); return; }
-      post('social', { op: 'postStory', app: a.dataset.app || 'social', text, img, bg: (bgEl && bgEl.dataset.bg) || '#1e293b' });
+      post('social', withBurner({ op: 'postStory', app: a.dataset.app || 'social', text, img, bg: (bgEl && bgEl.dataset.bg) || '#1e293b' }, 'social', f));
       if (te) te.value = '';
       setHidden(f, true);
       return;
@@ -2553,7 +3245,7 @@ export function iframeMain() {
       const text = getF('text').trim();
       if (!text) { toast('Write a reply first.'); return; }
       const fid = form.dataset.id || '';
-      post('forum', { op: 'reply', app: form.dataset.app || 'forum', id: fid, busyId: 'reply:' + fid, parentId: getF('parentId').trim(), text, anonHandle: getF('anonHandle').trim() });
+      post('forum', withBurner({ op: 'reply', app: form.dataset.app || 'forum', id: fid, busyId: 'reply:' + fid, parentId: getF('parentId').trim(), text, anonHandle: getF('anonHandle').trim() }, 'forum', form));
       const ta = findByData('[data-fr]', 'fr', 'text', form); if (ta) ta.value = '';
       return;
     }
@@ -2571,12 +3263,12 @@ export function iframeMain() {
       const getF = k => { const el = findByData('[data-fn]', 'fn', k, form); return el ? String(el.value || '') : ''; };
       const title = getF('title').trim();
       if (!title) { toast('Enter a thread title.'); return; }
-      post('forum', {
+      post('forum', withBurner({
         op: 'newThread', app: form.dataset.app || 'forum',
         community: getF('community').trim() || 'general',
         title, flair: getF('flair').trim(), body: getF('body').trim(),
         img: getF('img').trim(), anonHandle: getF('anonHandle').trim(),
-      });
+      }, 'forum', form));
       toast('Thread posted');
       return;
     }
@@ -2901,8 +3593,9 @@ export function iframeMain() {
     if (act === 'note-unlock') {
       const wrap = a.closest('[data-note-wrap]'); if (!wrap) return;
       const pinInfo = takeNotePin(wrap);
-      if (!interactive || isSnooping()) return;
+      if (!interactive || (isSnooping() && !isSnoopSession())) return;
       const err = $('[data-note-err]', wrap); if (err) err.textContent = '';
+      if (isSnoopSession()) snoopViaNote = true;
       post('note', { op: 'unlock', app: a.dataset.app || wrap.dataset.app || 'notes', id: a.dataset.id || wrap.dataset.noteId || '', pin: pinInfo.pin });
       return;
     }
@@ -3081,7 +3774,7 @@ export function iframeMain() {
       const hasCid = !!(interactive && cid);
       const bid = hasCid ? ('call:' + cid) : '';
       call.open(a.dataset.name, a.dataset.ava, '', 'dial', null, { cid, number: a.dataset.number || '', busyId: bid, timeoutMs: hasCid ? 30000 : 3000 });
-      if (hasCid) { setBusy(a, 'call', bid); post('call', { cid, busyId: bid }); }
+      if (hasCid) { setBusy(a, 'call', bid); post('call', withBurner({ cid, busyId: bid }, 'phone', a)); }
       return;
     }
     if (act === 'opencall') { const c = a.closest('.qt-call'); call.open(c.dataset.name, c.dataset.ava, c.dataset.transcript, 'ring', c); return; }
@@ -3090,6 +3783,439 @@ export function iframeMain() {
     if (act === 'hangup') {
       call.cancelRemote();
       call.end();
+      return;
+    }
+    // ---- Clue / Evidence Case Folder
+    if (act === 'clue-add') {
+      if (!interactive || (isSnooping() && !isSnoopSession()) || a.classList.contains('is-busy')) return;
+      const form = a.closest('[data-clue-form]'); if (!form) return;
+      const getF = k => { const el = findByData('[data-clf]', 'clf', k, form); return el ? String(el.value || '').trim() : ''; };
+      const title = getF('title');
+      if (!title) { setExtraErr('clue', 'Enter a clue title.'); return; }
+      const imgVal = getF('img');
+      const msg = {
+        op: 'add', title, snippet: getF('snippet'), note: getF('note'),
+        source: getF('source'), url: safeUrl(getF('url')), arcId: getF('arcId'),
+        img: imgVal,
+        tags: getF('tags').split(',').map(s => s.trim()).filter(Boolean),
+        refresh: !!(imgVal && !isDirectImgUrl(imgVal)),
+      };
+      if (isSnoopSession()) {
+        const chk = $('[data-clue-confirm]', form);
+        if (!chk || !chk.checked) { setExtraErr('clue', 'Confirm saving to the viewer’s case folder.'); return; }
+        msg.confirmed = true;
+      }
+      setExtraErr('clue', '');
+      setBusy(a, 'clue', 'add');
+      post('clue', msg);
+      return;
+    }
+    if (act === 'clue-save-note' || act === 'clue-tag-add' || act === 'clue-tag-del' || act === 'clue-link-arc' || act === 'clue-unlink-arc' || act === 'clue-toggle-solved' || act === 'clue-remove') {
+      if (!interactive || isSnooping() || a.classList.contains('is-busy')) return;
+      const id = a.dataset.id || ''; if (!id) return;
+      const card = a.closest('[data-clue-id]');
+      let msg = null;
+      if (act === 'clue-save-note') {
+        const el = card && $('[data-clue-note]', card);
+        msg = { op: 'updateNote', id, note: el ? String(el.value || '') : '', refresh: false };
+      } else if (act === 'clue-tag-add') {
+        const el = card && $('[data-clue-tag-in]', card);
+        const tag = el ? String(el.value || '').trim() : '';
+        if (!tag) return;
+        el.value = '';
+        msg = { op: 'tag', id, tag, on: true, refresh: false };
+      } else if (act === 'clue-tag-del') {
+        const tag = a.dataset.tag || ''; if (!tag) return;
+        msg = { op: 'tag', id, tag, on: false, refresh: false };
+      } else if (act === 'clue-link-arc') {
+        const sel = card && $('[data-clue-arc-sel]', card);
+        const selOpt = sel && $$('option', sel).find(o => o.selected);
+        if (selOpt && selOpt.disabled) return;
+        const arcId = sel ? String(sel.value || '').trim() : '';
+        msg = arcId ? { op: 'linkArc', id, arcId, refresh: false } : { op: 'unlinkArc', id, refresh: false };
+      } else if (act === 'clue-unlink-arc') {
+        msg = { op: 'unlinkArc', id, refresh: false };
+      } else if (act === 'clue-toggle-solved') {
+        msg = { op: 'toggleSolved', id, on: a.dataset.solved !== '1', refresh: false };
+      } else if (act === 'clue-remove') {
+        msg = { op: 'remove', id, refresh: false };
+      }
+      if (!msg) return;
+      setBusy(a, 'clue', act + ':' + id);
+      post('clue', msg);
+      return;
+    }
+    // ---- Opt-in apps: shared AI fill (never clock)
+    if (act === 'extra-ai-fill') {
+      const appId = a.dataset.app || '';
+      if (!interactive || isSnooping() || a.classList.contains('is-busy')) return;
+      if (appId !== 'wallet' && appId !== 'maps' && appId !== 'voicememos' && appId !== 'music') return;
+      setExtraErr(appId, '');
+      setBusy(a, appId, 'aiFill');
+      toast('Filling…');
+      post(appId, { op: 'aiFill', manual: true, busyId: 'aiFill' });
+      return;
+    }
+    // ---- Wallet
+    if (act.startsWith('wl-')) {
+      if (!interactive || isSnooping() || a.classList.contains('is-busy')) return;
+      const valIn = (root, k) => { const el = root && findByData('[data-wlf]', 'wlf', k, root); return el ? String(el.value || '').trim() : ''; };
+      let msg = null;
+      if (act === 'wl-currency') {
+        const f = a.closest('[data-wl-cur]'); const currency = valIn(f, 'currency');
+        if (!currency) { setExtraErr('wallet', 'Enter a currency.'); return; }
+        msg = { op: 'setCurrency', currency };
+      } else if (act === 'wl-transfer') {
+        const f = a.closest('[data-wl-transfer]');
+        const to = valIn(f, 'to'), amount = finiteNum(valIn(f, 'amount'));
+        if (!to || amount == null || amount <= 0) { setExtraErr('wallet', 'Choose a recipient and positive amount.'); return; }
+        msg = { op: 'transfer', to, amount, note: valIn(f, 'note'), accountId: valIn(f, 'accountId') };
+      } else if (act === 'wl-add-tx') {
+        const f = a.closest('[data-wl-tx]');
+        const amount = finiteNum(valIn(f, 'amount'));
+        if (amount == null || amount <= 0) { setExtraErr('wallet', 'Enter a positive amount.'); return; }
+        const rcEl = f && findByData('[data-wlf]', 'wlf', 'receipt', f);
+        msg = { op: 'addTx', amount, direction: valIn(f, 'direction') === 'in' ? 'in' : 'out', title: valIn(f, 'title'), note: valIn(f, 'note'), accountId: valIn(f, 'accountId'), receipt: !!(rcEl && rcEl.checked) };
+      } else if (act === 'wl-adjust') {
+        const f = a.closest('[data-wl-adj]');
+        const balance = finiteNum(valIn(f, 'balance'));
+        if (balance == null) { setExtraErr('wallet', 'Enter a valid balance.'); return; }
+        msg = { op: 'adjustBalance', balance, accountId: valIn(f, 'accountId') };
+      } else if (act === 'wl-add-pass') {
+        const f = a.closest('[data-wl-pass]'); const title = valIn(f, 'title');
+        if (!title) { setExtraErr('wallet', 'Enter a pass title.'); return; }
+        msg = { op: 'addPass', title, kind: valIn(f, 'kind') || 'pass', issuer: valIn(f, 'issuer'), code: valIn(f, 'code'), detail: valIn(f, 'detail'), expires: valIn(f, 'expires'), emoji: valIn(f, 'emoji') };
+      } else if (act === 'wl-del-pass' && a.dataset.id) {
+        msg = { op: 'removePass', id: a.dataset.id };
+      } else if (act === 'wl-add-item') {
+        const f = a.closest('[data-wl-add-item]'); const name = valIn(f, 'name');
+        if (!name) { setExtraErr('wallet', 'Enter an item name.'); return; }
+        msg = { op: 'addItem', name, n: Math.max(1, Math.floor(finiteNum(valIn(f, 'n')) || 1)), emoji: valIn(f, 'emoji'), note: valIn(f, 'note') };
+      } else if (act === 'wl-use-item' || act === 'wl-edit-item' || act === 'wl-del-item') {
+        const itemId = String(a.dataset.id || '').trim();
+        let ref = itemId ? { id: itemId } : null;
+        if (!ref) {
+          const row = a.closest ? (a.closest('[data-wl-item]') || a.closest('.qwl-inv')) : null;
+          const rawIdx = (a.dataset.index !== undefined && a.dataset.index !== '')
+            ? a.dataset.index
+            : (row && row.dataset && row.dataset.index !== undefined ? row.dataset.index : '');
+          const idx = finiteNum(rawIdx);
+          if (idx != null && Number.isInteger(idx) && idx >= 0) ref = { index: idx };
+        }
+        if (ref) {
+          if (act === 'wl-use-item') {
+            msg = Object.assign({ op: 'useItem', n: 1 }, ref);
+          } else if (act === 'wl-edit-item') {
+            const f = a.closest('[data-wl-item-edit]'); const name = valIn(f, 'name');
+            if (!name) { setExtraErr('wallet', 'Enter an item name.'); return; }
+            const rawN = valIn(f, 'n');
+            const nVal = finiteNum(rawN);
+            if (rawN !== '' && (nVal == null || Math.floor(nVal) < 1)) {
+              setExtraErr('wallet', 'Quantity must be at least 1.');
+              return;
+            }
+            msg = Object.assign({ op: 'updateItem', name, note: valIn(f, 'note'), n: nVal != null ? Math.max(1, Math.floor(nVal)) : 1 }, ref);
+          } else {
+            msg = Object.assign({ op: 'removeItem' }, ref);
+          }
+        }
+      }
+      if (!msg) return;
+      setExtraErr('wallet', '');
+      setBusy(a, 'wallet', msg.op);
+      post('wallet', msg);
+      return;
+    }
+    // ---- Maps (personal pins/places only; shared pins are author-only in Studio)
+    if (act.startsWith('mp-')) {
+      const scr = a.closest('.qt-screen') || document;
+      const valIn = (root, k) => { const el = root && findByData('[data-mpf]', 'mpf', k, root); return el ? String(el.value || '').trim() : ''; };
+      const setIn = (root, k, v) => { const el = root && findByData('[data-mpf]', 'mpf', k, root); if (el) el.value = v; };
+      if (act === 'mp-pin-pick') {
+        $$('.qmp-pin', scr).forEach(p => p.classList.toggle('is-sel', p.dataset.id === a.dataset.id));
+        const info = $('[data-mp-pin-info]', scr);
+        if (info) {
+          const ro = a.dataset.readonly === '1';
+          info.textContent = [a.dataset.label || 'Pin', ro ? '(World pin)' : '', a.dataset.note || ''].filter(Boolean).join(' · ');
+          setHidden(info, false);
+        }
+        if (a.dataset.readonly !== '1' && interactive && !isSnooping()) {
+          const pf = $('[data-mp-pin-form]', scr);
+          if (pf) {
+            setIn(pf, 'id', a.dataset.id || '');
+            setIn(pf, 'label', a.dataset.label || '');
+            setIn(pf, 'x', a.dataset.x || '50');
+            setIn(pf, 'y', a.dataset.y || '50');
+            setIn(pf, 'kind', a.dataset.kind || 'pin');
+            setIn(pf, 'note', a.dataset.note || '');
+            const fold = $('[data-mp-pin-fold]', scr); if (fold) fold.open = true;
+          }
+        }
+        return;
+      }
+      if (act === 'mp-pin-clear') {
+        const pf = $('[data-mp-pin-form]', scr);
+        if (pf) { setIn(pf, 'id', ''); setIn(pf, 'label', ''); setIn(pf, 'x', '50'); setIn(pf, 'y', '50'); setIn(pf, 'kind', 'pin'); setIn(pf, 'note', ''); }
+        return;
+      }
+      if (!interactive || isSnooping() || a.classList.contains('is-busy')) return;
+      let msg = null;
+      if (act === 'mp-pin-save') {
+        const pf = a.closest('[data-mp-pin-form]'); const label = valIn(pf, 'label');
+        if (!label) { setExtraErr('maps', 'Enter a pin label.'); return; }
+        const id = valIn(pf, 'id');
+        const x = Math.max(0, Math.min(100, finiteNum(valIn(pf, 'x')) ?? 50));
+        const y = Math.max(0, Math.min(100, finiteNum(valIn(pf, 'y')) ?? 50));
+        msg = id
+          ? { op: 'updatePin', id, label, x, y, kind: valIn(pf, 'kind') || 'pin', note: valIn(pf, 'note') }
+          : { op: 'addPin', label, x, y, kind: valIn(pf, 'kind') || 'pin', note: valIn(pf, 'note') };
+      } else if (act === 'mp-pin-del' && a.dataset.id) {
+        msg = { op: 'removePin', id: a.dataset.id };
+      } else if (act === 'mp-place-save') {
+        const f = a.closest('[data-mp-place-form]'); const label = valIn(f, 'label');
+        if (!label) { setExtraErr('maps', 'Enter a place name.'); return; }
+        const favEl = f && findByData('[data-mpf]', 'mpf', 'favorite', f);
+        msg = { op: 'savePlace', label, area: valIn(f, 'area'), kind: valIn(f, 'kind'), desc: valIn(f, 'desc'), favorite: !!(favEl && favEl.checked) };
+      } else if (act === 'mp-place-del' && a.dataset.id) {
+        msg = { op: 'removePlace', id: a.dataset.id };
+      } else if (act === 'mp-set-img') {
+        const f = a.closest('[data-mp-img-form]');
+        msg = { op: 'setMapImage', img: valIn(f, 'img') };
+      } else if (act === 'mp-sharing-save') {
+        const f = a.closest('[data-mp-sharing]');
+        const shareMode = valIn(f, 'shareMode') || 'off';
+        const shareLocationWith = f ? $$('[data-mp-share-with]', f).filter(c => c.checked).map(c => String(c.value || '')).filter(Boolean) : [];
+        msg = { op: 'setSharing', shareMode, shareLocationWith };
+      } else if (act === 'mp-checkin') {
+        const f = a.closest('[data-mp-checkin]'); const place = valIn(f, 'place');
+        if (!place) { setExtraErr('maps', 'Enter a place to check in.'); return; }
+        const uaEl = f && findByData('[data-mpf]', 'mpf', 'updateArea', f);
+        const tgt = valIn(f, 'target');
+        msg = { op: 'checkIn', place, updateArea: !!(uaEl && uaEl.checked) };
+        if (tgt.startsWith('group:')) { msg.target = 'group'; msg.group = tgt.slice(6); }
+        else if (tgt.startsWith('dm:')) { msg.to = tgt.slice(3); }
+      }
+      if (!msg) return;
+      setExtraErr('maps', '');
+      setBusy(a, 'maps', msg.op);
+      post('maps', msg);
+      return;
+    }
+    // ---- Voice Memos
+    if (act === 'vm-play') { const card = a.closest('[data-vm-card]'); if (card) toggleMemo(card); return; }
+    if (act === 'vm-unlock') {
+      const card = a.closest('[data-vm-card]'); if (!card) return;
+      if (a.classList.contains('is-busy')) return;
+      const inp = $('[data-vm-pin]', card);
+      const pin = inp ? String(inp.value || '').trim() : '';
+      if (inp) inp.value = '';
+      if (!interactive || (isSnooping() && !isSnoopSession())) return;
+      const id = a.dataset.id || card.dataset.vmCard || ''; if (!id) return;
+      findAllByData('[data-vm-card]', 'vmCard', id).forEach(c => { const er = $('[data-vm-err]', c); if (er) er.textContent = ''; });
+      lastVmMemoId = id;
+      if (isSnoopSession()) {
+        setBusy(a, 'snoop', 'unlockMemo:' + id);
+        post('snoop', { op: 'unlockMemo', id, code: pin });
+        return;
+      }
+      setBusy(a, 'voicememos', 'unlock:' + id);
+      post('voicememos', { op: 'unlock', id, pin });
+      return;
+    }
+    if (act === 'vm-edit-toggle') {
+      const card = a.closest('[data-vm-card]');
+      const f = card && $('[data-vm-edit-form]', card);
+      if (f) setHidden(f, !f.hidden);
+      return;
+    }
+    if (act === 'vm-create' || act === 'vm-update' || act === 'vm-delete-memo' || act === 'vm-lock' || act === 'vm-share') {
+      const card = a.closest('[data-vm-card]');
+      if (act === 'vm-lock') {
+        const inp = card && $('[data-vm-setpin]', card);
+        const pin = inp ? String(inp.value || '').trim() : '';
+        if (inp) inp.value = '';
+        if (!interactive || isSnooping() || a.classList.contains('is-busy') || !a.dataset.id) return;
+        if (pin.length > 32) { setExtraErr('voicememos', 'PIN must be 32 characters or fewer.'); return; }
+        const msg = { op: 'lock', id: a.dataset.id };
+        if (pin) msg.pin = pin;
+        setBusy(a, 'voicememos', 'lock:' + a.dataset.id);
+        post('voicememos', msg);
+        return;
+      }
+      if (!interactive || isSnooping() || a.classList.contains('is-busy')) return;
+      const valIn = (root, k) => { const el = root && findByData('[data-vmf]', 'vmf', k, root); return el ? String(el.value || '').trim() : ''; };
+      let msg = null;
+      if (act === 'vm-create') {
+        const f = a.closest('[data-vm-create]');
+        const title = valIn(f, 'title'), transcript = valIn(f, 'transcript');
+        const pEl = f && findByData('[data-vmf]', 'vmf', 'pin', f);
+        const pin = pEl ? String(pEl.value || '').trim() : '';
+        if (pEl) pEl.value = '';
+        if (pin.length > 32) { setExtraErr('voicememos', 'PIN must be 32 characters or fewer.'); return; }
+        if (!title && !transcript) { setExtraErr('voicememos', 'Enter a title or transcript.'); return; }
+        const foundEl = f && findByData('[data-vmf]', 'vmf', 'found', f);
+        const dur = finiteNum(valIn(f, 'durationSec'));
+        msg = {
+          op: 'create', title: title || 'Voice memo', transcript,
+          tags: valIn(f, 'tags').split(',').map(s => s.trim()).filter(Boolean),
+          found: !!(foundEl && foundEl.checked),
+        };
+        if (dur != null && dur > 0) msg.durationSec = Math.round(dur);
+        if (pin) { msg.locked = true; msg.pin = pin; }
+      } else if (act === 'vm-update' && a.dataset.id) {
+        const f = a.closest('[data-vm-edit-form]');
+        const dur = finiteNum(valIn(f, 'durationSec'));
+        msg = {
+          op: 'update', id: a.dataset.id, title: valIn(f, 'title'), transcript: valIn(f, 'transcript'),
+          tags: valIn(f, 'tags').split(',').map(s => s.trim()).filter(Boolean),
+        };
+        if (dur != null && dur > 0) msg.durationSec = Math.round(dur);
+      } else if (act === 'vm-delete-memo' && a.dataset.id) {
+        msg = { op: 'delete', id: a.dataset.id };
+      } else if (act === 'vm-share' && a.dataset.id) {
+        const sel = card && $('[data-vm-share-to]', card);
+        const tgt = sel ? String(sel.value || '') : '';
+        if (!tgt) { setExtraErr('voicememos', 'Choose a chat to share to.'); return; }
+        msg = { op: 'shareAsVoice', id: a.dataset.id };
+        if (tgt.startsWith('group:')) { msg.target = 'group'; msg.group = tgt.slice(6); }
+        else if (tgt.startsWith('dm:')) { msg.to = tgt.slice(3); }
+      }
+      if (!msg) return;
+      setExtraErr('voicememos', '');
+      setBusy(a, 'voicememos', msg.op);
+      post('voicememos', msg);
+      return;
+    }
+    // ---- Music (stations are read-only; no shared mutations from iframe)
+    if (act.startsWith('mu-')) {
+      if (!interactive || a.classList.contains('is-busy')) return;
+      if (act === 'mu-play' || act === 'mu-pause' || act === 'mu-stop' || act === 'mu-prev' || act === 'mu-next') {
+        const op = act.slice(3);
+        const msg = { op, refresh: false };
+        if (op === 'play') {
+          if (a.dataset.id) msg.id = a.dataset.id;
+          if (a.dataset.kind) msg.kind = a.dataset.kind;
+        }
+        if (isSnooping() && !isSnoopLeaveTrace()) {
+          if (op === 'play' && a.dataset.title) {
+            prevMusicNp = readDomNowPlaying(); hasPrevMusicNp = true;
+            pendingMusicNp = { id: a.dataset.id || '', kind: a.dataset.kind || 'track', title: a.dataset.title, artist: a.dataset.artist || '', album: a.dataset.album || '', playing: true };
+            paintNowPlaying(pendingMusicNp);
+          } else if (op === 'pause') {
+            const base = readDomNowPlaying();
+            if (base && (base.title || base.artist)) {
+              prevMusicNp = base; hasPrevMusicNp = true;
+              pendingMusicNp = Object.assign({}, base, { playing: false });
+              paintNowPlaying(pendingMusicNp);
+            }
+          } else if (op === 'stop') {
+            prevMusicNp = readDomNowPlaying(); hasPrevMusicNp = true;
+            pendingMusicNp = null;
+            paintNowPlaying(null);
+          }
+        }
+        setExtraErr('music', '');
+        setBusy(a, 'music', op);
+        post('music', msg);
+        return;
+      }
+      if (isSnooping()) return;
+      const valIn = (root, k) => { const el = root && findByData('[data-muf]', 'muf', k, root); return el ? String(el.value || '').trim() : ''; };
+      let msg = null;
+      if (act === 'mu-add-track') {
+        const f = a.closest('[data-mu-track-form]'); const title = valIn(f, 'title');
+        if (!title) { setExtraErr('music', 'Enter a track title.'); return; }
+        msg = { op: 'addTrack', title, artist: valIn(f, 'artist'), album: valIn(f, 'album'), genre: valIn(f, 'genre') };
+        const pid = valIn(f, 'playlistId'); if (pid) msg.playlistId = pid;
+      } else if (act === 'mu-del-track' && a.dataset.id) {
+        msg = { op: 'removeTrack', id: a.dataset.id };
+      } else if (act === 'mu-like' && a.dataset.id) {
+        msg = { op: 'likeTrack', id: a.dataset.id, on: a.dataset.liked !== '1' };
+      } else if (act === 'mu-add-pl') {
+        const f = a.closest('[data-mu-pl-form]'); const name = valIn(f, 'name');
+        if (!name) { setExtraErr('music', 'Enter a playlist name.'); return; }
+        msg = { op: 'addPlaylist', name, desc: valIn(f, 'desc') };
+      } else if (act === 'mu-del-pl' && a.dataset.id) {
+        msg = { op: 'removePlaylist', id: a.dataset.id };
+      } else if (act === 'mu-add-ep') {
+        const f = a.closest('[data-mu-ep-form]'); const title = valIn(f, 'title');
+        if (!title) { setExtraErr('music', 'Enter an episode title.'); return; }
+        msg = { op: 'addEpisode', show: valIn(f, 'show'), title, host: valIn(f, 'host'), summary: valIn(f, 'summary'), transcript: valIn(f, 'transcript') };
+      } else if (act === 'mu-del-ep' && a.dataset.id) {
+        msg = { op: 'removeEpisode', id: a.dataset.id };
+      }
+      if (!msg) return;
+      setExtraErr('music', '');
+      setBusy(a, 'music', msg.op);
+      post('music', msg);
+      return;
+    }
+    // ---- Clock (pure 0-token)
+    if (act.startsWith('ck-')) {
+      const scr = a.closest('.qt-screen') || document;
+      const valIn = (root, k) => { const el = root && findByData('[data-ckf]', 'ckf', k, root); return el ? String(el.value || '').trim() : ''; };
+      const setIn = (root, k, v) => { const el = root && findByData('[data-ckf]', 'ckf', k, root); if (el) el.value = v; };
+      if (act === 'ck-alarm-edit') {
+        const f = $('[data-ck-alarm-form]', scr); if (!f) return;
+        setIn(f, 'id', a.dataset.id || '');
+        setIn(f, 'time', a.dataset.time || '07:00');
+        setIn(f, 'label', a.dataset.label || '');
+        const ds = new Set(String(a.dataset.days || '').split(',').filter(Boolean));
+        $$('[data-ck-day]', f).forEach(c => { c.checked = ds.has(c.value); });
+        const rep = findByData('[data-ckf]', 'ckf', 'repeat', f);
+        if (rep) rep.checked = a.dataset.repeat === '1';
+        const fold = $('[data-ck-alarm-fold]', scr); if (fold) fold.open = true;
+        return;
+      }
+      if (act === 'ck-alarm-clear') {
+        const f = $('[data-ck-alarm-form]', scr); if (!f) return;
+        setIn(f, 'id', ''); setIn(f, 'time', '07:00'); setIn(f, 'label', '');
+        $$('[data-ck-day]', f).forEach(c => { c.checked = false; });
+        const rep = findByData('[data-ckf]', 'ckf', 'repeat', f); if (rep) rep.checked = false;
+        return;
+      }
+      if (!interactive || isSnooping() || a.classList.contains('is-busy')) return;
+      let msg = null;
+      if (act === 'ck-alarm-save') {
+        const f = a.closest('[data-ck-alarm-form]');
+        const time = valIn(f, 'time');
+        if (!time) { setExtraErr('clock', 'Enter an alarm time.'); return; }
+        const id = valIn(f, 'id');
+        const days = f ? $$('[data-ck-day]', f).filter(c => c.checked).map(c => String(c.value || '')) : [];
+        const rep = f && findByData('[data-ckf]', 'ckf', 'repeat', f);
+        const repeat = !!(rep && rep.checked) || days.length > 0;
+        msg = id
+          ? { op: 'updateAlarm', id, time, label: valIn(f, 'label'), days, repeat }
+          : { op: 'addAlarm', time, label: valIn(f, 'label'), days, repeat };
+      } else if (act === 'ck-alarm-toggle' && a.dataset.id) {
+        msg = { op: 'toggleAlarm', id: a.dataset.id, on: a.dataset.on !== '1' };
+      } else if (act === 'ck-alarm-snooze' && a.dataset.id) {
+        msg = { op: 'snoozeAlarm', id: a.dataset.id, minutes: Math.max(1, Math.round(finiteNum(a.dataset.minutes) || 10)) };
+      } else if (act === 'ck-alarm-del' && a.dataset.id) {
+        msg = { op: 'deleteAlarm', id: a.dataset.id };
+      } else if (act === 'ck-zone-add') {
+        const f = a.closest('[data-ck-zone-form]'); const label = valIn(f, 'label');
+        if (!label) { setExtraErr('clock', 'Enter a zone label.'); return; }
+        msg = { op: 'addZone', label, offsetMin: Math.round(finiteNum(valIn(f, 'offsetMin')) ?? 0) };
+      } else if (act === 'ck-zone-del' && a.dataset.id) {
+        msg = { op: 'removeZone', id: a.dataset.id };
+      } else if (act === 'ck-cd-add') {
+        const f = a.closest('[data-ck-cd-form]'); const label = valIn(f, 'label');
+        const targetDate = valIn(f, 'targetDate'), targetTime = valIn(f, 'targetTime');
+        const rawTd = valIn(f, 'targetDay');
+        const td = finiteNum(rawTd);
+        if (rawTd !== '' && (td == null || td < 1)) { setExtraErr('clock', 'Target day must be 1 or greater.'); return; }
+        const hasTd = td != null && td >= 1;
+        if (!label || (!targetDate && !hasTd && !targetTime)) { setExtraErr('clock', 'Enter a label and target date, day, or time.'); return; }
+        msg = { op: 'addCountdown', label, targetDate, targetTime };
+        if (hasTd) msg.targetDay = Math.round(td);
+      } else if (act === 'ck-cd-del' && a.dataset.id) {
+        msg = { op: 'removeCountdown', id: a.dataset.id };
+      }
+      if (!msg) return;
+      setExtraErr('clock', '');
+      setBusy(a, 'clock', msg.op);
+      post('clock', msg);
       return;
     }
   });
@@ -3325,7 +4451,7 @@ export function iframeMain() {
           if (fk === 'tags') {
             const arr = String(r.dataset.tags || '').split(',').map(s => s.trim()).filter(Boolean);
             if (!arr.includes(fv.trim())) { ok = false; break; }
-          } else if (fk === 'area' || fk === 'outlet' || fk === 'flair' || fk === 'folder') {
+          } else if (fk === 'area' || fk === 'outlet' || fk === 'flair' || fk === 'folder' || fk === 'status' || fk === 'arc' || fk === 'source') {
             if (String(r.dataset[fk] || '').trim() !== fv.trim()) { ok = false; break; }
           }
         }
@@ -3586,7 +4712,11 @@ export function iframeMain() {
         bFav.classList.toggle('is-on', isFav); setPressed(bFav, isFav); bFav.textContent = isFav ? '♥ Fav' : '♡ Fav';
         bHide.textContent = isHid ? '👁 Unhide' : '🙈 Hide';
         const viewSrc = /^data:/i.test(dispSrc) ? '' : dispSrc;
-        if (interactive && !isSnooping() && (pid || pkey || viewSrc)) post('photoview', { id: pid, key: pkey, src: viewSrc });
+        if (interactive && (!isSnooping() || (isSnoopSession() && isSnoopLeaveTrace())) && (pid || pkey || viewSrc)) {
+          const pvMsg = { id: pid, key: pkey, src: viewSrc };
+          if (a.dataset.callback === '1') pvMsg.callback = true;
+          post('photoview', pvMsg);
+        }
       };
       v.step = d => { if (isLockActive() || !v.list || v.list.length < 2) return; v.i = (v.i + d + v.list.length) % v.list.length; v.show(); };
       v.open = (list, a) => {
@@ -3604,6 +4734,8 @@ export function iframeMain() {
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       if ($('.qt-msgmenu')) { e.preventDefault(); closeMenus(); return; }
+      const ds = $('[data-disc-sheet]');
+      if (ds && !ds.hidden) { e.preventDefault(); closeDiscSheet(); return; }
       const sh = $('[data-share-sheet]');
       if (sh && !sh.hidden) { e.preventDefault(); closeShare(); return; }
       if ($('.qs-story-viewer')) { e.preventDefault(); closeStoryViewer(); return; }
@@ -3616,7 +4748,7 @@ export function iframeMain() {
   });
   // ---- search boxes & keyboard submits
   document.addEventListener('keydown', e => {
-    const li = e.target && e.target.closest && e.target.closest('[data-lock-input]');
+    const li = e.target && e.target.closest && e.target.closest('[data-lock-input],[data-snoop-dev-code]');
     if (li && e.key === 'Enter') { e.preventDefault(); tryUnlock(); return; }
     if (isLockActive()) return;
     const s = e.target && e.target.closest && e.target.closest('[data-search]');
@@ -3638,6 +4770,20 @@ export function iframeMain() {
       if (b) { e.preventDefault(); b.click(); }
       return;
     }
+    const sa = e.target && e.target.closest && e.target.closest('[data-snoop-app-code]');
+    if (sa && e.key === 'Enter') {
+      const g = sa.closest('[data-snoop-gate]');
+      const b = g && $('[data-act="snoop-unlock-app"]', g);
+      if (b) { e.preventDefault(); b.click(); }
+      return;
+    }
+    const vp = e.target && e.target.closest && e.target.closest('[data-vm-pin]');
+    if (vp && e.key === 'Enter') {
+      const card = vp.closest('[data-vm-card]');
+      const b = card && $('[data-act="vm-unlock"]', card);
+      if (b) { e.preventDefault(); b.click(); }
+      return;
+    }
     const c = e.target && e.target.closest && e.target.closest('[data-compose]'); if (c && e.key === 'Enter') { const b = c.parentNode.querySelector('[data-act="post"]'); if (b) b.click(); }
     if (e.target && e.target.classList && e.target.classList.contains('qt-input-real') && e.key === 'Enter') sendText();
   });
@@ -3649,7 +4795,7 @@ export function iframeMain() {
       return;
     }
     const n = e.target && e.target.closest && e.target.closest('[data-note],[data-note-title]');
-    if (!n || !interactive) return;
+    if (!n || !interactive || isSnoopSession()) return;
     const wrap = n.closest('[data-note-wrap]');
     if (wrap) {
       const rt = e.relatedTarget;
@@ -3678,7 +4824,7 @@ export function iframeMain() {
     }
   });
   function sendText() {
-    if (!interactive || !scroller || isLockActive()) return;
+    if (!interactive || !scroller || isLockActive() || isSnoopSession()) return;
     const sBtn = $('[data-act="send"]');
     if (sBtn && sBtn.classList && sBtn.classList.contains('is-busy')) return;
     const inp = $('.qt-input-real'); const t = inp && inp.value.trim(); if (!t) return;
@@ -3699,10 +4845,10 @@ export function iframeMain() {
     scroller.appendChild(row); scroller.appendChild(meta); toBottom(); playSound('send');
     if (sBtn) setBusy(sBtn, 'send', 'send');
     if (q) {
-      post('chat', { op: 'quote', ckey: frame.dataset.ckey || '', busyId: 'send', quote: q, text: t });
+      post('chat', withBurner({ op: 'quote', ckey: frame.dataset.ckey || '', busyId: 'send', quote: q, text: t }, 'chats', inp));
       setQuote();
     } else {
-      post('send', { text: t, busyId: 'send' });
+      post('send', withBurner({ text: t, busyId: 'send' }, 'chats', inp));
     }
   }
   // custom apps run in a sandbox that SillyTavern's image headers block: pictures from SillyTavern are fetched here and handed over as data
@@ -3956,6 +5102,7 @@ export function iframeMain() {
     }
     const expParentOrigin = expectedParentOrigin();
     if (expParentOrigin && ev.origin !== expParentOrigin) return;
+    if (d.phxPause === true) { pauseAll(); return; }
     if (isPlain(d.phxBadges)) { applyBadgePayload(d.phxBadges); return; }
     if (d.phxUnlock === true) { finishUnlock('', false); return; }
     if (d.phxBusy === false) {
@@ -4013,7 +5160,12 @@ export function iframeMain() {
             if (cs && cs.dataset.state === 'dial') call.handle({ answered: false, status: 'no_answer', error: String(d.error) });
             else toast(String(d.error));
           } else if (bk !== 'post' && bk !== 'snap') {
-            toast(String(d.error));
+            const errStr = String(d.error);
+            if ((bk === 'wallet' || bk === 'maps' || bk === 'voicememos' || bk === 'music') && (bop === 'aiFill' || bid === 'aiFill') && lastExtraErr === errStr) {
+              lastExtraErr = '';
+            } else {
+              toast(errStr);
+            }
           }
         }
       }
@@ -4052,6 +5204,7 @@ export function iframeMain() {
       const r = d.phxPhoto;
       const op = String(r.op || '');
       if (op === 'unlockHidden') {
+        if (!isPlain(d.phxSnoop)) snoopViaPhoto = false;
         clearBusy('photo', 'unlockHidden');
         const sec = $('[data-albsec="hidden"]');
         if (!r.ok) {
@@ -4060,11 +5213,11 @@ export function iframeMain() {
           const err = sec && $('[data-hidden-err]', sec);
           if (err) err.textContent = msg; else toast(msg);
           buzz();
-        } else if (!interactive || isSnooping() || isLockActive() || hiddenUnlockCancelled) {
+        } else if (!interactive || (isSnooping() && !isSnoopSession()) || isLockActive() || hiddenUnlockCancelled) {
           hiddenUnlockPending = false;
           hiddenUnlockCancelled = false;
           regateHiddenPhotos(false);
-          if (interactive && !isSnooping()) post('photo', { op: 'lockHidden', refresh: false });
+          if (interactive && (!isSnooping() || isSnoopSession())) post('photo', { op: 'lockHidden', refresh: false });
         } else {
           hiddenUnlockPending = false;
           if (sec) {
@@ -4091,7 +5244,7 @@ export function iframeMain() {
                 if (bgUrl && cell.style) cell.style.backgroundImage = safeCssUrl(bgUrl);
                 else if (rawCap) cell.textContent = rawCap;
                 cell.dataset.act = 'view';
-                if (pid) cell.dataset.photoMut = '1';
+                if (pid && !isSnooping()) cell.dataset.photoMut = '1';
                 cell.dataset.src = u;
                 cell.dataset.fb = fb;
                 cell.dataset.photoId = pid;
@@ -4227,6 +5380,7 @@ export function iframeMain() {
     if (isPlain(d.phxNote)) {
       const r = d.phxNote;
       const op = String(r.op || '');
+      if ((op === 'unlock' || !op) && !isPlain(d.phxSnoop)) snoopViaNote = false;
       const rid = r.id != null ? String(r.id) : '';
       const rChk = r.checkId != null ? String(r.checkId) : '';
       if (op === 'pin' || op === 'toggleCheck') {
@@ -4259,8 +5413,8 @@ export function iframeMain() {
       } else if (wrap) {
         if (rid && wrap.dataset && wrap.dataset.noteWrap !== undefined && !wrap.dataset.noteId) wrap.dataset.noteId = rid;
         const err = $('[data-note-err]', wrap); if (err) err.textContent = '';
-        if (r.unlocked && isPlain(r.note) && !isSnooping() && !isLockActive()) {
-          if (r.isDeleted) {
+        if (r.unlocked && isPlain(r.note) && (!isSnooping() || isSnoopSession()) && !isLockActive()) {
+          if (r.isDeleted && !isSnoopSession()) {
             toast('Deleted note unlocked. You can now restore or delete it.');
           } else {
             const lb = $('[data-note-lockbox]', wrap), ub = $('[data-note-unlocked]', wrap);
@@ -4281,6 +5435,16 @@ export function iframeMain() {
               if (Array.isArray(r.note.checklist)) {
                 r.note.checklist.forEach(ci => { if (isPlain(ci)) ub.appendChild(mk('div', 'qn-chk' + (ci.done ? ' is-done' : ''), (ci.done ? '☑ ' : '☐ ') + (ci.text || ''))); });
               }
+              if (isSnoopSession()) {
+                const db = mk('button', 'qx-mini-btn', '📝 Record discovery');
+                db.type = 'button';
+                db.dataset.act = 'snoop-discover-open';
+                db.dataset.kind = 'note';
+                db.dataset.refId = rid || wrap.dataset.noteId || '';
+                db.dataset.about = ownerId;
+                db.dataset.text = ('Note "' + scalarStr(r.note.title, 'Note') + '": ' + scalarStr(r.note.body, '').replace(/\s+/g, ' ').trim()).slice(0, 200);
+                ub.appendChild(db);
+              }
               setHidden(ub, false);
             }
           }
@@ -4298,6 +5462,256 @@ export function iframeMain() {
         }
         toast(String(d.phxWeather.error || 'Could not update weather.'));
       }
+    }
+    if (isPlain(d.phxSnoop)) {
+      const r = d.phxSnoop;
+      const op = scalarStr(r.op);
+      const msg = scalarStr(r.error, 'Could not complete action.');
+      clearBusyReply('snoop', r);
+      if (op === 'unlockDevice') {
+        const ls = $('.qt-screen[data-screen="lock"]');
+        const err = ls && ($('[data-snoop-dev-err]', ls) || $('[data-lock-err]', ls));
+        if (r.ok) {
+          if (err) err.textContent = '';
+          finishUnlock('', false, !!(ls && ls.dataset.hasPasscode === '1'));
+        } else {
+          if (err) err.textContent = msg; else toast(msg);
+          buzz();
+        }
+      } else if (op === 'unlockApp') {
+        const aid = scalarStr(r.appId) || lastSnoopAppId;
+        const gates = aid ? findAllByData('[data-snoop-gate]', 'appId', aid) : [];
+        const errs = gates.map(g => $('[data-snoop-app-err]', g)).filter(Boolean);
+        if (r.ok) {
+          errs.forEach(er => { er.textContent = ''; });
+          if (aid) {
+            snoopLockedSet.delete(aid);
+            if (aid === 'clues') snoopLockedSet.delete('phxclues');
+            else if (aid === 'phxclues') snoopLockedSet.delete('clues');
+            else if (aid === 'chat') snoopLockedSet.delete('chats');
+            else if (aid === 'chats') snoopLockedSet.delete('chat');
+            frame.dataset.snoopLockedApps = JSON.stringify(Array.from(snoopLockedSet));
+          }
+          toast('App unlocked');
+        } else {
+          if (errs.length) errs.forEach(er => { er.textContent = msg; }); else toast(msg);
+          buzz();
+        }
+      } else if (op === 'unlockNote') {
+        const via = snoopViaNote; snoopViaNote = false;
+        if (!via && !r.ok) {
+          const nw = (r.id && findByData('[data-note-wrap]', 'noteId', scalarStr(r.id))) || $('[data-note-wrap]');
+          const err = nw && $('[data-note-err]', nw);
+          if (err) err.textContent = msg; else toast(msg);
+        }
+      } else if (op === 'unlockHidden') {
+        const via = snoopViaPhoto; snoopViaPhoto = false;
+        if (!via && !r.ok) {
+          const err = $('[data-albsec="hidden"] [data-hidden-err]');
+          if (err) err.textContent = msg; else toast(msg);
+        }
+      } else if (op === 'unlockMemo') {
+        const via = snoopViaMemo; snoopViaMemo = false;
+        if (!via) {
+          const mid = scalarStr(r.id) || lastVmMemoId;
+          const cards = mid ? findAllByData('[data-vm-card]', 'vmCard', mid) : [];
+          const errs = cards.map(c => $('[data-vm-err]', c)).filter(Boolean);
+          if (r.ok) {
+            errs.forEach(er => { er.textContent = ''; });
+          } else {
+            if (errs.length) errs.forEach(er => { er.textContent = msg; }); else toast(msg);
+            buzz();
+          }
+        }
+      } else if (op === 'recordDiscovery') {
+        const ds = $('[data-disc-sheet]');
+        const err = ds && $('[data-disc-err]', ds);
+        if (r.ok) { closeDiscSheet(); toast('Discovery recorded'); }
+        else if (err && !ds.hidden) err.textContent = msg;
+        else toast(msg);
+      } else if (!r.ok) {
+        toast(msg);
+      }
+    }
+    if (isPlain(d.phxBurner)) {
+      const r = d.phxBurner;
+      clearBusyReply('burner', r);
+      if (r.ok) {
+        syncBurnerSelects(r.activeBurnerId || '');
+      } else {
+        syncBurnerSelects(frame.dataset.activeBurner || '');
+        toast(scalarStr(r.error, 'Could not switch line.'));
+      }
+    }
+    if (isPlain(d.phxAlert)) {
+      const r = d.phxAlert;
+      const op = scalarStr(r.op);
+      clearBusyReply('alert', r);
+      if (r.ok) {
+        setExtraErr('alert', '');
+        const ov = $('[data-alerts-overlay]');
+        if (ov) {
+          if (op === 'dismissAll') {
+            $$('[data-alert-card]', ov).forEach(c => c.remove());
+          } else {
+            const did = scalarStr(r.id) || lastDismissedAlertId;
+            if (op === 'dismiss' && did) {
+              $$('[data-alert-card]', ov).forEach(c => { if (c.dataset.alertId === did) c.remove(); });
+              lastDismissedAlertId = '';
+            }
+            if (Array.isArray(r.alerts) && !isSnooping()) {
+              const keep = new Set(r.alerts.filter(x => isPlain(x) && x.active !== false && x.dismissed !== true).map(x => scalarStr(x.id)).filter(Boolean));
+              $$('[data-alert-card]', ov).forEach(c => { if (c.dataset.alertId && !keep.has(c.dataset.alertId)) c.remove(); });
+            }
+          }
+          syncAlertsOverlay();
+        }
+      } else {
+        const msg = scalarStr(r.error, 'Could not dismiss alert.');
+        setExtraErr('alert', msg);
+        toast(msg);
+      }
+    }
+    if (isPlain(d.phxClue)) {
+      const r = d.phxClue;
+      const op = scalarStr(r.op);
+      clearBusyReply('clue', r);
+      if (r.ok) {
+        setExtraErr('clue', '');
+        const wasShare = shareCluePending;
+        if (wasShare) { shareCluePending = false; closeShare(); }
+        if (op === 'add') {
+          if (!wasShare) {
+            const cf = $('[data-clue-form]');
+            if (cf) {
+              $$('[data-clf]', cf).forEach(el => { el.value = ''; });
+              const chk = $('[data-clue-confirm]', cf); if (chk) chk.checked = false;
+            }
+          }
+          if (isSnoopSession()) {
+            const vn = scalarStr(frame.dataset.snoopViewer).trim();
+            const txt = 'Saved to ' + (vn ? vn + '’s' : 'the viewer’s') + ' case folder.';
+            const nt = $('[data-clue-notice]');
+            if (nt) { nt.textContent = txt; setHidden(nt, false); }
+            toast(txt);
+          } else {
+            toast(r.duplicate ? 'Clue already saved' : 'Clue saved');
+          }
+        }
+        if (Array.isArray(r.clues)) renderCluesDom(r.clues);
+      } else {
+        const msg = scalarStr(r.error, 'Could not update clue.');
+        if (shareCluePending) {
+          shareCluePending = false;
+          const sh = $('[data-share-sheet]'), st = sh && $('[data-share-status]', sh);
+          if (st && !sh.hidden) st.textContent = msg;
+        }
+        setExtraErr('clue', msg);
+        toast(msg);
+      }
+    }
+    if (isPlain(d.phxWallet)) {
+      const r = d.phxWallet;
+      const op = scalarStr(r.op);
+      clearBusyReply('wallet', r);
+      if (!r.ok) { const msg = scalarStr(r.error, 'Wallet action failed.'); if (op === 'aiFill') lastExtraErr = msg; setExtraErr('wallet', msg); toast(msg); }
+      else setExtraErr('wallet', '');
+    }
+    if (isPlain(d.phxMaps)) {
+      const r = d.phxMaps;
+      const op = scalarStr(r.op);
+      clearBusyReply('maps', r);
+      if (!r.ok) { const msg = scalarStr(r.error, 'Maps action failed.'); if (op === 'aiFill') lastExtraErr = msg; setExtraErr('maps', msg); toast(msg); }
+      else setExtraErr('maps', '');
+    }
+    if (isPlain(d.phxVoiceMemos)) {
+      const r = d.phxVoiceMemos;
+      const op = scalarStr(r.op);
+      snoopViaMemo = false;
+      clearBusyReply('voicememos', r);
+      if (!r.ok) {
+        const msg = scalarStr(r.error, 'Voice memo action failed.');
+        if (op === 'aiFill') lastExtraErr = msg;
+        const mid = scalarStr(r.id) || lastVmMemoId;
+        const cards = mid ? findAllByData('[data-vm-card]', 'vmCard', mid) : [];
+        if (op === 'markPlayed' && mid) {
+          memoMarked.delete(mid);
+          if (memoPrevPlayed.has(mid)) {
+            const prev = memoPrevPlayed.get(mid);
+            memoPrevPlayed.delete(mid);
+            cards.forEach(c => { c.dataset.played = prev; });
+          } else if (!isSnooping()) {
+            cards.forEach(c => { c.dataset.played = '0'; });
+          }
+        }
+        const errs = cards.map(c => $('[data-vm-err]', c)).filter(Boolean);
+        if (op === 'unlock' && errs.length) errs.forEach(er => { er.textContent = msg; });
+        else setExtraErr('voicememos', msg);
+        toast(msg);
+      } else {
+        setExtraErr('voicememos', '');
+        if (op === 'markPlayed') {
+          const doneId = scalarStr(r.id) || lastVmMemoId;
+          if (doneId) memoPrevPlayed.delete(doneId);
+        }
+        if (op === 'markPlayed' && isPlain(r.discoveryCandidate) && isSnoopSession()) {
+          const dc = r.discoveryCandidate;
+          const mid = scalarStr(dc.refId || r.id) || lastVmMemoId;
+          const cards = mid ? findAllByData('[data-vm-card]', 'vmCard', mid) : [];
+          cards.forEach(card => {
+            const slot = $('[data-vm-disc]', card);
+            if (!slot) return;
+            clearEl(slot);
+            slot.appendChild(mk('span', '', 'New clue in memo — record discovery?'));
+            const btn = mk('button', 'qx-mini-btn is-accent', 'Record');
+            btn.type = 'button';
+            btn.dataset.act = 'snoop-discover-open';
+            btn.dataset.kind = scalarStr(dc.kind, 'voicememo');
+            btn.dataset.refId = scalarStr(dc.refId || mid);
+            btn.dataset.about = scalarStr(dc.aboutId, ownerId);
+            btn.dataset.text = scalarStr(dc.text || dc.title, '').slice(0, 200);
+            slot.appendChild(btn);
+            setHidden(slot, false);
+          });
+        }
+      }
+    }
+    if (isPlain(d.phxMusic)) {
+      const r = d.phxMusic;
+      const op = scalarStr(r.op);
+      const isPlayOp = !op || op === 'play' || op === 'pause' || op === 'stop' || op === 'prev' || op === 'next';
+      clearBusyReply('music', r);
+      if (!r.ok) {
+        const msg = scalarStr(r.error, 'Music action failed.');
+        if (op === 'aiFill') lastExtraErr = msg;
+        if (isPlayOp) {
+          if (hasPrevMusicNp) {
+            const rev = prevMusicNp;
+            prevMusicNp = null; hasPrevMusicNp = false; pendingMusicNp = null;
+            paintNowPlaying(rev);
+          } else {
+            pendingMusicNp = null;
+          }
+        }
+        setExtraErr('music', msg);
+        toast(msg);
+      } else {
+        setExtraErr('music', '');
+        if (hasOwn(r, 'nowPlaying')) {
+          if (r.skipped && op === 'pause' && pendingMusicNp) {
+            paintNowPlaying(pendingMusicNp);
+          } else if (isPlain(r.nowPlaying) || !(isSnooping() && !isSnoopLeaveTrace() && pendingMusicNp)) {
+            paintNowPlaying(isPlain(r.nowPlaying) ? r.nowPlaying : null);
+          }
+        }
+        if (isPlayOp) { prevMusicNp = null; hasPrevMusicNp = false; pendingMusicNp = null; }
+      }
+    }
+    if (isPlain(d.phxClock)) {
+      const r = d.phxClock;
+      clearBusyReply('clock', r);
+      if (!r.ok) { const msg = scalarStr(r.error, 'Clock action failed.'); setExtraErr('clock', msg); toast(msg); }
+      else setExtraErr('clock', '');
     }
     if (d.phxCall === true) {
       if (d.callId) { clearBusy('call', 'callTurn:' + d.callId); clearBusy('call', String(d.callId)); }
@@ -4740,7 +6154,7 @@ export function iframeMain() {
 
   toBottom(); schedule(toBottom, 250);
   if (!($('.qt-screen.is-active[data-screen="lock"]'))) {
-    const hasScr = s => !!s && $$('.qt-screen').some(el => el.dataset.screen === s);
+    const hasScr = s => { if (!s || isAppDisabled(s)) return false; hydrateLazyScreen(s); return $$('.qt-screen').some(el => el.dataset.screen === s); };
     const want = frame.dataset.start || '';
     const base = want ? appOfScreen(want) : '';
     const target = hasScr(want) ? want : (hasScr(base) ? base : (!$('.qt-screen.is-active') ? (hasScr('apps') ? 'apps' : 'chat') : ''));
@@ -4751,8 +6165,11 @@ export function iframeMain() {
       show(target);
     } else {
       const cur = $('.qt-screen.is-active');
+      if (cur) mountLazyFrames(cur);
       if (cur && cur.dataset.screen) reportScreen(cur.dataset.screen);
     }
+    syncAlertsOverlay();
+    if ($('[data-mu-np][data-playing="1"]')) startMusicTick();
   }
   { const av = $('.qt-screen.is-active [data-autoview]'); if (av) schedule(() => { if (!isLockActive()) av.click(); }, 300); }
   if ($('.qt-screen.is-active[data-screen="chat"]')) startReveal();

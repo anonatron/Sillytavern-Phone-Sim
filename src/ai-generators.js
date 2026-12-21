@@ -138,6 +138,11 @@ export const APP_PURPOSE = Object.freeze({
     calendar: 'calendar, dates and world events',
     plot: "the author's story-direction tool (out of world)",
     settings: 'phone settings',
+    wallet: 'wallet, balances, receipts, passes and inventory',
+    maps: 'maps, places, pins and location sharing',
+    voicememos: 'voice memos and audio-log transcripts',
+    music: 'music playlists, radio stations and podcasts',
+    clock: 'alarms, world clocks and event countdowns',
 });
 
 const SKIN_KEYS = ['label', 'icon', 'color'];
@@ -410,8 +415,27 @@ function snapshotMemKeys(m, keys) {
     };
 }
 
-function activeCapabilities() {
-    return AB.listCapabilities().filter(d => d && !d.placeholder);
+function isWalletCapEnabled(host) {
+    if (!host || typeof host !== 'object') return false;
+    const m = typeof host.mem === 'function' ? host.mem() : null;
+    const s = typeof host.rawSettings === 'function' ? host.rawSettings() : (typeof host.S === 'function' ? host.S() : null);
+    if (m && isPlain(m.phoneOptInApps)) {
+        for (const [k, p] of Object.entries(m.phoneOptInApps)) {
+            const kt = typeof k === 'string' ? k.trim() : '';
+            if (!kt || !isSafeKey(k) || !isSafeKey(kt) || hasOwn(Object.prototype, kt)) continue;
+            if (isPlain(p) && p.wallet === true) return true;
+        }
+    }
+    if (m && isPlain(m.optInApps) && typeof m.optInApps.wallet === 'boolean') return m.optInApps.wallet;
+    const info = cardThemeInfoWith(host);
+    const ck = info && info.available !== false && typeof info.key === 'string' ? info.key.trim() : '';
+    if (ck && isSafeKey(ck) && !hasOwn(Object.prototype, ck) && s && isPlain(s.cardOptInApps) && hasOwn(s.cardOptInApps, ck) && isPlain(s.cardOptInApps[ck])) {
+        return s.cardOptInApps[ck].wallet === true;
+    }
+    return false;
+}
+function activeCapabilities(host = null) {
+    return AB.listCapabilities().filter(d => d && !d.placeholder && !(d.key === 'wallet' && d.defaultMode === 'off' && !isWalletCapEnabled(host)));
 }
 function capPolicy() {
     const offCaps = [];
@@ -422,8 +446,8 @@ function capPolicy() {
     }
     return { offCaps, allowCaps };
 }
-function filterValidCapabilities(list) {
-    const allowed = new Set(activeCapabilities().map(d => d.key));
+function filterValidCapabilities(list, host = null) {
+    const allowed = new Set(activeCapabilities(host).map(d => d.key));
     return AP.normalizeCapabilities(list).filter(k => allowed.has(k));
 }
 
@@ -2678,7 +2702,7 @@ async function applyOptInAppItems(host, m, s, items, { scope = '', alive } = {})
     if (!optItems.length) return { count: 0, undo: null, asyncUndo: null, localUndo: null, warnings: [] };
     const defs = new Map(listOptInApps(host).map(d => [d.id, d]));
     const settingEntries = [];
-    const restoreMem = snapshotMemKeys(m, ['appProfiles']);
+    const restoreMem = snapshotMemKeys(m, ['appProfiles', 'optInApps']);
     const asyncUndos = [];
     const localUndos = [];
     const warnings = [];
@@ -2695,6 +2719,10 @@ async function applyOptInAppItems(host, m, s, items, { scope = '', alive } = {})
                 if (touchedMem) restoreMem();
                 return { aborted: true, count: 0, undo: null, asyncUndo: null, localUndo: null, warnings };
             }
+            if (isPlain(r) && r.ok === false) {
+                warnings.push(typeof r.error === 'string' && r.error.trim() ? r.error.trim() : `Could not update opt-in app "${id}".`);
+                continue;
+            }
             if (isPlain(r) && typeof r.undo === 'function') asyncUndos.push(r.undo);
             count++;
         } else if (def.kind === 'calendar-feed') {
@@ -2708,6 +2736,12 @@ async function applyOptInAppItems(host, m, s, items, { scope = '', alive } = {})
             m.appProfiles = isPlain(m.appProfiles) ? m.appProfiles : {};
             const prev = hasOwn(m.appProfiles, id) && isPlain(m.appProfiles[id]) ? m.appProfiles[id] : {};
             m.appProfiles[id] = Object.assign({}, prev, { disabled: !on });
+            touchedMem = true;
+            count++;
+        } else if (def.kind === 'opt-in-app') {
+            if (!isSafeKey(id) || hasOwn(Object.prototype, id)) { warnings.push(`Invalid opt-in app "${id}".`); continue; }
+            m.optInApps = isPlain(m.optInApps) ? m.optInApps : {};
+            m.optInApps[id] = on;
             touchedMem = true;
             count++;
         }
@@ -4787,8 +4821,8 @@ export function proposeLockedPlot(host, opts = {}) {
 
 /* ------------------------------------------------------------------ 10. appIdeas & appBlueprint */
 
-function capsPromptLines() {
-    return activeCapabilities().map(d => `- ${d.key}: ${d.desc}`).join('\n');
+function capsPromptLines(host = null) {
+    return activeCapabilities(host).map(d => `- ${d.key}: ${d.desc}`).join('\n');
 }
 
 async function applyAppIdeas({ host, m, items, opts }) {
@@ -4797,7 +4831,7 @@ async function applyAppIdeas({ host, m, items, opts }) {
         v.label = sliceGraphemes(cleanOut(v.label || 'App', 200), 18).trim() || 'App';
         v.icon = sliceGraphemes(stripHiddenTags(String(v.icon || '✨')).trim(), 1) || '✨';
         v.color = WDES.safeDesignColor(v.color, '#3b82f6');
-        v.capabilities = filterValidCapabilities(v.capabilities);
+        v.capabilities = filterValidCapabilities(v.capabilities, host);
         return v;
     });
     if (!ideas.length) return { ok: true, appliedCount: 0, result: { ideas: [] } };
@@ -4827,7 +4861,7 @@ export function proposeAppIdeas(host, opts = {}) {
         sourceOpts: ownerId ? { charId: ownerId } : {},
         buildPrompt: ({ m, collected }) => {
             const wd = m.worldDesign ? WDES.normalizeWorldDesign(m.worldDesign) : WDES.defaultWorldDesign();
-            const sys = `You invent 3-5 distinctive, in-world custom phone app ideas tailored to the story's World Design Brief and motif. Request ONLY the minimal PHX capabilities strictly needed (prefer [] for self-contained apps). Never use real trademarks or reveal secrets.\nAvailable PHX capabilities:\n${capsPromptLines()}\nReply with ONLY JSON: { "ideas": [{ "label": "max 18 chars", "icon": "one emoji", "color": "#hex", "vibe": "", "summary": "", "request": "prompt ready for app builder", "kit": "|forum|game|shop", "capabilities": [], "why": "" }], "why": "one line" }`;
+            const sys = `You invent 3-5 distinctive, in-world custom phone app ideas tailored to the story's World Design Brief and motif. Request ONLY the minimal PHX capabilities strictly needed (prefer [] for self-contained apps). Never use real trademarks or reveal secrets.\nAvailable PHX capabilities:\n${capsPromptLines(host)}\nReply with ONLY JSON: { "ideas": [{ "label": "max 18 chars", "icon": "one emoji", "color": "#hex", "vibe": "", "summary": "", "request": "prompt ready for app builder", "kit": "|${AP.VALID_KITS.join('|')}", "capabilities": [], "why": "" }], "why": "one line" }`;
             return {
                 system: sys,
                 user: `${ownerId ? `FOR CHARACTER: ${ownerId}\n` : 'SHARED WORLD APPS\n'}${WDES.worldDesignPrompt(wd, { vibe: o.vibe || '' })}${dirLine(o)}\n\n${srcBlock(collected)}\n\nWrite the JSON now.`,
@@ -4863,7 +4897,7 @@ export function proposeAppIdeas(host, opts = {}) {
                     request: cleanOut(x.request || x.summary, 600),
                     kit: AP.VALID_KITS.includes(x.kit) ? x.kit : '',
                     ownerId,
-                    capabilities: filterValidCapabilities(x.capabilities),
+                    capabilities: filterValidCapabilities(x.capabilities, host),
                 };
                 let reason = '';
                 if (x.why) {
@@ -4875,7 +4909,7 @@ export function proposeAppIdeas(host, opts = {}) {
                     type: 'appIdea', group: 'Custom app ideas', now: null, proposed: idea,
                     checked: items.length === 0,
                     reason,
-                    options: activeCapabilities().map(d => [d.key, d.label, d.desc]),
+                    options: activeCapabilities(host).map(d => [d.key, d.label, d.desc]),
                 });
             }
             let why = '';
@@ -4896,7 +4930,7 @@ async function applyAppBlueprint({ host, m, proposal, items, opts }) {
     const bp = WDES.normalizeBlueprint(it.proposed, { defaultColor: wd.palette.accent });
     bp.icon = sliceGraphemes(stripHiddenTags(String(it.proposed.icon || bp.icon || '✨')).trim(), 1) || '✨';
     bp.label = sliceGraphemes(bp.label, 18).trim() || 'App';
-    bp.capabilities = filterValidCapabilities(it.proposed.capabilities ?? bp.capabilities);
+    bp.capabilities = filterValidCapabilities(it.proposed.capabilities ?? bp.capabilities, host);
     const pol = capPolicy();
     const rawPerms = isPlain(it.proposed.permissions) ? it.proposed.permissions : null;
     const filteredPerms = rawPerms
@@ -4937,7 +4971,7 @@ export function proposeAppBlueprint(host, opts = {}) {
             const req = reqRaw || dirRaw || 'Invent an app that fits this story world and character.';
             const extraDir = (reqRaw && dirRaw && dirRaw !== reqRaw) ? `\nUSER DIRECTION: ${dirRaw}` : '';
             return {
-                system: `${P.APP_BLUEPRINT_SYSTEM}\nSTRICT MINIMAL PERMISSIONS: request ONLY capabilities from this list that a core feature cannot work without (use [] when local PHX.state is enough; never request placeholder or unlisted capabilities):\n${capsPromptLines()}`,
+                system: `${P.APP_BLUEPRINT_SYSTEM}\nSTRICT MINIMAL PERMISSIONS: request ONLY capabilities from this list that a core feature cannot work without (use [] when local PHX.state is enough; never request placeholder or unlisted capabilities):\n${capsPromptLines(host)}`,
                 user: `CHARACTER:\n${who}\n\n${WDES.worldDesignPrompt(wd, { vibe: o.vibe || '' })}\n\n${srcBlock(collected)}\n\nREQUEST: ${req}${extraDir}\n\nWrite the JSON now.`,
                 callOpts: { isPublic: isShared },
                 meta: { ownerId: owner, installOn: scopeIds, isShared },
@@ -4956,7 +4990,7 @@ export function proposeAppBlueprint(host, opts = {}) {
                     return '';
                 }).filter(Boolean)
                 : [];
-            bp.capabilities = filterValidCapabilities(bp.capabilities);
+            bp.capabilities = filterValidCapabilities(bp.capabilities, host);
             const dropped = rawCaps.filter(k => k && !bp.capabilities.includes(k));
             if (isShared && (checkTextSpoiler(host, m, WDES.formatBlueprintPrompt(bp)) || checkTextSpoiler(host, m, raw))) {
                 redactCallLogs(host, callMeta);
@@ -4972,7 +5006,7 @@ export function proposeAppBlueprint(host, opts = {}) {
                     now: m.appBlueprintDraft?.blueprint ? cloneSanitized(m.appBlueprintDraft.blueprint) : null,
                     proposed: Object.assign({}, bp, { permissions }),
                     checked: true,
-                    options: activeCapabilities().map(d => [d.key, d.label, d.desc]),
+                    options: activeCapabilities(host).map(d => [d.key, d.label, d.desc]),
                     meta: { permissions, droppedCapabilities: dropped },
                 }],
                 warnings,

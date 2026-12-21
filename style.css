@@ -108,7 +108,7 @@ button.phx-reset:focus-visible{outline:2px solid var(--SmartThemeQuoteColor,#3b8
 .phx-approve textarea{width:100%}
 .phx-wsec.is-cur{border-color:rgba(251,191,36,.7);background:rgba(251,191,36,.06)}
 /* manager buttons keep their natural width (ST menu_button is a flex column) */
-.phx-manager .phx-row > .menu_button, .phx-manager [data-plot-host] .menu_button, .phx-prop-modal .phx-row > .menu_button, .phx-setup-modal .phx-row > .menu_button { width: auto; white-space: nowrap; flex: 0 0 auto; padding: 4px 10px; }
+.phx-manager .phx-row > .menu_button, .phx-manager [data-plot-host] .menu_button, .phx-prop-modal .phx-row > .menu_button, .phx-setup-modal .phx-row > .menu_button, .phx-series-modal .phx-row > .menu_button { width: auto; white-space: nowrap; flex: 0 0 auto; padding: 4px 10px; }
 .phx-manager [data-plot-host] .phx-row { flex-wrap: wrap; gap: 6px; }
 /* 🎨 Pictures tab */
 .phx-imgrow { display: flex; gap: 10px; align-items: flex-start; padding: 8px; border: 1px solid var(--SmartThemeBorderColor); border-radius: 10px; margin: 6px 0; }
@@ -922,3 +922,34 @@ button.phx-dir-kv:hover{background:color-mix(in srgb,var(--SmartThemeBodyColor,c
 .phx-hl-flags{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center}
 @media (max-width:720px){.phx-hl-layout{grid-template-columns:minmax(0,1fr)}.phx-hl-list{max-height:260px}}
 @media (max-width:640px){.phx-wx-temps-grid{grid-template-columns:minmax(0,1fr)}.phx-wx-row{flex-direction:column;align-items:stretch}.phx-wx-row-acts{justify-content:flex-end}}
+
+/* Phase 6C: Opt-in apps, Immersion mechanics, Series carry-forward, and Photo-bank callback preview */
+.phx-imm-panel[hidden],.phx-imm-panel [hidden],.phx-imm-pane[hidden],.phx-oi-panel[hidden],.phx-oi-panel [hidden],.phx-oi-char[hidden],.phx-oi-char [hidden],.phx-la-char[hidden],.phx-la-char [hidden],.phx-sr-panel[hidden],.phx-sr-panel [hidden],.phx-series-modal[hidden],.phx-series-modal [hidden],.phx-cb-box[hidden],.phx-cb-box [hidden],.phx-cb-preview[hidden],.phx-imm-panel .menu_button[hidden],.phx-oi-panel .menu_button[hidden],.phx-oi-char .menu_button[hidden],.phx-la-char .menu_button[hidden],.phx-sr-panel .menu_button[hidden],.phx-cb-box .menu_button[hidden],.phx-manager .phx-imm-panel .menu_button[hidden],.phx-manager .phx-oi-panel .menu_button[hidden],.phx-manager .phx-oi-char .menu_button[hidden],.phx-manager .phx-la-char .menu_button[hidden],.phx-manager .phx-sr-panel .menu_button[hidden],.phx-manager .phx-cb-box .menu_button[hidden]{display:none!important}
+.phx-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.phx-imm-panel,.phx-imm-pane,.phx-oi-panel,.phx-sr-panel,.phx-sr-pane,.phx-sr-preview{display:flex;flex-direction:column;gap:8px;min-width:0}
+.phx-imm-tabs,.phx-oi-scopes{gap:6px;flex-wrap:wrap}
+.phx-imm-tabs .menu_button,.phx-oi-scopes .menu_button,.phx-oi-acts .menu_button{width:auto;flex:0 0 auto}
+.phx-imm-active{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:10px;border:1px solid color-mix(in srgb,#16a34a 60%,var(--SmartThemeBorderColor,#555));background:color-mix(in srgb,#16a34a 9%,transparent);min-width:0}
+.phx-imm-strip{justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 10px;border-radius:8px;border:1px solid color-mix(in srgb,var(--SmartThemeBorderColor,#555) 75%,transparent);background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 2.5%,transparent)}
+.phx-imm-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px 8px;min-width:0}
+.phx-imm-thumb{max-width:72px;max-height:72px;border-radius:6px;object-fit:cover;border:1px solid color-mix(in srgb,var(--SmartThemeBorderColor,#555) 75%,transparent)}
+.phx-wx-row.is-locked{border-style:dashed}
+.phx-oi-list{display:flex;flex-direction:column;gap:6px;min-width:0}
+.phx-oi-row{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:9px;border:1px solid color-mix(in srgb,var(--SmartThemeBorderColor,#555) 75%,transparent);background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 2%,transparent);min-width:0}
+.phx-oi-row.is-on{border-color:color-mix(in srgb,var(--SmartThemeQuoteColor,#3b82f6) 55%,var(--SmartThemeBorderColor,#555));background:color-mix(in srgb,var(--SmartThemeQuoteColor,#3b82f6) 7%,transparent)}
+.phx-oi-main{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
+.phx-oi-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.phx-oi-acts{display:flex;align-items:center;gap:5px;flex-wrap:wrap;flex:0 0 auto}
+.phx-oi-sel{width:auto;min-width:108px}
+.phx-series-modal{display:flex;flex-direction:column;gap:8px;text-align:left;color:var(--SmartThemeBodyColor,inherit);min-width:0}
+.phx-sr-counts{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.phx-sr-notes{margin-top:4px;padding:5px 8px;border-radius:6px;background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 4%,transparent);white-space:pre-wrap;overflow-wrap:anywhere}
+.phx-sr-list{margin:4px 0 0;padding-left:18px;line-height:1.35}
+.phx-sr-conflicts,.phx-sr-warns{margin-top:6px}
+.phx-sr-media-list{display:flex;flex-direction:column;gap:4px;max-height:220px;overflow-y:auto;scrollbar-width:thin;padding:4px 2px}
+.phx-sr-media-row{align-items:flex-start;gap:6px}
+.phx-cb-box{display:flex;flex-direction:column;gap:6px;margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid color-mix(in srgb,var(--SmartThemeBorderColor,#555) 75%,transparent);background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 2.5%,transparent);min-width:0}
+.phx-cb-box>.phx-row{align-items:flex-end;gap:8px;flex-wrap:wrap}
+.phx-cb-preview{display:flex;flex-direction:column;gap:4px;margin-top:2px;min-width:0}
+.phx-cb-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 6px;border-radius:6px;border:1px solid color-mix(in srgb,var(--SmartThemeBorderColor,#555) 60%,transparent);background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 2%,transparent);min-width:0}
+@media (max-width:640px){.phx-oi-row{flex-direction:column;align-items:stretch}.phx-oi-acts{justify-content:flex-start}}

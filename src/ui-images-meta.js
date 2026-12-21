@@ -7,14 +7,14 @@ import {
     buildAssetMetaView, defaultVirtualPath, getPhotoState, isCharUid,
     resolveAssetOwner, resolveAssetSubjects, resolveCharRef, uidForChar,
 } from './asset-manifest.js';
-import { TRIGGER_TYPES, SEASONS, PHONE_ACTS, REL_FIELDS, newTrigger, triggerText } from './events.js';
+import { TRIGGER_TYPES, SEASONS, ALL_PHONE_ACTS, REL_FIELDS, newTrigger, triggerText } from './events.js';
 import { condCatalog } from './weather.js';
 import { JOB_STATUSES, BAD_KEYS, isSafeKey } from './phone-interactions.js';
 import {
     JOB_STATUS_OPTIONS, PHOTO_OPS, PHOTO_OP_OPTIONS,
     PHONE_NUMBER_MAX, PHONE_HOTLINE_ID_MAX, PHONE_TARGET_MAX,
-    PHONE_TARGET_ACTS, phoneTargetPlaceholder,
-    isHiddenHotlineRef, maskPhoneTriggerForDisplay,
+    ALL_PHONE_TARGET_ACTS, phoneTargetPlaceholder,
+    isHiddenHotlineRef, isHiddenPhoneChar, isHiddenPhoneItemRef, maskPhoneTriggerForDisplay,
 } from './ui-triggers.js';
 import { tip, advGroup } from './ui-helpers.js';
 import { isHiddenMystery, hiddenMysteryIds, arcHiddenMysteryIds, safeDecodeText, containsPathSpoiler } from './ui-studio.js';
@@ -604,7 +604,7 @@ function triggerFieldHtml(t, i, m, about, o) {
             const what = t.what || 'text';
             const parts = [
                 personSel('who', t.who, 'anyone'),
-                sel('what', PHONE_ACTS, what),
+                sel('what', ALL_PHONE_ACTS, what),
             ];
             if (what === 'text' || what === 'call') parts.push('to ' + personSel('to', t.to, 'anyone'));
             if (what === 'app' || what === 'post') parts.push('in ' + sel('app', [['', 'any app'], ...o.apps], o.tokOf(t.app)));
@@ -612,12 +612,15 @@ function triggerFieldHtml(t, i, m, about, o) {
                 parts.push(inp('number', t.number || '', 'number (e.g. 555-0199)', 'text', '150px', `maxlength="${PHONE_NUMBER_MAX}" autocomplete="off" data-no-assist="1" aria-label="Phone number"`, isHiddenHotlineRef(m, t.number, { isNumber: true })));
                 parts.push(inp('hotlineId', t.hotlineId || '', 'hotline ID (optional)', 'text', '140px', `maxlength="${PHONE_HOTLINE_ID_MAX}" autocomplete="off" data-no-assist="1" aria-label="Hotline ID"`, isHiddenHotlineRef(m, t.hotlineId)));
                 if (t.to) {
-                    parts.push(inp('to', t.to, 'legacy recipient (optional)', 'text', '140px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Legacy dial recipient"`, isHiddenCharRef(m, t.to) || isHiddenHotlineRef(m, t.to)));
+                    parts.push(inp('to', t.to, 'legacy recipient (optional)', 'text', '140px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Legacy dial recipient"`, isHiddenCharRef(m, t.to) || isHiddenPhoneChar(m, t.to) || isHiddenHotlineRef(m, t.to)));
                 }
+            }
+            if (what === 'snoop' && t.to) {
+                parts.push(inp('to', t.to, 'target recipient (optional)', 'text', '140px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Snoop target recipient"`, isHiddenCharRef(m, t.to) || isHiddenPhoneChar(m, t.to)));
             }
             if (what === 'job') parts.push(sel('status', JOB_STATUS_OPTIONS, t.status || '', 'aria-label="Job status"'));
             if (what === 'photo') parts.push(sel('op', PHOTO_OP_OPTIONS, t.op || '', 'aria-label="Photo action"'));
-            if (PHONE_TARGET_ACTS.has(what)) parts.push(inp('target', t.target || '', phoneTargetPlaceholder(what), 'text', '150px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Target ID"`, isHiddenCharRef(m, t.target) || isHiddenHotlineRef(m, t.target)));
+            if (ALL_PHONE_TARGET_ACTS.has(what)) parts.push(inp('target', t.target || '', phoneTargetPlaceholder(what), 'text', '150px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Target ID"`, isHiddenCharRef(m, t.target) || isHiddenPhoneChar(m, t.target) || isHiddenHotlineRef(m, t.target) || isHiddenPhoneItemRef(m, t.target)));
             return parts.join(' ');
         }
         default: return '';
@@ -853,7 +856,7 @@ export function photoMetaEditorHtml(it, api, ui = {}) {
         let sum = '';
         try {
             sum = triggerText(dispT, id => {
-                if (isHiddenCharRef(m, id)) return HIDDEN_MYSTERY_LABEL;
+                if (isHiddenCharRef(m, id) || isHiddenPhoneChar(m, id)) return HIDDEN_MYSTERY_LABEL;
                 if (id && !BAD_KEYS.has(id) && hasOwn(trigOpts.names, id)) return trigOpts.names[id];
                 return safeCharLabel(api, m, id);
             });
@@ -1293,7 +1296,7 @@ export async function handlePhotoMetaChange(ev, api, ui, { alive, after }) {
                         if (nextVal !== 'dial') { delete tr.number; delete tr.hotlineId; }
                         if (nextVal !== 'job') delete tr.status;
                         if (nextVal !== 'photo') delete tr.op;
-                        if (!PHONE_TARGET_ACTS.has(nextVal)) delete tr.target;
+                        if (!ALL_PHONE_TARGET_ACTS.has(nextVal)) delete tr.target;
                     } else if (tr.type === 'phone' && tf === 'status') {
                         const sv = String(nextVal || '');
                         if (sv && !JOB_STATUSES.includes(sv)) {
@@ -1308,13 +1311,13 @@ export async function handlePhotoMetaChange(ev, api, ui, { alive, after }) {
                             return;
                         }
                         if (ov) tr.op = ov; else delete tr.op;
-                    } else if (tr.type === 'phone' && (tf === 'number' || tf === 'target' || tf === 'hotlineId' || (tf === 'to' && tr.what === 'dial'))) {
+                    } else if (tr.type === 'phone' && (tf === 'number' || tf === 'target' || tf === 'hotlineId' || (tf === 'to' && (tr.what === 'dial' || tr.what === 'snoop')))) {
                         const max = tf === 'number' ? PHONE_NUMBER_MAX : tf === 'hotlineId' ? PHONE_HOTLINE_ID_MAX : PHONE_TARGET_MAX;
                         const rawTrim = String(nextVal || '').trim();
                         const trimmed = rawTrim.slice(0, max);
                         if (tf !== 'number' && trimmed && (!isSafeKey(rawTrim, Math.max(max, rawTrim.length)) || !isSafeKey(trimmed, max))) {
                             const prev = String(tr[tf] || '');
-                            const prevHid = wasRedacted || !!(prev && (isHiddenCharRef(m, prev) || isHiddenHotlineRef(m, prev) || hasStorageSpoiler(m, prev, about)));
+                            const prevHid = wasRedacted || !!(prev && (isHiddenCharRef(m, prev) || isHiddenPhoneChar(m, prev) || isHiddenHotlineRef(m, prev) || isHiddenPhoneItemRef(m, prev) || hasStorageSpoiler(m, prev, about)));
                             t.value = prevHid ? REDACTED : prev;
                             return;
                         }

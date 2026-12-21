@@ -13,6 +13,7 @@ import {
     isHiddenPerson, isValidFeedRaw, isHiddenItem,
     photoKeysOf, photoStateSets, isPhotoNeverFor, isPhotoVisible,
     shareAttrs, visiblePhotosFor, photoOptionsHtml,
+    isAppTypeSnoopLocked, hasVisibleShareArcs, countVisibleClues,
 } from './phone-apps-comms.js';
 
 const uniq = arr => [...new Set(arr)];
@@ -147,9 +148,17 @@ export function renderNotesApp(env) {
     const A = app.id;
     const inter = isPlain(ctx.interactions) ? ctx.interactions : null;
     const nm = isPlain(ctx.notesModel) ? ctx.notesModel : (inter && isPlain(inter.notes) ? inter.notes : null);
-    const snooping = ctx.snooping === true;
-    const canUnlock = !!(ctx.interactive && !snooping);
-    const hasArcs = Array.isArray(ctx.shareArcs) && ctx.shareArcs.length > 0;
+    const snoop = (isPlain(env.snoop) && env.snoop.active === true)
+        ? env.snoop
+        : ((isPlain(ctx.snoop) && ctx.snoop.active === true) ? ctx.snoop : null);
+    const snooping = ctx.snooping === true || !!snoop;
+    const isLocked = !!env.isLocked;
+    const canEdit = !!(ctx.interactive && !snooping);
+    const canUnlock = !!(ctx.interactive && !isLocked && (!snooping || !!snoop));
+    const allowSnoopDel = !!(snoop && snoop.allowDeleted === true && !isLocked);
+    const snoopUnlockedNotes = new Set(snoop && Array.isArray(snoop.unlockedNotes) ? snoop.unlockedNotes.filter(x => typeof x === 'string').map(x => x.trim()).filter(Boolean) : []);
+    const cluesLocked = isAppTypeSnoopLocked('clues', { ctx, snoop, isSnoopLocked: env.isSnoopLocked, allApps: env.allApps, story });
+    const hasArcs = hasVisibleShareArcs(ctx, env.hasSpoiler);
     const modById = new Map();
     if (nm && Array.isArray(nm.items)) {
         for (const n of nm.items) if (isPlain(n) && n.id) modById.set(String(n.id), n);
@@ -165,7 +174,8 @@ export function renderNotesApp(env) {
     const hasNonEmptyPin = src => {
         if (src.hasPin === true) return true;
         if (typeof src.pin === 'string') return src.pin.replace(/[\u0000-\u001f\u007f]+/g, '').trim().length > 0;
-        return !!src.pin;
+        if (typeof src.pin === 'number') return Number.isFinite(src.pin);
+        return false;
     };
     const norm = (raw, idx, { isDeleted = false } = {}) => {
         if (!isValidFeedRaw(raw)) return null;
@@ -181,18 +191,19 @@ export function renderNotesApp(env) {
         if (mod && isHiddenItem(mod, { checkDeleted: true, ownerId: owner.id })) return null;
         if (!isDeleted && (delIds.has(candId) || (o.legacyKey && delIds.has(`nt_${String(o.legacyKey)}`)))) return null;
         const src = mod ? { ...safeCopy(o), ...safeCopy(mod) } : safeCopy(o);
+        const id = String(src.id || rawLegacyId);
         let title = String(src.title || '');
         const locked = !!src.locked;
-        const unlocked = locked ? (!isDeleted && canUnlock && src.unlocked === true) : true;
+        const unlockedFlag = snoop ? (snoopUnlockedNotes.has(id) || snoopUnlockedNotes.has(candId)) : (src.unlocked === true);
+        const unlocked = locked ? (canUnlock && (!isDeleted || allowSnoopDel) && unlockedFlag) : true;
         const lockedOut = locked && !unlocked;
-        if (isDeleted && locked && snooping) return null;
+        if (isDeleted && locked && snooping && !allowSnoopDel) return null;
         let body = lockedOut ? '' : String(src.body || '');
         if (!lockedOut && !body && title && title.length > 28 && !src.id) {
             body = title;
             title = title.slice(0, 26) + '…';
         }
         if (lockedOut && snooping) title = 'Locked note';
-        const id = String(src.id || rawLegacyId);
         const tint = NOTE_TINTS.includes(String(src.tint || '')) ? String(src.tint || '') : '';
         const img = (!lockedOut && src.img && !isNeverFor(src.img, owner.id)) ? String(src.img) : '';
         const checklist = (!lockedOut && Array.isArray(src.checklist))
@@ -230,10 +241,11 @@ export function renderNotesApp(env) {
             ns.push(parsed);
         }
     }
-    const deleted = (nm && Array.isArray(nm.deleted) ? nm.deleted : [])
+    const showDel = !snoop || allowSnoopDel;
+    const deleted = showDel ? (nm && Array.isArray(nm.deleted) ? nm.deleted : [])
         .filter(isPlain).slice().reverse()
         .map((d, i) => norm(d, i, { isDeleted: true }))
-        .filter(Boolean);
+        .filter(Boolean) : [];
     const ordered = ns.slice().sort((a, b) => (a.pinned === b.pinned ? a.idx - b.idx : (a.pinned ? -1 : 1)));
     const folders = uniq(ns.map(n => n.folder).filter(Boolean)).slice(0, 12);
     const tags = uniq(ns.flatMap(n => n.tags)).slice(0, 12);
@@ -249,36 +261,55 @@ export function renderNotesApp(env) {
         </div>`;
     };
 
+    const showCluesBtn = !!(ctx.interactive || countVisibleClues(ctx.clues, env.hasSpoiler) > 0) && !cluesLocked;
+    const heroActs = [
+        showCluesBtn ? '<button type="button" class="qx-mini-btn" data-go="phxclues">📁 Clues</button>' : '',
+        canEdit ? `<button type="button" class="qa-btn is-ghost" data-act="newnote" data-app="${esc(A)}">＋ ${esc(T('notes', 'newNote', 'New note'))}</button>` : '',
+    ].filter(Boolean).join('');
     const body = `<div class="qa">
-      <div class="qa-hero qx-hero-row"><div><h2>${esc(app.label)}</h2><small>${ns.length} notes</small></div>${ctx.interactive ? `<button type="button" class="qa-btn is-ghost" data-act="newnote" data-app="${esc(A)}">＋ ${esc(T('notes', 'newNote', 'New note'))}</button>` : ''}</div>
-      <div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-all">Notes</span><span class="qa-tab" data-tab="${esc(A)}-del">Recently Deleted${deleted.length ? ` · ${deleted.length}` : ''}</span></div>
+      <div class="qa-hero qx-hero-row"><div><h2>${esc(app.label)}</h2><small>${ns.length} notes</small></div>${heroActs ? `<div class="qx-hero-acts">${heroActs}</div>` : ''}</div>
+      <div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-all">Notes</span>${showDel ? `<span class="qa-tab" data-tab="${esc(A)}-del">Recently Deleted${deleted.length ? ` · ${deleted.length}` : ''}</span>` : ''}</div>
       <div class="qa-tabpane is-on" data-pane="${esc(A)}-all">
         ${ns.length > 2 ? search('Search notes') : ''}
         ${(folders.length || tags.length) ? `<div class="qn-facets">${folders.length ? `<select class="qx-in qx-in-sm" data-facet="folder" aria-label="Filter by folder"><option value="">All folders</option>${folders.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('')}</select>` : ''}${tags.length ? `<select class="qx-in qx-in-sm" data-facet="tags" aria-label="Filter by tag"><option value="">All tags</option>${tags.map(t => `<option value="${esc(t)}">#${esc(t)}</option>`).join('')}</select>` : ''}</div>` : ''}
         <div class="qn-grid">${ordered.map(cardHtml).join('') || hint(esc(T('notes', 'empty', 'No notes.')))}</div>
       </div>
-      <div class="qa-tabpane" data-pane="${esc(A)}-del">
+      ${showDel ? `<div class="qa-tabpane" data-pane="${esc(A)}-del">
         <div class="qa-list">${deleted.length ? deleted.map(d => {
             const lockAttr = d.locked ? ' data-locked="1"' : '';
-            const acts = !ctx.interactive ? '' : (d.locked
+            if (snoop) {
+                if (d.lockedOut) {
+                    const sActs = (canUnlock && d.hasPin)
+                        ? `<div class="qx-form qn-del-lock" data-note-lockbox><input class="qx-in qx-in-sm" type="password" autocomplete="off" maxlength="32" data-note-pin-input placeholder="Enter PIN" aria-label="Note PIN"><div class="qn-err" data-note-err></div><div class="qx-btnrow"><button type="button" class="qx-mini-btn" data-act="note-unlock" data-app="${esc(A)}" data-id="${esc(d.id)}" data-locked="1">Unlock</button></div></div>`
+                        : `<div class="qn-err" data-note-err>${!canUnlock ? 'This note is locked.' : 'No PIN set — unlock in Studio'}</div>`;
+                    return `<div class="qa-item qn-delrow" data-note-wrap data-app="${esc(A)}" data-note-id="${esc(d.id)}"${lockAttr}><div class="qa-main"><div class="qa-title">🔒 ${esc(d.title)}</div><div class="qa-snip">Locked note</div><div class="qn-unlocked" data-note-unlocked hidden></div></div>${sActs}</div>`;
+                }
+                const dImgSrc = d.img ? safeImgSrc(photoUrl(d.img, owner.id)) : '';
+                const dImgHtml = dImgSrc ? `<div class="qn-photo"><img src="${esc(dImgSrc)}" alt="${esc(d.title)}" data-fallback-hide="1" data-act="view" data-src="${esc(dImgSrc)}" data-photo-id="${esc(d.img)}" data-cap="${esc(d.title)}"></div>` : '';
+                const dChkHtml = d.checklist.length ? `<div class="qn-checks">${d.checklist.map(ci => `<div class="qn-chk${ci.done ? ' is-done' : ''}"><span class="qx-icbtn" aria-hidden="true">${ci.done ? '☑' : '☐'}</span><span>${esc(ci.text)}</span></div>`).join('')}</div>` : '';
+                const discText = `Deleted note "${d.title}": ${String(d.body || '').replace(/\s+/g, ' ').trim()}`.slice(0, 200);
+                const discBtn = (ctx.interactive && !isLocked) ? `<div class="qx-btnrow"><button type="button" class="qx-mini-btn" data-act="snoop-discover-open" data-kind="note" data-ref-id="${esc(d.id)}" data-about="${esc(owner.id)}" data-text="${esc(discText)}">📝 Record discovery</button></div>` : '';
+                return `<div class="qa-item qn-delrow" data-app="${esc(A)}" data-note-id="${esc(d.id)}"${lockAttr}><div class="qa-main"><div class="qa-title">${d.locked ? '🔒 ' : ''}${esc(d.title)}</div><div class="qa-body">${esc(String(d.body || ''))}</div>${dImgHtml}${dChkHtml}${discBtn}</div></div>`;
+            }
+            const acts = !canEdit ? '' : (d.locked
                 ? (!canUnlock ? '' : (d.hasPin
                     ? `<div class="qx-form qn-del-lock"><input class="qx-in qx-in-sm" type="password" autocomplete="off" maxlength="32" data-note-pin-input placeholder="Enter PIN" aria-label="Note PIN"><div class="qn-err" data-note-err></div><div class="qx-btnrow"><button type="button" class="qx-mini-btn" data-act="note-restore" data-app="${esc(A)}" data-id="${esc(d.id)}" data-locked="1">Restore</button><button type="button" class="qx-mini-btn is-danger" data-act="note-purge" data-app="${esc(A)}" data-id="${esc(d.id)}" data-locked="1">Delete forever</button></div></div>`
                     : '<div class="qn-err" data-note-err>This locked note has no PIN set and cannot be unlocked here.</div>'))
                 : `<div class="qx-btnrow"><button type="button" class="qx-mini-btn" data-act="note-restore" data-app="${esc(A)}" data-id="${esc(d.id)}">Restore</button><button type="button" class="qx-mini-btn is-danger" data-act="note-purge" data-app="${esc(A)}" data-id="${esc(d.id)}">Delete forever</button></div>`);
             return `<div class="qa-item qn-delrow" data-app="${esc(A)}" data-note-id="${esc(d.id)}"${lockAttr}><div class="qa-main"><div class="qa-title">${d.locked ? '🔒 ' : ''}${esc(d.title)}</div><div class="qa-snip">${esc(d.locked ? 'Locked note' : String(d.body || '').slice(0, 80))}</div></div>${acts}</div>`;
         }).join('') : hint('Recently Deleted is empty.')}</div>
-      </div>
+      </div>` : ''}
     </div>`;
 
     const extra = ns.map(n => {
         if (n.lockedOut) {
-            const lockMsg = snooping
+            const lockMsg = (snooping && !snoop)
                 ? 'Locked notes are unavailable while snooping.'
-                : (!ctx.interactive
+                : (!canUnlock
                     ? 'This note is locked.'
-                    : (n.hasPin ? 'This note is locked. Enter PIN to view.' : 'This locked note has no PIN set and cannot be unlocked here.'));
+                    : (n.hasPin ? 'This note is locked. Enter PIN to view.' : (snoop ? 'No PIN set — unlock in Studio' : 'This locked note has no PIN set and cannot be unlocked here.')));
             const lockControls = (canUnlock && n.hasPin)
-                ? `<input class="qx-in" type="password" autocomplete="off" maxlength="32" data-note-pin-input placeholder="Enter PIN" aria-label="Note PIN"><div class="qn-err" data-note-err></div><div class="qx-btnrow"><button type="button" class="qa-btn" data-act="note-unlock" data-app="${esc(A)}" data-id="${esc(n.id)}" data-locked="1">Unlock</button><button type="button" class="qa-btn is-ghost is-danger" data-act="note-delete" data-app="${esc(A)}" data-id="${esc(n.id)}" data-locked="1">Delete</button></div>`
+                ? `<input class="qx-in" type="password" autocomplete="off" maxlength="32" data-note-pin-input placeholder="Enter PIN" aria-label="Note PIN"><div class="qn-err" data-note-err></div><div class="qx-btnrow"><button type="button" class="qa-btn" data-act="note-unlock" data-app="${esc(A)}" data-id="${esc(n.id)}" data-locked="1">Unlock</button>${snoop ? '' : `<button type="button" class="qa-btn is-ghost is-danger" data-act="note-delete" data-app="${esc(A)}" data-id="${esc(n.id)}" data-locked="1">Delete</button>`}</div>`
                 : (canUnlock ? '<div class="qn-err" data-note-err></div>' : '');
             return detailScreen(`${A}-${n.idx}`, n.title, `<div class="qn-wrap" data-note-wrap data-app="${esc(A)}" data-note-id="${esc(n.id)}" data-locked="1"${n.tint ? ` data-tint="${esc(n.tint)}"` : ''}>
               <div class="qn-lockbox" data-note-lockbox>
@@ -295,14 +326,14 @@ export function renderNotesApp(env) {
         const nLockAttr = n.locked ? ' data-locked="1"' : '';
         return detailScreen(`${A}-${n.idx}`, n.title, `<div class="qn-wrap" data-note-wrap data-app="${esc(A)}" data-note-id="${esc(n.id)}" data-note-key="${esc(n.key)}"${nLockAttr}${n.tint ? ` data-tint="${esc(n.tint)}"` : ''}>
           ${n.stamp ? `<div class="qa-sub qn-stamp">${esc(n.stamp)}</div>` : ''}
-          <input class="qx-in qn-title-in" type="text" maxlength="120" data-note-title value="${esc(n.title)}"${ctx.interactive ? '' : ' readonly'} placeholder="Note title">
-          <textarea class="qn-edit" rows="8" maxlength="8000" data-note="${esc(A)}" data-id="${esc(n.id)}" data-key="${esc(n.key)}" data-title="${esc(n.title)}"${ctx.interactive ? '' : ' readonly'} placeholder="Write a note…">${esc(n.body)}</textarea>
+          <input class="qx-in qn-title-in" type="text" maxlength="120" data-note-title value="${esc(n.title)}"${canEdit ? '' : ' readonly'} placeholder="Note title">
+          <textarea class="qn-edit" rows="8" maxlength="8000" data-note="${esc(A)}" data-id="${esc(n.id)}" data-key="${esc(n.key)}" data-title="${esc(n.title)}"${canEdit ? '' : ' readonly'} placeholder="Write a note…">${esc(n.body)}</textarea>
           ${imgSrc ? `<div class="qn-photo"><img src="${esc(imgSrc)}" alt="${esc(n.title)}" data-fallback-hide="1" data-act="view" data-src="${esc(imgSrc)}" data-photo-id="${esc(n.img)}" data-cap="${esc(n.title)}"></div>` : ''}
           <div class="qn-checks" data-note-checks>
-            ${n.checklist.map(ci => `<div class="qn-chk${ci.done ? ' is-done' : ''}" data-chk-id="${esc(ci.id)}">${ctx.interactive ? `<button type="button" class="qx-icbtn" data-act="note-chk-toggle" data-check-id="${esc(ci.id)}" data-done="${ci.done ? 1 : 0}" aria-label="Toggle checklist item" aria-pressed="${ci.done ? 'true' : 'false'}">${ci.done ? '☑' : '☐'}</button>` : `<span class="qx-icbtn" aria-hidden="true">${ci.done ? '☑' : '☐'}</span>`}<span data-chk-text>${esc(ci.text)}</span>${ctx.interactive ? `<button type="button" class="qx-icbtn" data-act="note-chk-del" data-check-id="${esc(ci.id)}" aria-label="Remove item">×</button>` : ''}</div>`).join('')}
-            ${ctx.interactive ? '<div class="qx-row-inline"><input class="qx-in" type="text" maxlength="160" data-chk-new placeholder="＋ Add checklist item…"><button type="button" class="qx-mini-btn" data-act="note-chk-add">Add</button></div>' : ''}
+            ${n.checklist.map(ci => `<div class="qn-chk${ci.done ? ' is-done' : ''}" data-chk-id="${esc(ci.id)}">${canEdit ? `<button type="button" class="qx-icbtn" data-act="note-chk-toggle" data-check-id="${esc(ci.id)}" data-done="${ci.done ? 1 : 0}" aria-label="Toggle checklist item" aria-pressed="${ci.done ? 'true' : 'false'}">${ci.done ? '☑' : '☐'}</button>` : `<span class="qx-icbtn" aria-hidden="true">${ci.done ? '☑' : '☐'}</span>`}<span data-chk-text>${esc(ci.text)}</span>${canEdit ? `<button type="button" class="qx-icbtn" data-act="note-chk-del" data-check-id="${esc(ci.id)}" aria-label="Remove item">×</button>` : ''}</div>`).join('')}
+            ${canEdit ? '<div class="qx-row-inline"><input class="qx-in" type="text" maxlength="160" data-chk-new placeholder="＋ Add checklist item…"><button type="button" class="qx-mini-btn" data-act="note-chk-add">Add</button></div>' : ''}
           </div>
-          ${ctx.interactive ? `<div class="qn-meta-form">
+          ${canEdit ? `<div class="qn-meta-form">
             <div class="qx-row-inline"><input class="qx-in" type="text" maxlength="40" data-note-folder value="${esc(n.folder)}" placeholder="Folder"><input class="qx-in" type="text" maxlength="160" data-note-tags value="${esc(n.tags.join(', '))}" placeholder="Tags (comma-separated)"></div>
             ${photos.length || n.img ? `<select class="qx-in" data-note-img>${photoOptionsHtml(photos, n.img)}</select>` : ''}
             <div class="qn-tints" data-note-tint="${esc(n.tint)}">${NOTE_TINTS.map(t => `<button type="button" class="qn-tdot${n.tint === t ? ' is-on' : ''}" data-tint="${esc(t)}" data-act="note-tint" aria-label="${esc(t || 'default')} tint"></button>`).join('')}</div>
@@ -315,7 +346,7 @@ export function renderNotesApp(env) {
               ${hasArcs ? `<button type="button" class="qa-btn is-ghost" ${shareAttrs({ ...sBase, target: 'clue' })}>📌 Pin as Clue</button>` : ''}
               <button type="button" class="qa-btn is-ghost is-danger" data-act="note-delete" data-app="${esc(A)}" data-id="${esc(n.id)}"${nLockAttr}>Delete</button>
             </div>
-          </div>` : ''}
+          </div>` : ((snoop && ctx.interactive) ? `<div class="qx-btnrow"><button type="button" class="qa-btn is-ghost" data-act="snoop-discover-open" data-kind="note" data-ref-id="${esc(n.id)}" data-about="${esc(owner.id)}" data-text="${esc(`Note "${n.title}": ${String(n.body || '').replace(/\s+/g, ' ').trim()}`.slice(0, 200))}">📝 Record discovery</button><button type="button" class="qa-btn is-ghost" ${shareAttrs(sBase)}>↗ Share</button></div>` : '')}
         </div>`);
     }).join('');
     return wrap(body, extra);
@@ -703,10 +734,13 @@ function safeExifOf(p) {
 }
 
 export function renderGalleryApp(env) {
-    const { app, ctx, owner, device, isLocked = false, socials, items, wrap, hint, T, asObj, imgStyle, photoUrls, isNeverFor } = env;
+    const { app, ctx, owner, device, isLocked = false, socials, items, wrap, hint, T, asObj, imgStyle, photoUrls, isNeverFor, hasSpoiler } = env;
     const A = app.id;
     const gLib = T('gallery', 'library', 'Library'), gAlb = T('gallery', 'albums', 'Albums'), gEmp = T('gallery', 'empty', 'No photos yet.');
-    const snooping = ctx.snooping === true;
+    const snoop = (isPlain(env.snoop) && env.snoop.active === true)
+        ? env.snoop
+        : ((isPlain(ctx.snoop) && ctx.snoop.active === true) ? ctx.snoop : null);
+    const snooping = ctx.snooping === true || !!snoop;
     const pSets = photoStateSets(ctx);
     const albSets = photoStateSets(ctx, { includeAlbums: true });
     const { favSet, hidSet, delSet } = albSets;
@@ -736,7 +770,7 @@ export function renderGalleryApp(env) {
     const cellHtml = (p, i, { allowAuto = false, showDelBtns = false, canMut = true } = {}) => {
         const d = cellData(p);
         const autoAttr = (allowAuto && auto && (d.img === ctx.openPhoto || d.id === ctx.openPhoto)) ? (auto = false, 'data-autoview="1" ') : '';
-        const mutAttr = (canMut && (d.id || d.img)) ? ' data-photo-mut="1"' : '';
+        const mutAttr = (canMut && !snoop && (d.id || d.img)) ? ' data-photo-mut="1"' : '';
         const tagIc = hasOwn(TAG_ICON, d.tag) ? TAG_ICON[d.tag] : '';
         const delBar = (showDelBtns && ctx.interactive && !snooping)
             ? `<div class="qg-delbar"><button type="button" data-act="photo-op" data-op="restore" data-id="${esc(d.id)}" title="Restore" aria-label="Restore">↩</button><button type="button" data-act="photo-op" data-op="purge" data-id="${esc(d.id)}" title="Delete forever" aria-label="Delete forever">✕</button></div>`
@@ -771,11 +805,12 @@ export function renderGalleryApp(env) {
     }
 
     const pa = isPlain(ctx.photoAlbums) ? ctx.photoAlbums : null;
-    const canShowHidden = !!(ctx.interactive && !snooping && !isLocked);
-    const hiddenUnlocked = !!(canShowHidden && pa && pa.hiddenUnlocked === true);
+    const canShowHidden = !!(ctx.interactive && !isLocked && (!snooping || !!snoop));
+    const hiddenUnlocked = !!(canShowHidden && (snoop ? snoop.unlockedHidden === true : !!(pa && pa.hiddenUnlocked === true)));
+    const allowDel = !snooping || !!(snoop && snoop.allowDeleted === true && !isLocked);
     const rawHiddenList = (pa && Array.isArray(pa.hidden) ? pa.hidden : [])
         .filter(p => isPhotoVisible(p, owner.id, isNeverFor, albSets, { allowHidden: true, allowDeleted: false }));
-    const deletedList = snooping ? [] : (pa && Array.isArray(pa.deleted) ? pa.deleted : [])
+    const deletedList = !allowDel ? [] : (pa && Array.isArray(pa.deleted) ? pa.deleted : [])
         .filter(p => isPhotoVisible(p, owner.id, isNeverFor, albSets, { allowHidden: hiddenUnlocked, allowDeleted: true }));
     const okAlbPhoto = p => isPhotoVisible(p, owner.id, isNeverFor, albSets);
     const seen = new Set();
@@ -818,7 +853,13 @@ export function renderGalleryApp(env) {
 
     const rawCountHidden = (pa && isPlain(pa.counts)) ? finiteNum(pa.counts.hidden) : null;
     const hiddenCount = !canShowHidden ? 0 : (hiddenUnlocked ? rawHiddenList.length : (rawCountHidden != null ? Math.max(0, Math.floor(rawCountHidden)) : rawHiddenList.length));
-    const hasPass = !!(canShowHidden && ((pa && pa.hiddenHasPasscode === true) || !!(device && device.passcode)));
+    const hasPass = !!(canShowHidden && ((pa && pa.hiddenHasPasscode === true) || (snoop && snoop.hasPasscode === true) || !!(device && device.passcode)));
+    const rawSnoopHint = (snoop && typeof snoop.passcodeHint === 'string') ? snoop.passcodeHint.trim() : '';
+    const safeSnoopHint = (rawSnoopHint && !(typeof hasSpoiler === 'function' && hasSpoiler(rawSnoopHint))) ? rawSnoopHint.slice(0, 160).trim() : '';
+    const hiddenGateMsg = hasPass
+        ? 'Enter device passcode to reveal hidden photos.'
+        : (snoop ? 'No passcode set — unlock in Studio' : 'Hidden photos are concealed. Tap to reveal.');
+    const canRevealHidden = !(snoop && !hasPass);
     const extraCards = [
         hiddenCount > 0 ? `<div class="qg-album" data-act="album" data-album="hidden"><div class="qg-cover qg-cover-lock">🔒</div><b>🔒 Hidden / Locked</b><small>${hiddenCount}</small></div>` : '',
         deletedList.length ? `<div class="qg-album" data-act="album" data-album="deleted"><div class="qg-cover qg-cover-lock">🗑</div><b>🗑 Recently Deleted</b><small>${deletedList.length}</small></div>` : '',
@@ -832,7 +873,7 @@ export function renderGalleryApp(env) {
       <div class="qa-tabpane" data-pane="${esc(A)}-alb">
         <div class="qg-albums">${stdAlbums.map(a => `<div class="qg-album" data-act="album" data-album="${esc(a.key)}"><div class="qg-cover" style="${imgStyle(a.list[0].img, a.key, a.list[0].by || owner.id)}"></div><b>${esc(a.icon)} ${esc(a.label)}</b><small>${a.list.length}</small></div>`).join('')}${extraCards}${(!stdAlbums.length && !extraCards) ? hint('No albums yet.') : ''}</div>
         ${stdAlbums.map(a => `<div class="qg-albsec" data-albsec="${esc(a.key)}"><div class="qg-albhead"><span class="qg-back" data-act="albback">‹ ${esc(gAlb)}</span><b>${esc(a.icon)} ${esc(a.label)}</b><small>${a.list.length}</small></div><div class="qg-grid">${a.list.map(p => cellHtml(p, m2++)).join('')}</div></div>`).join('')}
-        ${hiddenCount > 0 ? `<div class="qg-albsec" data-albsec="hidden" data-hidden-has-pass="${hasPass ? 1 : 0}" data-hidden-unlocked="${hiddenUnlocked ? 1 : 0}"><div class="qg-albhead"><span class="qg-back" data-act="albback">‹ ${esc(gAlb)}</span><b>🔒 Hidden / Locked</b><small>${hiddenCount}</small><button type="button" class="qx-mini-btn" data-act="photo-lock-hidden"${hiddenUnlocked ? '' : ' hidden'}>Lock</button></div><div class="qg-gate" data-hidden-gate${hiddenUnlocked ? ' hidden' : ''}><div class="qt-lock">🔒</div><small>${hasPass ? 'Enter device passcode to reveal hidden photos.' : 'Hidden photos are concealed. Tap to reveal.'}</small>${hasPass ? '<input class="qx-in" type="password" autocomplete="off" maxlength="32" data-hidden-pin placeholder="Passcode" aria-label="Passcode">' : ''}<div class="qn-err" data-hidden-err></div><button type="button" class="qa-btn" data-act="photo-reveal-hidden">Reveal</button></div><div class="qg-grid" data-hidden-grid${hiddenUnlocked ? '' : ' hidden'}>${hiddenUnlocked ? rawHiddenList.map(p => cellHtml(p, m2++)).join('') : ''}</div></div>` : ''}
+        ${hiddenCount > 0 ? `<div class="qg-albsec" data-albsec="hidden" data-hidden-has-pass="${hasPass ? 1 : 0}" data-hidden-unlocked="${hiddenUnlocked ? 1 : 0}"><div class="qg-albhead"><span class="qg-back" data-act="albback">‹ ${esc(gAlb)}</span><b>🔒 Hidden / Locked</b><small>${hiddenCount}</small>${canRevealHidden ? `<button type="button" class="qx-mini-btn" data-act="photo-lock-hidden"${hiddenUnlocked ? '' : ' hidden'}>Lock</button>` : ''}</div><div class="qg-gate" data-hidden-gate${hiddenUnlocked ? ' hidden' : ''}><div class="qt-lock">🔒</div><small>${esc(hiddenGateMsg)}</small>${(hasPass && safeSnoopHint) ? `<small class="qt-lock-phint">Hint: ${esc(safeSnoopHint)}</small>` : ''}${hasPass ? '<input class="qx-in" type="password" autocomplete="off" maxlength="32" data-hidden-pin placeholder="Passcode" aria-label="Passcode">' : ''}<div class="qn-err" data-hidden-err></div>${canRevealHidden ? '<button type="button" class="qa-btn" data-act="photo-reveal-hidden">Reveal</button>' : ''}</div><div class="qg-grid" data-hidden-grid${hiddenUnlocked ? '' : ' hidden'}>${hiddenUnlocked ? rawHiddenList.map(p => cellHtml(p, m2++)).join('') : ''}</div></div>` : ''}
         ${deletedList.length ? `<div class="qg-albsec" data-albsec="deleted"><div class="qg-albhead"><span class="qg-back" data-act="albback">‹ ${esc(gAlb)}</span><b>🗑 Recently Deleted</b><small>${deletedList.length}</small></div><div class="qg-grid">${deletedList.map(p => cellHtml(p, m2++, { showDelBtns: true })).join('')}</div></div>` : ''}
       </div>
     </div>`;
@@ -848,10 +889,16 @@ const MODE_LABELS = Object.freeze({
 export function renderCameraApp(env) {
     const { app, extraFeeds, ctx, owner, allApps, wrap, appLabel, imgStyle, photoUrl, isNeverFor } = env;
     const A = app.id;
+    const snoop = (isPlain(env.snoop) && env.snoop.active === true)
+        ? env.snoop
+        : ((isPlain(ctx.snoop) && ctx.snoop.active === true) ? ctx.snoop : null);
+    const snooping = ctx.snooping === true || !!snoop;
+    const canMut = !!(ctx.interactive && !snoop);
+    const galleryLocked = isAppTypeSnoopLocked('gallery', { ctx, snoop, isSnoopLocked: env.isSnoopLocked, allApps, story: env.story });
     const galleryId = ((Array.isArray(allApps) ? allApps : []).find(a => isPlain(a) && a.type === 'gallery') || { id: 'gallery' }).id;
     const galleryLbl = appLabel(galleryId, 'Photos');
     const pSets = photoStateSets(ctx, { includeAlbums: true });
-    const shots = ((extraFeeds && hasOwn(extraFeeds, A) && Array.isArray(extraFeeds[A])) ? extraFeeds[A] : [])
+    const shots = (!galleryLocked && extraFeeds && hasOwn(extraFeeds, A) && Array.isArray(extraFeeds[A]) ? extraFeeds[A] : [])
         .filter(x => isPlain(x) && x.img && isPhotoVisible(x, owner.id, isNeverFor, pSets))
         .slice().reverse();
     const last = shots[0] || null;
@@ -859,32 +906,31 @@ export function renderCameraApp(env) {
     const lastRawCap = last ? String(last.caption || '') : '';
     const lastCap = last ? [lastRawCap, last.stamp].filter(Boolean).join(' · ') : '';
     const lastAttrs = last
-        ? `data-act="view" data-photo-mut="1" data-src="${esc(lastUrl)}" data-photo-id="${esc(last.id || last.img)}" data-photo-img="${esc(last.img)}" data-photo-key="${esc(last.key || '')}" data-cap="${esc(lastCap)}" data-raw-cap="${esc(lastRawCap)}"`
+        ? `data-act="view"${snooping ? '' : ' data-photo-mut="1"'} data-src="${esc(lastUrl)}" data-photo-id="${esc(last.id || last.img)}" data-photo-img="${esc(last.img)}" data-photo-key="${esc(last.key || '')}" data-cap="${esc(lastCap)}" data-raw-cap="${esc(lastRawCap)}"`
         : '';
 
     const view = last
         ? `<div class="qc-grid-on qc-view" data-cam-view style="${imgStyle(last.img, lastRawCap || 'shot', owner.id)}" ${lastAttrs}></div>`
-        : `<div class="qc-grid-on qc-view qc-empty" data-cam-view><span>${ctx.interactive ? 'Point and shoot.<br><small>' + esc(owner.name) + ' decides what to photograph.</small>' : 'Open the pop-out phone to take photos.'}</span></div>`;
+        : `<div class="qc-grid-on qc-view qc-empty" data-cam-view><span>${canMut ? 'Point and shoot.<br><small>' + esc(owner.name) + ' decides what to photograph.</small>' : (snoop ? 'Read-only while viewing this phone.' : 'Open the pop-out phone to take photos.')}</span></div>`;
 
     const body = `<div class="qc" data-cam-root data-mode="photo" data-facing="rear">
       <div class="qc-top">
         <button type="button" class="qc-tbtn" data-act="cam-flip" title="Flip camera">🔄 <span data-cam-facing-lbl>Rear</span></button>
-        ${ctx.interactive ? `<label class="qc-tbtn" title="Upload an existing photo (no AI, max 5 MB)">⬆ Upload<input type="file" accept="${esc(RASTER_MIMES.join(','))}" data-cam-upload hidden></label>` : ''}
+        ${canMut ? `<label class="qc-tbtn" title="Upload an existing photo (no AI, max 5 MB)">⬆ Upload<input type="file" accept="${esc(RASTER_MIMES.join(','))}" data-cam-upload hidden></label>` : ''}
       </div>
       ${view}
       <div class="qc-modes">${CAMERA_MODES.map(m => `<button type="button" class="qc-mode${m === 'photo' ? ' is-on' : ''}" data-act="cam-mode" data-mode="${m}" aria-pressed="${m === 'photo' ? 'true' : 'false'}">${MODE_LABELS[m]}</button>`).join('')}</div>
-      ${ctx.interactive ? `<input class="qc-hint" data-camhint placeholder="Optional: what to shoot (or let ${esc(owner.name)} decide)">` : ''}
+      ${canMut ? `<input class="qc-hint" data-camhint placeholder="Optional: what to shoot (or let ${esc(owner.name)} decide)">` : ''}
       <div class="qc-bar">
         <div class="qc-thumb" ${last ? `${lastAttrs} style="${imgStyle(last.img, 'thumb', owner.id)}"` : `data-go="${esc(galleryId)}"`} title="${esc(galleryLbl)}">${last ? '' : '🖼️'}</div>
-        ${ctx.interactive ? '<button type="button" class="qc-shutter" data-act="snap" data-busy-kind="snap" title="Take a photo" aria-label="Take a photo"></button>' : '<div class="qc-shutter is-off"></div>'}
+        ${canMut ? '<button type="button" class="qc-shutter" data-act="snap" data-busy-kind="snap" title="Take a photo" aria-label="Take a photo"></button>' : '<div class="qc-shutter is-off"></div>'}
         <div class="qc-photos" data-go="${esc(galleryId)}" title="Open ${esc(galleryLbl)}">🖼️<small>${esc(galleryLbl)}${shots.length ? ' · ' + shots.length : ''}</small></div>
       </div>
       <div class="qc-preview" data-cam-preview hidden>
         <img alt="Captured photo" data-cam-pimg data-fallback-hide="1">
         <div class="qc-pcap" data-cam-pcap></div>
         <div class="qx-btnrow">
-          <button type="button" class="qa-btn" data-act="cam-send">↗ Send</button>
-          <button type="button" class="qa-btn is-ghost" data-act="cam-retake">↻ Retake</button>
+          ${canMut ? '<button type="button" class="qa-btn" data-act="cam-send">↗ Send</button><button type="button" class="qa-btn is-ghost" data-act="cam-retake">↻ Retake</button>' : ''}
           <button type="button" class="qa-btn is-ghost" data-act="cam-done">✔ Done</button>
         </div>
       </div>

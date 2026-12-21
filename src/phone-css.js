@@ -1,6 +1,6 @@
 import { APPS_CSS } from './phone-apps-css.js';
 // Phone CSS (tokenized with --phx-* / --qx-* and classic fallbacks). Injected into each phone iframe.
-const CSS = `:root{--tx:rgba(250,250,255,.96);--tx2:rgba(240,242,255,.86);--ln:rgba(255,255,255,.26);--phx-bg:#0f1115;--phx-surface:#161a22;--phx-surface2:#222734;--phx-card:#1a1d24;--phx-bar:rgba(15,17,21,.94);--phx-ink:#f3f4f6;--phx-muted:rgba(243,244,246,.66);--phx-border:rgba(255,255,255,.12);--phx-accent:#4aa3ff;--phx-accent-ink:#111827;--phx-accent2:#8b5cf6;--phx-ok:#34c759;--phx-warn:#f59e0b;--phx-danger:#ff453a;--phx-radius:14px;--phx-radius-sm:8px;--phx-font-heading:system-ui,-apple-system,"Segoe UI",sans-serif;--phx-font-body:system-ui,-apple-system,"Segoe UI",sans-serif;--phx-font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--qt-notch-w:86px}
+const CSS = `:root{--tx:rgba(250,250,255,.96);--tx2:rgba(240,242,255,.86);--ln:rgba(255,255,255,.26);--phx-bg:#0f1115;--phx-surface:#161a22;--phx-surface2:#222734;--phx-card:#1a1d24;--phx-bar:rgba(15,17,21,.94);--phx-ink:#f3f4f6;--phx-muted:rgba(243,244,246,.66);--phx-border:rgba(255,255,255,.12);--phx-accent:#4aa3ff;--phx-accent-ink:#111827;--phx-accent2:#8b5cf6;--phx-accent2-ink:#ffffff;--phx-ok:#34c759;--phx-warn:#f59e0b;--phx-danger:#ff453a;--phx-radius:14px;--phx-radius-sm:8px;--phx-font-heading:system-ui,-apple-system,"Segoe UI",sans-serif;--phx-font-body:system-ui,-apple-system,"Segoe UI",sans-serif;--phx-font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--qt-notch-w:86px}
 button{font:inherit;color:inherit}
 .qt-phone-frame [hidden]{display:none!important}
 .is-busy,.qt-phone-frame .is-busy{opacity:.55;pointer-events:none}
@@ -271,7 +271,61 @@ button{font:inherit;color:inherit}
 .qt-grid--list .qt-app-ic{width:28px;height:28px;margin:0;font-size:.95rem;flex-shrink:0}
 .qt-grid--list .qt-app-lb{flex:1;font-size:.74rem;font-family:var(--phx-font-mono);font-weight:600}
 .qt-grid--list .qt-badge{position:static;margin-left:auto}
-@media (prefers-reduced-motion: reduce){.qt-phone-frame,.qt-phone-frame *,.qt-phone-frame *::before,.qt-phone-frame *::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}.qt-phone-frame.qt-buzz,.qt-phone-frame[data-fx~=BROKEN] .qt-screens,.qt-phone-frame.qt-glitching .qt-screens,.qt-overlay-glitch.is-visible,.qt-rain,.qt-drop,.qt-tear,.qt-snow,.qt-scan,.qt-call,.qt-map-pin,.qt-lock-hint,.qt-dots i,.qt-callscreen .qt-cs-ava,.qc-shutter.is-busy,.qc-flash{animation:none!important}.qg-viewer img,.qt-voice-wave i,.qs-sv-bar i,.qt-banner,.qt-nc,.qt-toast,.qt-dead{transition:none!important}}
+/* Throwback photo-bank callbacks */
+.qt-cb-wrap{position:relative;display:flex;flex-direction:column;gap:3px;max-width:100%}
+.qt-cb-card{cursor:pointer}
+.qt-cb-chip{position:absolute;top:6px;left:6px;z-index:2;display:inline-block;max-width:calc(100% - 36px);padding:2px 7px;border-radius:99px;background:rgba(12,14,22,.74);color:#f8fafc;border:1px solid rgba(255,255,255,.24);font-size:.54rem;font-weight:700;line-height:1.2;letter-spacing:.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:none;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);pointer-events:none}
+.qt-cb-card.is-meme .qt-cb-chip{top:auto;bottom:6px;opacity:.88}
+.qt-cb-card.is-meme.has-cb-badge .qt-meme-caption-bottom{bottom:22px}
+.qt-cb-share{position:absolute;top:6px;right:6px;z-index:3;width:22px;height:22px;padding:0;border-radius:99px;border:1px solid rgba(255,255,255,.28);background:rgba(12,14,22,.72);color:#fff;font-size:.66rem;display:grid;place-items:center;cursor:pointer;text-shadow:none}
+.qt-cb-cap{padding:4px 8px;border-radius:var(--phx-radius-sm,10px);background:color-mix(in srgb,var(--phx-surface,#161a22) 86%,transparent);color:var(--phx-ink,#f3f4f6);border:1px solid var(--phx-border,rgba(255,255,255,.16));font-size:.7rem;line-height:1.3;text-shadow:none;word-break:break-word}
+.qt-cb-missing{padding:5px 9px;border-radius:var(--phx-radius-sm,10px);background:color-mix(in srgb,var(--phx-surface,#161a22) 82%,transparent);color:var(--phx-muted,rgba(243,244,246,.78));border:1px dashed var(--phx-border,rgba(255,255,255,.24));font-size:.68rem;font-style:italic;text-shadow:none}
+/* Snooping / borrowed-phone banner & discovery sheet */
+.qt-snoop-bar{position:relative;z-index:4;flex:0 0 auto;display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:4px 8px;margin:0 4px 2px;border-radius:var(--phx-radius-sm,10px);background:color-mix(in srgb,var(--phx-warn,#f59e0b) 20%,var(--phx-surface,#161a22));border:1px solid color-mix(in srgb,var(--phx-warn,#f59e0b) 55%,var(--phx-border,transparent));color:var(--phx-ink,#f3f4f6);font-size:.58rem;line-height:1.2;text-shadow:none}
+.qt-snoop-bar.is-borrowed{background:color-mix(in srgb,var(--phx-accent,#4aa3ff) 18%,var(--phx-surface,#161a22));border-color:color-mix(in srgb,var(--phx-accent,#4aa3ff) 55%,var(--phx-border,transparent))}
+.qt-snoop-txt{flex:1 1 110px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qt-snoop-badge{display:inline-flex;align-items:center;padding:1px 6px;border-radius:99px;font-size:.52rem;font-weight:700;border:1px solid var(--phx-border,rgba(255,255,255,.22));background:var(--phx-surface2,#222734);color:var(--phx-ink,#f3f4f6);white-space:nowrap}
+.qt-snoop-badge.is-trace{background:color-mix(in srgb,var(--phx-danger,#ff453a) 26%,var(--phx-surface,#161a22));border-color:var(--phx-danger,#ff453a)}
+.qt-snoop-badge.is-quiet{background:color-mix(in srgb,var(--phx-ok,#34c759) 22%,var(--phx-surface,#161a22));border-color:var(--phx-ok,#34c759)}
+.qt-snoop-acts{display:flex;align-items:center;gap:4px;margin-left:auto;flex-shrink:0}
+.qt-snoop-btn{padding:2px 7px;border-radius:99px;border:1px solid var(--phx-border,rgba(255,255,255,.28));background:var(--phx-card,#1a1d24);color:var(--phx-ink,#f3f4f6);font-size:.54rem;font-weight:700;cursor:pointer;white-space:nowrap}
+.qt-snoop-btn.is-exit{background:var(--phx-danger,#ff453a);color:var(--phx-danger-ink,#fff);border-color:transparent}
+.qt-disc-sheet{position:absolute;inset:0;z-index:36;display:flex;flex-direction:column;justify-content:flex-end;text-shadow:none}
+.qt-disc-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.58)}
+.qt-disc-panel{position:relative;z-index:1;display:flex;flex-direction:column;gap:7px;padding:12px;border-radius:var(--phx-radius,16px) var(--phx-radius,16px) 0 0;background:var(--phx-surface,#161a22);color:var(--phx-ink,#f3f4f6);border-top:1px solid var(--phx-border,rgba(255,255,255,.18));box-shadow:0 -12px 32px rgba(0,0,0,.45);max-height:82%;overflow-y:auto}
+.qt-disc-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:.78rem}
+.qt-disc-sub{font-size:.6rem;color:var(--phx-muted,rgba(243,244,246,.7))}
+.qt-disc-chk{display:flex;align-items:center;gap:6px;font-size:.64rem;color:var(--phx-ink,#f3f4f6);cursor:pointer}
+/* Burner / Dual-SIM switcher */
+.qt-burner-bar{display:flex;align-items:center;gap:6px;margin:2px 8px 4px;padding:3px 7px;border-radius:var(--phx-radius-sm,10px);background:color-mix(in srgb,var(--qx-card,var(--phx-surface,#161a22)) 90%,transparent);border:1px solid var(--qx-line,var(--phx-border,rgba(255,255,255,.16)));color:var(--qx-fg,var(--phx-ink,#f3f4f6));font-size:.6rem;text-shadow:none;flex-shrink:0}
+.qt-burner-bar.is-active{border-color:var(--qa-accent,var(--phx-accent2,#8b5cf6));background:color-mix(in srgb,var(--qa-accent,var(--phx-accent2,#8b5cf6)) 14%,var(--qx-card,var(--phx-surface,#161a22)))}
+.qt-burner-badge{padding:1px 6px;border-radius:99px;font-size:.52rem;font-weight:700;background:color-mix(in srgb,var(--qx-fg,var(--phx-ink,#fff)) 10%,transparent);color:var(--qx-fg,var(--phx-ink,#f3f4f6));white-space:nowrap;max-width:110px;overflow:hidden;text-overflow:ellipsis;flex-shrink:0}
+.qt-burner-badge.is-on{background:var(--qa-accent,var(--phx-accent2,#8b5cf6));color:var(--qa-accent-ink,var(--phx-accent2-ink,#fff))}
+.qt-burner-sel{padding:2px 6px!important;font-size:.6rem!important;min-width:0;flex:1}
+/* Emergency / broadcast alerts (z-index 76-78: above banners 75, below toast 80) */
+.qt-alerts{position:absolute;inset:0;z-index:77;display:flex;flex-direction:column;justify-content:flex-start;padding:30px 10px 14px;pointer-events:none;text-shadow:none}
+.qt-alerts.is-modal{justify-content:center;pointer-events:auto}
+.qt-alerts-backdrop{position:absolute;inset:0;z-index:76;background:rgba(0,0,0,.62);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}
+.qt-alerts:not(.is-modal) .qt-alerts-backdrop{display:none}
+.qt-alerts-stack{position:relative;z-index:78;display:flex;flex-direction:column;gap:8px;max-height:100%;overflow-y:auto;pointer-events:auto}
+.qt-alert-card,.qt-lock-alert{border-radius:var(--phx-radius,14px);padding:9px 11px;background:var(--phx-surface,#161a22);color:var(--phx-ink,#f3f4f6);border:2px solid var(--phx-warn,#f59e0b);box-shadow:0 10px 28px rgba(0,0,0,.48);text-shadow:none;animation:qt-alert-in .24s ease-out}
+.qt-alert-card small,.qt-lock-alert small{display:block;font-size:.56rem;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:var(--phx-muted,rgba(243,244,246,.82))}
+.qt-alert-card b,.qt-lock-alert b{display:block;font-size:.78rem;font-family:var(--phx-font-heading);margin:2px 0;line-height:1.25}
+.qt-alert-body,.qt-lock-alert div{font-size:.68rem;line-height:1.35;white-space:pre-wrap;word-break:break-word}
+.qt-alert-meta{font-size:.56rem;color:var(--phx-muted,rgba(243,244,246,.72));margin-top:3px}
+.qt-alert-acts{display:flex;justify-content:flex-end;gap:6px;margin-top:7px}
+.qt-alert-acts .qx-mini-btn{font-size:.6rem}
+.qt-alert--info,.qt-phone-frame[data-surface][data-themed="1"] .qt-lock-alert.qt-alert--info{border-color:var(--phx-accent,#4aa3ff);background:color-mix(in srgb,var(--phx-accent,#4aa3ff) 14%,var(--phx-surface,#161a22))}
+.qt-alert--advisory,.qt-phone-frame[data-surface][data-themed="1"] .qt-lock-alert.qt-alert--advisory{border-color:var(--phx-accent2,#8b5cf6);background:color-mix(in srgb,var(--phx-accent2,#8b5cf6) 14%,var(--phx-surface,#161a22))}
+.qt-alert--watch,.qt-phone-frame[data-surface][data-themed="1"] .qt-lock-alert.qt-alert--watch{border-color:var(--phx-warn,#f59e0b);background:color-mix(in srgb,var(--phx-warn,#f59e0b) 18%,var(--phx-surface,#161a22))}
+.qt-alert--warning,.qt-phone-frame[data-surface][data-themed="1"] .qt-lock-alert.qt-alert--warning{border-color:color-mix(in srgb,var(--phx-warn,#f59e0b) 55%,var(--phx-danger,#ff453a));background:color-mix(in srgb,color-mix(in srgb,var(--phx-warn,#f59e0b) 55%,var(--phx-danger,#ff453a)) 22%,var(--phx-surface,#161a22))}
+.qt-alert--extreme,.qt-phone-frame[data-surface][data-themed="1"] .qt-lock-alert.qt-alert--extreme{border-color:var(--phx-danger,#ff453a);background:color-mix(in srgb,var(--phx-danger,#ff453a) 26%,var(--phx-surface,#161a22));animation:qt-alert-in .24s ease-out,qt-alert-pulse 1.8s ease-in-out infinite}
+.qt-lock-alerts{width:100%;margin-top:10px;display:flex;flex-direction:column;gap:6px;flex-shrink:0;max-height:40%;overflow-y:auto}
+.qt-lock-alert{padding:7px 10px;box-shadow:0 4px 14px rgba(0,0,0,.35)}
+@keyframes qt-alert-in{from{opacity:0;transform:translateY(-8px) scale(.98)}to{opacity:1;transform:none}}
+@keyframes qt-alert-pulse{50%{box-shadow:0 0 0 3px color-mix(in srgb,var(--phx-danger,#ff453a) 45%,transparent),0 10px 28px rgba(0,0,0,.48)}}
+.qt-phone-frame[data-surface="light"][data-themed="1"] .qt-alert-card,.qt-phone-frame[data-surface="light"][data-themed="1"] .qt-lock-alert,.qt-phone-frame[data-surface="light"][data-themed="1"] .qt-snoop-bar,.qt-phone-frame[data-surface="light"][data-themed="1"] .qt-disc-panel{color:var(--phx-ink,#111827)}
+@media (prefers-reduced-motion: reduce){.qt-phone-frame,.qt-phone-frame *,.qt-phone-frame *::before,.qt-phone-frame *::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}.qt-phone-frame.qt-buzz,.qt-phone-frame[data-fx~=BROKEN] .qt-screens,.qt-phone-frame.qt-glitching .qt-screens,.qt-overlay-glitch.is-visible,.qt-rain,.qt-drop,.qt-tear,.qt-snow,.qt-scan,.qt-call,.qt-map-pin,.qt-lock-hint,.qt-dots i,.qt-callscreen .qt-cs-ava,.qc-shutter.is-busy,.qc-flash,.qt-alert-card,.qt-lock-alert,.qt-alert--extreme{animation:none!important}.qg-viewer img,.qt-voice-wave i,.qs-sv-bar i,.qt-banner,.qt-nc,.qt-toast,.qt-dead,.qvm-wave i,.qmu-prog-fill{transition:none!important}}
 `;
 /* readability: text size and bubble frost follow Phone look settings (--phx-fs, --phx-frost) */
 const LOOK = `

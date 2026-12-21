@@ -1,9 +1,9 @@
 // v4.34 one "When" builder for every automation (events, rules, app activity) and quest stages.
 // The holder object keeps .triggers (list) and .trigMatch ('all' | 'any').
 import { esc } from './engine.js';
-import { TRIGGER_TYPES, SEASONS, PHONE_ACTS, REL_FIELDS, newTrigger, triggerText, normalizeDialNumber } from './events.js';
+import { TRIGGER_TYPES, SEASONS, EXTRA_PHONE_ACTS, ALL_PHONE_ACTS, REL_FIELDS, newTrigger, triggerText, normalizeDialNumber } from './events.js';
 import { condCatalog } from './weather.js';
-import { JOB_STATUSES, hasOwn, isPlain, isBadKey, isSafeKey, safeCopy } from './phone-interactions.js';
+import { JOB_STATUSES, hasOwn, isPlain, isBadKey, isSafeKey, safeCopy, safeOwnerId } from './phone-interactions.js';
 import { containsPathSpoiler, isHiddenMystery, hiddenMysteryIds } from './ui-studio.js';
 
 const REDACTED_TEXT = '[Hidden — spoiler-safe mystery]';
@@ -42,9 +42,21 @@ export const PHONE_TARGET_ACTS = new Set([
     'comment', 'forum', 'bookmark', 'note', 'photo', 'block', 'transfer',
     'voicemail', 'calendar',
 ]);
+export const EXTRA_PHONE_TARGET_ACTS = new Set(EXTRA_PHONE_ACTS.map(([k]) => k));
+export const ALL_PHONE_TARGET_ACTS = new Set([...PHONE_TARGET_ACTS, ...EXTRA_PHONE_TARGET_ACTS]);
+const PHONE_TARGET_PLACEHOLDERS = Object.assign(Object.create(null), {
+    dial: 'target ID (optional)',
+    job: 'job ID (optional)',
+    checkin: 'place (optional)',
+    alarm: 'alarm ID (optional)',
+    voicememo: 'memo ID (optional)',
+    clue: 'clue ID (optional)',
+    snoop: 'target phone ID (optional)',
+    alert: 'alert ID (optional)',
+});
 export const phoneTargetPlaceholder = what => (
-    what === 'dial' ? 'target ID (optional)'
-        : what === 'job' ? 'job ID (optional)'
+    (typeof what === 'string' && hasOwn(PHONE_TARGET_PLACEHOLDERS, what))
+        ? PHONE_TARGET_PLACEHOLDERS[what]
         : 'target ID (optional)'
 );
 
@@ -68,7 +80,57 @@ export function isHiddenHotlineRef(m, value, { isNumber = false } = {}) {
     return false;
 }
 
-/** Return a shallow copy of a `phone` trigger with hidden-mystery targets and `hideFromMe` hotline refs masked. */
+const isHiddenCastEntry = c => !!(c && typeof c === 'object' && (
+    isHiddenMystery(c)
+    || c.hideFromMe === true
+    || !!(c.mystery && c.mystery.hideFromMe && !c.mystery.revealed)
+));
+
+/** True when `id` (exact or slugged, e.g. `shadow9` for `shadow_9`) matches a `hideFromMe` cast entry. */
+export function isHiddenPhoneChar(m, id) {
+    if (!m || !isPlain(m.cast) || typeof id !== 'string') return false;
+    const raw = id.trim();
+    if (!raw || isBadKey(raw)) return false;
+    if (isSafeKey(raw) && hasOwn(m.cast, raw) && isHiddenCastEntry(m.cast[raw])) return true;
+    const want = safeOwnerId(raw);
+    if (!want) return false;
+    for (const [ck, cv] of Object.entries(m.cast)) {
+        if (!isSafeKey(ck) || !isHiddenCastEntry(cv)) continue;
+        if (safeOwnerId(ck) === want || (typeof cv.id === 'string' && safeOwnerId(cv.id) === want)) return true;
+    }
+    return false;
+}
+
+/** True when `value` matches a `hideFromMe` broadcast alert, clue, or voice memo ID. */
+export function isHiddenPhoneItemRef(m, value) {
+    if (!m || (typeof value !== 'string' && typeof value !== 'number')) return false;
+    const raw = String(value).trim();
+    if (!raw) return false;
+    if (Array.isArray(m.alerts)) {
+        for (const a of m.alerts) {
+            if (isPlain(a) && a.hideFromMe && typeof a.id === 'string' && a.id.trim() === raw) return true;
+        }
+    }
+    if (Array.isArray(m.clues)) {
+        for (const cl of m.clues) {
+            if (!isPlain(cl) || typeof cl.id !== 'string' || cl.id.trim() !== raw) continue;
+            if (cl.hideFromMe || (typeof cl.ownerId === 'string' && isHiddenPhoneChar(m, cl.ownerId))) return true;
+        }
+    }
+    if (isPlain(m.extraApps)) {
+        for (const [ok, ea] of Object.entries(m.extraApps)) {
+            if (!isSafeKey(ok) || !isPlain(ea) || !isPlain(ea.voicememos) || !Array.isArray(ea.voicememos.items)) continue;
+            const ownerHid = isHiddenPhoneChar(m, ok);
+            for (const vm of ea.voicememos.items) {
+                if (!isPlain(vm) || typeof vm.id !== 'string' || vm.id.trim() !== raw) continue;
+                if (ownerHid || vm.hideFromMe || (typeof vm.speaker === 'string' && isHiddenPhoneChar(m, vm.speaker))) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/** Return a shallow copy of a `phone` trigger with hidden-mystery targets and `hideFromMe` hotline/item refs masked. */
 export function maskPhoneTriggerForDisplay(m, t, {
     isHiddenChar = null,
     hiddenCharLabel = HIDDEN_MYSTERY_LABEL,
@@ -76,22 +138,21 @@ export function maskPhoneTriggerForDisplay(m, t, {
 } = {}) {
     if (!isPlain(t) || t.type !== 'phone' || !m) return t;
     const c = safeCopy(t);
+    const isHidChar = id => (typeof isHiddenChar === 'function' && isHiddenChar(id)) || isHiddenPhoneChar(m, id);
     if (c.number && isHiddenHotlineRef(m, c.number, { isNumber: true })) c.number = redactedText;
     if (c.hotlineId && isHiddenHotlineRef(m, c.hotlineId)) c.hotlineId = redactedText;
     if (c.target) {
-        if (typeof isHiddenChar === 'function' && isHiddenChar(c.target)) c.target = hiddenCharLabel;
-        else if (isHiddenHotlineRef(m, c.target)) c.target = redactedText;
+        if (isHidChar(c.target)) c.target = hiddenCharLabel;
+        else if (isHiddenHotlineRef(m, c.target) || isHiddenPhoneItemRef(m, c.target)) c.target = redactedText;
     }
-    if (c.what === 'dial' && c.to) {
-        if (typeof isHiddenChar === 'function' && isHiddenChar(c.to)) c.to = hiddenCharLabel;
+    if ((c.what === 'dial' || c.what === 'snoop') && c.to) {
+        if (isHidChar(c.to)) c.to = hiddenCharLabel;
         else if (isHiddenHotlineRef(m, c.to)) c.to = redactedText;
     }
     return c;
 }
 
-const isHiddenCastChar = (m, id) => !!(
-    m && m.cast && typeof id === 'string' && isSafeKey(id) && hasOwn(m.cast, id) && isHiddenMystery(m.cast[id])
-);
+const isHiddenCastChar = isHiddenPhoneChar;
 
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
 const sel = (i, f, list, cur, extra = '') => `<select class="text_pole" data-tgi="${i}" data-tgf="${f}"${extra ? ' ' + extra : ''}>${list.map(([v, l]) => opt(v, cur, l)).join('')}</select>`;
@@ -130,6 +191,7 @@ export function triggersBlock(key, holder, o = {}) {
         const hid = !!(m && raw && (
             hidChar
             || isHiddenHotlineRef(m, raw, { isNumber })
+            || (!isNumber && isHiddenPhoneItemRef(m, raw))
             || containsPathSpoiler(m, raw, { includeSecretNames: true, aboutIds: about })
         ));
         const shown = hid ? '' : raw;
@@ -165,7 +227,7 @@ export function triggersBlock(key, holder, o = {}) {
                 const what = t.what || 'text';
                 const parts = [
                     sel(i, 'who', [['', 'anyone'], ...people], t.who),
-                    sel(i, 'what', PHONE_ACTS, what),
+                    sel(i, 'what', ALL_PHONE_ACTS, what),
                 ];
                 if (what === 'text' || what === 'call') parts.push('to ' + sel(i, 'to', [['', 'anyone'], ...people], t.to));
                 if (what === 'app' || what === 'post') parts.push('in ' + sel(i, 'app', [['', 'any app'], ...(o.apps || [])], t.app));
@@ -176,9 +238,12 @@ export function triggersBlock(key, holder, o = {}) {
                         parts.push(phoneInp(i, 'to', t.to, 'legacy recipient (optional)', '140px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Legacy dial recipient"`, { checkChar: true, about: tAbout }));
                     }
                 }
+                if (what === 'snoop' && t.to) {
+                    parts.push(phoneInp(i, 'to', t.to, 'target recipient (optional)', '140px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Snoop target recipient"`, { checkChar: true, about: tAbout }));
+                }
                 if (what === 'job') parts.push(sel(i, 'status', JOB_STATUS_OPTIONS, t.status || '', 'aria-label="Job status"'));
                 if (what === 'photo') parts.push(sel(i, 'op', PHOTO_OP_OPTIONS, t.op || '', 'aria-label="Photo action"'));
-                if (PHONE_TARGET_ACTS.has(what)) parts.push(phoneInp(i, 'target', t.target || '', phoneTargetPlaceholder(what), '150px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Target ID"`, { checkChar: true, about: tAbout }));
+                if (ALL_PHONE_TARGET_ACTS.has(what)) parts.push(phoneInp(i, 'target', t.target || '', phoneTargetPlaceholder(what), '150px', `maxlength="${PHONE_TARGET_MAX}" autocomplete="off" data-no-assist="1" aria-label="Target ID"`, { checkChar: true, about: tAbout }));
                 return parts.join(' ');
             }
         }
@@ -247,7 +312,7 @@ export function bindTriggers(host, resolve) {
                     return;
                 }
                 if (v) tr.op = v; else delete tr.op;
-            } else if (tr.type === 'phone' && (f === 'number' || f === 'target' || f === 'hotlineId' || (f === 'to' && tr.what === 'dial'))) {
+            } else if (tr.type === 'phone' && (f === 'number' || f === 'target' || f === 'hotlineId' || (f === 'to' && (tr.what === 'dial' || tr.what === 'snoop')))) {
                 const wasRed = t.dataset.tgRedacted === '1';
                 const rawTrim = String(t.value || '').trim();
                 if (wasRed && (!rawTrim || rawTrim === REDACTED_TEXT || rawTrim === HIDDEN_MYSTERY_LABEL)) {
@@ -275,7 +340,7 @@ export function bindTriggers(host, resolve) {
                 if (what !== 'dial') { delete tr.number; delete tr.hotlineId; }
                 if (what !== 'job') delete tr.status;
                 if (what !== 'photo') delete tr.op;
-                if (!PHONE_TARGET_ACTS.has(what)) delete tr.target;
+                if (!ALL_PHONE_TARGET_ACTS.has(what)) delete tr.target;
             }
         }
         r.save();

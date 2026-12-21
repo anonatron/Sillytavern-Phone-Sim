@@ -572,7 +572,22 @@ export async function openStorySetup(api, opts = {}) {
           <div class="phx-grid2">${list.map((a, i) => {
               const id = `${prefix}-oa-${i}`;
               const on = hasOwn(cfg.optAppsDraft, a.id) ? !!cfg.optAppsDraft[a.id] : !!a.enabled;
-              return `<label class="checkbox_label" for="${esc(id)}" title="${esc(safeText(m, a.desc || ''))}"><input type="checkbox" id="${esc(id)}" data-su-oa="${esc(a.id)}" ${on ? 'checked' : ''} ${cfg.optAppsBusy || !hasChat ? 'disabled' : ''}> ${esc((a.icon ? a.icon + ' ' : '') + safeText(m, a.label || a.id))}</label>`;
+              const isOptIn = a.kind === 'opt-in-app';
+              const desc = safeText(m, a.desc || '');
+              const lblHtml = `<label class="checkbox_label" for="${esc(id)}" title="${esc(desc)}"><input type="checkbox" id="${esc(id)}" data-su-oa="${esc(a.id)}" ${on ? 'checked' : ''} ${cfg.optAppsBusy || !hasChat ? 'disabled' : ''}> ${esc((a.icon ? a.icon + ' ' : '') + safeText(m, a.label || a.id))}</label>`;
+              if (!isOptIn) return lblHtml;
+              const isClock = String(a.id || '').trim().toLowerCase() === 'clock'
+                  || (typeof a.type === 'string' && a.type.trim().toLowerCase() === 'clock');
+              const canFill = !isClock && a.fillable !== false
+                  && (typeof api?.canFillApp !== 'function' || !!api.canFillApp({ id: a.id, type: a.type || a.id }));
+              const note = !canFill
+                  ? '<span class="phx-badge phx-badge-act">0-token</span>'
+                  : '<small class="phx-dim">0-token · optional AI fill</small>';
+              const srcKey = typeof a.source === 'string' ? a.source.trim().toLowerCase() : '';
+              const src = (srcKey === 'phone' || srcKey === 'chat' || srcKey === 'card')
+                  ? ` <span class="phx-badge phx-badge-est">${esc(srcKey)}</span>`
+                  : '';
+              return `<div class="phx-chk" data-su-optin="${esc(a.id)}">${lblHtml} ${note}${src}</div>`;
           }).join('')}</div>
           <div class="phx-row"><button type="button" class="menu_button phx-mini" data-su-act="save-optapps" ${cfg.optAppsBusy || !hasChat ? 'disabled' : ''}>Save base apps</button></div>
         </div>`;

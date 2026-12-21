@@ -17,6 +17,7 @@ INSIDE A MESSAGE:
   emoji tag [happy] [sad] [angry] [love] [joke] [teasing] [tired] [panic] [awk] [aware] [embarrassed] [comfort] [hug] [dead] … (turns into a random kaomoji/emoji from that mood bank)
   meme as the whole message: [MEME-id] "top text" "bottom text"
   photo as the whole message: [SOCIAL:short-id]
+  throwback photo as the whole message: [CALLBACK:id], [CALLBACK:id] "caption" (or "top" "bottom"), [CALLBACK:tag], or [CALLBACK] (reuses an existing photo from the sender's Photo bank or shared-with-them photos; never invents a new image)
   reaction to the previous text, as the whole message: [+love] [+joke] [+sad] [+angry] [+wow] [+fire]
   [UNSENT:"what they deleted"]  [LOC:"place"]  [DRAFT:"what the POV types then deletes"]
   dramatic typing pause: [senderid] HH:MM:SS** [TXTT] then 2-7 more lines (SS = seconds before next appears)
@@ -444,7 +445,10 @@ export const KIT_FILL_SYSTEM = `You fill a ready-made story phone app with conte
 Reply with ONLY JSON for the app's kit:
 - forum: { "boards": [ { "id": "", "name": "", "about": "", "threads": [ { "id": "", "title": "", "by": "id", "pinned": false, "posts": [ { "by": "id", "text": "", "time": "e.g. 2d, 3h, Day 2 21:10" } ] } ] } ]  (new threads or new posts in existing threads; older history is fine)
 - shop: { "catalog": [ { "name": "", "price": 12.5, "desc": "", "emoji": "", "cat": "" } ] }
-- game: { "scores": [ { "by": "character id", "score": 0, "when": "" } ] }  (believable scores for characters who'd play it)`;
+- game: { "scores": [ { "by": "character id", "score": 0, "when": "" } ] }  (believable scores for characters who'd play it)
+- wiki: { "categories": [""], "entries": [ { "id": "", "title": "", "cat": "", "meta": "", "summary": "", "body": "", "tags": [""], "emoji": "📖" } ] }  (concise in-world reference entries; skip duplicates)
+- tracker: { "meters": [ { "id": "", "label": "", "value": 80, "min": 0, "max": 100, "step": 5, "unit": "", "color": "accent|ok|warn|danger", "status": "", "invert": false } ], "logs": [ { "tag": "", "text": "", "when": "" } ] }
+- bookings: { "services": [ { "id": "", "title": "", "desc": "", "location": "", "price": 0, "emoji": "📅", "slots": ["18:00", "19:30"] } ], "bookings": [ { "serviceId": "", "title": "", "date": "YYYY-MM-DD", "day": null, "time": "18:00", "party": 1, "note": "" } ] }  (bookings optional; leave [] when only adding services)`;
 export const APP_EDIT_SYSTEM = `You surgically patch an existing phone app for an interactive story. Apply the requested change fully (new screens, features and logic, not just labels) and keep every existing feature and the user's saved data working: read SAVED DATA SHAPE for PHX.state and stay compatible (add new fields, never rename old ones).
 Technical rules: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame. Never write literal </script> in JS or </style> in CSS. Reuse pre-injected --phx-* variables and .phx-* classes when present.
 ${APP_API}

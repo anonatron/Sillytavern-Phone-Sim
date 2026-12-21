@@ -16,7 +16,9 @@ import {
     sanitizeVirtualPath, defaultVirtualPath, normalizeTriggers, normalizeOnViewed,
     REVEAL_STATES, TRIGGER_ACTIONS,
 } from './asset-manifest.js';
+import { pool } from './perf.js';
 export { SCHEMA_TYPES, tokens, slugify, nameIndex, matchName, parseSchema };
+const SCAN_CONCURRENCY = 6;
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const LEGACY_LIB_CHAT_KEYS = ['released', 'holders'];
@@ -72,7 +74,7 @@ export class MediaLibrary {
     constructor() {
         this.items = []; this.byId = new Map(); this.byKey = new Map(); this.byAssetId = new Map(); this.byAlias = new Map();
         this.store = { v: MANIFEST_VERSION, items: {}, tidied: {}, files: {}, redirects: {}, aliases: {}, dismissed: {}, registry: {} }; this.storeLoaded = false; this.loadedFor = null; this.loadError = null;
-        this.suggestions = []; this.scannedAt = 0; this.scannedFor = null; this.loading = null; this.loadingFor = null; this._scanGen = 0; this._loadPromise = null; this._loadFor = null; this._loadGen = 0; this._saveChain = Promise.resolve(); this._legacyLibChatState = {}; this._libAliases = {}; this.onChange = null; this.chatKey = ''; this.chatId = ''; this.legacyKey = ''; this.uidCast = null;
+        this.suggestions = []; this.scannedAt = 0; this.scannedFor = null; this.loading = null; this.loadingFor = null; this._loadingGen = 0; this._scanGen = 0; this._loadPromise = null; this._loadFor = null; this._loadGen = 0; this._saveChain = Promise.resolve(); this._legacyLibChatState = {}; this._libAliases = {}; this.onChange = null; this.chatKey = ''; this.chatId = ''; this.legacyKey = ''; this.uidCast = null;
     }
     /** Read this chat's picture index and the library's (first time in a chat: carry over the old global corrections). */
     async loadStore({ allowSeedSave = true } = {}) {
@@ -286,11 +288,12 @@ export class MediaLibrary {
      * Re-entrant calls share one scan.
      */
     async scan(cast, { chatKey = '', chatId = '', legacyKey = '' } = {}) {
-        if (this.loading && this.loadingFor === chatId) return this.loading;
+        if (this.loading && this.loadingFor === chatId && this._loadingGen === this._scanGen) return this.loading;
         const gen = ++this._scanGen;
         this.chatKey = chatKey; this.chatId = chatId; this.legacyKey = legacyKey;
         if (this.scannedFor !== (chatId || '')) this.scannedFor = null;
         this.loadingFor = chatId;
+        this._loadingGen = gen;
         const job = (async () => {
             try {
                 await this.loadStore();
@@ -298,16 +301,30 @@ export class MediaLibrary {
                 const c = ctx(); const h = c.getRequestHeaders();
                 const raw = [];
                 const castIds = new Set((cast || []).map(x => x.id));
-                // 1-2. folders in user/images (prioritize PhoneSim folders before the 120-folder cap)
+                // 1-2. folders in user/images (prioritize current chat, library, inbox, matching PhoneSim_*, then other PhoneSim_* before the 120-folder cap)
                 let folders = [];
                 try { const r = await fetch('/api/images/folders', { method: 'POST', headers: h, body: '{}' }); folders = r.ok ? (await r.json()).map(String) : []; } catch (e) { /* ignore */ }
-                folders = folders.filter(f => !f.startsWith(CHAT_PREFIX) || (chatId && f === chatFolder(chatId)))
-                    .sort((a, b) => (/^PhoneSim_/.test(b) ? 1 : 0) - (/^PhoneSim_/.test(a) ? 1 : 0));
-                await Promise.all(folders.slice(0, 120).map(async f => {
+                if (gen !== this._scanGen) return this.items;
+                const curChatFolder = chatId ? chatFolder(chatId) : '';
+                const legacyMatchKey = legacyKey || chatKey;
+                const folderRank = f => {
+                    if (curChatFolder && f === curChatFolder) return 0;
+                    if (f === LIB_FOLDER) return 1;
+                    if (f === INBOX_FOLDER) return 2;
+                    if (/^PhoneSim_/.test(f)) return phoneSimFolder(f, legacyMatchKey, castIds) ? 3 : 4;
+                    return 5;
+                };
+                folders = folders.filter(f => !f.startsWith(CHAT_PREFIX) || (curChatFolder && f === curChatFolder))
+                    .sort((a, b) => folderRank(a) - folderRank(b));
+                const folderBatches = await pool(folders.slice(0, 120), SCAN_CONCURRENCY, async f => {
                     let files = [];
                     try { const x = await fetch('/api/images/list', { method: 'POST', headers: h, body: JSON.stringify({ folder: f }) }); files = x.ok ? (await x.json()).map(String) : []; } catch (e) { /* ignore */ }
-                    files.filter(n => EXT_RE.test(n)).slice(0, 600).forEach(file => raw.push({ src: /^PhoneSim_/.test(f) ? 'phonesim' : 'folder', folder: f, file, url: `/user/images/${encodeURIComponent(f)}/${encodeURIComponent(file)}`, path: `user/images/${f}/${file}` }));
-                }));
+                    if (gen !== this._scanGen) return [];
+                    const src = /^PhoneSim_/.test(f) ? 'phonesim' : 'folder';
+                    return files.filter(n => EXT_RE.test(n)).slice(0, 600).map(file => ({ src, folder: f, file, url: `/user/images/${encodeURIComponent(f)}/${encodeURIComponent(file)}`, path: `user/images/${f}/${file}` }));
+                }, { shouldAbort: () => gen !== this._scanGen });
+                if (gen !== this._scanGen) return this.items;
+                for (const batch of folderBatches) if (Array.isArray(batch)) for (const row of batch) raw.push(row);
                 // 3. character cards, 4. personas
                 const cards = (c.characters || []).filter(ch => ch && ch.avatar && ch.avatar !== 'none');
                 cards.forEach(ch => raw.push({ src: 'card', label: ch.name, file: ch.avatar, url: `/thumbnail?type=avatar&file=${encodeURIComponent(ch.avatar)}`, full: `/characters/${encodeURIComponent(ch.avatar)}` }));
@@ -320,15 +337,18 @@ export class MediaLibrary {
                 } catch (e) { /* ignore */ }
                 // 6. expression sprites of cards that match a cast member
                 const index = nameIndex(cast);
-                await Promise.all(cards.filter(ch => matchName(tokens(ch.name), index)).slice(0, 20).map(async ch => {
+                const spriteCards = cards.filter(ch => matchName(tokens(ch.name), index)).slice(0, 20);
+                const spriteBatches = await pool(spriteCards, SCAN_CONCURRENCY, async ch => {
                     const folder = String(ch.avatar).replace(EXT_RE, '');
                     try {
                         const r = await fetch(`/api/sprites/get?name=${encodeURIComponent(folder)}`, { headers: h });
                         const list = r.ok ? await r.json() : [];
-                        (list || []).forEach(sp => raw.push({ src: 'sprite', label: ch.name, file: sp.label, url: sp.path, spriteOf: ch.name }));
-                    } catch (e) { /* ignore */ }
-                }));
+                        if (gen !== this._scanGen) return [];
+                        return (Array.isArray(list) ? list : []).filter(sp => sp && typeof sp === 'object').map(sp => ({ src: 'sprite', label: ch.name, file: sp.label, url: sp.path, spriteOf: ch.name }));
+                    } catch (e) { return []; }
+                }, { shouldAbort: () => gen !== this._scanGen });
                 if (gen !== this._scanGen) return this.items;
+                for (const batch of spriteBatches) if (Array.isArray(batch)) for (const row of batch) raw.push(row);
                 this.raw = raw; this.cast = cast || []; this.castIds = castIds;
                 this.rebuild();
                 // characters on cards / personas that are not in the cast yet
@@ -338,7 +358,7 @@ export class MediaLibrary {
                 this.filterSuggestions();
                 this.scannedAt = Date.now();
                 this.scannedFor = chatId || '';
-            } catch (e) { console.warn('[Phone Sim] media scan', e); } finally { if (this.loading === job) { this.loading = null; this.loadingFor = null; } }
+            } catch (e) { console.warn('[Phone Sim] media scan', e); } finally { if (this.loading === job) { this.loading = null; this.loadingFor = null; this._loadingGen = 0; } }
             return this.items;
         })();
         this.loading = job;

@@ -12,12 +12,13 @@ export const RULE_ACTIONS = [
     ['photo', '📷 Share a photo (a picture you pick)', true],
     ['event', '📣 Fire an event', true],
     ['notify', '🔔 Show a notification (no AI call)', false],
+    ['alert', '🚨 Broadcast alert (no AI call)', false],
     ['flag', '🚩 Set or clear a flag (no AI call)', false],
 ];
 /** Whether executing this rule's THEN action can trigger a phone AI call. */
 export function ruleUsesAi(r) {
     const t = (r && r.then) || {};
-    if (!t.action || t.action === 'flag' || t.action === 'notify') return false;
+    if (!t.action || t.action === 'flag' || t.action === 'notify' || t.action === 'alert') return false;
     if (t.action === 'photo' && t.where === 'roll') return false;
     return true;
 }
@@ -31,7 +32,7 @@ export function newRule(p = {}) {
         id: 'ru' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), name: 'New rule', enabled: true, mode: '',
         scope: { kind: 'chat', id: '' },
         when: { keywords: '', keywordMode: 'any', present: [], presentMode: 'any', network: '', kind: '', timeFrom: '', timeTo: '', weekdays: [], date: '', location: '', weather: '', flag: '', notFlag: '', quest: '', event: '', app: '', chance: 100 },
-        then: { action: 'group', who: 'scope', whoIds: [], group: '', eventId: '', flag: '', unset: false, app: 'Phone', text: '', prompt: '', photo: '', photoLabel: '', where: 'dm', sendTo: [], sendToNet: '', never: [], neverNet: '' },
+        then: { action: 'group', who: 'scope', whoIds: [], group: '', eventId: '', flag: '', unset: false, app: 'Phone', text: '', prompt: '', photo: '', photoLabel: '', where: 'dm', sendTo: [], sendToNet: '', never: [], neverNet: '', alertKind: 'wea', alertSeverity: 'warning', alertTitle: '', alertIssuer: '', alertArea: '', alertShowOnLock: true, alertPinned: false, alertSound: true, alertExpiresMin: null },
         often: { mode: 'everyN', n: 4 },
         state: { runs: 0, lastTurn: null, day: null, today: 0, delayedUntil: null }, created: Date.now(),
     }, JSON.parse(JSON.stringify(p)));
@@ -42,7 +43,7 @@ export function newRule(p = {}) {
 }
 newRule.blank = () => ({
     when: { keywords: '', keywordMode: 'any', present: [], presentMode: 'any', network: '', kind: '', timeFrom: '', timeTo: '', weekdays: [], date: '', location: '', weather: '', flag: '', notFlag: '', quest: '', event: '', app: '', chance: 100 },
-    then: { action: 'group', who: 'scope', whoIds: [], group: '', eventId: '', flag: '', unset: false, app: 'Phone', text: '', prompt: '', photo: '', photoLabel: '', where: 'dm', sendTo: [], sendToNet: '', never: [], neverNet: '' },
+    then: { action: 'group', who: 'scope', whoIds: [], group: '', eventId: '', flag: '', unset: false, app: 'Phone', text: '', prompt: '', photo: '', photoLabel: '', where: 'dm', sendTo: [], sendToNet: '', never: [], neverNet: '', alertKind: 'wea', alertSeverity: 'warning', alertTitle: '', alertIssuer: '', alertArea: '', alertShowOnLock: true, alertPinned: false, alertSound: true, alertExpiresMin: null },
     often: { mode: 'everyN', n: 4 },
 });
 
@@ -151,5 +152,5 @@ export function ruleSummary(r, names = {}) {
     const act = (RULE_ACTIONS.find(a => a[0] === t.action) || [, t.action])[1].replace(/^\S+\s/, '').replace(/\s*\(.*\)$/, '').toLowerCase();
     const who = t.who === 'scope' ? (r.scope.kind === 'chat' ? 'someone fitting' : n(r.scope.id)) : t.who === 'scene' ? 'someone in the scene' : (t.whoIds || []).map(n).join(', ') || 'someone';
     const often = { always: 'every time', once: 'once', everyN: `at most every ${r.often.n} turns`, perDay: `at most ${r.often.n}× a day` }[r.often.mode] || '';
-    return `IF ${bits.join(', ') || 'any turn'} THEN ${['flag', 'notify', 'event', 'content'].includes(t.action) ? '' : who + ': '}${act}${t.group ? ` in “${t.group}”` : ''} · ${often}`;
+    return `IF ${bits.join(', ') || 'any turn'} THEN ${['flag', 'notify', 'alert', 'event', 'content'].includes(t.action) ? '' : who + ': '}${act}${t.action === 'alert' && t.alertTitle ? ` “${t.alertTitle}”` : ''}${t.group ? ` in “${t.group}”` : ''} · ${often}`;
 }

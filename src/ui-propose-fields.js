@@ -8,7 +8,8 @@ import {
 } from './profiles.js';
 import {
     EVENT_TYPES, EVENT_OUTPUTS, EVENT_MODES, TIMING_KINDS, EVERY_UNITS,
-    TRIGGER_TYPES, SEASONS, PHONE_ACTS, REL_FIELDS, newTrigger, triggerText,
+    EVENT_ALERT_KINDS, EVENT_ALERT_SEVERITIES,
+    TRIGGER_TYPES, SEASONS, ALL_PHONE_ACTS, REL_FIELDS, newTrigger, triggerText,
 } from './events.js';
 import { RULE_ACTIONS, PHOTO_WHERE, OFTEN_MODES, SCOPES, WEEKDAYS } from './rules.js';
 import { SEED_KINDS, OBVIOUSNESS, BEAT_KINDS, STAGE_PHASES, ADVANCE_MODES } from './arcs.js';
@@ -17,11 +18,11 @@ import { JOB_STATUSES, isSafeKey as isSafePiKey } from './phone-interactions.js'
 import {
     JOB_STATUS_OPTIONS, PHOTO_OPS, PHOTO_OP_OPTIONS,
     PHONE_NUMBER_MAX, PHONE_HOTLINE_ID_MAX, PHONE_TARGET_MAX,
-    PHONE_TARGET_ACTS, phoneTargetPlaceholder,
-    isHiddenHotlineRef, maskPhoneTriggerForDisplay,
+    ALL_PHONE_TARGET_ACTS, phoneTargetPlaceholder,
+    isHiddenHotlineRef, isHiddenPhoneChar, isHiddenPhoneItemRef, maskPhoneTriggerForDisplay,
 } from './ui-triggers.js';
 import { KITS } from './appkits.js';
-import { listCapabilities } from './app-bridge.js';
+import { listCapabilities, appSourceIdOf } from './app-bridge.js';
 import { normalizeCapabilities, sanitizePermissions } from './app-patch.js';
 import { contrastInk, parseColor } from './ui-helpers.js';
 import { safeDesignColor } from './world-design.js';
@@ -89,6 +90,19 @@ export function parseNumericInput(el, { allowBlank = false, integer = false, min
 export function isHiddenCharId(m, id) {
     if (!m || !m.cast || !id || typeof id !== 'string' || !isSafeKey(id)) return false;
     return hasOwn(m.cast, id) && isHiddenMystery(m.cast[id]);
+}
+
+function isAppOwnedRuleItem(item, ctx) {
+    if (!item || typeof item !== 'object') return false;
+    const o = isPlain(item.proposed) ? item.proposed : null;
+    if ((o && appSourceIdOf(o)) || (isPlain(item.meta) && appSourceIdOf(item.meta))) return true;
+    const rid = (o && typeof o.id === 'string' && o.id) || (typeof item.targetId === 'string' && item.targetId) || (isPlain(item.meta) && typeof item.meta.ruleId === 'string' && item.meta.ruleId) || '';
+    const rules = ctx && ctx.m && Array.isArray(ctx.m.rules) ? ctx.m.rules : null;
+    if (rid && rules) {
+        const hit = rules.find(x => x && x.id === rid);
+        if (hit && appSourceIdOf(hit)) return true;
+    }
+    return false;
 }
 
 export function isCharPickerItem(item) {
@@ -1224,7 +1238,7 @@ function makeBuilder(item, idx, ctx) {
                 const what = t.what || 'text';
                 const parts = [
                     sel(ps('who'), t.who || '', [['', 'anyone'], ...ctx.people], { hideHiddenChars: true, aria: 'Who' }),
-                    sel(ps('what'), what, PHONE_ACTS, { rerender: true, aria: 'Action' }),
+                    sel(ps('what'), what, ALL_PHONE_ACTS, { rerender: true, aria: 'Action' }),
                 ];
                 if (what === 'text' || what === 'call') parts.push(sel(ps('to'), t.to || '', [['', 'anyone'], ...ctx.people], { hideHiddenChars: true, aria: 'Recipient' }));
                 if (what === 'app' || what === 'post') parts.push(sel(ps('app'), t.app || '', [['', 'any app'], ...ctx.apps], { aria: 'App' }));
@@ -1232,15 +1246,19 @@ function makeBuilder(item, idx, ctx) {
                     parts.push(txt(ps('number'), t.number || '', { ph: 'number (e.g. 555-0199)', maxLen: PHONE_NUMBER_MAX, aria: 'Phone number', extraAttr: 'autocomplete="off"', forceRedacted: isHiddenHotlineRef(ctx.m, t.number, { isNumber: true }) }));
                     parts.push(txt(ps('hotlineId'), t.hotlineId || '', { ph: 'hotline ID (optional)', maxLen: PHONE_HOTLINE_ID_MAX, aria: 'Hotline ID', extraAttr: 'autocomplete="off"', forceRedacted: isHiddenHotlineRef(ctx.m, t.hotlineId) }));
                     if (t.to) {
-                        const toHidChar = isHiddenCharId(ctx.m, t.to);
+                        const toHidChar = isHiddenCharId(ctx.m, t.to) || isHiddenPhoneChar(ctx.m, t.to);
                         parts.push(txt(ps('to'), t.to, { ph: 'legacy recipient (optional)', maxLen: PHONE_TARGET_MAX, aria: 'Legacy dial recipient', extraAttr: 'autocomplete="off"', forceRedacted: toHidChar || isHiddenHotlineRef(ctx.m, t.to), redactedPh: toHidChar ? HIDDEN_MYSTERY_LABEL : REDACTED_TEXT }));
                     }
                 }
+                if (what === 'snoop' && t.to) {
+                    const toHidChar = isHiddenCharId(ctx.m, t.to) || isHiddenPhoneChar(ctx.m, t.to);
+                    parts.push(txt(ps('to'), t.to, { ph: 'target recipient (optional)', maxLen: PHONE_TARGET_MAX, aria: 'Snoop target recipient', extraAttr: 'autocomplete="off"', forceRedacted: toHidChar, redactedPh: toHidChar ? HIDDEN_MYSTERY_LABEL : REDACTED_TEXT }));
+                }
                 if (what === 'job') parts.push(sel(ps('status'), t.status || '', JOB_STATUS_OPTIONS, { aria: 'Job status', includeCurrent: false }));
                 if (what === 'photo') parts.push(sel(ps('op'), t.op || '', PHOTO_OP_OPTIONS, { aria: 'Photo action', includeCurrent: false }));
-                if (PHONE_TARGET_ACTS.has(what)) {
-                    const tgtHidChar = isHiddenCharId(ctx.m, t.target);
-                    parts.push(txt(ps('target'), t.target || '', { ph: phoneTargetPlaceholder(what), maxLen: PHONE_TARGET_MAX, aria: 'Target ID', extraAttr: 'autocomplete="off"', forceRedacted: tgtHidChar || isHiddenHotlineRef(ctx.m, t.target), redactedPh: tgtHidChar ? HIDDEN_MYSTERY_LABEL : REDACTED_TEXT }));
+                if (ALL_PHONE_TARGET_ACTS.has(what)) {
+                    const tgtHidChar = isHiddenCharId(ctx.m, t.target) || isHiddenPhoneChar(ctx.m, t.target);
+                    parts.push(txt(ps('target'), t.target || '', { ph: phoneTargetPlaceholder(what), maxLen: PHONE_TARGET_MAX, aria: 'Target ID', extraAttr: 'autocomplete="off"', forceRedacted: tgtHidChar || isHiddenHotlineRef(ctx.m, t.target) || isHiddenPhoneItemRef(ctx.m, t.target), redactedPh: tgtHidChar ? HIDDEN_MYSTERY_LABEL : REDACTED_TEXT }));
                 }
                 return parts.join(' ');
             }
@@ -1261,7 +1279,7 @@ function makeBuilder(item, idx, ctx) {
                     redactedText: REDACTED_TEXT,
                 });
                 sum = triggerText(dispT, id => {
-                    if (isHiddenCharId(ctx.m, id)) return HIDDEN_MYSTERY_LABEL;
+                    if (isHiddenCharId(ctx.m, id) || isHiddenPhoneChar(ctx.m, id)) return HIDDEN_MYSTERY_LABEL;
                     return (isSafeKey(String(id || '')) && ctx.names[id]) || redLabel(id);
                 });
             } catch (_e) { sum = tLbl; }
@@ -1667,6 +1685,11 @@ const FIELD_RENDERERS = Object.assign(Object.create(null), {
         const wh = isPlain(o.when) ? o.when : {};
         const th = isPlain(o.then) ? o.then : {};
         const of = isPlain(o.often) ? o.often : {};
+        const isAppRule = isAppOwnedRuleItem(it, ctx);
+        const isAlert = th.action === 'alert';
+        const ruleActOpts = RULE_ACTIONS.filter(a => !isAppRule || a[0] !== 'alert' || isAlert);
+        const alertKindOpts = EVENT_ALERT_KINDS.map(k => [k, k]);
+        const alertSevOpts = EVENT_ALERT_SEVERITIES.map(k => [k, k.charAt(0).toUpperCase() + k.slice(1)]);
         return `<div class="phx-prop-stack">
           <div class="phx-row">${b.chk(['enabled'], !!o.enabled, o.enabled ? 'Enabled' : 'Enabled (starts OFF)')}</div>
           <div class="phx-grid2">
@@ -1676,13 +1699,28 @@ const FIELD_RENDERERS = Object.assign(Object.create(null), {
             ${sc.kind === 'profile'
                 ? b.sel(['scope', 'id'], sc.id || '', [['', '(pick)'], ...ctx.people], { label: 'Scope profile', hideHiddenChars: true })
                 : b.txt(['scope', 'id'], sc.id, { label: 'Scope ID <small>(if not whole chat)</small>' })}
-            ${b.sel(['then', 'action'], th.action || 'group', RULE_ACTIONS, { label: 'Then action' })}
-            ${b.sel(['then', 'who'], th.who || 'scope', RULE_WHO, { label: 'Who' })}
+            ${b.sel(['then', 'action'], th.action || 'group', ruleActOpts, { label: 'Then action', rerender: true })}
+            ${isAlert ? '' : b.sel(['then', 'who'], th.who || 'scope', RULE_WHO, { label: 'Who' })}
             ${b.sel(['often', 'mode'], of.mode || 'everyN', OFTEN_MODES, { label: 'How often' })}
             ${b.num(['often', 'n'], of.n ?? 4, { label: 'N (turns / per day)', min: 1, max: 100, integer: true })}
           </div>
-          ${b.area(['then', 'prompt'], th.prompt, { label: 'Action prompt', rows: 2 })}
-          ${b.txt(['then', 'text'], th.text, { label: 'Literal text <small>(optional)</small>' })}
+          ${isAlert ? (isAppRule
+                ? '<small class="phx-warn">App-owned rules cannot fire broadcast alerts.</small>'
+                : `<div class="phx-grid2">
+                    ${b.sel(['then', 'alertKind'], th.alertKind || 'wea', alertKindOpts, { label: 'Alert kind' })}
+                    ${b.sel(['then', 'alertSeverity'], th.alertSeverity || 'warning', alertSevOpts, { label: 'Severity' })}
+                    ${b.txt(['then', 'alertTitle'], th.alertTitle, { label: 'Alert title <small>(blank = rule name)</small>', maxLen: 120, cls: 'phx-span2' })}
+                    ${b.txt(['then', 'alertIssuer'], th.alertIssuer, { label: 'Issuer <small>(optional)</small>', maxLen: 80 })}
+                    ${b.txt(['then', 'alertArea'], th.alertArea, { label: 'Area <small>(optional)</small>', maxLen: 80 })}
+                    ${b.num(['then', 'alertExpiresMin'], th.alertExpiresMin ?? null, { label: 'Expires (story min)', min: 1, max: 525600, integer: true, nullable: true, ph: 'No expiry' })}
+                  </div>
+                  <div class="phx-row">
+                    ${b.chk(['then', 'alertShowOnLock'], th.alertShowOnLock !== false, 'Show on lock screen')}
+                    ${b.chk(['then', 'alertPinned'], toBool(th.alertPinned), 'Pinned')}
+                    ${b.chk(['then', 'alertSound'], th.alertSound !== false, 'Alert tone')}
+                  </div>`)
+            : b.area(['then', 'prompt'], th.prompt, { label: 'Action prompt', rows: 2 })}
+          ${(isAlert && isAppRule) ? '' : b.txt(['then', 'text'], th.text, { label: isAlert ? 'Alert body <small>(0 AI calls)</small>' : 'Literal text <small>(optional)</small>' })}
           <details data-dkey="${esc(b.dkey('rule-when'))}"><summary><small>When conditions &amp; extra action fields</small></summary>
             <div class="phx-grid2">
               ${b.txt(['when', 'keywords'], wh.keywords, { label: 'Keywords' })}
@@ -2159,6 +2197,11 @@ export function applyFieldChange(item, el, ctx, { commit = true } = {}) {
             if (ov) trigParent.op = ov; else delete trigParent.op;
             return { handled: true, changed: true, rerender: commit || rerender };
         }
+        if (item.type === 'rule' && segs.length === 2 && segs[0] === 'then' && last === 'action' && val === 'alert' && isAppOwnedRuleItem(item, ctx)) {
+            const safePrev = typeof prevVal === 'string' && prevVal ? prevVal : 'notify';
+            el.value = (ctx && ctx.valToTok) ? tokValue(ctx, safePrev, { force: true }) : safePrev;
+            return { handled: true, changed: false, warning: 'App-owned rules cannot fire broadcast alerts.' };
+        }
         setAt(item, segs, val);
         let needRr = rerender;
         if (isPlain(trigParent)) {
@@ -2184,7 +2227,7 @@ export function applyFieldChange(item, el, ctx, { commit = true } = {}) {
                 if (what !== 'dial' && hasOwn(trigParent, 'hotlineId')) delete trigParent.hotlineId;
                 if (what !== 'job' && hasOwn(trigParent, 'status')) delete trigParent.status;
                 if (what !== 'photo' && hasOwn(trigParent, 'op')) delete trigParent.op;
-                if (!PHONE_TARGET_ACTS.has(what) && hasOwn(trigParent, 'target')) delete trigParent.target;
+                if (!ALL_PHONE_TARGET_ACTS.has(what) && hasOwn(trigParent, 'target')) delete trigParent.target;
                 if (commit) needRr = true;
             }
         }
@@ -2193,6 +2236,9 @@ export function applyFieldChange(item, el, ctx, { commit = true } = {}) {
             if (commit) needRr = true;
         } else if (item.type === 'rule' && isPlain(item.proposed) && segs.length === 2 && segs[0] === 'scope' && last === 'kind' && prevVal !== val) {
             if (isPlain(item.proposed.scope)) item.proposed.scope.id = '';
+            if (commit) needRr = true;
+        } else if (item.type === 'rule' && isPlain(item.proposed) && segs.length === 2 && segs[0] === 'then' && last === 'action' && val === 'alert') {
+            if (isPlain(item.proposed.then)) { item.proposed.then.who = 'scope'; item.proposed.then.whoIds = []; }
             if (commit) needRr = true;
         } else if (item.type === 'npc' && isPlain(item.proposed) && segs.length === 1 && last === 'kind' && val === 'entity') {
             item.proposed.hasPhone = false;
@@ -2239,7 +2285,7 @@ export function applyFieldChange(item, el, ctx, { commit = true } = {}) {
     if (trimmed === SEALED_PLACEHOLDER) return { handled: true, changed: false };
     const lastStr = segs.length ? String(segs[segs.length - 1]) : '';
     const strTrigParent = isTriggerField(item, segs) ? getAt(item.proposed, segs.slice(0, -1)) : null;
-    if (isPlain(strTrigParent) && strTrigParent.type === 'phone' && (lastStr === 'number' || lastStr === 'target' || lastStr === 'hotlineId' || (lastStr === 'to' && strTrigParent.what === 'dial'))) {
+    if (isPlain(strTrigParent) && strTrigParent.type === 'phone' && (lastStr === 'number' || lastStr === 'target' || lastStr === 'hotlineId' || (lastStr === 'to' && (strTrigParent.what === 'dial' || strTrigParent.what === 'snoop')))) {
         const wasRed = el.dataset.pfRedacted === '1';
         const max = lastStr === 'number' ? PHONE_NUMBER_MAX : lastStr === 'hotlineId' ? PHONE_HOTLINE_ID_MAX : PHONE_TARGET_MAX;
         const v = trimmed.slice(0, max);
@@ -2247,7 +2293,7 @@ export function applyFieldChange(item, el, ctx, { commit = true } = {}) {
             if (commit) {
                 const prev = String(strTrigParent[lastStr] || '');
                 const cm = ctx && ctx.m;
-                const prevHid = wasRed || !!(cm && prev && (isHiddenCharId(cm, prev) || isHiddenHotlineRef(cm, prev) || hasTextSpoiler(cm, prev, { includeSecretNames: true })));
+                const prevHid = wasRed || !!(cm && prev && (isHiddenCharId(cm, prev) || isHiddenPhoneChar(cm, prev) || isHiddenHotlineRef(cm, prev) || isHiddenPhoneItemRef(cm, prev) || hasTextSpoiler(cm, prev, { includeSecretNames: true })));
                 el.value = prevHid ? '' : prev;
             }
             return { handled: true, changed: false, warning: 'Reserved identifier.' };

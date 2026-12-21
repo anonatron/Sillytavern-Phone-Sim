@@ -12,7 +12,8 @@
 import { PHONE_CSS_FN } from './phone-css.js';
 import { iframeMain, phxAppShim } from './phone-runtime.js';
 import { contrastInk, parseColor } from './ui-helpers.js';
-import { worldDesignCss } from './world-design.js';
+import { worldDesignCss, GOOGLE_FONTS_LINK, isExternalFontsEnabled } from './world-design.js';
+import { parseCallbackToken, findCallbackTokens, formatCallbackToken } from './callback-dsl.js';
 import {
     resolveTheme, resolveIconImage, sanitizeCustomCss, MAX_STACKED_CUSTOM_CSS_BYTES,
     appLabel as resolveAppLabel, appTerm, formatThemeDate, formatThemeTime, weekdayLabel,
@@ -20,7 +21,7 @@ import {
 import {
     defaultBatteryFor, normalizeDeviceState, deviceFxTokens, resolveHomeLayout,
     renderAppIconHtml, renderStatusBar, renderHomeScreen, buildNotifications,
-    renderNotificationCenter, renderLockScreen, buildSearchIndex, renderSearchScreen,
+    renderNotificationCenter, renderLockScreen, renderLockScreenAlerts, buildSearchIndex, renderSearchScreen,
     renderSettingsApp,
 } from './phone-shell.js';
 import {
@@ -29,8 +30,8 @@ import {
 import { parseTimeMin } from './events.js';
 import {
     safeImgSrc, safeDisplayUrl, safeJsonAttr, finiteNum, emojiBankFor,
-    isHiddenPerson, isSecretNetwork, isVisibleNetMembership, isValidFeedRaw, isHiddenItem,
-    parseInlineMessage, renderInlineMessageBody, renderMessagePreview, renderShareSheet,
+    isHiddenPerson, isSecretNetwork, isVisibleNetMembership, isValidFeedRaw, isHiddenItem, isVisibleClue,
+    parseInlineMessage, renderInlineMessageBody, renderMessagePreview, renderCallbackCard, renderShareSheet,
     renderChatScreen, renderChatsListAndConvos, renderContactsScreens,
     renderPhoneApp, renderCallScreen, renderMailApp,
 } from './phone-apps-comms.js';
@@ -41,8 +42,14 @@ import {
     renderWorkApp, renderNotesApp, renderCalendarApp, renderWeatherApp,
     renderGalleryApp, renderCameraApp,
 } from './phone-apps-life.js';
+import {
+    renderWalletApp, renderMapsApp, renderVoiceMemosApp, renderMusicApp, renderClockApp,
+    renderSnoopLockedGate, renderSnoopBanner, renderSnoopDeviceGate, renderDiscoverySheet,
+    renderSnoopLogSection, renderAlertsOverlay, renderCluesScreen,
+} from './phone-apps-extra.js';
 
 export const CUSTOM_APP_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none';";
+export const CUSTOM_APP_CSP_FONTS = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; img-src data: blob:; font-src data: https://fonts.gstatic.com; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none';";
 
 // Image layout inside SillyTavern's user/images/ (v4.26; one folder level: ST's image API can't make deeper folders,
 // so the rest of the hierarchy is in the file name, separated by "__", owner first):
@@ -151,16 +158,69 @@ export function createEngine(story, opts = {}) {
         }
         return map;
     };
-    const NEVER_MAP = buildNeverMap(story.photoNever);
-    const isNeverFor = (id, viewer) => { if (!viewer || !id) return false; const nv = NEVER_MAP[String(id).trim().toLowerCase()]; return Array.isArray(nv) && nv.includes(viewer); };
-    const isNeverForAny = (id, members, neverMap = NEVER_MAP) => {
-        if (!id || !Array.isArray(members) || !members.length) return false;
-        const nv = neverMap[String(id).trim().toLowerCase()];
-        return Array.isArray(nv) && nv.some(mid => members.includes(mid));
+    let CUR_NEVER = null, CUR_SNOOP_VIEWER = '';
+    const activeNeverMap = () => CUR_NEVER || buildNeverMap(story.photoNever);
+    const isNeverFor = (id, viewer) => {
+        if (!id || (typeof id !== 'string' && !(typeof id === 'number' && Number.isFinite(id)))) return false;
+        if (!viewer && !CUR_SNOOP_VIEWER) return false;
+        const nv = activeNeverMap()[String(id).trim().toLowerCase()];
+        if (!Array.isArray(nv)) return false;
+        return !!(viewer && nv.includes(viewer)) || !!(CUR_SNOOP_VIEWER && nv.includes(CUR_SNOOP_VIEWER));
     };
-    const scrubNeverText = (str, members, neverMap = NEVER_MAP) => {
+    const isNeverForAny = (id, members, neverMap = activeNeverMap()) => {
+        if (!id || (typeof id !== 'string' && !(typeof id === 'number' && Number.isFinite(id)))) return false;
+        const hasMems = Array.isArray(members) && members.length > 0;
+        if (!hasMems && !CUR_SNOOP_VIEWER) return false;
+        const nv = neverMap[String(id).trim().toLowerCase()];
+        if (!Array.isArray(nv)) return false;
+        if (CUR_SNOOP_VIEWER && nv.includes(CUR_SNOOP_VIEWER)) return true;
+        return hasMems && nv.some(mid => members.includes(mid));
+    };
+    const scrubCallbackTokens = (input, members, neverMap, depth = 0) => {
+        if (typeof input !== 'string' || depth > 6 || !/\[callback/i.test(input)) return input;
+        let out = input;
+        const hits = findCallbackTokens(out);
+        for (let i = hits.length - 1; i >= 0; i--) {
+            const tok = hits[i];
+            if (!tok) continue;
+            if (tok.id && isNeverForAny(tok.id, members, neverMap)) {
+                let end = tok.end;
+                if (end < out.length && (out[end] === '"' || out[end] === '\u201C')) {
+                    const full = parseCallbackToken(out.slice(tok.start), { allowQuotePrefix: false });
+                    if (full && full.end > 0) end = tok.start + full.end;
+                }
+                out = out.slice(0, tok.start) + '📷 (photo moment)' + out.slice(end);
+                continue;
+            }
+            const closeIdx = out.indexOf(']', tok.start);
+            const headEnd = closeIdx >= tok.start ? closeIdx + 1 : tok.end;
+            if (headEnd < tok.end) {
+                const tail = out.slice(headEnd, tok.end);
+                if (/\[callback/i.test(tail)) {
+                    const cleanTail = scrubCallbackTokens(tail, members, neverMap, depth + 1);
+                    if (tail.includes('\\')) {
+                        const cCap = scrubCallbackTokens(tok.caption, members, neverMap, depth + 1);
+                        const cTop = scrubCallbackTokens(tok.top, members, neverMap, depth + 1);
+                        const cBot = scrubCallbackTokens(tok.bottom, members, neverMap, depth + 1);
+                        if (cCap !== tok.caption || cTop !== tok.top || cBot !== tok.bottom) {
+                            const rebuilt = formatCallbackToken({ id: tok.id, stamp: tok.stamp, caption: cCap, top: cTop, bottom: cBot });
+                            if (rebuilt) { out = out.slice(0, tok.start) + rebuilt + out.slice(tok.end); continue; }
+                        }
+                    }
+                    if (cleanTail !== tail) {
+                        out = out.slice(0, headEnd) + cleanTail + out.slice(tok.end);
+                    }
+                }
+            }
+        }
+        return out;
+    };
+    const scrubNeverText = (str, members, neverMap = activeNeverMap()) => {
         if (typeof str !== 'string' || !str.includes('[')) return str;
-        const trimmed = str.trim();
+        if (!neverMap || !Object.keys(neverMap).length) return str;
+        // Strip blocked callbacks (including nested captions) before parseInlineMessage so inner `]` cannot break `[QUOTE:...]`.
+        let out = scrubCallbackTokens(str, members, neverMap, 0);
+        const trimmed = out.trim();
         const parsed = parseInlineMessage(trimmed);
         if (parsed.kind === 'share' && isNeverForAny(parsed.share.img, members, neverMap)) {
             const qm = /^(\[QUOTE:[^|\]]*\|[^\]]*\]\s*)/i.exec(trimmed);
@@ -169,13 +229,27 @@ export function createEngine(story, opts = {}) {
             if (sm) {
                 const ps = sm[1].split('|');
                 ps[4] = '';
-                return `${pre}[SHARE:${ps.join('|')}]`;
+                out = `${pre}[SHARE:${ps.join('|')}]`;
+            }
+        } else if (parsed.kind === 'social' && isNeverForAny(parsed.trigger, members, neverMap)) {
+            out = parsed.quote ? `[QUOTE:${parsed.quote.who}|${parsed.quote.text}] 📷 (photo moment)` : '📷 (photo moment)';
+        } else if (parsed.kind === 'callback' && parsed.callback && parsed.callback.id && isNeverForAny(parsed.callback.id, members, neverMap)) {
+            out = parsed.quote ? `[QUOTE:${parsed.quote.who}|${parsed.quote.text}] 📷 (photo moment)` : '📷 (photo moment)';
+        }
+        return out;
+    };
+    const scrubCallbackObj = (cb, members, neverMap = activeNeverMap()) => {
+        if (!cb || typeof cb !== 'object' || cb.blocked) return cb;
+        if (!neverMap || !Object.keys(neverMap).length) return cb;
+        let changed = false;
+        const next = Object.assign({}, cb);
+        for (const k of ['caption', 'top', 'bottom', 'stamp']) {
+            if (typeof next[k] === 'string' && next[k].includes('[')) {
+                const sc = scrubNeverText(next[k], members, neverMap);
+                if (sc !== next[k]) { next[k] = sc; changed = true; }
             }
         }
-        if (parsed.kind === 'social' && isNeverForAny(parsed.trigger, members, neverMap)) {
-            return parsed.quote ? `[QUOTE:${parsed.quote.who}|${parsed.quote.text}] 📷 (photo moment)` : '📷 (photo moment)';
-        }
-        return str;
+        return changed ? next : cb;
     };
     const CAN_SEE = opts.canSee || (() => true);
     const HAS_SPOILER = typeof opts.hasSpoiler === 'function' ? opts.hasSpoiler : (() => false);
@@ -184,7 +258,7 @@ export function createEngine(story, opts = {}) {
         : ((ref, viewer) => resolveIconImage(ref, { viewer, pictureVisible: CAN_SEE, baseImgPath: BASE, hasSpoiler: HAS_SPOILER }));
     // image store lookup (per-chat folder > story folder > shared), with the conditions active while rendering
     const FIND = opts.find || (() => '');
-    let CUR_TOKENS = [], CUR_APP = '', CUR_APP_ID = '', CUR_SKIN = '', CUR_ACCENT = '', CUR_VARIANT = '', CUR_THEME = null, CUR_RES_THEME = null, CUR_APP_LABEL = null, CUR_CKEY = '', CUR_MEMBERS = [], CUR_REACTS = null, CUR_INTERACTIVE = false, CUR_TH_EMOJI_BANK = '', CUR_TH_SEED = '', LAST_THEME = null, CUR_VIEWER = null;
+    let CUR_TOKENS = [], CUR_APP = '', CUR_APP_ID = '', CUR_SKIN = '', CUR_ACCENT = '', CUR_VARIANT = '', CUR_THEME = null, CUR_RES_THEME = null, CUR_APP_LABEL = null, CUR_CKEY = '', CUR_MEMBERS = [], CUR_REACTS = null, CUR_INTERACTIVE = false, CUR_CB_BADGE = true, CUR_TH_EMOJI_BANK = '', CUR_TH_SEED = '', LAST_THEME = null, CUR_VIEWER = null;
     const iconUrlOf = (app, viewer = CUR_VIEWER) => (app && app.iconImage) ? RESOLVE_ICON(app.iconImage, viewer) : '';
     const CLASSIC_APP_SURFACES = {
         news: ['#fffdf8', '#f6f3ec', '#16130f'],
@@ -280,6 +354,22 @@ export function createEngine(story, opts = {}) {
         return [...new Set(fbs)];
     };
     const photoUrl = (id, owner, viewer = CUR_VIEWER) => photoUrls(id, owner, viewer)[0] || '';
+    const callbackUrls = (id, owner, viewer = CUR_VIEWER) => {
+        const k = String(id || '').trim().toLowerCase();
+        if (!k || isBadKey(k) || isNeverFor(k, viewer)) return [];
+        const g = IMAGES[k];
+        if (g) { if (!CAN_SEE(g, viewer) || !CAN_SEE(k, viewer)) return []; const u = imgUrl(g); return u ? [u] : []; }
+        if (/[/.]/.test(k)) { if (!CAN_SEE(id, viewer)) return []; const u = imgUrl(id); return u ? [u] : []; }
+        const st = FIND(owner || 'shared', ['photo', k], toks(), viewer);
+        if (st === IMG_BLOCKED) return [];
+        if (st) { const su = safeImgSrc(st); return su ? [su] : []; }
+        const ms = FIND('shared', ['meme', k], toks(), viewer);
+        if (ms === IMG_BLOCKED) return [];
+        if (ms) { const mu = safeImgSrc(ms); return mu ? [mu] : []; }
+        if (!CAN_SEE(k, viewer)) return [];
+        const fbs = [owner ? fill(PATH.social, k, owner) : null, fill(PATH.socialShared || PATH.social, k, 'shared')].filter(p => p && CAN_SEE(p, viewer)).map(imgUrl).filter(Boolean);
+        return [...new Set(fbs)];
+    };
     const ST_AVATAR = opts.stAvatar || (() => '');
     const ST_BG = opts.stBackground || '';
     const TAG_ALIASES_ALL = Object.assign(Object.create(null), TAG_ALIASES, story.tagAliases || {}); // a library can add its own, e.g. { FEATHER: 'MYFX' }
@@ -458,7 +548,7 @@ export function createEngine(story, opts = {}) {
     function applyEmoji(text, rnd, theme = CUR_THEME, resTheme = CUR_RES_THEME) { // [angry] -> emoji/kaomoji. Leaves command tags and character names alone.
         return String(text || '').replace(/\[([^\]]+)\]/g, (full, inner) => {
             const k = inner.trim(), u = k.toUpperCase();
-            if (/^(MEME-|MECH-|SOCIAL[:-]|SHARE:|QUOTE:|VOICE:|LOC:|DRAFT:|UNSENT(?::|$)|\+)/.test(u) || ['TXTT', 'TYPING', 'SOCEVT'].includes(u)) return full;
+            if (/^(MEME-|MECH-|SOCIAL[:-]|CALLBACK(?:\s*[:-]|$)|SHARE:|QUOTE:|VOICE:|LOC:|DRAFT:|UNSENT(?::|$)|\+)/.test(u) || ['TXTT', 'TYPING', 'SOCEVT'].includes(u)) return full;
             if (getCharKnown(k)) return full;
             return emojiForTrigger(k, rnd, theme, resTheme) || full;
         });
@@ -489,9 +579,18 @@ export function createEngine(story, opts = {}) {
     const EVENT_RE = /^\[(DAY|CALL|ALERT|BLOCK|BLOCKED|UNSENT|DRAFT|LOC|CRACK|WEATHER|FX|APP|NEWS|SEARCH|WORK|NOTE|POST|JOBS|GUILD)(?::\s*([\s\S]*))?\]$/i;
     function detectEvent(text) {
         const m = String(text || '').trim().match(EVENT_RE); if (!m) return null;
+        const raw = (m[2] || '').trim();
         const args = (m[2] || '').split('|').map(stripQuotes);
-        return { type: m[1].toUpperCase(), arg: args[0] || '', args };
+        return { type: m[1].toUpperCase(), arg: args[0] || '', args, raw };
     }
+    const stripOuterQuotes = s => {
+        const t = String(s || '').trim();
+        if (t.length >= 2) {
+            const a = t[0], b = t[t.length - 1];
+            if ((a === '"' && b === '"') || (a === "'" && b === "'") || (a === '\u201C' && b === '\u201D')) return t.slice(1, -1).trim();
+        }
+        return t;
+    };
     function parseTimePrefix(body) { // "HH:MM(:SS)** rest" ; SS = reveal delay seconds for [TXTT]
         const m = String(body || '').trim().match(/^(\d{1,2}):(\d{2})(?::(\d{1,3}))?\s*\*\*\s*([\s\S]*)$/);
         if (!m) return null;
@@ -567,12 +666,27 @@ export function createEngine(story, opts = {}) {
                         transcript: ev.args[1] || '' }));
                     break; }
                 case 'DAY': messages.push(Object.assign(base, { label: ev.args.join(' · ') })); break;
-                case 'ALERT': { const two = ev.args.length > 1; const a = { app: two ? ev.args[0] : 'Notification', text: two ? ev.args[1] : ev.args[0] }; alerts.push(a); messages.push(Object.assign(base, { alert: a })); break; }
+                case 'ALERT': {
+                    const two = ev.args.length > 1;
+                    const hasCb = /\[callback/i.test(ev.raw || '');
+                    const pipe = hasCb ? ev.raw.indexOf('|') : -1;
+                    const brk = hasCb ? ev.raw.indexOf('[') : -1;
+                    const hasAppPipe = hasCb ? (pipe >= 0 && (brk < 0 || pipe < brk)) : two;
+                    const txt = hasCb ? stripOuterQuotes(hasAppPipe ? ev.raw.slice(pipe + 1) : ev.raw) : (two ? ev.args[1] : ev.args[0]);
+                    const a = { app: hasAppPipe ? ev.args[0] : 'Notification', text: txt };
+                    alerts.push(a); messages.push(Object.assign(base, { alert: a }));
+                    break;
+                }
                 case 'BLOCK': messages.push(Object.assign(base, { who: getChar(ev.arg || speaker.id) })); break;
                 case 'BLOCKED': messages.push(base); break;
-                case 'UNSENT': if (speaker.id && !SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id); pushMsg({ cfg: speaker, time, kind: 'unsent', ghost: ev.arg }); break;
+                case 'UNSENT': {
+                    if (speaker.id && !SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id);
+                    const ghost = /\[callback/i.test(ev.raw || '') ? stripOuterQuotes(ev.raw) : ev.arg;
+                    pushMsg({ cfg: speaker, time, kind: 'unsent', ghost });
+                    break;
+                }
                 case 'LOC': if (speaker.id && !SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id); pushMsg({ cfg: speaker, time, kind: 'loc', place: ev.arg || 'Shared location', src: `[LOC:${ev.arg || 'Shared location'}]` }); break;
-                case 'DRAFT': draft = ev.arg; break;
+                case 'DRAFT': draft = /\[callback/i.test(ev.raw || '') ? stripOuterQuotes(ev.raw) : ev.arg; break;
                 case 'CRACK': moods.add('BROKEN'); explicitFx.add('CRACK'); break;
                 case 'WEATHER': case 'FX': ev.args.join(':').split(/[:,\s]+/).forEach(t => { const rawU = t.toUpperCase().replace(/[^A-Z_]/g, ''); const u = TAG_ALIASES_ALL[rawU] || rawU; if (u) { moods.add(u); explicitFx.add((rawU === 'CRACK' || rawU === 'CRACKED') ? 'CRACK' : u); } }); break;
                 case 'APP': feed(String(ev.args[0] || 'notes').toLowerCase(), ev.args.length > 2 ? ev.args.slice(1) : ev.args[1] || ''); break;
@@ -587,6 +701,7 @@ export function createEngine(story, opts = {}) {
             const ev0 = detectEvent(line); if (ev0) { handleEvent(ev0, lastSpeaker, null); continue; }
             const r0 = line.match(/^\[\+\s*([^\]]+)\]$/); if (r0) { addReaction(lastSpeaker, r0[1]); continue; }
             const soc0 = detectSocial(line); if (soc0) { pushMsg({ cfg: lastSpeaker, time: null, kind: 'social', social: soc0 }); continue; }
+            const cb0 = parseCallbackToken(line, { allowQuotePrefix: false }); if (cb0) { pushMsg({ cfg: lastSpeaker, time: null, kind: 'callback', callback: cb0, src: line, text: line }); continue; }
 
             const m = line.match(/^\[([^\]]+)\]\s*([\s\S]*)$/);
             if (!m) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') { last.text += '\n' + line; last._cont = true; } continue; }
@@ -607,6 +722,7 @@ export function createEngine(story, opts = {}) {
             else if ((msg.meme = detectMeme(text))) msg.kind = 'meme';
             else if ((msg.mech = detectMech(text))) msg.kind = 'mech';
             else if ((msg.social = detectSocial(text))) msg.kind = 'social';
+            else if ((msg.callback = parseCallbackToken(text, { allowQuotePrefix: false }))) msg.kind = 'callback';
             else if (text.includes('[')) { const pr = getParseTheme(); msg.text = applyEmoji(text, rnd, pr && pr.theme, pr); }
             pushMsg(msg);
         }
@@ -628,17 +744,34 @@ export function createEngine(story, opts = {}) {
         // a photo rule's "never share with": a picture never shows in a chat that has one of those people in it
         const NEVER = buildNeverMap(story.photoNever);
         const chatMems = Array.isArray(chat.members) ? chat.members : [];
-        if (Object.keys(NEVER).length) messages.forEach(mm => {
-            if (mm.kind === 'social' && mm.social && mm.social.trigger && isNeverForAny(mm.social.trigger, chatMems, NEVER)) {
-                mm.social = { type: 'EVENT', trigger: '' };
-                mm.src = '';
-                mm.text = '';
-            }
-            if (mm.kind === 'text') {
-                if (typeof mm.text === 'string') mm.text = scrubNeverText(mm.text, chatMems, NEVER);
-                if (typeof mm.src === 'string') mm.src = scrubNeverText(mm.src, chatMems, NEVER);
-            }
-        });
+        if (Object.keys(NEVER).length) {
+            messages.forEach(mm => {
+                if (mm.kind === 'social' && mm.social && mm.social.trigger && isNeverForAny(mm.social.trigger, chatMems, NEVER)) {
+                    mm.social = { type: 'EVENT', trigger: '' };
+                    mm.src = '';
+                    mm.text = '';
+                }
+                if (mm.kind === 'callback' && mm.callback) {
+                    if (mm.callback.id && isNeverForAny(mm.callback.id, chatMems, NEVER)) {
+                        mm.callback = { blocked: true };
+                        mm.src = '';
+                        mm.text = '';
+                    } else {
+                        mm.callback = scrubCallbackObj(mm.callback, chatMems, NEVER);
+                        if (typeof mm.text === 'string') mm.text = scrubNeverText(mm.text, chatMems, NEVER);
+                        if (typeof mm.src === 'string') mm.src = scrubNeverText(mm.src, chatMems, NEVER);
+                    }
+                }
+                if (mm.kind === 'unsent' && typeof mm.ghost === 'string') {
+                    mm.ghost = scrubNeverText(mm.ghost, chatMems, NEVER);
+                }
+                if (mm.kind === 'text') {
+                    if (typeof mm.text === 'string') mm.text = scrubNeverText(mm.text, chatMems, NEVER);
+                    if (typeof mm.src === 'string') mm.src = scrubNeverText(mm.src, chatMems, NEVER);
+                }
+            });
+            if (typeof draft === 'string') draft = scrubNeverText(draft, chatMems, NEVER);
+        }
         const day = head.flags.DAY ? parseInt(head.flags.DAY, 10) : extractStoryDay(ctxText || raw);
         const lastTimed = [...messages].reverse().find(x => x.time);
         const hasBatFlag = head.flags.BATTERY !== undefined && head.flags.BATTERY !== null && String(head.flags.BATTERY).trim() !== '';
@@ -651,6 +784,15 @@ export function createEngine(story, opts = {}) {
     }
 
     /* ---------------- E – summaries for the memory file ---------------- */
+    const summarizeCallback = (cb, members, neverMap = activeNeverMap()) => {
+        if (!cb || typeof cb !== 'object' || cb.blocked) return '📷 (photo moment)';
+        if (cb.id && isNeverForAny(cb.id, members, neverMap)) return '📷 (photo moment)';
+        const sc = scrubCallbackObj(cb, members, neverMap);
+        const cap = sc.mode === 'meme'
+            ? [sc.top, sc.bottom].filter(x => typeof x === 'string' && x).join(' / ')
+            : (sc.mode === 'caption' && typeof sc.caption === 'string' ? sc.caption : '');
+        return cap ? `↩ Throwback: ${cap}` : '↩ Throwback photo';
+    };
     function summarizeText(raw, members) {
         const NEVER = buildNeverMap(story.photoNever);
         const scrubbed = scrubNeverText(String(raw == null ? '' : raw), members, NEVER);
@@ -658,6 +800,7 @@ export function createEngine(story, opts = {}) {
         if (p.kind === 'unsent') return '(unsent a message)';
         const qPre = p.quote ? `[QUOTE:${p.quote.who}|${p.quote.text}] ` : '';
         if (p.kind === 'social') return `${qPre}📷 Photo`;
+        if (p.kind === 'callback') return `${qPre}${summarizeCallback(p.callback, members, NEVER)}`;
         if (p.kind === 'share') {
             const sh = p.share;
             const sUrl = safeDisplayUrl(sh.url || '');
@@ -675,12 +818,15 @@ export function createEngine(story, opts = {}) {
     }
     function summarize(th) {
         const mems = (th && th.chat && Array.isArray(th.chat.members)) ? th.chat.members : [];
-        const lines = th.messages.filter(m => ['text', 'meme', 'social', 'loc', 'unsent'].includes(m.kind) || (m.kind === 'event' && m.ev === 'CALL')).map(m => ({
+        const NEVER = buildNeverMap(story.photoNever);
+        const lines = th.messages.filter(m => ['text', 'meme', 'social', 'callback', 'loc', 'unsent'].includes(m.kind) || (m.kind === 'event' && m.ev === 'CALL')).map(m => ({
             sid: m.cfg.id, time: m.time || '',
             text: m.kind === 'meme' ? `[meme: ${[m.meme.top, m.meme.bottom].filter(Boolean).join(' / ') || m.meme.template.toLowerCase()}]`
-                : m.kind === 'social' ? '📷 Photo' : m.kind === 'loc' ? '📍 ' + m.place
-                    : m.kind === 'unsent' ? '(unsent a message)'
-                        : m.kind === 'event' ? `📞 ${m.state} call${m.transcript ? ': “' + m.transcript + '”' : ''}` : summarizeText(m.text, mems),
+                : m.kind === 'social' ? '📷 Photo'
+                    : m.kind === 'callback' ? summarizeCallback(m.callback, mems, NEVER)
+                        : m.kind === 'loc' ? '📍 ' + m.place
+                            : m.kind === 'unsent' ? '(unsent a message)'
+                                : m.kind === 'event' ? `📞 ${m.state} call${m.transcript ? ': “' + m.transcript + '”' : ''}` : summarizeText(m.text, mems),
         }));
         return { ckey: th.ckey, kind: th.chat.kind, title: th.chat.title, pairName: th.chat.pairName || null, members: th.chat.members, owner: th.owner.id, lines, time: th.headerTime || '', day: th.day };
     }
@@ -706,6 +852,10 @@ export function createEngine(story, opts = {}) {
         const memList = Array.isArray(members) ? members : [];
         return {
             photoUrl,
+            photoUrls,
+            callbackUrls,
+            callbackBadge: CUR_CB_BADGE,
+            hasSpoiler: HAS_SPOILER,
             isNeverFor: (id, viewer) => isNeverFor(id, viewer) || isNeverForAny(id, memList),
             viewer: CUR_VIEWER || '',
             members: memList,
@@ -716,12 +866,44 @@ export function createEngine(story, opts = {}) {
         };
     };
 
+    function safeCallbackRaw(cb, srcText, senderId) {
+        if (!cb || typeof cb !== 'object' || cb.blocked || cb.bare) return null;
+        const cid = typeof cb.id === 'string' ? cb.id.trim() : '';
+        if (!cid || isBadKey(cid) || isNeverForAny(cid, CUR_MEMBERS)) return null;
+        const urls = callbackUrls(cid, senderId || '', CUR_VIEWER).map(u => safeImgSrc(u)).filter(Boolean);
+        if (!urls.length) return null;
+        const sc = scrubCallbackObj(cb, CUR_MEMBERS);
+        if (HAS_SPOILER(cid) || HAS_SPOILER(cid.replace(/[-_]+/g, ' '))) return null;
+        for (const k of ['stamp', 'top', 'bottom', 'caption']) {
+            if (typeof sc[k] === 'string' && sc[k].trim() && HAS_SPOILER(sc[k])) return null;
+        }
+        if (sc === cb && typeof srcText === 'string' && srcText.trim()) {
+            const trimmedSrc = srcText.trim();
+            const cleanSrc = scrubNeverText(trimmedSrc, CUR_MEMBERS);
+            if (cleanSrc === trimmedSrc && !HAS_SPOILER(cleanSrc)) {
+                const parsedSrc = parseCallbackToken(cleanSrc, { allowQuotePrefix: false });
+                if (parsedSrc && !parsedSrc.bare && parsedSrc.id && parsedSrc.id.toLowerCase() === cid.toLowerCase()) {
+                    return cleanSrc;
+                }
+            }
+        }
+        return formatCallbackToken(sc) || null;
+    }
     function bubbleRow(ownerKey, msg, inner, cls, meta) {
         const own = msg.cfg.key === ownerKey, side = own ? 'right' : 'left';
+        const senderId = (msg.cfg && msg.cfg.id) || '';
         const raw0 = msg.kind === 'text' ? (msg.src != null ? msg.src : msg.text)
             : (msg.kind === 'social' && msg.social && msg.social.trigger && !isNeverForAny(msg.social.trigger, CUR_MEMBERS) ? '[SOCIAL:' + msg.social.trigger + ']'
-            : (msg.kind === 'loc' ? (msg.src || '[LOC:' + (msg.place || '') + ']') : null));
-        const raw = (msg.kind === 'text' && typeof raw0 === 'string') ? scrubNeverText(raw0, CUR_MEMBERS) : raw0;
+            : (msg.kind === 'callback' ? safeCallbackRaw(msg.callback, msg.src, senderId)
+            : (msg.kind === 'loc' ? (msg.src || '[LOC:' + (msg.place || '') + ']') : null)));
+        let raw = (msg.kind === 'text' && typeof raw0 === 'string') ? scrubNeverText(raw0, CUR_MEMBERS) : raw0;
+        if (msg.kind === 'text' && typeof raw === 'string' && /\[callback/i.test(raw)) {
+            const parsed = parseInlineMessage(raw.trim());
+            if (parsed.kind === 'callback') {
+                if (!safeCallbackRaw(parsed.callback, null, senderId)) raw = null;
+                else if (parsed.quote && HAS_SPOILER(`${parsed.quote.who} ${parsed.quote.text}`)) raw = null;
+            }
+        }
         const msgKey = (CUR_CKEY && raw != null && msg.cfg && msg.cfg.id)
             ? messageReactionKey(CUR_CKEY, { id: msg.id || '', who: msg.cfg.id, time: msg.time || '', raw }) : '';
         const mergedReacts = [...(Array.isArray(msg.reacts) ? msg.reacts : [])];
@@ -754,7 +936,7 @@ export function createEngine(story, opts = {}) {
         if (msg.kind === 'event') {
             if (msg.ev === 'DAY') return msg.label ? `<div class="qt-divider qt-daystamp">${esc(msg.label)}</div>` : '';
             if (msg.ev === 'CALL') return callRow(msg, ownerKey, CHAR_BY_KEY[ownerKey]);
-            if (msg.ev === 'ALERT') { const lbl = CUR_APP_LABEL ? CUR_APP_LABEL(msg.alert.app, msg.alert.app) : msg.alert.app; return sysRow('🔔 ' + esc(lbl) + ' · ' + esc(msg.alert.text)); }
+            if (msg.ev === 'ALERT') { const lbl = CUR_APP_LABEL ? CUR_APP_LABEL(msg.alert.app, msg.alert.app) : msg.alert.app; const aTxt = typeof msg.alert.text === 'string' ? scrubNeverText(msg.alert.text, CUR_MEMBERS) : msg.alert.text; return sysRow('🔔 ' + esc(lbl) + ' · ' + esc(aTxt)); }
             if (msg.ev === 'BLOCK') return sysRow('🚫 ' + (msg.cfg.key === ownerKey ? 'You' : esc(msg.cfg.handle)) + ' blocked ' + esc(msg.who.handle), 'qt-bubble--danger');
             if (msg.ev === 'BLOCKED') return sysRow('⚠️ This contact is no longer receiving your messages.', 'qt-bubble--danger');
             return '';
@@ -763,12 +945,13 @@ export function createEngine(story, opts = {}) {
             case 'meme': return bubbleRow(ownerKey, msg, innerMeme(msg.meme), 'qt-bubble--meme', meta);
             case 'mech': return bubbleRow(ownerKey, msg, innerMech(msg.mech), 'qt-bubble--mech');
             case 'loc': return bubbleRow(ownerKey, msg, innerLoc(msg.place), 'qt-bubble--loc', meta);
-            case 'unsent': return sysRow(`<span class="qt-unsent" data-ghost="${esc(msg.ghost || '')}">${msg.cfg.key === ownerKey ? 'You unsent a message' + (msg.ghost ? ' <u>· tap</u>' : '') : esc(msg.cfg.handle) + ' unsent a message' + (msg.ghost ? ' <u>· you saw it</u>' : '')}</span>`);
+            case 'unsent': { const ghost = typeof msg.ghost === 'string' ? scrubNeverText(msg.ghost, CUR_MEMBERS) : ''; return sysRow(`<span class="qt-unsent" data-ghost="${esc(ghost)}">${msg.cfg.key === ownerKey ? 'You unsent a message' + (ghost ? ' <u>· tap</u>' : '') : esc(msg.cfg.handle) + ' unsent a message' + (ghost ? ' <u>· you saw it</u>' : '')}</span>`); }
             case 'social': return (!msg.social || msg.social.type === 'EVENT' || isNeverForAny(msg.social.trigger, CUR_MEMBERS)) ? sysRow('📷 (photo moment)') : bubbleRow(ownerKey, msg, innerSocial(msg.social.trigger, msg.cfg && msg.cfg.id), 'qt-bubble--social', meta);
+            case 'callback': return (!msg.callback || msg.callback.blocked || (msg.callback.id && isNeverForAny(msg.callback.id, CUR_MEMBERS))) ? sysRow('📷 (photo moment)') : bubbleRow(ownerKey, msg, renderCallbackCard(scrubCallbackObj(msg.callback, CUR_MEMBERS), inlineHelpersFor(msg.cfg && msg.cfg.id)), 'qt-bubble--social qt-bubble--callback', meta);
             case 'typing': return bubbleRow(ownerKey, msg, '<div class="qt-dots"><i></i><i></i><i></i></div>', 'qt-bubble--typing');
             default: {
                 const curBankId = (CUR_THEME && CUR_THEME.emojiBank) ? String(CUR_THEME.emojiBank) : '';
-                let msgText = msg.text;
+                let msgText = (typeof msg.text === 'string' && msg.text.includes('[')) ? scrubNeverText(msg.text, CUR_MEMBERS) : msg.text;
                 if (!msg._cont && typeof msg.src === 'string' && msg.src.includes('[') && CUR_THEME && CUR_TH_EMOJI_BANK !== curBankId) {
                     const safeSrc = scrubNeverText(msg.src, CUR_MEMBERS);
                     msgText = applyEmoji(safeSrc, seeded(`${CUR_TH_SEED}:${msg.time || ''}:${safeSrc}`), CUR_THEME, CUR_RES_THEME);
@@ -809,11 +992,27 @@ export function createEngine(story, opts = {}) {
         const memsOf = s => Array.isArray(s.members) ? s.members : [];
         const titleFor = s => s.kind === 'group' ? s.title : s.kind === 'self' ? 'Notes to self' : (s.pairName || dmTitle(owner, charById(memsOf(s).find(id => id !== owner.id) || '')));
         const dmOf = s => s.kind === 'dm' ? (memsOf(s).find(id => id !== owner.id) || null) : null;
-        const lastTxt = [...(Array.isArray(th.messages) ? th.messages : [])].reverse().find(m => m && ['text', 'meme', 'social', 'loc', 'unsent'].includes(m.kind));
+        const lastTxt = [...(Array.isArray(th.messages) ? th.messages : [])].reverse().find(m => m && ['text', 'meme', 'social', 'callback', 'loc', 'unsent'].includes(m.kind));
         const isLocked = ctx._isLocked !== undefined ? !!ctx._isLocked : !!((th.moods && th.moods.some(x => String(x).toUpperCase() === 'LOCK')) || (owner && Array.isArray(owner.overlays) && owner.overlays.some(x => String(x).toUpperCase() === 'LOCK')));
         const curUnread = ((isLocked || (ctx.startScreen && ctx.startScreen !== 'chat')) && hasOwn(ctx.chatUnread, th.ckey)) ? Math.max(0, Number(ctx.chatUnread[th.ckey]) || 0) : 0;
+        const scrubLines = (arr, aud) => arr.map(l => (isPlain(l) && typeof l.text === 'string' && l.text.includes('[')) ? { ...l, text: scrubNeverText(l.text, aud) } : l);
+        const cbPreview = m => {
+            const cb = m && m.callback;
+            if (!cb || typeof cb !== 'object' || cb.blocked || (cb.id && isNeverForAny(cb.id, CUR_MEMBERS))) return '📷 (photo moment)';
+            const cid = typeof cb.id === 'string' ? cb.id.trim() : '';
+            if (cb.bare || !cid || isBadKey(cid) || !callbackUrls(cid, m.cfg && m.cfg.id, CUR_VIEWER).length) return '↩ Throwback unavailable';
+            return summarizeCallback(cb, CUR_MEMBERS);
+        };
+        const textPreview = m => {
+            const st = scrubNeverText(m.text, CUR_MEMBERS);
+            if (typeof st === 'string' && /\[callback/i.test(st)) {
+                const p = parseInlineMessage(st.trim());
+                if (p.kind === 'callback' && !safeCallbackRaw(p.callback, null, m.cfg && m.cfg.id)) return '↩ Throwback unavailable';
+            }
+            return renderMessagePreview(st);
+        };
         list.push({ cur: true, ckey: th.ckey, kind: th.chat.kind, members: th.chat.members, vibe: th.chat.kind === 'group' ? (th.chat.vibe || groupVibeOf(th.chat.title)) : '', name: th.chat.title, cid: (th.chat.kind === 'dm' && th.chat.contact) ? th.chat.contact.id : null, time: th.headerTime || 'now', unread: curUnread,
-            preview: lastTxt ? (lastTxt.kind === 'text' ? renderMessagePreview(lastTxt.text) : lastTxt.kind === 'meme' ? '[meme]' : lastTxt.kind === 'loc' ? '📍 Location' : lastTxt.kind === 'unsent' ? '(unsent a message)' : '📷 Photo') : '' });
+            preview: lastTxt ? (lastTxt.kind === 'text' ? textPreview(lastTxt) : lastTxt.kind === 'meme' ? '[meme]' : lastTxt.kind === 'callback' ? cbPreview(lastTxt) : lastTxt.kind === 'loc' ? '📍 Location' : lastTxt.kind === 'unsent' ? '(unsent a message)' : '📷 Photo') : '' });
         const used = new Set([th.ckey]);
         const maxStory = ctx.interactive ? 60 : 9;
         for (const s of Array.isArray(ctx.history) ? ctx.history : []) {
@@ -823,7 +1022,11 @@ export function createEngine(story, opts = {}) {
             used.add(s.ckey);
             const total = Number.isFinite(s.totalLines) ? s.totalLines : sLines.length;
             const unread = hasOwn(ctx.chatUnread, s.ckey) ? Math.max(0, Number(ctx.chatUnread[s.ckey]) || 0) : (ctx.seen ? Math.max(0, total - (hasOwn(ctx.seen, 'c:' + s.ckey) ? (Number(ctx.seen['c:' + s.ckey]) || 0) : 0)) : 0);
-            list.push({ ckey: s.ckey, kind: s.kind, members: memsOf(s), vibe: s.kind === 'group' ? groupVibeOf(s.title) : '', name: titleFor(s), cid: dmOf(s), lines: sLines.slice(-30), time: s.time, tag: 'earlier in story', preview: sLines[sLines.length - 1].text, story: true, total, unread });
+            const sMems = memsOf(s);
+            const sAud = uniq([owner.id, ...sMems].filter(Boolean));
+            const safeSLines = scrubLines(sLines.slice(-30), sAud);
+            const sPrev = safeSLines[safeSLines.length - 1].text;
+            list.push({ ckey: s.ckey, kind: s.kind, members: sMems, vibe: s.kind === 'group' ? groupVibeOf(s.title) : '', name: titleFor(s), cid: dmOf(s), lines: safeSLines, time: s.time, tag: 'earlier in story', preview: sPrev, story: true, total, unread });
         }
         let n = 0;
         const allowCanned = S.fillerMode !== 'off' && !(ctx.backlog && S.fillerMode !== 'canned');
@@ -845,7 +1048,8 @@ export function createEngine(story, opts = {}) {
             else if (pairPool) lines = pick(pairPool, pairRnd(pk)).map(([who, t]) => ({ sid: who, text: t }));
             else { const first = pk.split('+')[0]; const second = first === owner.id ? id : owner.id; const fRel = charById(first).rel; const rk = (isPlain(fRel) && hasOwn(fRel, second)) ? fRel[second] : ''; const pool = (rk && hasOwn(FLAVOR, rk) && FLAVOR[rk]) || FLAVOR.friend; if (!pool || !pool.length) continue; const snip = pick(pool, pairRnd(pk));
                 lines = snip.map(([s0, t]) => ({ sid: s0 === 'm' ? first : second, text: t })); }
-            lines = dated(pk, lines);
+            const dmAud = uniq([owner.id, id].filter(Boolean));
+            lines = scrubLines(dated(pk, lines), dmAud);
             used.add(key); n++;
             list.push({ ckey: key, kind: 'dm', name: dmTitle(owner, other), cid: id, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true }); // older chats are not new
         }
@@ -853,16 +1057,19 @@ export function createEngine(story, opts = {}) {
         const ownG = mine.find(g => ctx.backlog && ctx.backlog.groups && hasOwn(ctx.backlog.groups, g.key) && (ctx.backlog.groups[g.key] || []).length);
         if (ownG) {
             const gr = pairRnd('G:' + ownG.key);
-            const lines = dated('G:' + ownG.key, ctx.backlog.groups[ownG.key].map(x => ({ sid: x.by && ownG.real.includes(x.by) ? x.by : pick(ownG.real, gr), text: x.text, time: x.time, daysAgo: x.daysAgo })));
+            const gAud = uniq([owner.id, ...ownG.real].filter(Boolean));
+            const lines = scrubLines(dated('G:' + ownG.key, ctx.backlog.groups[ownG.key].map(x => ({ sid: x.by && ownG.real.includes(x.by) ? x.by : pick(ownG.real, gr), text: x.text, time: x.time, daysAgo: x.daysAgo }))), gAud);
             list.push({ ckey: 'G:' + ownG.key, kind: 'group', members: ownG.real, vibe: ownG.vibe || '', name: ownG.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true });
         } else if (allowCanned && mine.length && FLAVOR.group && FLAVOR.group.length) {
             const g = mine.slice().sort((a, b) => a.key.localeCompare(b.key))[0], gr = pairRnd('G:' + g.key);
-            const lines = dated('G:' + g.key, pick(FLAVOR.group, gr).map(([, t]) => ({ sid: pick(g.real, gr), text: t })));
+            const gAud = uniq([owner.id, ...g.real].filter(Boolean));
+            const lines = scrubLines(dated('G:' + g.key, pick(FLAVOR.group, gr).map(([, t]) => ({ sid: pick(g.real, gr), text: t }))), gAud);
             list.push({ ckey: 'G:' + g.key, kind: 'group', members: g.real, vibe: g.vibe || '', name: g.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true });
         }
         return list;
     }
-    function buildContacts(th, chats, ctx = null) {
+    function buildContacts(th, chats, ctx = null, lockOpts = null) {
+        const lo = lockOpts && typeof lockOpts === 'object' ? lockOpts : {};
         const owner = th.owner;
         const cm = (ctx && isPlain(ctx.contactsModel)) ? ctx.contactsModel : null;
         const hasCmItems = !!(cm && Array.isArray(cm.items));
@@ -892,7 +1099,7 @@ export function createEngine(story, opts = {}) {
             const ckey = g.ckey || (gObj && gObj.key ? 'G:' + gObj.key : (norm(g.name) ? 'G:' + norm(g.name) : ''));
             return { ...safeCopy(g), name: String(g.name), vibe: String(g.vibe || (gObj && gObj.vibe) || ''), count: gObj ? gObj.real.length : (g.count || members.length), members, ckey };
         };
-        const ids = uniq([...[...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})].filter(id => hasNum(owner, id)), ...(Array.isArray(th.chat.members) ? th.chat.members : []), ...chats.filter(c => c && c.cid).map(c => c.cid), ...extraIds])
+        const ids = uniq([...[...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})].filter(id => hasNum(owner, id)), ...(!lo.chatsLocked && th.chat && Array.isArray(th.chat.members) ? th.chat.members : []), ...chats.filter(c => c && c.cid).map(c => c.cid), ...extraIds])
             .filter(id => id && id !== owner.id && !SYSTEM_IDS.has(id) && !isBadKey(String(id)));
         return ids.map(id => charById(id))
             .filter(c => {
@@ -912,9 +1119,9 @@ export function createEngine(story, opts = {}) {
                     : String(meta.savedAs || (isPlain(owner.nick) && hasOwn(owner.nick, c.id) ? owner.nick[c.id] : '') || '');
                 const name = savedAs || dmTitle(owner, c);
                 if (HAS_SPOILER(c.name || '') || HAS_SPOILER(savedAs) || HAS_SPOILER(`${c.name || ''} ${savedAs}`) || HAS_SPOILER(name)) return null;
-                const sharedGroups = (mod && Array.isArray(mod.sharedGroups))
+                const sharedGroups = lo.chatsLocked ? [] : ((mod && Array.isArray(mod.sharedGroups))
                     ? mod.sharedGroups.map(enrichGroup).filter(Boolean)
-                    : GROUPS.filter(g => !g.hideFromMe && !g.hidden && g.set.has(owner.id) && g.set.has(c.id)).map(g => ({ name: g.name, vibe: g.vibe || '', count: g.real.length, members: [...g.real], ckey: 'G:' + g.key }));
+                    : GROUPS.filter(g => !g.hideFromMe && !g.hidden && g.set.has(owner.id) && g.set.has(c.id)).map(g => ({ name: g.name, vibe: g.vibe || '', count: g.real.length, members: [...g.real], ckey: 'G:' + g.key })));
                 const networks = hidden ? [] : ((mod && Array.isArray(mod.networks))
                     ? mod.networks.filter(n => typeof n === 'string' && !secretNets.has(n))
                     : (isPlain(c.networks) ? Object.keys(c.networks).filter(n => hasOwn(c.networks, n) && isVisibleNetMembership(c.networks[n]) && !secretNets.has(n)) : []));
@@ -937,8 +1144,8 @@ export function createEngine(story, opts = {}) {
                     address: pickField('address', c.address || c.area),
                     email: pickField('email', c.email),
                     networks, sharedGroups,
-                    sharedPhotos: (mod && Array.isArray(mod.sharedPhotos)) ? mod.sharedPhotos : [],
-                    recentCalls: (mod && Array.isArray(mod.recentCalls)) ? mod.recentCalls : [],
+                    sharedPhotos: (!lo.galleryLocked && mod && Array.isArray(mod.sharedPhotos)) ? mod.sharedPhotos : [],
+                    recentCalls: (!lo.phoneLocked && mod && Array.isArray(mod.recentCalls)) ? mod.recentCalls : [],
                 };
             })
             .filter(Boolean)
@@ -1064,8 +1271,22 @@ export function createEngine(story, opts = {}) {
     const countNewlines = str => { let n = 0; for (let i = 0; i < str.length; i++) if (str.charCodeAt(i) === 10) n++; return n; };
     function customAppDoc(app, ownerOrId, state, extraAllow = [], docOpts = {}) {
         const o = docOpts && typeof docOpts === 'object' ? docOpts : {};
-        const owner = typeof ownerOrId === 'string' ? charById(ownerOrId) : (ownerOrId || DEFAULT_CHAR);
-        const visChars = CHARACTERS.filter(c => c && (c.id === owner.id || (c.hideFromMe !== true && (c.kind !== 'mystery' || !!(c.mystery && c.mystery.revealed)))));
+        const rawOwnerId = typeof ownerOrId === 'string'
+            ? ownerOrId.trim()
+            : (ownerOrId && typeof ownerOrId === 'object' && typeof ownerOrId.id === 'string' ? ownerOrId.id.trim() : '');
+        const rawOwnerSlug = rawOwnerId ? slug(rawOwnerId) : '';
+        const rawOwnerOk = !!(rawOwnerId && !isBadKey(rawOwnerId) && !BAD_BOOT_KEYS.has(rawOwnerId)
+            && rawOwnerSlug && !isBadKey(rawOwnerSlug) && !BAD_BOOT_KEYS.has(rawOwnerSlug));
+        const hasRealUnknown = rawOwnerSlug === 'unknown' && CHARACTERS.some(c => c && c.id === 'unknown');
+        const owner = typeof ownerOrId === 'string'
+            ? ((rawOwnerOk && (rawOwnerSlug !== 'unknown' || hasRealUnknown)) ? charById(rawOwnerId) : DEFAULT_CHAR)
+            : ((ownerOrId && typeof ownerOrId === 'object') ? ownerOrId : DEFAULT_CHAR);
+        const ownerIdTrim = (owner && typeof owner.id === 'string') ? owner.id.trim() : '';
+        const isVirtualUnknown = ownerIdTrim.toLowerCase() === 'unknown' && (owner === DEFAULT_CHAR || owner.virtual === true || !CHARACTERS.some(c => c && c.id === 'unknown'));
+        const validOwnerId = (rawOwnerOk && owner !== DEFAULT_CHAR && !isVirtualUnknown
+            && ownerIdTrim && !isBadKey(ownerIdTrim) && !BAD_BOOT_KEYS.has(ownerIdTrim))
+            ? ownerIdTrim : '';
+        const visChars = CHARACTERS.filter(c => c && ((validOwnerId && c.id === validOwnerId) || (c.hideFromMe !== true && (c.kind !== 'mystery' || !!(c.mystery && c.mystery.revealed)))));
         const visIds = new Set(visChars.map(c => c.id));
         const secretChars = CHARACTERS.filter(sc => sc && sc.secret && !sc.secret.revealed && secNames(sc).length > 0);
         const leaksAnySecret = raw => !!raw && secretChars.some(sc => hasUnrevealedSecret(sc, raw));
@@ -1077,7 +1298,7 @@ export function createEngine(story, opts = {}) {
         const safeCharHandle = c => safeText(c.handle);
         const rawSched = Array.isArray(o.scheduled) ? o.scheduled : (story.appSchedule || []);
         const sched = rawSched
-            .filter(x => x && x.appId === app.id && x.owner === owner.id)
+            .filter(x => x && validOwnerId && x.appId === app.id && x.owner === validOwnerId)
             .map(x => ({
                 id: String(x.id || ''),
                 title: String(x.title || ''),
@@ -1106,9 +1327,39 @@ export function createEngine(story, opts = {}) {
             };
         }).filter(Boolean);
         const srcData = o.data !== undefined ? o.data : app.data;
-        const appData = (srcData && typeof srcData === 'object' && Array.isArray(srcData.orders))
-            ? Object.assign({}, srcData, { orders: srcData.orders.filter(ord => ord && (ord.by === owner.id || ord.owner === owner.id || ord.who === owner.id)) })
-            : (srcData && typeof srcData === 'object' ? srcData : {});
+        const hasOwnerField = rec => isPlain(rec) && ((rec.by != null && rec.by !== '') || (rec.owner != null && rec.owner !== '') || (rec.who != null && rec.who !== ''));
+        const ownedBy = (rec, oid) => {
+            if (!oid || !isPlain(rec)) return false;
+            if (rec.by != null && rec.by !== '') return rec.by === oid;
+            if (rec.owner != null && rec.owner !== '') return rec.owner === oid;
+            if (rec.who != null && rec.who !== '') return rec.who === oid;
+            return false;
+        };
+        let appData = {};
+        if (srcData && typeof srcData === 'object' && !Array.isArray(srcData)) {
+            appData = safeCopy(srcData);
+            if (hasOwn(srcData, 'orders')) {
+                appData.orders = (validOwnerId && Array.isArray(srcData.orders))
+                    ? srcData.orders.filter(ord => ownedBy(ord, validOwnerId)).map(x => safeCopy(x))
+                    : [];
+            }
+            if (hasOwn(srcData, 'bookings')) {
+                appData.bookings = (validOwnerId && Array.isArray(srcData.bookings))
+                    ? srcData.bookings.filter(b => ownedBy(b, validOwnerId)).map(x => safeCopy(x))
+                    : [];
+            }
+            if (hasOwn(srcData, 'logs')) {
+                appData.logs = (validOwnerId && Array.isArray(srcData.logs))
+                    ? srcData.logs.filter(l => isPlain(l) && (!hasOwnerField(l) || ownedBy(l, validOwnerId))).map(x => safeCopy(x))
+                    : [];
+            }
+            if (hasOwn(srcData, 'metersByOwner')) {
+                const mbo = srcData.metersByOwner;
+                appData.metersByOwner = (validOwnerId && isPlain(mbo) && hasOwn(mbo, validOwnerId) && isPlain(mbo[validOwnerId]))
+                    ? { [validOwnerId]: safeCopy(mbo[validOwnerId]) }
+                    : {};
+            }
+        }
         const names = Object.create(null);
         for (const c of visChars) {
             if (c.id && !BAD_BOOT_KEYS.has(c.id)) names[c.id] = safeCharName(c);
@@ -1236,8 +1487,11 @@ export function createEngine(story, opts = {}) {
         const safeJs = app.js ? escapeInlineJs(String(app.js).replace(/\r\n?/g, '\n')) : '';
         const shimFn = phxAppShim.toString().replace(/\r\n?/g, '\n');
         const bootJson = jsJson(boot);
-        const csp = `<meta http-equiv="Content-Security-Policy" content="${CUSTOM_APP_CSP}">`;
-        const makeHead = cfg => `<!doctype html><html><head><meta charset="utf-8">${csp}<style data-phx-design>${baseCss}</style><style>${safeCss}</style><script>${escapeInlineJs(`(${shimFn})(${bootJson},${jsJson(cfg)});`)}<\/script></head><body>\n`;
+        const efRaw = o.externalFonts ?? (story.look ? story.look.externalFonts : undefined) ?? story.externalFonts;
+        const useFonts = isExternalFontsEnabled(efRaw);
+        const csp = `<meta http-equiv="Content-Security-Policy" content="${useFonts ? CUSTOM_APP_CSP_FONTS : CUSTOM_APP_CSP}">`;
+        const fontLinks = useFonts ? GOOGLE_FONTS_LINK : '';
+        const makeHead = cfg => `<!doctype html><html><head><meta charset="utf-8">${csp}${fontLinks}<style data-phx-design>${baseCss}</style><style>${safeCss}</style><script>${escapeInlineJs(`(${shimFn})(${bootJson},${jsJson(cfg)});`)}<\/script></head><body>\n`;
         const htmlStartLine = 1 + countNewlines(makeHead(shimCfg));
         const jsStartLine = safeJs ? (htmlStartLine + countNewlines(`${safeHtml}<script>\n`)) : 0;
         shimCfg.htmlStartLine = htmlStartLine;
@@ -1250,7 +1504,7 @@ export function createEngine(story, opts = {}) {
         if (isPlain(it)) o = liftPhoto(safeCopy(it));
         else if (it && typeof it === 'object' && !Array.isArray(it)) o = {};
         else { const arr = Array.isArray(it) ? it : [it]; o = {}; keys.forEach((k, i) => { if (arr[i] != null) o[k] = arr[i]; }); }
-        if (o && o.img && isNeverFor(o.img, CUR_VIEWER)) delete o.img;
+        if (o && o.img && isNeverFor(o.img, CUR_VIEWER)) { delete o.img; delete o.callback; delete o.throwback; }
         return o;
     };
     const hueOf = s => parseInt(hash32(s).slice(0, 4), 16) % 360;
@@ -1306,7 +1560,29 @@ export function createEngine(story, opts = {}) {
         gallery: renderGalleryApp,
         login: renderWorkApp,
         phone: renderPhoneApp,
+        wallet: renderWalletApp,
+        maps: renderMapsApp,
+        voicememos: renderVoiceMemosApp,
+        music: renderMusicApp,
+        clock: renderClockApp,
     });
+    const EXTRA_APP_TYPES = new Set(['wallet', 'maps', 'voicememos', 'music', 'clock']);
+    const DEFER_EMPTY_TYPES = new Set(['news', 'feed', 'board', 'social', 'forum', 'mail', 'browser', 'notes', 'login', 'phone', 'gallery']);
+    // Kept in sync with notifications.js (which imports engine.js, so cannot be imported here).
+    const DETAIL_SUFFIX_RE = /-(?:t-\d+|b-\d+|u-\d+|s-\d+|d-\d+|c-\d+|p-\d+|m-\d+|e-\d+|a-\d+|tx-\d+|pl-\d+|st-\d+|cd-\d+|me|new|compose|reader|detail|\d+)$/;
+    const EXTRA_APP_SCREEN_RE = /^(?:(wallet)-(?:send|transfer|passes|inventory)|(maps)-(?:pins|places)|(voicememos)-player|(music)-(?:player|radio|podcasts|playlists)|(clock)-(?:alarms|zones|countdowns))$/;
+    const EXTRA_APP_SUBS = Object.freeze({
+        wallet: /^(?:send|transfer|passes|inventory)$/,
+        maps: /^(?:pins|places)$/,
+        voicememos: /^player$/,
+        music: /^(?:player|radio|podcasts|playlists)$/,
+        clock: /^(?:alarms|zones|countdowns)$/,
+    });
+    const stripScreenSuffix = k => {
+        const em = EXTRA_APP_SCREEN_RE.exec(k);
+        if (em) return em[1] || em[2] || em[3] || em[4] || em[5] || k;
+        return k.replace(DETAIL_SUFFIX_RE, '');
+    };
     function renderApp(app, th, rnd, socials, extraFeeds, ctx, shared = {}) {
         const owner = th.owner, A = app.id, appCol = safeColor(app.color, '#4aa3ff');
         const accent = accentStyle(app.custom ? appCol : appAccentColor(app, '#4aa3ff'), '#4aa3ff', app.type || 'feed');
@@ -1319,13 +1595,19 @@ export function createEngine(story, opts = {}) {
         const bar = `<div class="qt-appbar glass" style="${accent}"><span data-go="back">‹</span><span class="qx-appic" style="background:${appCol}">${renderAppIconHtml(app, iconUrlOf(app))}</span><b>${esc(app.label)}</b>${app.custom ? '<small>✨</small>' : ''}</div>`;
         const wrap = (body, extra) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(A)}"${variant ? ` data-variant="${esc(variant)}"` : ''} style="${accent}">${bar}<div class="qt-pane" style="padding:0">${body}</div></div>${extra || ''}`;
         const search = (ph) => `<div class="qx-search">⌕<input data-filter placeholder="${esc(ph)}"></div>`;
+        if (typeof shared.isSnoopLocked === 'function' && shared.isSnoopLocked(app)) {
+            const gateAppId = (typeof shared.snoopLockKey === 'function' && shared.snoopLockKey(app)) || A;
+            return `<div class="qt-screen ${CUR_SKIN || 'qx'}" data-screen="${esc(A)}" data-snoop-locked="1" style="${accent}">${bar}<div class="qt-pane" style="padding:0">${renderSnoopLockedGate({ appId: gateAppId, label: app.label, snoop: shared.snoop, interactive: !!ctx.interactive, hasSpoiler: HAS_SPOILER })}</div></div>`;
+        }
         if (app.custom) {
             const allowList = typeof ctx.allowedAppImgs === 'function' ? ctx.allowedAppImgs(app.id) : ctx.allowedAppImgs;
             const allowAvatars = typeof ctx.allowAppAvatars === 'function' ? ctx.allowAppAvatars(app.id) : (ctx.allowAppAvatars !== false);
             const appFeed = (extraFeeds && !BAD_BOOT_KEYS.has(app.id) && !isBadKey(app.id) && Object.prototype.hasOwnProperty.call(extraFeeds, app.id) && Array.isArray(extraFeeds[app.id])) ? extraFeeds[app.id] : [];
             const appSt = (ctx.appState && typeof ctx.appState === 'object' && !BAD_BOOT_KEYS.has(app.id) && !isBadKey(app.id) && hasOwn(ctx.appState, app.id)) ? ctx.appState[app.id] : undefined;
-            const built = customAppDoc(app, owner, appSt, allowList, { registeredNamespaces: ctx.registeredNamespaces, allowAvatars, feed: appFeed, theme: CUR_RES_THEME });
-            return `<div class="qt-screen" data-screen="${esc(A)}">${bar}<div class="qt-pane qt-pane--app"><iframe class="qt-appframe" sandbox="allow-scripts" data-appid="${esc(A)}" data-allow-imgs="${esc(JSON.stringify(built.allowImgs))}" data-avatar-imgs="${esc(JSON.stringify(built.avatarImgs || []))}" srcdoc="${esc(built.doc)}"></iframe></div></div>`;
+            const built = customAppDoc(app, owner, appSt, allowList, { registeredNamespaces: ctx.registeredNamespaces, allowAvatars, feed: appFeed, theme: CUR_RES_THEME, externalFonts: ctx.externalFonts });
+            const isEager = !shared.isLocked && (ctx.eagerCustomApps === true || shared.activeScreen === A);
+            const docAttr = isEager ? 'srcdoc' : 'data-lazy-srcdoc';
+            return `<div class="qt-screen${(!shared.isLocked && shared.activeScreen === A) ? ' is-active' : ''}" data-screen="${esc(A)}">${bar}<div class="qt-pane qt-pane--app"><iframe class="qt-appframe" sandbox="allow-scripts" data-appid="${esc(A)}" data-allow-imgs="${esc(JSON.stringify(built.allowImgs))}" data-avatar-imgs="${esc(JSON.stringify(built.avatarImgs || []))}" ${docAttr}="${esc(built.doc)}"></iframe></div></div>`;
         }
         const { items, fresh } = feedItems(app, th, rnd, extraFeeds);
         const hint = t => `<div class="qt-hint">${t}</div>`;
@@ -1334,21 +1616,31 @@ export function createEngine(story, opts = {}) {
         if (fn) {
             const relLabel = cid => { const r = (owner.rel && hasOwn(owner.rel, cid) && owner.rel[cid]) || ''; return (r && hasOwn(REL_LABEL, r)) ? REL_LABEL[r] : r; };
             return fn({
-                app, th, rnd, socials, extraFeeds, ctx, story, W, owner,
+                app, th, rnd, socials, extraFeeds, ctx, story: shared.story || story, W, owner,
                 theme: CUR_THEME, variant, accent, items, fresh,
                 contacts: shared.contacts || buildContacts(th, [], ctx),
+                groups: shared.groups || GROUPS,
+                blockedSet: shared.blockedSet || null,
+                snoop: shared.snoop || null,
+                isSnoopLocked: shared.isSnoopLocked || null,
+                callbackBadge: CUR_CB_BADGE,
                 allApps: shared.allApps || APPS,
                 device: shared.device || null,
                 isLocked: !!shared.isLocked,
                 wrap, detailScreen, search, hint, T,
                 appLabel: (id, fb) => (CUR_APP_LABEL ? CUR_APP_LABEL(id, fb) : fb),
-                asObj, imgStyle, photoUrl, photoUrls, isNeverFor, canSee: CAN_SEE, hasSpoiler: HAS_SPOILER,
+                asObj, imgStyle, photoUrl, photoUrls, callbackUrls, isNeverFor, canSee: CAN_SEE, hasSpoiler: HAS_SPOILER,
                 ava, avatarUrl, charById, dmTitle, getCharPublic, getCharPublicKnown,
                 applyEmoji, seeded, dateLabel, socialPeople, forumFavsFor, relLabel,
             });
         }
         if (app.type === 'settings') {
-            return wrap(renderSettingsApp({ owner, avatarHtml: ava(owner, 'qt-li-ava'), model: ctx.settingsModel, carrier: (CUR_THEME && CUR_THEME.carrier) || W.networkName }));
+            let sBody = renderSettingsApp({ owner, avatarHtml: ava(owner, 'qt-li-ava'), model: ctx.settingsModel, carrier: (CUR_THEME && CUR_THEME.carrier) || W.networkName });
+            if (!shared.snooping && Array.isArray(ctx.snoopLog) && ctx.snoopLog.length > 0) {
+                const logHtml = renderSnoopLogSection(ctx.snoopLog, { clock: story.clock || {}, charById, hasSpoiler: HAS_SPOILER });
+                if (logHtml) sBody = sBody.endsWith('</div>') ? (sBody.slice(0, -6) + logHtml + '</div>') : (sBody + logHtml);
+            }
+            return wrap(sBody);
         }
         const defRows = (Array.isArray(items) ? items : []).map((n, i) => {
             if (!isValidFeedRaw(n) || (isPlain(n) && isHiddenItem(n, { checkLocked: true, checkDeleted: true }))) return '';
@@ -1397,8 +1689,16 @@ export function createEngine(story, opts = {}) {
             active0.delete('DEAD');
             if (bat > 15 && !thLow) active0.delete('LOWBATT');
         }
+        const snoop = (isPlain(ctx.snoop) && ctx.snoop.active === true) ? ctx.snoop : null;
+        const snooping = ctx.snooping === true || !!snoop;
+        if (snoop && snoop.unlockedDevice !== true && !ctx.bypassLock) active0.add('LOCK');
         if (ctx.bypassLock) active0.delete('LOCK');
-        const prevViewer = CUR_VIEWER, prevTheme = CUR_THEME, prevResTheme = CUR_RES_THEME, prevAppLabel = CUR_APP_LABEL, prevCkey = CUR_CKEY, prevMembers = CUR_MEMBERS, prevReacts = CUR_REACTS, prevInter = CUR_INTERACTIVE, prevThBank = CUR_TH_EMOJI_BANK, prevThSeed = CUR_TH_SEED;
+        const viewerIdRaw = (snoop && typeof snoop.viewerId === 'string') ? snoop.viewerId.trim() : '';
+        const snoopViewerId = (viewerIdRaw && !isBadKey(viewerIdRaw)) ? (slug(viewerIdRaw) || viewerIdRaw) : '';
+        const prevViewer = CUR_VIEWER, prevSnoopViewer = CUR_SNOOP_VIEWER, prevNever = CUR_NEVER, prevTheme = CUR_THEME, prevResTheme = CUR_RES_THEME, prevAppLabel = CUR_APP_LABEL, prevCkey = CUR_CKEY, prevMembers = CUR_MEMBERS, prevReacts = CUR_REACTS, prevInter = CUR_INTERACTIVE, prevCbBadge = CUR_CB_BADGE, prevThBank = CUR_TH_EMOJI_BANK, prevThSeed = CUR_TH_SEED;
+        CUR_CB_BADGE = ctx.callbackBadge !== undefined ? ctx.callbackBadge !== false : (story.callbackBadge !== false && !(isPlain(story.photoCallbacks) && story.photoCallbacks.badge === false));
+        CUR_NEVER = buildNeverMap(story.photoNever);
+        CUR_SNOOP_VIEWER = snoopViewerId;
         CUR_VIEWER = owner.id || null; CUR_THEME = thTheme; CUR_RES_THEME = resTheme; CUR_CKEY = th.ckey || ''; CUR_MEMBERS = uniq([owner.id, ...((th.chat && Array.isArray(th.chat.members)) ? th.chat.members : [])].filter(Boolean)); CUR_REACTS = (isPlain(ctx.interactions) && isPlain(ctx.interactions.reactions)) ? ctx.interactions.reactions : null; CUR_INTERACTIVE = !!ctx.interactive; CUR_TH_EMOJI_BANK = typeof th._emojiBank === 'string' ? th._emojiBank : ''; CUR_TH_SEED = String(th.seed || ''); CUR_APP = ''; CUR_TOKENS = [isNight ? 'night' : 'day', ...[...active0].map(x => String(x).toLowerCase()), ...(Array.isArray(ctx.tokens) ? ctx.tokens : []).map(x => String(x).toLowerCase())];
         try {
         const isLightThemed = !!(resTheme.surfaceOverridden && thTheme.surfaceMode === 'light');
@@ -1419,15 +1719,56 @@ export function createEngine(story, opts = {}) {
         const headerTime = formatThemeTime(headerTimeRaw, thTheme);
         const active = new Set(active0);
         const isLocked = active.has('LOCK');
-        const passLocked = isLocked && !!device.passcode;
+        const passLocked = isLocked && (!!device.passcode || !!(snoop && snoop.hasPasscode === true));
+        const rawHidden = new Set(Array.isArray(ctx.hiddenApps) ? ctx.hiddenApps : (ctx.hiddenApps instanceof Set ? ctx.hiddenApps : []));
+        const hidden = new Set(rawHidden);
+        const hasCtxOptIn = isPlain(ctx.optInApps) || (isPlain(ctx.extraApps) && isPlain(ctx.extraApps.enabled));
+        const rawOptIn = isPlain(ctx.optInApps)
+            ? (isPlain(ctx.optInApps.enabled) ? ctx.optInApps.enabled : ctx.optInApps)
+            : (isPlain(ctx.extraApps) && isPlain(ctx.extraApps.enabled)
+                ? ctx.extraApps.enabled
+                : (isPlain(story.optInApps) ? (isPlain(story.optInApps.enabled) ? story.optInApps.enabled : story.optInApps) : null));
+        const ownerApps = (ctx.customApps || []).filter(a => a && a.id).map(a => (a.html || a.js) ? Object.assign({ icon: '✨', color: '#8b5cf6' }, a, { custom: true, id: 'x-' + slug(a.id) }) : Object.assign({ icon: '📱', color: '#64748b', type: 'feed' }, a, { id: slug(a.id) })).filter(a => !APPS.some(b => b.id === a.id));
+        const disabledOptIn = new Set();
+        const disabledOptInType = new Map();
+        for (const id of EXTRA_APP_TYPES) {
+            if (rawHidden.has(id)) { disabledOptIn.add(id); disabledOptInType.set(id, id); continue; }
+            if (rawOptIn) {
+                if (hasCtxOptIn) {
+                    if (!hasOwn(rawOptIn, id) || rawOptIn[id] !== true) { disabledOptIn.add(id); disabledOptInType.set(id, id); }
+                } else if (hasOwn(rawOptIn, id) && rawOptIn[id] !== true) {
+                    const hasPhoneModel = isPlain(ctx.extraApps) && hasOwn(ctx.extraApps, id) && isPlain(ctx.extraApps[id]);
+                    if (!hasPhoneModel) { disabledOptIn.add(id); disabledOptInType.set(id, id); }
+                }
+            }
+        }
+        for (const a of [...APPS, ...ownerApps]) {
+            if (!a || a.custom === true) continue;
+            const tp = a.type ? String(a.type).trim().toLowerCase() : '';
+            if (!EXTRA_APP_TYPES.has(tp)) continue;
+            const aid = a.id ? String(a.id).trim().toLowerCase() : '';
+            if (aid && (disabledOptIn.has(tp) || rawHidden.has(a.id) || rawHidden.has(aid))) {
+                disabledOptIn.add(aid);
+                disabledOptInType.set(aid, tp);
+            }
+        }
+        for (const id of disabledOptIn) hidden.add(id);
+        const isDisabledOptInObj = x => {
+            if (!disabledOptIn.size || !x || x.custom === true) return false;
+            const aid = x.id ? String(x.id).trim().toLowerCase() : '';
+            const atp = x.type ? String(x.type).trim().toLowerCase() : '';
+            return !!(aid && disabledOptIn.has(aid)) || !!(atp && disabledOptIn.has(atp));
+        };
+        const viewerChar = viewerIdRaw ? getCharPublicKnown(viewerIdRaw) : null;
+        const viewerName = viewerChar ? (viewerChar.handle || viewerChar.name || viewerIdRaw) : viewerIdRaw;
+        const strictDefer = !ctx.interactive && ctx.deferHidden === true;
+        const softDefer = !ctx.interactive && ctx.deferHidden !== false;
         ctx._isLocked = isLocked;
         const chat = th.chat;
         const carrier = thTheme.carrier || W.networkName || 'Net';
-        const ownerApps = (ctx.customApps || []).filter(a => a && a.id).map(a => (a.html || a.js) ? Object.assign({ icon: '✨', color: '#8b5cf6' }, a, { custom: true, id: 'x-' + slug(a.id) }) : Object.assign({ icon: '📱', color: '#64748b', type: 'feed' }, a, { id: slug(a.id) })).filter(a => !APPS.some(b => b.id === a.id));
-        const hidden = new Set(ctx.hiddenApps || []);
         const allApps0 = [
-            ...APPS.filter(a => !hidden.has(a.id) && a.type !== 'plot' && a.id !== 'phxplot'),
-            ...ownerApps.filter(a => !hidden.has(a.id) && a.type !== 'plot' && a.id !== 'phxplot'),
+            ...APPS.filter(a => !(a.custom === true ? rawHidden.has(a.id) : hidden.has(a.id)) && !isDisabledOptInObj(a) && a.type !== 'plot' && a.id !== 'phxplot'),
+            ...ownerApps.filter(a => !(a.custom === true ? rawHidden.has(a.id) : hidden.has(a.id)) && !isDisabledOptInObj(a) && a.type !== 'plot' && a.id !== 'phxplot'),
             ...(!APPS.some(a => a.type === 'camera') && !hidden.has('camera') && !ownerApps.some(a => a.id === 'camera') ? [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }] : []),
             ...(!passLocked && ctx.settingsModel && !APPS.some(a => a.type === 'settings') && !hidden.has('phxsettings') ? [{ id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#636366', type: 'settings' }] : []),
         ];
@@ -1441,10 +1782,97 @@ export function createEngine(story, opts = {}) {
             return Object.assign({}, a, patch, { base });
         });
         const allApps = allAppsSkinned.filter(a => a.hidden !== true);
+        const appById = new Map();
+        const enabledAppIds = new Set();
+        for (const a of allAppsSkinned) {
+            const aid = a && a.id ? String(a.id).trim() : '';
+            if (!aid) continue;
+            const low = aid.toLowerCase();
+            appById.set(aid, a);
+            if (!appById.has(low)) appById.set(low, a);
+            enabledAppIds.add(low);
+        }
+        const isDisabledOptIn = x => {
+            if (!disabledOptIn.size || !x) return false;
+            if (typeof x === 'string') {
+                const k = x.trim().toLowerCase();
+                if (!k || enabledAppIds.has(k)) return false;
+                if (disabledOptIn.has(k)) return true;
+                const base = stripScreenSuffix(k);
+                if (base !== k && !enabledAppIds.has(base) && disabledOptIn.has(base)) return true;
+                const dash = k.lastIndexOf('-');
+                if (dash > 0) {
+                    const pre = k.slice(0, dash), suf = k.slice(dash + 1);
+                    const tp = disabledOptInType.get(pre);
+                    if (tp && hasOwn(EXTRA_APP_SUBS, tp) && EXTRA_APP_SUBS[tp].test(suf) && !enabledAppIds.has(pre)) return true;
+                }
+                return false;
+            }
+            return isDisabledOptInObj(x);
+        };
+        const rawStart = (typeof ctx.startScreen === 'string' && ctx.startScreen.trim()) ? ctx.startScreen.trim() : '';
+        const safeStart = (rawStart && isDisabledOptIn(rawStart)) ? 'apps' : rawStart;
+        const activeScreen = isLocked ? 'lock' : (safeStart || 'chat');
+        const rawLockedApps = snoop
+            ? (Array.isArray(snoop.stillLockedApps) ? snoop.stillLockedApps : [])
+            : (snooping && Array.isArray(device.lockedApps) ? device.lockedApps : []);
+        const snoopLockedSet = new Set(rawLockedApps.filter(x => typeof x === 'string').map(x => x.trim()).filter(Boolean));
+        const directLockKey = k => {
+            if (!k) return '';
+            if (snoopLockedSet.has(k)) return k;
+            if (k === 'chat' && snoopLockedSet.has('chats')) return 'chats';
+            if (k === 'chats' && snoopLockedSet.has('chat')) return 'chat';
+            if (k === 'phxclues' && snoopLockedSet.has('clues')) return 'clues';
+            if (k === 'clues' && snoopLockedSet.has('phxclues')) return 'phxclues';
+            return '';
+        };
+        const snoopLockKey = x => {
+            if (!snoopLockedSet.size || !x) return '';
+            if (typeof x === 'string') {
+                const k = x.trim();
+                if (!k) return '';
+                const d0 = directLockKey(k);
+                if (d0) return d0;
+                const kl = k.toLowerCase();
+                let base = k;
+                if (kl === 'chat' || kl === 'chats' || kl === 'chats-new' || /^convo-\d+$/.test(kl)) base = 'chats';
+                else if (kl === 'contacts' || kl === 'contact-new' || /^contact-(?:c-)?\d+$/.test(kl)) base = 'contacts';
+                else if (kl === 'phxclues') base = 'clues';
+                else if (!appById.has(k) && !appById.has(kl)) {
+                    const stripped = stripScreenSuffix(kl);
+                    if (stripped !== kl) {
+                        base = k.slice(0, stripped.length);
+                    } else {
+                        const dash = kl.lastIndexOf('-');
+                        if (dash > 0) {
+                            const pre = k.slice(0, dash);
+                            const pa = appById.get(pre) || appById.get(pre.toLowerCase());
+                            const ptp = pa && pa.type ? String(pa.type).trim().toLowerCase() : '';
+                            if (ptp && hasOwn(EXTRA_APP_SUBS, ptp) && EXTRA_APP_SUBS[ptp].test(kl.slice(dash + 1))) base = pre;
+                        }
+                    }
+                }
+                const bl = base.toLowerCase();
+                const d1 = directLockKey(base) || (bl !== base ? directLockKey(bl) : '');
+                if (d1) return d1;
+                const hit = appById.get(k) || appById.get(kl) || appById.get(base) || appById.get(bl);
+                if (hit) {
+                    return directLockKey(hit.id ? String(hit.id).trim() : '') || directLockKey(hit.type ? String(hit.type).trim() : '');
+                }
+                for (const a of allAppsSkinned) {
+                    if (!a || a.custom === true || !a.type || String(a.type).trim().toLowerCase() !== bl) continue;
+                    const ak = directLockKey(a.id ? String(a.id).trim() : '');
+                    if (ak) return ak;
+                }
+                return '';
+            }
+            return directLockKey(x.id ? String(x.id).trim() : '') || directLockKey(x.type ? String(x.type).trim() : '');
+        };
+        const isSnoopLocked = x => !!snoopLockKey(x);
         const appLabel = (id, d) => resolveAppLabel(id, thTheme, allAppsSkinned, d);
         CUR_APP_LABEL = appLabel;
-        const chatsApp = allAppsSkinned.find(a => a.id === 'chats' || a.type === 'chats');
-        const contactsApp = allAppsSkinned.find(a => a.id === 'contacts' || a.type === 'contacts');
+        const chatsApp = allAppsSkinned.find(a => !a.custom && (a.id === 'chats' || a.type === 'chats'));
+        const contactsApp = allAppsSkinned.find(a => !a.custom && (a.id === 'contacts' || a.type === 'contacts'));
         const chatsRenamed = !!((SK.chats && SK.chats.label) || (chatsApp && SK[chatsApp.id] && SK[chatsApp.id].label) || (chatsApp && chatsApp.label && chatsApp.label !== 'Messages'));
         const dmBrand = chatsRenamed ? appLabel('chats', 'Messages') : (W.chatAppName || appLabel('chats', 'Messages'));
         const chatsAccent = accentStyle(appAccentColor(chatsApp, '#34c759', resTheme), '#34c759', 'chats', resTheme);
@@ -1473,6 +1901,7 @@ export function createEngine(story, opts = {}) {
             const b = anchor.get(i);
             if (b) { chunks.push({ html: renderTxtt(ownerKey, b, msgs), txtt: true }); rendered.add(b.id); }
             if (member.has(i) || !isPlain(msgs[i]) || !isPlain(msgs[i].cfg)) continue;
+            if (msgs[i].kind === 'event' && msgs[i].ev === 'ALERT' && msgs[i].alert && (isDisabledOptIn(msgs[i].alert.app) || isSnoopLocked(msgs[i].alert.app))) continue;
             chunks.push({ html: renderMessage(ownerKey, msgs[i], metaFor(i)), side: sideOf(msgs[i]), buzz: msgs[i].cfg.key !== ownerKey });
         }
         th.txBlocks.forEach(b => { if (!rendered.has(b.id)) chunks.push({ html: renderTxtt(ownerKey, b, msgs), txtt: true }); });
@@ -1483,7 +1912,8 @@ export function createEngine(story, opts = {}) {
         const stampRow = st => { if (!st || st === lastStamp) return ''; lastStamp = st; return `<div class="qt-divider qt-daystamp">${esc(st)}</div>`; };
         const safePrior = ctx.prior.filter(isPlain);
         const priorHtml = safePrior.map(l => {
-            const pb = renderInlineMessageBody(l.text, inlineHelpersFor(l.sid));
+            const pTxt = typeof l.text === 'string' ? scrubNeverText(l.text, CUR_MEMBERS) : l.text;
+            const pb = renderInlineMessageBody(pTxt, inlineHelpersFor(l.sid));
             return stampRow(l.stamp) + (pb.kind === 'unsent' ? sysRow(pb.html) : bubbleRow(ownerKey, { cfg: charById(l.sid), time: l.time }, pb.html, ['qt-bubble--old', pb.cls].filter(Boolean).join(' ')));
         }).join('');
         const hasDayEv = msgs.some(m => isPlain(m) && m.kind === 'event' && m.ev === 'DAY');
@@ -1499,18 +1929,192 @@ export function createEngine(story, opts = {}) {
         const fxTokens = ctx.noFx ? '' : [...active].filter(m => FX_TAGS.includes(m)).join(' ');
 
         const blockedSet = new Set(device.blocked || []);
-        const chats = buildChatList(th, ctx);
-        const contacts = passLocked ? [] : buildContacts(th, chats, ctx);
+        const chatsLockKey = snoopLockKey(chatsApp || 'chats') || snoopLockKey('chats') || snoopLockKey('chat');
+        const contactsLockKey = snoopLockKey(contactsApp || 'contacts') || snoopLockKey('contacts');
+        const cluesLockKey = snoopLockKey('clues');
+        const chatsLocked = !!chatsLockKey;
+        const contactsLocked = !!contactsLockKey;
+        const cluesLocked = !!cluesLockKey;
+        const typeLocked = tp => isSnoopLocked(tp) || allAppsSkinned.some(a => !a.custom && a.type === tp && isSnoopLocked(a));
+        const notesLocked = typeLocked('notes');
+        const galleryLocked = typeLocked('gallery');
+        const weatherLocked = typeLocked('weather');
+        const calLocked = typeLocked('calendar');
+        const musicLocked = typeLocked('music');
+        const phoneLocked = typeLocked('phone');
+        const mailLocked = typeLocked('mail');
+        const workLocked = typeLocked('login') || isSnoopLocked('work');
+        const socialLocked = typeLocked('social');
+        const forumLocked = typeLocked('forum');
+        const newsLocked = typeLocked('news');
+        const jobsLocked = typeLocked('board') || isSnoopLocked('jobs');
+        const browserLocked = typeLocked('browser');
+        const stripScopedPrefix = (val, pre) => {
+            if (Array.isArray(val)) return val.filter(k => typeof k !== 'string' || !k.startsWith(pre));
+            if (!isPlain(val)) return val;
+            const out = {};
+            for (const k of Object.keys(val)) if (!k.startsWith(pre)) out[k] = val[k];
+            return out;
+        };
+        const collectPhotoKeys = (...lists) => {
+            const out = new Set();
+            for (const list of lists) {
+                if (!Array.isArray(list)) continue;
+                for (const x of list) {
+                    if (typeof x === 'string' && x.trim()) out.add(x.trim());
+                    else if (isPlain(x)) {
+                        for (const k of [x.id, x.img, x.key, x.assetId]) {
+                            if (typeof k === 'string' && k.trim()) out.add(k.trim());
+                            else if (typeof k === 'number' && Number.isFinite(k)) out.add(String(k));
+                        }
+                    }
+                }
+            }
+            return [...out];
+        };
+        let safeContactsModel = ctx.contactsModel;
+        if (contactsLocked) {
+            safeContactsModel = null;
+        } else if ((chatsLocked || galleryLocked || phoneLocked) && isPlain(ctx.contactsModel)) {
+            safeContactsModel = {
+                ...ctx.contactsModel,
+                ...(Array.isArray(ctx.contactsModel.items) ? {
+                    items: ctx.contactsModel.items.map(it => isPlain(it) ? {
+                        ...it,
+                        ...(chatsLocked ? { sharedGroups: [] } : {}),
+                        ...(galleryLocked ? { sharedPhotos: [] } : {}),
+                        ...(phoneLocked ? { recentCalls: [] } : {}),
+                    } : it),
+                } : {}),
+            };
+        }
+        let safeInter = ctx.interactions;
+        if (snoopLockedSet.size && (isPlain(ctx.interactions) || (galleryLocked && isPlain(ctx.photoAlbums)))) {
+            safeInter = isPlain(ctx.interactions) ? { ...ctx.interactions } : {};
+            if (galleryLocked) {
+                const prevP = isPlain(safeInter.photos) ? safeInter.photos : null;
+                const prevA = isPlain(ctx.photoAlbums) ? ctx.photoAlbums : null;
+                safeInter.photos = {
+                    favorites: [],
+                    hidden: collectPhotoKeys(prevP && prevP.hidden, prevA && prevA.hidden),
+                    deleted: collectPhotoKeys(prevP && prevP.deleted, prevA && prevA.deleted),
+                    purged: collectPhotoKeys(prevP && prevP.purged),
+                    captions: {},
+                };
+            }
+            if (notesLocked) safeInter.notes = { items: [], deleted: [] };
+            if (contactsLocked) { safeInter.contacts = {}; safeInter.customContacts = []; }
+            if (phoneLocked) {
+                safeInter.voicemails = []; safeInter.deletedVoicemails = [];
+                safeInter.callLogs = []; safeInter.discoveredHotlines = [];
+                safeInter.read = stripScopedPrefix(safeInter.read, 'voicemail:');
+            }
+            if (chatsLocked) { safeInter.chats = {}; safeInter.reactions = {}; }
+            if (mailLocked) {
+                safeInter.mail = { meta: {}, drafts: [], sent: [], replyTo: {}, unsubscribed: [] };
+                safeInter.read = stripScopedPrefix(safeInter.read, 'mail:');
+            }
+            if (workLocked) {
+                safeInter.work = { signedIn: false, signedInAt: null, tasks: [], taskDone: {}, shifts: [] };
+                safeInter.read = stripScopedPrefix(safeInter.read, 'work:');
+            }
+            if (socialLocked) {
+                safeInter.mutedAuthors = []; safeInter.pinnedPosts = []; safeInter.reportedPosts = [];
+                safeInter.likes = stripScopedPrefix(safeInter.likes, 'social:');
+                safeInter.follows = stripScopedPrefix(safeInter.follows, 'social:');
+                safeInter.saves = stripScopedPrefix(safeInter.saves, 'social:');
+            }
+            if (forumLocked) { safeInter.votes = {}; safeInter.saves = stripScopedPrefix(safeInter.saves, 'forum:'); }
+            if (newsLocked) safeInter.saves = stripScopedPrefix(safeInter.saves, 'news:');
+            if (jobsLocked) safeInter.jobs = {};
+            if (browserLocked) safeInter.browser = { bookmarks: [], tabs: [], history: [], incognito: false };
+            if (weatherLocked) { safeInter.weatherUnit = ''; safeInter.weatherArea = ''; }
+        }
+        let safeExtraApps = ctx.extraApps;
+        if (snoopLockedSet.size && isPlain(ctx.extraApps)) {
+            let eaCopy = null;
+            const mutEa = () => { if (!eaCopy) eaCopy = { ...ctx.extraApps }; return eaCopy; };
+            for (const tp of EXTRA_APP_TYPES) {
+                if (typeLocked(tp) && hasOwn(ctx.extraApps, tp)) mutEa()[tp] = { locked: true, appId: snoopLockKey(tp) || tp };
+            }
+            if (calLocked && !typeLocked('clock') && isPlain(ctx.extraApps.clock) && Array.isArray(ctx.extraApps.clock.countdowns)) {
+                mutEa().clock = { ...ctx.extraApps.clock, countdowns: ctx.extraApps.clock.countdowns.filter(c => !isPlain(c) || (typeof c.source === 'string' ? c.source.trim().toLowerCase() : '') !== 'calendar') };
+            }
+            if (chatsLocked && !typeLocked('maps') && isPlain(ctx.extraApps.maps) && Array.isArray(ctx.extraApps.maps.places)) {
+                mutEa().maps = { ...ctx.extraApps.maps, places: ctx.extraApps.maps.places.filter(p => !isPlain(p) || (typeof p.source === 'string' ? p.source.trim().toLowerCase() : '') !== 'chat') };
+            }
+            if (eaCopy) safeExtraApps = eaCopy;
+        }
+        let safeAppData = ctx.appData;
+        if (snoopLockedSet.size && isPlain(ctx.appData)) {
+            safeAppData = {
+                ...ctx.appData,
+                ...(safeInter !== ctx.interactions ? { interactions: safeInter } : {}),
+                ...(galleryLocked ? { photoAlbums: null } : {}),
+                ...(notesLocked ? { notes: null } : {}),
+                ...(calLocked ? { calendarItems: [] } : {}),
+                ...(weatherLocked ? { weather: null } : {}),
+                ...(phoneLocked ? { hotlines: [], activeCall: null } : {}),
+                ...(safeContactsModel !== ctx.contactsModel ? { contacts: safeContactsModel } : {}),
+                ...(mailLocked ? { mail: null } : {}),
+                ...(workLocked ? { work: null } : {}),
+                ...(socialLocked ? { socialStories: [] } : {}),
+                ...(cluesLocked ? { clues: [] } : {}),
+                ...(safeExtraApps !== ctx.extraApps ? { extraApps: safeExtraApps } : {}),
+            };
+        }
+        const safeCtx = (snoopLockedSet.size || ctx.startScreen !== safeStart)
+            ? {
+                ...ctx,
+                startScreen: safeStart,
+                ...(galleryLocked ? { photoRoll: [], photoAlbums: null } : {}),
+                ...(notesLocked ? { notesModel: null } : {}),
+                ...(calLocked ? { calendarItems: [], calendarModel: null } : {}),
+                ...(weatherLocked ? { weatherModel: null } : {}),
+                ...(phoneLocked ? { phoneModel: null, hotlines: [] } : {}),
+                ...(chatsLocked ? { history: [], prior: [] } : {}),
+                ...(safeContactsModel !== ctx.contactsModel ? { contactsModel: safeContactsModel } : {}),
+                ...(mailLocked ? { mailModel: null } : {}),
+                ...(workLocked ? { workModel: null } : {}),
+                ...(socialLocked ? { socialStories: [] } : {}),
+                ...(browserLocked ? { browserModel: null } : {}),
+                ...(cluesLocked ? { clues: [] } : {}),
+                ...(safeInter !== ctx.interactions ? { interactions: safeInter } : {}),
+                ...(safeExtraApps !== ctx.extraApps ? { extraApps: safeExtraApps } : {}),
+                ...(safeAppData !== ctx.appData ? { appData: safeAppData } : {}),
+            }
+            : ctx;
+        const homeStory = isPlain(ctx.weatherModel) ? { ...story, weather: ctx.weatherModel } : story;
+        const safeHomeStory = snoopLockedSet.size ? {
+            ...homeStory,
+            ...(weatherLocked ? { weather: null } : {}),
+            ...(calLocked ? { appSchedule: [] } : {}),
+            ...(musicLocked ? { nowPlaying: null } : {}),
+        } : homeStory;
+        const safeHomeDevice = (snoopLockedSet.size && musicLocked) ? { ...device, nowPlaying: null } : device;
+        const lockedScreenOf = (scrId, appId, label, acc, isAct = false) => `<div class="qt-screen qx${isAct ? ' is-active' : ''}" data-screen="${esc(scrId)}" data-snoop-locked="1" style="${acc}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(label)}</b></div><div class="qt-pane" style="padding:0">${renderSnoopLockedGate({ appId, label, snoop, interactive: !!ctx.interactive, hasSpoiler: HAS_SPOILER })}</div></div>`;
+        const chats = buildChatList(th, safeCtx);
+        const contacts = (passLocked || contactsLocked) ? [] : buildContacts(th, chatsLocked ? [] : chats, safeCtx, { chatsLocked, galleryLocked, phoneLocked });
         const appTermFn = (aid, k, fb) => appTerm(thTheme, aid, k, fb);
-        const chatsRendered = passLocked ? { listScreen: '', convoScreens: '' } : renderChatsListAndConvos({
-            ctx, owner, chats, contacts, groups: GROUPS, isLocked, chatsAccent, blockedSet,
-            appLabel, ava, charById, vibeLabel: VIBE_LABEL, groupVibes: GROUP_VIBES,
-            inlineHelpers: inlineHelpersFor(owner.id, []), appTermFn,
-        });
-        const contactsRendered = passLocked ? { listScreen: '', detailScreens: '' } : renderContactsScreens({
-            ctx, story, owner, chats, contacts, groups: GROUPS, contactsAccent, blockedSet, allApps,
-            appLabel, ava, avatarUrl, photoUrl, isNeverFor,
-        });
+        const wantChats = !strictDefer || activeScreen === 'chats' || activeScreen === 'chats-new' || activeScreen.startsWith('convo-');
+        const chatsRendered = (passLocked || !wantChats)
+            ? { listScreen: '', convoScreens: '' }
+            : (chatsLocked
+                ? { listScreen: lockedScreenOf('chats', chatsLockKey, appLabel('chats', 'Messages'), chatsAccent, !isLocked && activeScreen === 'chats'), convoScreens: '' }
+                : renderChatsListAndConvos({
+                    ctx: safeCtx, owner, chats, contacts: contactsLocked ? [] : contacts, groups: GROUPS, isLocked, chatsAccent, blockedSet,
+                    appLabel, ava, charById, vibeLabel: VIBE_LABEL, groupVibes: GROUP_VIBES,
+                    inlineHelpers: inlineHelpersFor(owner.id, []), appTermFn,
+                }));
+        const wantContacts = !strictDefer || activeScreen === 'contacts' || activeScreen === 'contact-new' || activeScreen.startsWith('contact-');
+        const contactsRendered = (passLocked || !wantContacts)
+            ? { listScreen: '', detailScreens: '' }
+            : (contactsLocked
+                ? { listScreen: lockedScreenOf('contacts', contactsLockKey, appLabel('contacts', 'Contacts'), contactsAccent, !isLocked && activeScreen === 'contacts'), detailScreens: '' }
+                : renderContactsScreens({
+                    ctx: safeCtx, story: safeHomeStory, owner, chats: chatsLocked ? [] : chats, contacts, groups: chatsLocked ? [] : GROUPS, contactsAccent, blockedSet, allApps,
+                    appLabel, ava, avatarUrl, photoUrl, isNeverFor, isSnoopLocked, snoop,
+                }));
         const socials = msgs.filter(m => isPlain(m) && m.kind === 'social' && m.social && m.social.type === 'IMAGE').map(m => m.social.trigger);
         const hasOwnB = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
         const totalOf = id => {
@@ -1542,42 +2146,194 @@ export function createEngine(story, opts = {}) {
         };
         const rawLayout = ctx.homeLayout !== undefined ? ctx.homeLayout : (story.homeLayouts && typeof story.homeLayouts === 'object' && Object.prototype.hasOwnProperty.call(story.homeLayouts, owner.id) ? story.homeLayouts[owner.id] : null);
         const homeLayout = resolveHomeLayout(allApps, rawLayout, story.homeLayout);
-        const homeStory = isPlain(ctx.weatherModel) ? { ...story, weather: ctx.weatherModel } : story;
         const effNotesModel = isPlain(ctx.notesModel) ? ctx.notesModel : (isPlain(ctx.interactions) && isPlain(ctx.interactions.notes) ? ctx.interactions.notes : null);
         const effBlockedNoteIds = (Array.isArray(ctx.blockedNoteIds) || ctx.blockedNoteIds instanceof Set) ? ctx.blockedNoteIds : null;
-        const homeRendered = passLocked ? { paneHtml: '', dockHtml: '' } : renderHomeScreen({
+        const isAppBlocked = x => isSnoopLocked(x) || isDisabledOptIn(x);
+        const hasScopeFilter = snoopLockedSet.size > 0 || disabledOptIn.size > 0;
+        const hasNever = Object.keys(CUR_NEVER).length > 0;
+        const isCameraFeed = k => k === 'camera' || allAppsSkinned.some(a => !a.custom && a.id === k && a.type === 'camera');
+        const filterFeedsForSnoop = feedsObj => {
+            if (!hasScopeFilter || !isPlain(feedsObj)) return feedsObj;
+            const out = Object.create(null);
+            for (const k of Object.keys(feedsObj)) {
+                if (isAppBlocked(k) || allAppsSkinned.some(a => a.id === k && isAppBlocked(a))) continue;
+                if (galleryLocked && isCameraFeed(k)) continue;
+                out[k] = feedsObj[k];
+            }
+            return out;
+        };
+        const hasCbText = Array.isArray(th.messages) && th.messages.some(m => isPlain(m) && m.kind === 'text' && typeof m.text === 'string' && /\[callback/i.test(m.text));
+        const scrubMsgForRender = m => {
+            if ((!hasNever && !hasCbText) || !isPlain(m)) return m;
+            if (m.kind === 'text') {
+                let nt = (hasNever && typeof m.text === 'string') ? scrubNeverText(m.text, CUR_MEMBERS) : m.text;
+                let ns = (hasNever && typeof m.src === 'string') ? scrubNeverText(m.src, CUR_MEMBERS) : m.src;
+                if (typeof nt === 'string' && /\[callback/i.test(nt)) {
+                    const p = parseInlineMessage(nt.trim());
+                    if (p.kind === 'callback' && !safeCallbackRaw(p.callback, null, m.cfg && m.cfg.id)) {
+                        nt = '↩ Throwback unavailable';
+                        ns = '';
+                    }
+                }
+                return (nt !== m.text || ns !== m.src) ? { ...m, text: nt, src: ns } : m;
+            }
+            if (!hasNever) return m;
+            if (m.kind === 'unsent' && typeof m.ghost === 'string') {
+                const ng = scrubNeverText(m.ghost, CUR_MEMBERS);
+                return ng !== m.ghost ? { ...m, ghost: ng } : m;
+            }
+            if (m.kind === 'social' && m.social && m.social.trigger && isNeverForAny(m.social.trigger, CUR_MEMBERS)) {
+                return { ...m, social: { type: 'EVENT', trigger: '' }, text: '', src: '' };
+            }
+            if (m.kind === 'callback' && m.callback) {
+                if (m.callback.id && isNeverForAny(m.callback.id, CUR_MEMBERS)) {
+                    return { ...m, callback: { blocked: true }, text: '', src: '' };
+                }
+                const nc = scrubCallbackObj(m.callback, CUR_MEMBERS);
+                const nt = typeof m.text === 'string' ? scrubNeverText(m.text, CUR_MEMBERS) : m.text;
+                const ns = typeof m.src === 'string' ? scrubNeverText(m.src, CUR_MEMBERS) : m.src;
+                return (nc !== m.callback || nt !== m.text || ns !== m.src) ? { ...m, callback: nc, text: nt, src: ns } : m;
+            }
+            if (m.kind === 'event' && m.ev === 'ALERT' && isPlain(m.alert) && typeof m.alert.text === 'string') {
+                const na = scrubNeverText(m.alert.text, CUR_MEMBERS);
+                return na !== m.alert.text ? { ...m, alert: { ...m.alert, text: na } } : m;
+            }
+            return m;
+        };
+        const safeExtraFeeds = filterFeedsForSnoop(ctx.extraFeeds);
+        const safeTh = (hasScopeFilter || hasNever || hasCbText) ? {
+            ...th,
+            chat: (chatsLocked && isPlain(th.chat)) ? { ...th.chat, members: [owner.id].filter(Boolean), title: '', contact: null } : th.chat,
+            draft: chatsLocked ? null : ((hasNever && typeof th.draft === 'string') ? scrubNeverText(th.draft, CUR_MEMBERS) : th.draft),
+            feeds: filterFeedsForSnoop(th.feeds),
+            messages: chatsLocked ? [] : (Array.isArray(th.messages) ? th.messages.filter(m => !(hasScopeFilter && isPlain(m) && m.kind === 'event' && ((m.ev === 'ALERT' && m.alert && isAppBlocked(m.alert.app)) || (phoneLocked && m.ev === 'CALL')))).map(scrubMsgForRender) : []),
+            alerts: Array.isArray(th.alerts) ? th.alerts.filter(a => !hasScopeFilter || !a || !isAppBlocked(a.app)).map(a => (hasNever && isPlain(a) && typeof a.text === 'string') ? { ...a, text: scrubNeverText(a.text, CUR_MEMBERS) } : a) : [],
+        } : th;
+        const safePhotoRoll = galleryLocked ? [] : ctx.photoRoll;
+        const safeNotesModel = notesLocked ? null : effNotesModel;
+        const safeChats = chatsLocked ? [] : chats;
+        const safeHistory = chatsLocked ? [] : (hasNever && Array.isArray(ctx.history) ? ctx.history.map(s => {
+            if (!isPlain(s) || !Array.isArray(s.lines)) return s;
+            const aud = uniq([owner.id, ...(Array.isArray(s.members) ? s.members : [])].filter(Boolean));
+            return { ...s, lines: s.lines.map(l => (isPlain(l) && typeof l.text === 'string' && l.text.includes('[')) ? { ...l, text: scrubNeverText(l.text, aud) } : l) };
+        }) : ctx.history);
+        const safeSearchApps = snoopLockedSet.size ? allApps.filter(a => !isSnoopLocked(a)) : allApps;
+        const homeRendered = (passLocked || (strictDefer && activeScreen !== 'apps')) ? { paneHtml: '', dockHtml: '' } : renderHomeScreen({
             allApps, layout: homeLayout, badgeInfo, totalOf, iconUrlOf: a => iconUrlOf(a),
             interactive: !!ctx.interactive, time: headerTime, dateText: dateLabel(day), loc,
-            story: homeStory, owner, extraFeeds: ctx.extraFeeds, th, photoRoll: ctx.photoRoll, device,
+            story: safeHomeStory, owner, extraFeeds: safeExtraFeeds, th: safeTh, photoRoll: safePhotoRoll, device: safeHomeDevice,
             canSee: CAN_SEE, isNeverFor, photoUrl, hasSpoiler: HAS_SPOILER,
-            notesModel: effNotesModel, blockedNoteIds: effBlockedNoteIds,
+            notesModel: safeNotesModel, blockedNoteIds: effBlockedNoteIds,
         });
-        const appScreens = passLocked ? '' : allApps.filter(a => !['chats', 'contacts'].includes(a.type)).map(a => { CUR_APP = [a.id, a.type].filter(Boolean).join(' ').toLowerCase(); CUR_APP_ID = a.id; try { return renderApp(a, th, rnd, socials, ctx.extraFeeds, ctx, { contacts, allApps, device, isLocked }); } finally { CUR_APP = ''; CUR_APP_ID = ''; CUR_ACCENT = ''; CUR_VARIANT = ''; } }).join('');
-        const searchHtml = passLocked ? '' : renderSearchScreen({ index: buildSearchIndex({
-            ownerId: owner.id, th, chats, history: ctx.history, hiddenChats: ctx.hiddenChats,
-            extraFeeds: ctx.extraFeeds, photoRoll: ctx.photoRoll, allApps, appLabelFn: appLabel,
+        const isActiveForApp = id => activeScreen === id || activeScreen.startsWith(id + '-');
+        const hasInlineAppData = a => {
+            if (a.custom) return true;
+            if (hasOwnB(ctx.extraFeeds, a.id) && Array.isArray(ctx.extraFeeds[a.id]) && ctx.extraFeeds[a.id].length) return true;
+            if (hasOwnB(th.feeds, a.id) && Array.isArray(th.feeds[a.id]) && th.feeds[a.id].length) return true;
+            if (Array.isArray(a.pool) && a.pool.length) return true;
+            if (EXTRA_APP_TYPES.has(a.type)) return !!(isPlain(ctx.extraApps) && hasOwnB(ctx.extraApps, a.type) && ctx.extraApps[a.type] != null);
+            if (a.type === 'settings') return !!(ctx.settingsModel || (!snooping && Array.isArray(ctx.snoopLog) && ctx.snoopLog.length));
+            if (a.type === 'notes') return !!effNotesModel;
+            if (a.type === 'gallery') return !!(Array.isArray(ctx.photoRoll) || isPlain(ctx.photoAlbums) || socials.length);
+            if (a.type === 'calendar' || a.type === 'weather') return true;
+            if (a.type === 'login') return isPlain(ctx.workModel);
+            if (a.type === 'phone') return isPlain(ctx.phoneModel) || msgs.some(m => isPlain(m) && m.kind === 'event' && m.ev === 'CALL');
+            if (a.type === 'mail') return isPlain(ctx.mailModel);
+            if (a.type === 'browser') return isPlain(ctx.browserModel);
+            if (a.type === 'social') return Array.isArray(ctx.socialStories) && ctx.socialStories.length > 0;
+            return false;
+        };
+        const appShared = { contacts: contactsLocked ? [] : contacts, groups: chatsLocked ? [] : GROUPS, allApps, device: safeHomeDevice, story: safeHomeStory, isLocked, blockedSet, snoop, snooping, isSnoopLocked, snoopLockKey, activeScreen };
+        const appScreens = passLocked ? '' : allApps.filter(a => a.custom || !['chats', 'contacts'].includes(a.type)).map(a => {
+            const isAct = isActiveForApp(a.id);
+            if (strictDefer && !isAct) {
+                return `<div class="qt-screen" data-screen="${esc(a.id)}" data-deferred="1"><div class="qt-hint">Open the pop-out phone to view ${esc(a.label)}.</div></div>`;
+            }
+            if (softDefer && !isAct && !isSnoopLocked(a) && !hasInlineAppData(a) && (a.type === 'camera' || a.type === 'settings' || EXTRA_APP_TYPES.has(a.type) || DEFER_EMPTY_TYPES.has(a.type))) {
+                return `<div class="qt-screen" data-screen="${esc(a.id)}" data-deferred="1"><div class="qt-hint">Open the pop-out phone to view ${esc(a.label)}.</div></div>`;
+            }
+            CUR_APP = [a.id, a.type].filter(Boolean).join(' ').toLowerCase(); CUR_APP_ID = a.id;
+            let html = '';
+            try { html = renderApp(a, safeTh, rnd, (galleryLocked || chatsLocked) ? [] : socials, safeExtraFeeds, safeCtx, appShared); } finally { CUR_APP = ''; CUR_APP_ID = ''; CUR_ACCENT = ''; CUR_VARIANT = ''; }
+            if (softDefer && !isAct && html) return `<template data-lazy-screen="${esc(a.id)}">${html}</template>`;
+            return html;
+        }).join('');
+        const eagerSearch = !passLocked && (!softDefer || activeScreen === 'phxsearch' || (!strictDefer && activeScreen === 'apps'));
+        const lazySearch = !passLocked && !eagerSearch && !strictDefer;
+        const wantSearch = eagerSearch || lazySearch;
+        const rawSearchIdx = !wantSearch ? [] : ((allApps.length && !safeSearchApps.length) ? [] : buildSearchIndex({
+            ownerId: owner.id, th: safeTh, chats: safeChats, history: safeHistory, hiddenChats: ctx.hiddenChats,
+            extraFeeds: safeExtraFeeds, photoRoll: safePhotoRoll, allApps: safeSearchApps, appLabelFn: appLabel,
             canSee: CAN_SEE, isNeverFor, hasSpoiler: HAS_SPOILER, interactive: !!ctx.interactive,
-            notesModel: effNotesModel, blockedNoteIds: effBlockedNoteIds,
-        }) });
-        const notifs = buildNotifications({
-            ownerKey, ownerId: owner.id, th, chat, chats, extraFeeds: ctx.extraFeeds, sharedUpdates: ctx.sharedUpdates,
-            badges: ctx.badges, allApps, theme: thTheme, dismissed: device.dismissed,
+            notesModel: safeNotesModel, blockedNoteIds: effBlockedNoteIds,
+            lockedApps: [...snoopLockedSet], snoop,
+        }));
+        const safeSearchIdx = hasScopeFilter
+            ? rawSearchIdx.filter(e => e && !isAppBlocked(e.appId) && !isAppBlocked(e.go))
+            : rawSearchIdx;
+        const searchHtml = passLocked
+            ? ''
+            : (eagerSearch
+                ? renderSearchScreen({ index: safeSearchIdx })
+                : (lazySearch
+                    ? `<template data-lazy-screen="phxsearch">${renderSearchScreen({ index: safeSearchIdx })}</template>`
+                    : '<div class="qt-screen" data-screen="phxsearch" data-deferred="1"><div class="qt-hint">Open the pop-out phone to search.</div></div>'));
+        const safeSharedUpdates = (hasScopeFilter && Array.isArray(ctx.sharedUpdates))
+            ? ctx.sharedUpdates.filter(u => !u || (!isAppBlocked(u.appId) && !isAppBlocked(u.app) && !isAppBlocked(u.go)))
+            : ctx.sharedUpdates;
+        const notifs0 = buildNotifications({
+            ownerKey, ownerId: owner.id, th: safeTh, chat: chatsLocked ? safeTh.chat : chat, chats: safeChats, extraFeeds: safeExtraFeeds, sharedUpdates: safeSharedUpdates,
+            badges: ctx.badges, allApps: safeSearchApps, theme: thTheme, dismissed: device.dismissed,
             appLabelFn: appLabel, hasSpoiler: HAS_SPOILER, canSee: CAN_SEE, isNeverFor, interactive: !!ctx.interactive,
         });
+        const keepNotif = n => !!n && !isAppBlocked(n.appId) && !isAppBlocked(n.go) && !isAppBlocked(n.goScreen);
+        const notifs = hasScopeFilter ? {
+            all: (Array.isArray(notifs0.all) ? notifs0.all : []).filter(keepNotif),
+            personal: (Array.isArray(notifs0.personal) ? notifs0.personal : []).filter(keepNotif),
+            shared: (Array.isArray(notifs0.shared) ? notifs0.shared : []).filter(keepNotif),
+        } : notifs0;
         const noSig = active.has('NOSIGNAL') || device.airplane || device.signal === 0;
         const effDevice = Object.assign({}, device, { battery: bat, signal: noSig ? 0 : device.signal });
-        const lockHtml = (isLocked || ctx.interactive) ? renderLockScreen({
-            active: isLocked, time: headerTime, clock: story.clock || {}, day, startWeekday: W.startWeekday,
-            carrier, notes: notifs.all, device: effDevice, theme: thTheme,
-        }) : '';
+        const rawHint = snoop
+            ? (typeof snoop.passcodeHint === 'string' ? snoop.passcodeHint.trim() : '')
+            : (typeof effDevice.passcodeHint === 'string' ? effDevice.passcodeHint.trim() : '');
+        const lockDevice = Object.assign({}, effDevice, { passcodeHint: (rawHint && !HAS_SPOILER(rawHint)) ? rawHint : '' });
+        const scStr = v => (typeof v === 'string' ? v : (typeof v === 'number' && Number.isFinite(v) ? String(v) : ''));
+        const ownerIdClean = (owner && typeof owner.id === 'string') ? owner.id.trim() : '';
+        const matchesOwner = t => typeof t === 'string' && (t.trim() === ownerIdClean || slug(t) === ownerIdClean);
+        const rawAlerts = ctx.alerts !== undefined ? ctx.alerts : story.alerts;
+        const safeAlerts = (Array.isArray(rawAlerts) ? rawAlerts : []).filter(a => {
+            if (!isPlain(a) || a.hideFromMe === true || a.hidden === true || a.active === false || a.dismissed === true) return false;
+            if (hasOwn(a, 'targets') && a.targets != null) {
+                if (!Array.isArray(a.targets)) return false;
+                if (a.targets.length > 0 && (!ownerIdClean || !a.targets.some(matchesOwner))) return false;
+            }
+            if (ownerIdClean && Array.isArray(a.dismissedBy) && a.dismissedBy.some(matchesOwner)) return false;
+            const txt = `${scStr(a.issuer)} ${scStr(a.title)} ${scStr(a.body)} ${scStr(a.area)}`;
+            return !HAS_SPOILER(txt);
+        });
+        const safeLockAlerts = safeAlerts.filter(a => a.showOnLock !== false && !(passLocked && (a.isTargeted === true || (Array.isArray(a.targets) && a.targets.length > 0))));
+        const snoopHasPass = !!(snoop && (snoop.hasPasscode === true || !!device.passcode));
+        const lockHtml = snoop
+            ? ((isLocked || ctx.interactive) ? renderSnoopDeviceGate({
+                snoop, owner, interactive: !!ctx.interactive, hasSpoiler: HAS_SPOILER,
+                active: isLocked, hasPasscode: snoopHasPass,
+                time: headerTime, dateText: dateLabel(day), carrier: effDevice.airplane ? 'Airplane' : carrier,
+                alertsHtml: renderLockScreenAlerts(safeLockAlerts, { passLocked: passLocked || snoopHasPass }),
+                theme: thTheme,
+            }) : '')
+            : ((isLocked || ctx.interactive) ? renderLockScreen({
+                active: isLocked, time: headerTime, clock: story.clock || {}, day, startWeekday: W.startWeekday,
+                carrier, notes: notifs.all, alerts: safeLockAlerts, device: lockDevice, theme: thTheme, hasSpoiler: HAS_SPOILER,
+            }) : '');
         const ncHtml = ctx.interactive ? renderNotificationCenter({
             personal: (passLocked || (isLocked && device.dnd)) ? [] : notifs.personal,
             shared: (passLocked || (isLocked && device.dnd)) ? [] : notifs.shared,
             device: effDevice, look: story.look || {}, launcher: homeLayout.launcher, theme: thTheme,
             carrier, signalLabel: thTheme.signalLabel || '', locked: isLocked,
         }) : '';
-        const banners = (device.dnd || passLocked) ? '' : th.alerts.filter(a => {
-            if (!a || a.hideFromMe) return false;
+        const banners = (device.dnd || passLocked) ? '' : (Array.isArray(safeTh.alerts) ? safeTh.alerts : []).filter(a => {
+            if (!a || a.hideFromMe || isAppBlocked(a.app)) return false;
             const lbl = appLabel(a.app, a.app);
             return !HAS_SPOILER(`${a.app || ''} ${lbl || ''} ${a.text || ''}`);
         }).map(a => `<div class="qt-banner glass"><small>🔔 ${esc(appLabel(a.app, a.app))}</small><div>${esc(a.text)}</div></div>`).join('');
@@ -1587,42 +2343,80 @@ export function createEngine(story, opts = {}) {
             battery: bat, charging: device.charging, interactive: !!ctx.interactive,
             noServiceLabel: appTerm(thTheme, 'lock', 'noService', 'No Service'),
         });
-        const ringCall = (ctx.noAutoRing || passLocked || device.dnd) ? null : [...msgs].reverse().find(m => isPlain(m) && m.kind === 'event' && m.ev === 'CALL' && m.state === 'ring');
-        const activeCall = (ctx.interactive && !passLocked && ctx.appData && isPlain(ctx.appData.activeCall)) ? ctx.appData.activeCall : null;
+        const ringCall = (ctx.noAutoRing || passLocked || device.dnd || phoneLocked || chatsLocked) ? null : [...msgs].reverse().find(m => isPlain(m) && m.kind === 'event' && m.ev === 'CALL' && m.state === 'ring');
+        const activeCall = (ctx.interactive && !passLocked && !phoneLocked && ctx.appData && isPlain(ctx.appData.activeCall)) ? ctx.appData.activeCall : null;
         const soundsOn = !!(story.look && story.look.sounds === true);
         const bank = emojiBankFor(thTheme);
         const timestampText = [(story.clock || {}).dateText || (story.clock || {}).date ? dateLabel(day, true) : dotw, headerTime, loc].filter(Boolean).join(' · ');
-        const chatScreenHtml = passLocked ? '' : renderChatScreen({
-            th, ctx, owner, chat, isLocked, chatsAccent, leftAva, hSub, strip,
-            timestampText, threadHtml, loc, contacts, blockedSet, theme: thTheme,
-            ava, avatarUrl, isNeverFor, appTermFn,
-        });
-        const shareSheetHtml = passLocked ? '' : renderShareSheet({ ctx, owner, theme: thTheme, allApps, contacts, groups: GROUPS, blockedSet });
+        const chatScreenHtml = (passLocked || (strictDefer && activeScreen !== 'chat'))
+            ? ''
+            : (chatsLocked
+                ? lockedScreenOf('chat', chatsLockKey, appLabel('chats', 'Messages'), chatsAccent, !isLocked && activeScreen === 'chat')
+                : renderChatScreen({
+                    th: safeTh, ctx: safeCtx, owner, chat, isLocked, chatsAccent, leftAva, hSub, strip,
+                    timestampText, threadHtml, loc, contacts: contactsLocked ? [] : contacts, blockedSet, theme: thTheme,
+                    ava, avatarUrl, isNeverFor, appTermFn,
+                }));
+        const shareSheetHtml = passLocked ? '' : renderShareSheet({ ctx: safeCtx, owner, theme: thTheme, allApps, contacts: contactsLocked ? [] : contacts, groups: chatsLocked ? [] : GROUPS, blockedSet, hasSpoiler: HAS_SPOILER, isSnoopLocked, story: safeHomeStory });
         const callScreenHtml = renderCallScreen({ ringCall, activeCall, owner, dmTitle, avatarUrl, passLocked, interactive: !!ctx.interactive });
+        const snoopBannerHtml = snoop ? renderSnoopBanner({ snoop, owner, viewerName, interactive: !!ctx.interactive, isLocked }) : '';
+        const discSheetHtml = (snoop && !passLocked && ctx.interactive) ? renderDiscoverySheet({ snoop, owner, viewerName, contacts: contactsLocked ? [] : contacts }) : '';
+        const alertsOverlayHtml = renderAlertsOverlay(safeAlerts, { interactive: !!ctx.interactive, isLocked, passLocked, hasSpoiler: HAS_SPOILER });
+        const hasVisibleClues = !cluesLocked && Array.isArray(ctx.clues) && ctx.clues.some(c => isVisibleClue(c, HAS_SPOILER));
+        const wantClues = !passLocked && (!strictDefer || activeScreen === 'phxclues') && (ctx.interactive || hasVisibleClues || activeScreen === 'phxclues');
+        const cluesAccent = accentStyle('#f59e0b', '#f59e0b', 'clues', resTheme);
+        const cluesScreenHtml = !wantClues ? '' : (cluesLocked
+            ? lockedScreenOf('phxclues', cluesLockKey, 'Case Folder', cluesAccent, !isLocked && activeScreen === 'phxclues')
+            : renderCluesScreen({ ctx: safeCtx, owner, story: safeHomeStory, snoop, snooping, isLocked, photoUrl, isNeverFor, hasSpoiler: HAS_SPOILER, accent: cluesAccent, viewerName, active: !isLocked && activeScreen === 'phxclues' }));
+        const validBurners = (!passLocked && !snooping && Array.isArray(ctx.burners))
+            ? ctx.burners.filter(b => isPlain(b) && b.active !== false && !b.hideFromMe && !b.hidden
+                && typeof b.id === 'string' && b.id.trim() && !isBadKey(b.id.trim())
+                && (b.channels == null || (Array.isArray(b.channels) && b.channels.length > 0))
+                && (b.ownerId == null || b.ownerId === '' || (typeof b.ownerId === 'string' && b.ownerId.trim() === ownerIdClean)))
+            : [];
+        const hasExplicitActiveBurner = typeof ctx.activeBurnerId === 'string';
+        const explicitBurnerId = hasExplicitActiveBurner ? ctx.activeBurnerId.trim() : '';
+        const selBurner = hasExplicitActiveBurner
+            ? (explicitBurnerId ? validBurners.find(b => b.id.trim() === explicitBurnerId) : null)
+            : validBurners.find(b => b.selected === true);
+        const activeBurnerId = selBurner ? selBurner.id.trim() : '';
+        const snoopAttrs = snoop
+            ? ` data-snoop-active="1" data-snoop-trace="${snoop.leaveTrace === true ? 1 : 0}" data-snoop-viewer="${esc(viewerName)}" data-snoop-locked-apps="${safeJsonAttr([...snoopLockedSet])}"`
+            : (snoopLockedSet.size ? ` data-snoop-locked-apps="${safeJsonAttr([...snoopLockedSet])}"` : '');
+        const burnerAttrs = validBurners.length
+            ? ` data-has-burners="1" data-active-burner="${esc(activeBurnerId)}"`
+            : '';
+        const disabledForRuntime = [...disabledOptIn].filter(id => !enabledAppIds.has(id));
+        const disabledAttrs = disabledForRuntime.length
+            ? ` data-disabled-apps="${safeJsonAttr(disabledForRuntime)}"`
+            : '';
+        const appsScreenHtml = (strictDefer && activeScreen !== 'apps')
+            ? '<div class="qt-screen" data-screen="apps" data-deferred="1"><div class="qt-hint">Open the pop-out phone to view the home screen.</div></div>'
+            : `<div class="qt-screen${!isLocked && safeStart === 'apps' ? ' is-active' : ''}" data-screen="apps"><div class="qt-pane">${homeRendered.paneHtml}</div>${homeRendered.dockHtml}</div>`;
         const unlockedScreens = passLocked
             ? '<div class="qt-screen" data-screen="chat"></div><div class="qt-screen" data-screen="apps"></div>'
             : `${chatScreenHtml}
       ${chatsRendered.listScreen}
       ${contactsRendered.listScreen}
-      <div class="qt-screen${!isLocked && ctx.startScreen === 'apps' ? ' is-active' : ''}" data-screen="apps"><div class="qt-pane">${homeRendered.paneHtml}</div>${homeRendered.dockHtml}</div>
-      ${searchHtml}${chatsRendered.convoScreens}${contactsRendered.detailScreens}${appScreens}`;
+      ${appsScreenHtml}
+      ${searchHtml}${cluesScreenHtml}${chatsRendered.convoScreens}${contactsRendered.detailScreens}${appScreens}`;
 
-        return `<div class="qt-phone-frame${ctx.interactive ? ' is-interactive' : ''}${ctx.actAs ? ' is-actas' : ''}" data-nofx="${ctx.noFx ? 1 : 0}" data-owner="${esc(ownerKey)}" data-owner-id="${esc(owner.id || '')}"${passLocked ? '' : ` data-ckey="${esc(th.ckey)}"`} data-snooping="${ctx.snooping === true ? 1 : 0}" data-start="${esc(ctx.startScreen || '')}" data-mode="${esc(th.mode)}" data-fx="${esc(fxTokens)}" data-live="${live ? 1 : 0}" data-pack="${esc(thTheme.pack || '')}" data-surface="${esc(thTheme.surfaceMode)}" data-bezel="${esc(thTheme.bezel)}" data-icon-shape="${esc(thTheme.iconShape)}" data-bubble="${esc(thTheme.bubbleStyle)}" data-launcher="${esc(homeLayout.launcher)}" data-themed="${resTheme.surfaceOverridden ? 1 : 0}" data-dnd="${device.dnd ? 1 : 0}" data-airplane="${device.airplane ? 1 : 0}" data-sounds="${soundsOn ? 1 : 0}" data-tld="${esc(thTheme.tld || '.com')}" data-emoji-bank="${esc(bank.id)}" data-reactions="${safeJsonAttr(bank.reactions || [])}" style="${esc(style)}">
+        return `<div class="qt-phone-frame${ctx.interactive ? ' is-interactive' : ''}${ctx.actAs ? ' is-actas' : ''}" data-nofx="${ctx.noFx ? 1 : 0}" data-owner="${esc(ownerKey)}" data-owner-id="${esc(owner.id || '')}"${(passLocked || chatsLocked) ? '' : ` data-ckey="${esc(th.ckey)}"`} data-snooping="${snooping ? 1 : 0}"${snoopAttrs}${burnerAttrs}${disabledAttrs} data-start="${esc(safeStart)}" data-mode="${esc(th.mode)}" data-fx="${esc(fxTokens)}" data-live="${live ? 1 : 0}" data-pack="${esc(thTheme.pack || '')}" data-surface="${esc(thTheme.surfaceMode)}" data-bezel="${esc(thTheme.bezel)}" data-icon-shape="${esc(thTheme.iconShape)}" data-bubble="${esc(thTheme.bubbleStyle)}" data-launcher="${esc(homeLayout.launcher)}" data-themed="${resTheme.surfaceOverridden ? 1 : 0}" data-dnd="${device.dnd ? 1 : 0}" data-airplane="${device.airplane ? 1 : 0}" data-sounds="${soundsOn ? 1 : 0}" data-tld="${esc(thTheme.tld || '.com')}" data-emoji-bank="${esc(bank.id)}" data-reactions="${safeJsonAttr(bank.reactions || [])}" style="${esc(style)}">
   <div class="qt-phone-shell qt-phone-shell--${isNight ? 'night' : 'day'}">
     <div class="qt-notch"></div>
-    ${statusHtml}
-    <div class="qt-banners">${banners}</div>${ncHtml}
+    ${statusHtml}${snoopBannerHtml}
+    <div class="qt-banners">${banners}</div>${ncHtml}${alertsOverlayHtml}
     <div class="qt-screens">
       ${lockHtml}
       ${unlockedScreens}
     </div>
     <div class="qt-nav"><span data-go="back">‹</span><span data-go="apps">⬤</span><span data-go="chats">💬</span></div>
-    ${shareSheetHtml}
+    ${shareSheetHtml}${discSheetHtml}
     ${callScreenHtml}
     <div class="qt-fx"></div>${overlayHtml}
     <div class="qt-dead"><div>🔋</div><small>Battery empty</small></div>
   </div></div>`;
-        } finally { CUR_VIEWER = prevViewer; CUR_THEME = prevTheme; CUR_RES_THEME = prevResTheme; CUR_APP_LABEL = prevAppLabel; CUR_CKEY = prevCkey; CUR_MEMBERS = prevMembers; CUR_REACTS = prevReacts; CUR_INTERACTIVE = prevInter; CUR_TH_EMOJI_BANK = prevThBank; CUR_TH_SEED = prevThSeed; }
+        } finally { CUR_VIEWER = prevViewer; CUR_SNOOP_VIEWER = prevSnoopViewer; CUR_NEVER = prevNever; CUR_THEME = prevTheme; CUR_RES_THEME = prevResTheme; CUR_APP_LABEL = prevAppLabel; CUR_CKEY = prevCkey; CUR_MEMBERS = prevMembers; CUR_REACTS = prevReacts; CUR_INTERACTIVE = prevInter; CUR_CB_BADGE = prevCbBadge; CUR_TH_EMOJI_BANK = prevThBank; CUR_TH_SEED = prevThSeed; }
     }
 
     /* ---------------- H – INTERNAL "mind dossier" cards ---------------- */
@@ -1637,40 +2431,47 @@ export function createEngine(story, opts = {}) {
         const fields = []; let cur = null;
         m[2].split(/\r?\n/).forEach(line => {
             if (/^```/.test(line.trim())) return;
-            const t = line.match(/^\s*\[([^\]]+)\]\s*(.*)$/);
+            const isCbLine = !!parseCallbackToken(line, { allowQuotePrefix: false }) || /^\s*\[callback[:\-]/i.test(line);
+            const t = isCbLine ? null : line.match(/^\s*\[([^\]]+)\]\s*(.*)$/);
             if (t) { cur = { tag: t[1].trim().toUpperCase(), lines: t[2] ? [t[2]] : [] }; fields.push(cur); }
             else { if (!cur) { cur = { tag: 'NOTE', lines: [] }; fields.push(cur); } cur.lines.push(line); }
         });
-        const prevViewer = CUR_VIEWER; CUR_VIEWER = cfg.id || null;
+        const prevViewer = CUR_VIEWER, prevNever = CUR_NEVER;
+        CUR_VIEWER = cfg.id || null;
+        CUR_NEVER = buildNeverMap(story.photoNever);
+        const intAud = cfg.id ? [cfg.id] : [];
+        const intCbBadge = story.callbackBadge !== false && !(isPlain(story.photoCallbacks) && story.photoCallbacks.badge === false);
         const lineHtml = l => {
             const meme = detectMeme(l); if (meme) return `<div class="ms-embed">${innerMeme(meme)}</div>`;
             const mech = detectMech(l); if (mech) return `<div class="ms-embed">${innerMech(mech)}</div>`;
             const soc = detectSocial(l); if (soc && soc.type === 'IMAGE') return isNeverFor(soc.trigger, cfg.id) ? '' : `<div class="ms-embed">${innerSocial(soc.trigger, cfg.id)}</div>`;
-            return l.trim() ? `<div class="ms-line">${esc(applyEmoji(l))}</div>` : '';
+            const cb = parseCallbackToken(l, { allowQuotePrefix: false }); if (cb) return (cb.id && isNeverFor(cb.id, cfg.id)) ? '' : `<div class="ms-embed">${renderCallbackCard(scrubCallbackObj(cb, intAud), { callbackUrls, photoUrls, photoUrl, isNeverFor, viewer: cfg.id, ownerId: cfg.id, interactive: false, callbackBadge: intCbBadge, hasSpoiler: HAS_SPOILER })}</div>`;
+            const safeL = scrubNeverText(l, intAud);
+            return safeL.trim() ? `<div class="ms-line">${esc(applyEmoji(safeL))}</div>` : '';
         };
         let secs = '', cfgAva = '';
         try {
             secs = fields.map(f => `<section class="ms-sec"><div class="ms-sec-h">${esc(f.tag)}</div>${f.lines.map(lineHtml).join('')}</section>`).join('');
             cfgAva = avatarUrl(cfg, cfg.id);
-        } finally { CUR_VIEWER = prevViewer; }
+        } finally { CUR_VIEWER = prevViewer; CUR_NEVER = prevNever; }
         const ac = INTERNAL_MOODS[mood];
         return `<style>.ms-frame{color:var(--phx-ink,var(--qx-fg,#eee));font-family:var(--phx-font-body,system-ui,sans-serif);width:min(520px,100%);margin:6px auto 10px;border-radius:calc(var(--phx-radius,14px) + 6px);border:1px solid rgba(${ac},.55);overflow:hidden;background:linear-gradient(180deg,color-mix(in srgb,var(--phx-surface,#121216) 86%,transparent),color-mix(in srgb,var(--phx-bg,#121216) 96%,transparent));box-shadow:0 18px 60px rgba(0,0,0,.45),0 0 0 1px rgba(${ac},.18) inset}
 .ms-header{display:flex;gap:12px;padding:14px 14px 10px;border-bottom:1px solid var(--phx-border,rgba(255,255,255,.1))}.ms-avatar{width:42px;height:42px;border-radius:var(--phx-radius,14px);overflow:hidden;background:var(--phx-surface2,rgba(255,255,255,.08));border:1px solid var(--phx-border,rgba(255,255,255,.12));position:relative;flex:0 0 auto}.ms-avatar img{width:100%;height:100%;object-fit:cover;display:block;position:relative}.ms-avatar b{position:absolute;inset:0;display:grid;place-items:center;color:var(--phx-muted,rgba(255,255,255,.8))}
 .ms-title{font-weight:800;font-family:var(--phx-font-heading,inherit)}.ms-sub{margin-top:4px;font-size:12px;color:var(--phx-muted,inherit);opacity:.85}.ms-badges{margin-top:8px;display:flex;gap:6px;flex-wrap:wrap}.ms-badge{font-size:11px;font-weight:800;letter-spacing:.7px;padding:5px 9px;border-radius:99px;border:1px solid rgba(${ac},.7);background:var(--phx-surface2,rgba(255,255,255,.06));color:var(--phx-ink,#eee)}
 .ms-body{padding:12px 14px 14px}.ms-sec{margin:10px 0;padding:10px 12px;border-radius:var(--phx-radius,16px);border:1px solid var(--phx-border,rgba(255,255,255,.12));background:var(--phx-card,rgba(255,255,255,.05));box-shadow:0 0 0 1px rgba(${ac},.15) inset}.ms-sec-h{font-size:12px;font-weight:900;font-family:var(--phx-font-heading,inherit);letter-spacing:.8px;margin-bottom:6px;opacity:.9}.ms-line{font-size:14px;line-height:1.35;margin:6px 0;white-space:pre-wrap}.ms-embed{margin:10px 0}
-.qt-meme-card,.qt-social-card{position:relative;border-radius:var(--phx-radius,14px);overflow:hidden;background:var(--phx-bg,#000);margin:0}.qt-meme-img,.qt-social-img{display:block;width:100%}.qt-social-card figcaption{display:none}.qt-meme-caption-top,.qt-meme-caption-bottom{position:absolute;left:50%;transform:translateX(-50%);width:92%;text-align:center;font-family:Impact,sans-serif;text-transform:uppercase;color:#fff;text-shadow:0 0 4px #000,0 0 10px #000}.qt-meme-caption-top{top:6%}.qt-meme-caption-bottom{bottom:5%}.qt-mech-chip{display:inline-flex;gap:6px;padding:2px 8px;border-radius:99px;border:1px solid var(--phx-border,rgba(255,255,255,.25));font-size:12px}</style>
+.qt-meme-card,.qt-social-card{position:relative;border-radius:var(--phx-radius,14px);overflow:hidden;background:var(--phx-bg,#000);margin:0}.qt-meme-img,.qt-social-img{display:block;width:100%}.qt-social-card figcaption{display:none}.qt-meme-caption-top,.qt-meme-caption-bottom{position:absolute;left:50%;transform:translateX(-50%);width:92%;text-align:center;font-family:Impact,sans-serif;text-transform:uppercase;color:#fff;text-shadow:0 0 4px #000,0 0 10px #000}.qt-meme-caption-top{top:6%}.qt-meme-caption-bottom{bottom:5%}.qt-cb-wrap{position:relative;display:flex;flex-direction:column;gap:4px;max-width:100%}.qt-cb-card{position:relative}.qt-cb-chip{position:absolute;top:6px;left:6px;z-index:2;display:inline-block;max-width:calc(100% - 16px);padding:2px 7px;border-radius:99px;background:rgba(12,14,22,.74);color:#f8fafc;border:1px solid rgba(255,255,255,.24);font-size:11px;font-weight:700;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.qt-cb-card.is-meme .qt-cb-chip{top:auto;bottom:6px;opacity:.88}.qt-cb-card.is-meme.has-cb-badge .qt-meme-caption-bottom{bottom:24px}.qt-cb-cap{padding:5px 9px;border-radius:var(--phx-radius-sm,10px);background:var(--phx-surface2,rgba(255,255,255,.08));color:var(--phx-ink,#eee);border:1px solid var(--phx-border,rgba(255,255,255,.14));font-size:12px;line-height:1.35;word-break:break-word}.qt-cb-missing{padding:6px 10px;border-radius:var(--phx-radius-sm,10px);border:1px dashed var(--phx-border,rgba(255,255,255,.24));color:var(--phx-muted,rgba(255,255,255,.72));font-size:12px;font-style:italic}.qt-mech-chip{display:inline-flex;gap:6px;padding:2px 8px;border-radius:99px;border:1px solid var(--phx-border,rgba(255,255,255,.25));font-size:12px}</style>
 <div class="ms-frame"><div class="ms-header"><div class="ms-avatar"><b>◈</b><img src="${esc(safeImgSrc(cfgAva))}" alt="" data-fallback-hide="1"></div><div><div class="ms-title">${esc(flags.TITLE || 'Internal Snapshot')}</div><div class="ms-sub">${esc(cfg.name)} • ${esc(mood)}</div>
 <div class="ms-badges"><span class="ms-badge">${esc(mood)}</span>${overlays.map(o => `<span class="ms-badge">${esc(o)}</span>`).join('')}</div></div></div><div class="ms-body">${secs}</div></div>`;
     }
 
     const IFRAME_READY_EVENT = 'phx_iframe_ready';
     const BASE_CSS = '*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent!important}body{font-family:var(--phx-font-body,system-ui,-apple-system,"Segoe UI",sans-serif);color:var(--phx-ink,rgba(250,250,255,.96));-webkit-font-smoothing:antialiased}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:rgba(128,128,128,.35);border-radius:99px}';
-    const GOOGLE_FONTS_LINK = '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap">';
     const lookCss = () => { const l = story.look || {}; const fs = Math.min(1.8, Math.max(0.8, Number(l.textSize) || 1.15)); const fr = Math.min(0.9, Math.max(0, Number(l.frost ?? 0.55))); return `:root{--phx-fs:${fs};--phx-frost:${fr};--phx-blur:${Math.round(8 + fr * 14)}px}`; };
     function buildSrcdoc(type, html, frameId, docOpts = {}) {
         const o = (docOpts && typeof docOpts === 'object') ? docOpts : {};
         const frameCsp = '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'">';
-        const fonts = (story.look && story.look.externalFonts === true) ? GOOGLE_FONTS_LINK : '';
+        const efRaw = o.externalFonts ?? (story.look ? story.look.externalFonts : undefined) ?? story.externalFonts;
+        const fonts = isExternalFontsEnabled(efRaw) ? GOOGLE_FONTS_LINK : '';
         const res = o.theme ? themeFor(o.ownerId || '', o.theme) : (o.ownerId ? themeFor(o.ownerId) : (type === 'PHONE' && LAST_THEME ? LAST_THEME : themeFor('')));
         const themeStyle = res && res.cssText ? `<style data-phx-theme>${String(res.cssText).replace(/</g, '').replace(/-->/g, '')}</style>` : '';
         const safeCustom = (type !== 'INTERNAL' && res && res.customCss) ? sanitizeCustomCss(res.customCss, { scope: '.qt-phone', maxBytes: MAX_STACKED_CUSTOM_CSS_BYTES }).css : '';

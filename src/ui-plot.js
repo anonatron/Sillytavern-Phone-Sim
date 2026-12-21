@@ -1,7 +1,7 @@
 // Manager tabs for the World sheet and Events.
 import { esc } from './engine.js';
 import { WORLD_SECTIONS, WORLD_USES, mergePulled } from './world.js';
-import { EVENT_PLACES, EVENT_TYPES, EVENT_OUTPUTS, EVENT_MODES, TIMING_KINDS, EVERY_UNITS, EVENT_TEMPLATES, newEvent } from './events.js';
+import { EVENT_PLACES, EVENT_TYPES, EVENT_OUTPUTS, EVENT_MODES, TIMING_KINDS, EVERY_UNITS, EVENT_TEMPLATES, EVENT_ALERT_KINDS, EVENT_ALERT_SEVERITIES, normalizeEventAlert, newEvent } from './events.js';
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { renderRulesTab, suggestRulesFlow, recentPhotoSharesHtml } from './ui-rules.js';
 import { newRule } from './rules.js';
@@ -16,6 +16,42 @@ const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const CF_FIELDS = new Set(['enabled', 'maxTokens', 'every', 'unit', 'name', 'space', 'who', 'tokens', 'prompt']);
+const EALERT_FIELDS = new Set(['enabled', 'kind', 'severity', 'title', 'body', 'issuer', 'area', 'expiresMin', 'showOnLock', 'pinned', 'sound', 'hideFromMe']);
+const EALERT_SCOPE_KEYS = ['targets', 'sendToNet', 'never', 'neverNet'];
+const EALERT_KIND_LABELS = Object.assign(Object.create(null), { wea: 'WEA / Emergency', curfew: 'Curfew', storm: 'Storm / Weather', decree: 'Decree / Notice', lockdown: 'Lockdown', amber: 'Missing / Amber', custom: 'Custom' });
+const isPlainObj = v => !!v && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+const hasEventAlertCustom = al => !!(al && (
+    al.title || al.body || al.issuer || al.area
+    || al.kind !== 'wea' || al.severity !== 'warning'
+    || al.showOnLock === false || al.pinned === true || al.sound === false
+    || al.expiresMin != null || al.hideFromMe === true
+));
+const hasEventAlertScope = raw => isPlainObj(raw) && EALERT_SCOPE_KEYS.some(sk => {
+    if (!Object.prototype.hasOwnProperty.call(raw, sk)) return false;
+    const v = raw[sk];
+    return (sk === 'targets' || sk === 'never') ? (Array.isArray(v) && v.length > 0) : (typeof v === 'string' && v.trim().length > 0);
+});
+const copyEventAlertScope = (src, dst) => {
+    if (!isPlainObj(src) || !dst) return;
+    for (const sk of EALERT_SCOPE_KEYS) {
+        if (!Object.prototype.hasOwnProperty.call(src, sk)) continue;
+        const v = src[sk];
+        if (sk === 'targets' || sk === 'never') {
+            if (Array.isArray(v) && v.length > 0) dst[sk] = v.slice();
+        } else if (typeof v === 'string' && v.trim().length > 0) {
+            dst[sk] = v;
+        }
+    }
+};
+const readEventAlert = raw => {
+    const norm = normalizeEventAlert(raw);
+    if (norm) return norm;
+    if (!isPlainObj(raw) || raw.enabled !== false) return null;
+    const draft = normalizeEventAlert(Object.assign({}, raw, { enabled: true }));
+    if (!draft) return null;
+    draft.enabled = false;
+    return (hasEventAlertCustom(draft) || hasEventAlertScope(raw)) ? draft : null;
+};
 const REDACTED_TEXT = '[Hidden — spoiler-safe mystery]';
 const badNum = t => !!(t && t.validity && t.validity.badInput) || String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
 const isDayUnit = u => u === 'days' || u === 'day' || u === 'storyDays';
@@ -46,7 +82,7 @@ export function renderWorldTab(host, api, ui) {
         <label>Story messages to read <input class="text_pole" type="number" min="0" max="200" data-wsrc="messages" value="${esc(src.messages)}" style="width:80px"></label>
         <div><small>Lorebooks:</small><div class="phx-chipsrow">${books.map(b => `<label class="checkbox_label"><input type="checkbox" data-wlore="${esc(b)}" ${src.lore.includes(b) ? 'checked' : ''}>${esc(b)}${active.has(b) ? ' <small>(active)</small>' : ''}</label>`).join('') || '<small>none</small>'}</div></div>
       </details>
-      <div class="phx-row"><button class="menu_button" data-w="pull" title="${esc(estTitle(api, 'world'))}">🌍 Pull world details</button><button class="menu_button" data-w="refresh" title="${esc(estTitle(api, 'world'))}">➕ Refresh (only add new facts)</button>${estBadge(api, 'world')}<button type="button" class="menu_button phx-mini" data-jump="plot:hotlines">📞 Hotlines</button><button type="button" class="menu_button phx-mini" data-jump="settings:weather:weather-pins${esc(sfx)}">🌤 Weather pins</button></div>
+      <div class="phx-row"><button class="menu_button" data-w="pull" title="${esc(estTitle(api, 'world'))}">🌍 Pull world details</button><button class="menu_button" data-w="refresh" title="${esc(estTitle(api, 'world'))}">➕ Refresh (only add new facts)</button>${estBadge(api, 'world')}<button type="button" class="menu_button phx-mini" data-jump="plot:hotlines">📞 Hotlines</button><button type="button" class="menu_button phx-mini" data-jump="plot:immersion">🕵️ Immersion</button><button type="button" class="menu_button phx-mini" data-jump="settings:weather:weather-pins${esc(sfx)}">🌤 Weather pins</button><button type="button" class="menu_button phx-mini" data-jump="settings:library">📖 Carry forward</button></div>
       ${preview ? `<div class="phx-wprev"><b>Preview</b> <small>tick what to keep</small>${WORLD_SECTIONS.filter(([k]) => preview[k]).map(([k, l]) => `<label class="checkbox_label"><input type="checkbox" data-wkeep="${k}" ${sheet.sections[k].locked ? 'disabled' : 'checked'}><span><b>${esc(l)}</b>${sheet.sections[k].locked ? ' <small>(locked)</small>' : ''}<br><small>${esc(Array.isArray(preview[k]) ? preview[k].join('; ') : preview[k])}</small></span></label>`).join('')}
         <div class="phx-row"><button class="menu_button" data-w="accept">✔ Accept ticked</button><button class="menu_button" data-w="discard">✕ Discard</button></div></div>` : ''}
       ${WORLD_SECTIONS.map(([k, l]) => { const sec = sheet.sections[k]; const isOff = k === 'offlimits'; const isHid = isOff || !!sec.hidden; return `<div class="phx-wsec ${isHid ? 'is-hidden' : ''}">
@@ -315,6 +351,47 @@ export function renderEventsTab(host, api, ui) {
         <label>Story messages it reads <small>(blank = the global setting, ${esc(s.ai.contextMessages)})</small><input class="text_pole" type="number" min="0" max="60" data-e="contextMessages" value="${esc(ev.contextMessages ?? '')}"></label>
         <label>Type <select class="text_pole" data-e="type">${EVENT_TYPES.map(([v, l]) => opt(v, ev.type, l)).join('')}</select></label>
       </div><small class="phx-dim">When this comes due on the same message as other automations, they share one call (see "One call per message" on the left).</small>`;
+        const al = readEventAlert(ev.alert);
+        const alRevSet = (ui && ui.evAlertRevealed instanceof Set) ? ui.evAlertRevealed : null;
+        const evHid = ev.hideFromMe === true;
+        const alHidden = !!((al && al.hideFromMe) || evHid);
+        const alLocked = !!(alHidden && !(alRevSet && alRevSet.has(ev.id)));
+        const alDis = evSrcApp ? ' disabled' : '';
+        const alField = raw => {
+            const str = raw || '';
+            const hid = !!evSrcApp && !!str && containsHiddenSpoiler(m, str, { aboutId: evAbout, includeSecretNames: true });
+            return { val: hid ? REDACTED_TEXT : str, attr: hid ? ' data-e-redacted="1"' : '' };
+        };
+        const alTitle = alField(al && al.title);
+        const alBody = alField(al && al.body);
+        const alIssuer = alField(al && al.issuer);
+        const alArea = alField(al && al.area);
+        const alSummary = alLocked ? 'hidden' : (al && al.enabled ? `${al.severity} · ${al.kind}` : 'off · 0 tokens');
+        const alertSec = alLocked
+            ? `<div class="phx-note" data-ealert-locked="1"><small class="phx-dim">🔒 This event’s broadcast alert has “Hide from me” enabled.</small> <button type="button" class="menu_button phx-mini" data-ev="alertreveal">👁 Reveal</button></div>`
+            : `<div data-ealert-box${alHidden ? ' data-ealert-hidden="1"' : ''}>
+        <small class="phx-dim">Optional zero-token broadcast banner sent when this event fires. To scope an alert to specific phones, set <b>Reach</b> to <code>private</code> and pick recipients under <b>Who</b> (<code>ev.targets</code>); if <b>Reach</b> is <code>private</code> with empty <code>ev.targets</code>, it fails closed and sends no alert. Otherwise it broadcasts to all phones (unless alert-level targeting is set).</small>
+        ${evSrcApp ? '<small class="phx-warn" style="display:block">App-owned events cannot trigger broadcast alerts.</small>' : ''}
+        <div class="phx-row" style="margin:6px 0">
+          <label class="checkbox_label"><input type="checkbox" data-ealert="enabled" ${(al && al.enabled) ? 'checked' : ''}${alDis}> Send a broadcast alert when this event fires</label>
+          ${alHidden ? '<button type="button" class="menu_button phx-mini" data-ev="alertreveal">🙈 Hide</button>' : ''}
+        </div>
+        <div class="phx-grid2">
+          <label>Kind <select class="text_pole" data-ealert="kind"${alDis}>${EVENT_ALERT_KINDS.map(k => opt(k, (al && al.kind) || 'wea', EALERT_KIND_LABELS[k] || k)).join('')}</select></label>
+          <label>Severity <select class="text_pole" data-ealert="severity"${alDis}>${EVENT_ALERT_SEVERITIES.map(k => opt(k, (al && al.severity) || 'warning', k.charAt(0).toUpperCase() + k.slice(1))).join('')}</select></label>
+          <label class="phx-span2">Title <small>(blank = event name)</small><input class="text_pole" maxlength="120" data-ealert="title"${alTitle.attr} value="${esc(alTitle.val)}" placeholder="e.g. Severe Storm Warning"${alDis}></label>
+          <label class="phx-span2">Body <textarea class="text_pole" rows="2" maxlength="600" data-ealert="body"${alBody.attr} placeholder="Optional alert message…"${alDis}>${esc(alBody.val)}</textarea></label>
+          <label>Issuer <small>(optional)</small><input class="text_pole" maxlength="80" data-ealert="issuer"${alIssuer.attr} value="${esc(alIssuer.val)}" placeholder="Emergency Alert"${alDis}></label>
+          <label>Area <small>(blank = all areas)</small><input class="text_pole" maxlength="80" data-ealert="area"${alArea.attr} value="${esc(alArea.val)}" placeholder="e.g. Harbor District"${alDis}></label>
+          <label>Expires after (story min) <small>(blank = until cleared)</small><input class="text_pole" type="number" min="1" max="525600" data-ealert="expiresMin" value="${esc((al && al.expiresMin != null) ? al.expiresMin : '')}" placeholder="No expiry"${alDis}></label>
+        </div>
+        <div class="phx-hl-flags" style="margin-top:4px">
+          <label class="checkbox_label"><input type="checkbox" data-ealert="showOnLock" ${(!al || al.showOnLock !== false) ? 'checked' : ''}${alDis}> Show on lock screen</label>
+          <label class="checkbox_label"><input type="checkbox" data-ealert="pinned" ${(al && al.pinned) ? 'checked' : ''}${alDis}> Pinned</label>
+          <label class="checkbox_label"><input type="checkbox" data-ealert="sound" ${(!al || al.sound !== false) ? 'checked' : ''}${alDis}> Alert tone</label>
+          <label class="checkbox_label"><input type="checkbox" data-ealert="hideFromMe" ${alHidden ? 'checked' : ''}${(evSrcApp || evHid) ? ' disabled' : ''}> Hide from me${evHid ? ' <small>(from event)</small>' : ''}</label>
+        </div>
+      </div>`;
         const summ = (ev.triggers || []).length ? (ev.triggers || []).length + ' triggers' : (TIMING_KINDS.find(x => x[0] === t.kind) || ['', ''])[1];
         return `
       ${evSrcApp ? `<div class="phx-row" style="margin-bottom:4px">${appBadgeHtml(evSrcApp, false, ev.maxTokens, m, evAbout)}<small class="phx-dim" style="flex:1">Created by custom app</small>${evCanJumpApp ? `<button type="button" class="menu_button phx-mini" data-jump="apps:apps:${esc(evSrcApp)}">📲 Open app</button>` : ''}</div>` : ''}
@@ -324,6 +401,7 @@ export function renderEventsTab(host, api, ui) {
       ${sec('when', `⏰ When <small>(${esc(summ)})</small>`, when, true)}
       ${sec('who', `👥 Who <small>(${(ev.targets || []).length ? ev.targets.length + ' picked' : 'AI picks'})</small>`, who)}
       ${sec('where', `📍 Where <small>(${esc(ev.reach)} · ${esc(ev.outputs.join(', '))})</small>`, where)}
+      ${sec('alert', `🚨 Broadcast alert <small>(${esc(alSummary)})</small>`, alertSec, false)}
       ${sec('pics', `🖼 Pictures <small>(${ev.media && ev.media.generate ? 'generate one' : 'none new'}${(ev.photos || []).length ? ' · ' + ev.photos.length + ' pinned' : ''})</small>`, pics)}
       ${sec('how', `🔁 How often <small>(${esc((EVENT_MODES.find(x => x[0] === ev.mode) || ['', ''])[1])})</small>`, how)}
       ${sec('adv', `⚙️ Advanced call <small>(${esc(ev.tokens)} tokens)</small>`, adv)}
@@ -423,6 +501,15 @@ export function renderEventsTab(host, api, ui) {
         if (!ev) return;
         if (a === 'fill') { const dir = (host.querySelector('[data-evdir]') || {}).value || ''; if (!dir.trim()) { toastr.info('Write what you want first.', 'Phone Sim'); return; } ui.evDir = dir; const ok = await api.fillAutomation(ev, dir); if (!alive()) return; if (ok) { ui.evOpen = Object.assign({}, ui.evOpen, { when: true, who: true, where: true }); draw(); } return; }
         if (a === 'photoadd') { ev.photos = [...(ev.photos || []), { id: '', desc: '', where: 'ai' }]; save(); draw(); return; }
+        if (a === 'alertreveal') {
+            if (!(ui.evAlertRevealed instanceof Set)) ui.evAlertRevealed = new Set();
+            if (ui.evAlertRevealed.has(ev.id)) { ui.evAlertRevealed.delete(ev.id); draw(); return; }
+            const ok = await confirmDialog('Reveal this hidden event broadcast alert in Studio until you hide it again or switch chats?', { okButton: 'Reveal', cancelButton: 'Keep hidden' });
+            if (!ok || !alive()) return;
+            ui.evAlertRevealed.add(ev.id);
+            draw();
+            return;
+        }
         if (a === 'photodel') { ev.photos = (ev.photos || []).filter((_, i) => i !== +b.dataset.i); save(); draw(); return; }
         if (a === 'fire') { await api.fireEvent(ev, { prompt: ev.prompt, manual: true }); if (!alive()) return; draw(); return; }
         if (a === 'dryrun') {
@@ -464,6 +551,12 @@ export function renderEventsTab(host, api, ui) {
         if (t.dataset.e === 'contextMessages') {
             if (String(t.value ?? '').trim() === '') return false;
             t.value = ev.contextMessages ?? '';
+            return true;
+        }
+        if (t.dataset.ealert === 'expiresMin') {
+            if (String(t.value ?? '').trim() === '' && !(t.validity && t.validity.badInput)) return false;
+            const curAl = readEventAlert(ev.alert);
+            t.value = (curAl && curAl.expiresMin != null) ? curAl.expiresMin : '';
             return true;
         }
         if (t.dataset.e) { t.value = ev[t.dataset.e] ?? ''; return true; }
@@ -543,6 +636,75 @@ export function renderEventsTab(host, api, ui) {
             delete ev.contextMessages;
             if (appSourceIdOf(ev)) ev.userEdited = true;
             save(); return;
+        }
+        if (t.dataset.ealert) {
+            const k = t.dataset.ealert;
+            if (!EALERT_FIELDS.has(k)) return;
+            const rawPrev = ev.alert;
+            const prevAl = readEventAlert(rawPrev);
+            if (appSourceIdOf(ev) || (k === 'hideFromMe' && ev.hideFromMe === true)) {
+                if (t.dataset.eRedacted === '1') t.value = REDACTED_TEXT;
+                else if (t.type === 'checkbox') {
+                    t.checked = k === 'hideFromMe' ? !!((prevAl && prevAl.hideFromMe) || ev.hideFromMe === true)
+                        : (k === 'showOnLock' || k === 'sound') ? (!prevAl || prevAl[k] !== false)
+                        : !!(prevAl && prevAl[k]);
+                } else if (k === 'expiresMin') t.value = (prevAl && prevAl.expiresMin != null) ? String(prevAl.expiresMin) : '';
+                else if (k === 'kind') t.value = (prevAl && prevAl.kind) || 'wea';
+                else if (k === 'severity') t.value = (prevAl && prevAl.severity) || 'warning';
+                else t.value = (prevAl && prevAl[k]) || '';
+                return;
+            }
+            const next = Object.assign({
+                kind: 'wea', severity: 'warning', title: '', body: '',
+                issuer: '', area: '', showOnLock: true, pinned: false, sound: true,
+                expiresMin: null, hideFromMe: false,
+            }, prevAl || {});
+            if (prevAl) next.enabled = prevAl.enabled;
+            if (k === 'expiresMin') {
+                const raw = String(t.value ?? '').trim();
+                if (raw === '' && !(t.validity && t.validity.badInput)) next.expiresMin = null;
+                else if (badNum(t) || Number(raw) < 1) { restoreEvNum(t); return; }
+                else { next.expiresMin = Math.min(525600, Math.round(Number(raw))); t.value = String(next.expiresMin); }
+            } else if (t.type === 'checkbox') {
+                next[k] = !!t.checked;
+            } else {
+                next[k] = String(t.value ?? '');
+            }
+            if (!prevAl && k !== 'enabled') {
+                const isMeaningful = (k === 'title' || k === 'body' || k === 'issuer' || k === 'area')
+                    ? String(next[k] || '').trim().length > 0
+                    : k === 'expiresMin' ? next.expiresMin != null
+                    : k === 'kind' ? (EVENT_ALERT_KINDS.includes(String(next.kind).toLowerCase()) && String(next.kind).toLowerCase() !== 'wea')
+                    : k === 'severity' ? (EVENT_ALERT_SEVERITIES.includes(String(next.severity).toLowerCase()) && String(next.severity).toLowerCase() !== 'warning')
+                    : k === 'pinned' ? next.pinned === true
+                    : false;
+                next.enabled = isMeaningful;
+            }
+            let normAl = normalizeEventAlert(next);
+            const keepScope = hasEventAlertScope(rawPrev);
+            if (!normAl && next.enabled === false) {
+                const draft = normalizeEventAlert(Object.assign({}, next, { enabled: true }));
+                if (draft && (hasEventAlertCustom(draft) || keepScope)) {
+                    draft.enabled = false;
+                    normAl = draft;
+                }
+            }
+            if (!normAl && !isPlainObj(rawPrev)) return;
+            if (normAl) {
+                copyEventAlertScope(rawPrev, normAl);
+                ev.alert = normAl;
+            } else {
+                delete ev.alert;
+            }
+            if (k === 'hideFromMe' && next.hideFromMe && ui.evAlertRevealed instanceof Set) ui.evAlertRevealed.delete(ev.id);
+            save();
+            const enabledChanged = !!(prevAl && prevAl.enabled) !== !!(normAl && normAl.enabled);
+            if (enabledChanged || k === 'enabled' || k === 'hideFromMe' || t.tagName === 'SELECT') {
+                const alDet = host.querySelector('details[data-sec="alert"]');
+                if (alDet) ui.evOpen = Object.assign({}, ui.evOpen, { alert: !!alDet.open });
+                draw();
+            }
+            return;
         }
         if (t.type === 'number' && badNum(t)) { restoreEvNum(t); return; }
         const val = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;

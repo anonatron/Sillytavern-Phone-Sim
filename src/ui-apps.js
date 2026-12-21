@@ -3,7 +3,8 @@
 // permissions/limits/subscriptions/activity, and in-tab 327x560 live preview.
 import { esc, safeColor, slug } from './engine.js';
 import { sanitizeJsonObject } from './memory.js';
-import { KITS, KIT_LEVERS, FORUM_PRESETS, GAME_VARIANTS, kitCode } from './appkits.js';
+import { KITS, KIT_LEVERS, FORUM_PRESETS, GAME_VARIANTS, WIKI_PRESETS, TRACKER_PRESETS, BOOKINGS_PRESETS, kitCode } from './appkits.js';
+import { OPT_IN_APPS, OPT_IN_APP_IDS } from './phone-extra-apps.js';
 import { BAD_KEYS, isBadKey, safeCopy } from './phone-interactions.js';
 import { getKindCap, tokGuess } from './budget.js';
 import { APP_SECTIONS, MAX_APP_PACKAGE_BYTES, scanAppWarnings, validateAppCode } from './app-patch.js';
@@ -15,6 +16,7 @@ import { sliceGraphemes } from './ai-propose.js';
 import { confirmDialog, parseJump, redactForAuthor, hiddenMysteryIds, isHiddenMystery } from './ui-studio.js';
 import { openAiPropose, hasOverriddenApiMethod, safeText, hasTextSpoiler, safeToast } from './ui-propose.js';
 import { renderThemeStudio } from './ui-theme.js';
+import { renderOptInAppsPanel } from './ui-immersion.js';
 import { createAppPreviewMount, buildErrorContext, previewOwners } from './ui-app-preview.js';
 import {
     appFld, appChk, toHex6, parseRunWith, runWithSelectHtml, codingBarHtml,
@@ -27,13 +29,47 @@ const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwn
 const REDACTED_LEVER = '[Hidden — spoiler-safe mystery]';
 const LEVER_LABELS = {
     postsPerFill: 'Posts per fill', activeIds: 'Active posters (ids, comma)', tone: 'Tone',
-    preset: 'Board preset', allowAnon: 'Allow anonymous posting', gateLabel: 'Gate prompt label', passphrase: 'Gate passphrase',
+    preset: 'Preset', allowAnon: 'Allow anonymous posting', gateLabel: 'Gate prompt label', passphrase: 'Gate passphrase',
     title: 'Game title', seconds: 'Round length (seconds)', npcScores: 'Characters post scores', difficulty: 'Difficulty', variant: 'Default mini-game',
     currency: 'Currency', priceLevel: 'Price level', delivery: 'Delivery time', itemsPerFill: 'Items per fill',
+    allowNotes: 'Allow adding entries / notes',
+    allowEdit: 'Allow editing meters', syncFlags: 'Sync meters to app flags', sharedMeters: 'Shared meters (all phones)', step: 'Default step',
+    maxParty: 'Max party size', defaultTime: 'Default slot time',
 };
+const PRESET_LABEL_BY_KIT = Object.assign(Object.create(null), {
+    forum: 'Board preset', wiki: 'Wiki preset', tracker: 'Tracker preset', bookings: 'Bookings preset',
+});
 const FORUM_PRESET_LABELS = Object.assign(Object.create(null), {
     club: 'Private Club', guild: 'Guild Hall', darknet: 'Hidden Relay (darknet)', custom: 'Custom',
 });
+const WIKI_PRESET_LABELS = Object.assign(Object.create(null), {
+    codex: 'Codex / Lore', transit: 'Transit Schedule', directory: 'Directory', menu: 'Menu',
+});
+const TRACKER_PRESET_LABELS = Object.assign(Object.create(null), {
+    vitals: 'Vitals / Health', arcane: 'Arcane / Mana', cyberware: 'Cyberware', casefile: 'Case File',
+});
+const BOOKINGS_PRESET_LABELS = Object.assign(Object.create(null), {
+    venue: 'Venue / Dining', transit: 'Transit Tickets', clinic: 'Clinic / Appointments', guild: 'Guild / Services',
+});
+const KIT_PRESET_MAP = Object.assign(Object.create(null), {
+    forum: [FORUM_PRESETS, FORUM_PRESET_LABELS, 'club'],
+    wiki: [WIKI_PRESETS, WIKI_PRESET_LABELS, 'codex'],
+    tracker: [TRACKER_PRESETS, TRACKER_PRESET_LABELS, 'vitals'],
+    bookings: [BOOKINGS_PRESETS, BOOKINGS_PRESET_LABELS, 'venue'],
+});
+function kitLeverDefs(kit) {
+    if (!kit || !hasOwn(KIT_LEVERS, kit)) return null;
+    const base = KIT_LEVERS[kit];
+    if (kit === 'tracker' && !hasOwn(base, 'sharedMeters')) {
+        return Object.assign({}, base, { sharedMeters: false });
+    }
+    return base;
+}
+const clampInt = (raw, min, max, fb) => {
+    if (raw === '' || raw == null) return fb;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fb;
+};
 const GAME_VARIANT_LABELS = Object.assign(Object.create(null), {
     tap: 'Tap Rush', cipher: 'Cipher', dice: 'Dice Duel',
 });
@@ -46,10 +82,33 @@ const clampGameSeconds = raw => {
     const n = Number(raw);
     return Number.isFinite(n) ? Math.max(5, Math.min(60, Math.round(n))) : 15;
 };
-const ll = k => (hasOwn(LEVER_LABELS, k) ? LEVER_LABELS[k] : k);
+const ll = (k, kit = '') => (k === 'preset' && hasOwn(PRESET_LABEL_BY_KIT, kit) ? PRESET_LABEL_BY_KIT[kit] : (hasOwn(LEVER_LABELS, k) ? LEVER_LABELS[k] : k));
+const BOOKING_TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
+const normalizeBookingTime = raw => {
+    if (typeof raw !== 'string') return '';
+    const mt = BOOKING_TIME_RE.exec(raw.trim());
+    return mt ? `${mt[1].padStart(2, '0')}:${mt[2]}` : '';
+};
+const cleanBookingCurrency = raw => {
+    const str = typeof raw === 'string' ? raw : (typeof raw === 'number' && Number.isFinite(raw) ? String(raw) : '');
+    if (!str) return '$';
+    let out = '';
+    for (const ch of str) {
+        if (out.length + ch.length > 12) break;
+        out += ch;
+    }
+    return out || '$';
+};
+const isClockApp = sel => {
+    if (!sel || typeof sel !== 'object') return false;
+    const id = typeof sel.id === 'string' ? sel.id.trim().toLowerCase() : '';
+    const type = typeof sel.type === 'string' ? sel.type.trim().toLowerCase() : '';
+    const kind = typeof sel.kind === 'string' ? sel.kind.trim().toLowerCase() : '';
+    return id === 'clock' || type === 'clock' || kind === 'clock';
+};
 function isAppFillable(sel, api) {
     if (!sel || typeof sel !== 'object') return false;
-    if (sel.canFill === false) return false;
+    if (sel.canFill === false || isClockApp(sel)) return false;
     if (api && typeof api.canFillApp === 'function') return !!api.canFillApp(sel);
     const isKit = !!(sel.kit && hasOwn(KIT_LEVERS, sel.kit));
     if (!isKit) {
@@ -57,19 +116,22 @@ function isAppFillable(sel, api) {
         const kind = String(sel.kind || sel.type || '').trim().toLowerCase();
         if (sel.source === 'custom' || id.startsWith('x-')) return false;
         if (!id && !kind) return false;
-        if (id === 'phxsettings' || id === 'phxplot') return false;
+        if (id === 'phxsettings' || id === 'phxplot' || id === 'clock' || kind === 'clock') return false;
     }
     if (sel.canFill !== undefined) return !!sel.canFill;
     return isKit;
 }
 function renderLeverControl(kit, k, v, idPfx, m = null) {
-    if (!k || isBadKey(k) || !hasOwn(KIT_LEVERS, kit) || !hasOwn(KIT_LEVERS[kit], k)) return '';
+    const defs = kitLeverDefs(kit);
+    if (!k || isBadKey(k) || !defs || !hasOwn(defs, k)) return '';
     const fid = `${idPfx}-${String(k).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-    const label = esc(ll(k));
+    const label = esc(ll(k, kit));
     const selOpts = (vals, cur, labels = null) => vals.map(x => `<option value="${esc(x)}" ${String(cur ?? '').toLowerCase() === String(x).toLowerCase() ? 'selected' : ''}>${esc((labels && labels[x]) || x)}</option>`).join('');
-    if (kit === 'forum' && k === 'preset') {
-        const cur = FORUM_PRESETS.includes(String(v || '').toLowerCase()) ? String(v).toLowerCase() : 'club';
-        return appFld(fid, label, `<select class="text_pole" data-alv="preset">${selOpts(FORUM_PRESETS, cur, FORUM_PRESET_LABELS)}</select>`);
+    if (k === 'preset' && hasOwn(KIT_PRESET_MAP, kit)) {
+        const [vals, labels, fb] = KIT_PRESET_MAP[kit];
+        const low = String(v || '').toLowerCase();
+        const cur = vals.includes(low) ? low : fb;
+        return appFld(fid, label, `<select class="text_pole" data-alv="preset">${selOpts(vals, cur, labels)}</select>`);
     }
     if (kit === 'forum' && k === 'allowAnon') {
         return appChk(`<input type="checkbox" data-alv="allowAnon" ${v !== false ? 'checked' : ''}>`, label, tip('Lets members post threads and replies with an optional anonymous handle.'));
@@ -96,6 +158,35 @@ function renderLeverControl(kit, k, v, idPfx, m = null) {
     }
     if (kit === 'game' && k === 'seconds') {
         return appFld(fid, label, `<input class="text_pole" type="number" min="5" max="60" data-alv="seconds" value="${esc(clampGameSeconds(v))}">`);
+    }
+    if (kit === 'wiki' && k === 'allowNotes') {
+        return appChk(`<input type="checkbox" data-alv="allowNotes" ${v !== false ? 'checked' : ''}>`, label, tip('Lets phone owners add new entries or reference notes inside the wiki.'));
+    }
+    if (kit === 'tracker' && k === 'allowEdit') {
+        return appChk(`<input type="checkbox" data-alv="allowEdit" ${v !== false ? 'checked' : ''}>`, label, tip('Lets phone owners adjust meter values and add log entries.'));
+    }
+    if (kit === 'tracker' && k === 'syncFlags') {
+        return appChk(`<input type="checkbox" data-alv="syncFlags" ${v !== false ? 'checked' : ''}>`, label, tip('Syncs meters with app:<appId>:meter_<id> when the flags capability is permitted.'));
+    }
+    if (kit === 'tracker' && k === 'sharedMeters') {
+        return appChk(`<input type="checkbox" data-alv="sharedMeters" ${v === true ? 'checked' : ''}>`, label, tip('Off keeps meter values separate per phone owner. On shares one meter table across every phone (e.g. a shared case file or party gauge).'));
+    }
+    if (kit === 'tracker' && k === 'step') {
+        return appFld(fid, label, `<input class="text_pole" type="number" min="1" max="100" data-alv="step" value="${esc(clampInt(v, 1, 100, 5))}">`);
+    }
+    if (kit === 'bookings' && k === 'maxParty') {
+        return appFld(fid, label, `<input class="text_pole" type="number" min="1" max="50" data-alv="maxParty" value="${esc(clampInt(v, 1, 50, 8))}">`);
+    }
+    if (kit === 'bookings' && k === 'defaultTime') {
+        const tv = normalizeBookingTime(v) || '18:00';
+        return appFld(fid, label, `<input class="text_pole" type="time" data-alv="defaultTime" value="${esc(tv)}">`);
+    }
+    if (kit === 'bookings' && k === 'currency') {
+        return appFld(fid, label, `<input class="text_pole" type="text" maxlength="12" data-alv="currency" placeholder="$" value="${esc(cleanBookingCurrency(v))}">`);
+    }
+    if ((kit === 'wiki' || kit === 'tracker' || kit === 'bookings') && k === 'itemsPerFill') {
+        const max = kit === 'wiki' ? 30 : 24;
+        return appFld(fid, label, `<input class="text_pole" type="number" min="1" max="${max}" data-alv="itemsPerFill" value="${esc(clampInt(v, 1, max, defs.itemsPerFill || 6))}">`);
     }
     if (typeof v === 'boolean') {
         return `<label class="checkbox_label"><input type="checkbox" data-alv="${esc(k)}" ${v ? 'checked' : ''}> ${label}</label>`;
@@ -133,6 +224,16 @@ function validateKitData(kit, data) {
         if (data.orders !== undefined && !Array.isArray(data.orders)) throw new Error('Expected "orders" to be an array.');
     } else if (kit === 'game') {
         if (data.scores !== undefined && !Array.isArray(data.scores)) throw new Error('Expected "scores" to be an array.');
+    } else if (kit === 'wiki') {
+        if (data.entries !== undefined && (!Array.isArray(data.entries) || !data.entries.every(isPlain))) throw new Error('Expected "entries" to be an array of objects.');
+        if (data.categories !== undefined && (!Array.isArray(data.categories) || !data.categories.every(x => typeof x === 'string'))) throw new Error('Expected "categories" to be an array of strings.');
+    } else if (kit === 'tracker') {
+        if (data.meters !== undefined && (!Array.isArray(data.meters) || !data.meters.every(isPlain))) throw new Error('Expected "meters" to be an array of objects.');
+        if (data.logs !== undefined && (!Array.isArray(data.logs) || !data.logs.every(isPlain))) throw new Error('Expected "logs" to be an array of objects.');
+        if (data.metersByOwner !== undefined && (!isPlain(data.metersByOwner) || !Object.values(data.metersByOwner).every(isPlain))) throw new Error('Expected "metersByOwner" to be an object mapping owners to objects.');
+    } else if (kit === 'bookings') {
+        if (data.services !== undefined && (!Array.isArray(data.services) || !data.services.every(isPlain))) throw new Error('Expected "services" to be an array of objects.');
+        if (data.bookings !== undefined && (!Array.isArray(data.bookings) || !data.bookings.every(isPlain))) throw new Error('Expected "bookings" to be an array of objects.');
     }
     return data;
 }
@@ -219,10 +320,17 @@ export function renderAppsTab(host, api, ui = {}) {
     let disposed = false;
     let preview = null;
     let themeCtrl = null;
+    let optInCtrl = null;
     const destroyTheme = () => {
         if (!themeCtrl) return;
         const c = themeCtrl;
         themeCtrl = null;
+        try { c.destroy(); } catch (_e) { /* */ }
+    };
+    const destroyOptIn = () => {
+        if (!optInCtrl) return;
+        const c = optInCtrl;
+        optInCtrl = null;
         try { c.destroy(); } catch (_e) { /* */ }
     };
 
@@ -231,6 +339,7 @@ export function renderAppsTab(host, api, ui = {}) {
         if (!disposed && curMem === m && api.state.chatEpoch === epoch) return true;
         if (preview) preview.destroy();
         destroyTheme();
+        destroyOptIn();
         return false;
     };
 
@@ -337,6 +446,10 @@ export function renderAppsTab(host, api, ui = {}) {
         }
         if (p.kit === 'shop') return `${Array.isArray(d.catalog) ? d.catalog.length : 0} items, ${Array.isArray(d.orders) ? d.orders.length : 0} orders`;
         if (p.kit === 'game') return `${Array.isArray(d.scores) ? d.scores.length : 0} scores`;
+        const pl = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+        if (p.kit === 'wiki') return `${pl(Array.isArray(d.entries) ? d.entries.length : 0, 'entry', 'entries')}, ${pl(Array.isArray(d.categories) ? d.categories.length : 0, 'category', 'categories')}`;
+        if (p.kit === 'tracker') return `${pl(Array.isArray(d.meters) ? d.meters.length : 0, 'meter', 'meters')}, ${pl(Array.isArray(d.logs) ? d.logs.length : 0, 'log', 'logs')}`;
+        if (p.kit === 'bookings') return `${pl(Array.isArray(d.services) ? d.services.length : 0, 'service', 'services')}, ${pl(Array.isArray(d.bookings) ? d.bookings.length : 0, 'booking', 'bookings')}`;
         return '';
     };
 
@@ -416,6 +529,46 @@ export function renderAppsTab(host, api, ui = {}) {
         return `<span class="phx-app-ic" style="background:${esc(bg)}">${esc(ic)}</span><span>${esc(lbl)}<small>${p.disabled ? '⏸ disabled' : `${instCount}/${visOwners.length} phones`} · ${esc(meta)}</small></span>`;
     };
 
+    const readOptInMap = eff => (isPlain(eff) && isPlain(eff.enabled)) ? eff.enabled : (isPlain(eff) ? eff : null);
+    const optInSummaryText = visOwners => {
+        const baseOn = new Set();
+        const phoneOnly = new Set();
+        if (typeof api.resolveOptInApps === 'function') {
+            try {
+                const base = readOptInMap(api.resolveOptInApps(''));
+                if (base) for (const id of OPT_IN_APP_IDS) if (base[id] === true) baseOn.add(id);
+            } catch (_e) { /* ignore */ }
+            for (const o of (visOwners || [])) {
+                if (!o || !o.id) continue;
+                try {
+                    const pm = readOptInMap(api.resolveOptInApps(o.id));
+                    if (pm) for (const id of OPT_IN_APP_IDS) if (pm[id] === true && !baseOn.has(id)) phoneOnly.add(id);
+                } catch (_e) { /* ignore */ }
+            }
+        }
+        const totalOn = baseOn.size + phoneOnly.size;
+        return phoneOnly.size
+            ? `${totalOn}/${OPT_IN_APPS.length} on (${phoneOnly.size} phone-only) · card/chat/phone`
+            : `${baseOn.size}/${OPT_IN_APPS.length} on · card/chat/phone`;
+    };
+    const leftListInnerHtml = (list, sel, visOwners, hasWd) => `
+          <div class="phx-cast-item ${ui.appSel === '__home' ? 'is-on' : ''}" data-asel="__home"><span class="phx-app-ic" style="background:#334155">🏠</span><span>Home &amp; Look<small>Theme Studio · names &amp; icons</small></span></div>
+          <div class="phx-cast-item ${ui.appSel === '__design' ? 'is-on' : ''}" data-asel="__design"><span class="phx-app-ic" style="background:#475569">🎨</span><span>World Design Brief<small>${hasWd ? esc(m.worldDesign.source || 'custom') : 'default tokens'}</small></span></div>
+          <div class="phx-cast-item ${ui.appSel === '__optin' ? 'is-on' : ''}" data-asel="__optin"><span class="phx-app-ic" style="background:#0f766e">🧩</span><span>Opt-in Apps<small>${esc(optInSummaryText(visOwners))}</small></span></div>
+          ${list.map(p => `<div class="phx-cast-item ${sel && sel.id === p.id ? 'is-on' : ''}" data-asel="${esc(p.id)}">${appRowInnerHtml(p, visOwners)}</div>`).join('')}
+          <button type="button" class="menu_button" data-aa="newform">＋ Create app</button>`;
+    const syncLeftList = () => {
+        if (!alive() || !m) return false;
+        const listEl = host.querySelector('.phx-cast-list[data-scroll-key="apps-list"]');
+        if (!listEl) return false;
+        const list = typeof api.appProfiles === 'function' ? (api.appProfiles() || []) : [];
+        const sel = list.find(p => p.id === ui.appSel) || null;
+        const visOwners = visibleOwners();
+        const top = listEl.scrollTop;
+        listEl.innerHTML = leftListInnerHtml(list, sel, visOwners, isPlain(m.worldDesign));
+        listEl.scrollTop = top;
+        return true;
+    };
     const syncLeftAppLabels = () => {
         if (!alive() || !m || typeof api.appProfiles !== 'function') return;
         const byId = new Map((api.appProfiles() || []).map(p => [p.id, p]));
@@ -587,14 +740,21 @@ export function renderAppsTab(host, api, ui = {}) {
         const savedData = savedDataEl ? savedDataEl.value : null;
         const snap = captureUiState(host);
 
-        // Detach/destroy any active preview or Theme Studio session before replacing host DOM.
+        // Detach/destroy any active preview, Theme Studio, or Opt-In session before replacing host DOM.
         preview.destroy();
         destroyTheme();
+        destroyOptIn();
 
         if (!m) {
-            host.innerHTML = '<div data-theme-studio-host></div>';
-            const slot = host.querySelector('[data-theme-studio-host]');
-            if (slot) themeCtrl = renderThemeStudio(slot, api, ui, { embeddedInApps: true, idTag: 'thh' });
+            if (ui.appSel === '__optin') {
+                host.innerHTML = '<div data-optin-apps-host></div>';
+                const slot = host.querySelector('[data-optin-apps-host]');
+                if (slot) optInCtrl = renderOptInAppsPanel(slot, api, ui);
+            } else {
+                host.innerHTML = '<div data-theme-studio-host></div>';
+                const slot = host.querySelector('[data-theme-studio-host]');
+                if (slot) themeCtrl = renderThemeStudio(slot, api, ui, { embeddedInApps: true, idTag: 'thh' });
+            }
             syncHostHooks();
             restoreUiState(host, snap);
             return;
@@ -609,11 +769,7 @@ export function renderAppsTab(host, api, ui = {}) {
         const safeOwners = previewOwners(m);
         const hasWd = !!(m && isPlain(m.worldDesign));
 
-        const left = `<div class="phx-cast-list" data-scroll-key="apps-list">
-          <div class="phx-cast-item ${ui.appSel === '__home' ? 'is-on' : ''}" data-asel="__home"><span class="phx-app-ic" style="background:#334155">🏠</span><span>Home &amp; Look<small>Theme Studio · names &amp; icons</small></span></div>
-          <div class="phx-cast-item ${ui.appSel === '__design' ? 'is-on' : ''}" data-asel="__design"><span class="phx-app-ic" style="background:#475569">🎨</span><span>World Design Brief<small>${hasWd ? esc(m.worldDesign.source || 'custom') : 'default tokens'}</small></span></div>
-          ${list.map(p => `<div class="phx-cast-item ${sel && sel.id === p.id ? 'is-on' : ''}" data-asel="${esc(p.id)}">${appRowInnerHtml(p, visOwners)}</div>`).join('')}
-          <button type="button" class="menu_button" data-aa="newform">＋ Create app</button>
+        const left = `<div class="phx-cast-list" data-scroll-key="apps-list">${leftListInnerHtml(list, sel, visOwners, hasWd)}
         </div>`;
 
         let right = '';
@@ -622,6 +778,8 @@ export function renderAppsTab(host, api, ui = {}) {
 
         if (ui.appSel === '__home') {
             right = '<div data-theme-studio-host></div>';
+        } else if (ui.appSel === '__optin') {
+            right = '<div data-optin-apps-host></div>';
         } else if (ui.appSel === '__design') {
             right = worldDesignHtml(api, m, {
                 simple: isSimple(), openMap, profiles,
@@ -671,13 +829,13 @@ export function renderAppsTab(host, api, ui = {}) {
             ${newState.blueprint ? blueprintCardHtml(newState.blueprint, api, { runWith: newState.runWith, m, idSuffix, busy: newBusy }) : ''}`;
         } else if (sel) {
             let lv = null;
-            if (sel.kit && hasOwn(KIT_LEVERS, sel.kit)) {
+            const lvDefs = sel.kit ? kitLeverDefs(sel.kit) : null;
+            if (lvDefs) {
                 lv = Object.create(null);
-                const defs = KIT_LEVERS[sel.kit];
                 const savedLv = isPlain(sel.levers) ? sel.levers : null;
-                for (const lk of Object.keys(defs)) {
+                for (const lk of Object.keys(lvDefs)) {
                     if (isBadKey(lk)) continue;
-                    lv[lk] = (savedLv && hasOwn(savedLv, lk)) ? savedLv[lk] : defs[lk];
+                    lv[lk] = (savedLv && hasOwn(savedLv, lk)) ? savedLv[lk] : lvDefs[lk];
                 }
             }
             const inst = installedOwners(sel, safeOwners);
@@ -716,7 +874,7 @@ export function renderAppsTab(host, api, ui = {}) {
             </div>
             <div class="phx-fld"><div class="phx-fld-head"><span>Installed on <small>(characters and NPCs with phones; entities can't install apps)</small></span></div><span class="phx-chips">${safeOwners.map(o => `<label><input type="checkbox" data-ainst="${esc(o.id)}" ${installedFor(sel, m).includes(o.id) ? 'checked' : ''}>${esc(o.label)}</label>`).join('') || '<small>No phones yet.</small>'}</span></div>
             ${lv ? `<details class="phx-sec" data-dkey="app-levers:${esc(sel.id)}" open><summary><b>🎚 Levers</b> <small>${esc(sel.kit)}</small></summary><div class="phx-grid2">${Object.entries(lv).map(([k, v]) => renderLeverControl(sel.kit, k, v, `phx-alv${idSuffix}-${String(sel.id || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`, m)).join('')}</div></details>` : ''}
-            ${canFill ? `<div class="phx-row"><input class="text_pole" data-afill placeholder="${sel.kit === 'forum' ? 'e.g. a heated thread about the finale' : sel.kit === 'shop' ? 'e.g. late-night snacks' : 'Direction (optional)'}"><button type="button" class="menu_button" data-aa="fill">🔄 Fill content</button><span data-afill-est>${estBadge(api, 'appfill')}</span></div>` : ''}
+            ${canFill ? `<div class="phx-row"><input class="text_pole" data-afill placeholder="${sel.kit === 'forum' ? 'e.g. a heated thread about the finale' : sel.kit === 'shop' ? 'e.g. late-night snacks' : 'Direction (optional)'}"><button type="button" class="menu_button" data-aa="fill">🔄 Fill content</button><span data-afill-est>${estBadge(api, 'appfill')}</span></div>` : (isClockApp(sel) ? '<div class="phx-row"><span class="phx-badge phx-badge-act">0-token</span><small class="phx-dim">Clock runs locally on the story clock and never uses AI fill.</small></div>' : '')}
             ${hasCode ? renderEditStudio(sel, profiles) : ''}
             ${hasCode ? `<details class="phx-sec" data-dkey="app-code:${esc(sel.id)}"><summary><b>Code</b> <small>edit by hand</small>${codeWarns.length ? ` <span class="phx-badge phx-badge-warn" data-acode-warn-badge>${esc(codeWarns.length)} warning${codeWarns.length === 1 ? '' : 's'}</span>` : ''} <small data-acode-dirty class="phx-warn" hidden>● unsaved</small></summary>
               ${sel.kit && !sel.html && !sel.js ? '<small class="phx-dim">Currently using the built-in kit template. Edit with AI or paste custom HTML/CSS/JS below to override it.</small>' : ''}
@@ -777,6 +935,17 @@ export function renderAppsTab(host, api, ui = {}) {
                 });
             }
         }
+        if (ui.appSel === '__optin') {
+            const slot = host.querySelector('[data-optin-apps-host]');
+            if (slot) {
+                optInCtrl = renderOptInAppsPanel(slot, api, ui, {
+                    onChanged: () => {
+                        if (!alive() || ui.appSel !== '__optin') return;
+                        if (!syncLeftList() && !optInCtrl?.isBusy?.()) draw();
+                    },
+                });
+            }
+        }
         if (mountPreviewFor && !preview.isCollapsed()) {
             preview.mount(host, { app: mountPreviewFor, draft: activeDraft });
         }
@@ -789,12 +958,13 @@ export function renderAppsTab(host, api, ui = {}) {
         const k = t.dataset.alv;
         if (!k || isBadKey(k)) return;
         const p = cur();
-        if (!p || !p.kit || !hasOwn(KIT_LEVERS, p.kit) || !hasOwn(KIT_LEVERS[p.kit], k)) return;
-        const defs = KIT_LEVERS[p.kit];
+        const defs = (p && p.kit) ? kitLeverDefs(p.kit) : null;
+        if (!defs || !hasOwn(defs, k)) return;
         const raw = (isPlain(p.levers) && hasOwn(p.levers, k)) ? p.levers[k] : defs[k];
-        if (p.kit === 'forum' && k === 'preset') {
+        if (k === 'preset' && hasOwn(KIT_PRESET_MAP, p.kit)) {
+            const [vals, , fb] = KIT_PRESET_MAP[p.kit];
             const low = String(raw || '').toLowerCase();
-            t.value = FORUM_PRESETS.includes(low) ? low : 'club';
+            t.value = vals.includes(low) ? low : fb;
             return;
         }
         if (p.kit === 'game' && k === 'variant') {
@@ -809,6 +979,13 @@ export function renderAppsTab(host, api, ui = {}) {
         }
         if (p.kit === 'game' && k === 'seconds') {
             t.value = String(clampGameSeconds(raw));
+            return;
+        }
+        if (p.kit === 'tracker' && k === 'step') { t.value = String(clampInt(raw, 1, 100, 5)); return; }
+        if (p.kit === 'bookings' && k === 'maxParty') { t.value = String(clampInt(raw, 1, 50, 8)); return; }
+        if (p.kit === 'bookings' && k === 'defaultTime') { t.value = normalizeBookingTime(raw) || '18:00'; return; }
+        if ((p.kit === 'wiki' || p.kit === 'tracker' || p.kit === 'bookings') && k === 'itemsPerFill') {
+            t.value = String(clampInt(raw, 1, p.kit === 'wiki' ? 30 : 24, defs.itemsPerFill || 6));
             return;
         }
         if (k === 'passphrase') { t.value = ''; return; }
@@ -1021,7 +1198,7 @@ export function renderAppsTab(host, api, ui = {}) {
 
     const onInput = e => {
         const t = e && e.target; if (!t || !t.dataset || !alive()) return;
-        if (t.closest && t.closest('[data-theme-studio-host]')) return;
+        if (t.closest && (t.closest('[data-theme-studio-host]') || t.closest('[data-optin-apps-host]'))) return;
         if (t.dataset.acode !== undefined) { markCode(true); const d = host.querySelector('[data-acode-dirty]'); if (d) d.hidden = false; }
         if (t.dataset.adata !== undefined) { markData(true); const d = host.querySelector('[data-adata-dirty]'); if (d) d.hidden = false; }
         if (t.dataset.aedit !== undefined) { editState.request = t.value; refreshEditEst(cur()); }
@@ -1031,7 +1208,14 @@ export function renderAppsTab(host, api, ui = {}) {
 
     const onFocusOut = e => {
         const t = e && e.target;
-        if (!t || !t.dataset || t.type !== 'number' || !alive() || !badNum(t)) return;
+        if (!t || !t.dataset || !alive()) return;
+        if (t.type === 'time') {
+            if (t.dataset.alv === 'defaultTime' && ((t.validity && t.validity.badInput) || !normalizeBookingTime(String(t.value ?? '')))) {
+                restoreLever(t);
+            }
+            return;
+        }
+        if (t.type !== 'number' || !badNum(t)) return;
         if (t.dataset.alv) restoreLever(t);
         else if (t.dataset.alim) restoreLimit(t);
         else if (t.dataset.wd) restoreWdNum(t);
@@ -1041,7 +1225,7 @@ export function renderAppsTab(host, api, ui = {}) {
         e.stopPropagation();
         if (!alive()) return;
         const t = e.target; if (!t || !t.dataset) return;
-        if (t.closest && t.closest('[data-theme-studio-host]')) return;
+        if (t.closest && (t.closest('[data-theme-studio-host]') || t.closest('[data-optin-apps-host]'))) return;
         if (t.dataset.codingSrc !== undefined) {
             api.setDashboard('ai.tiers.coding.source', t.value);
             refreshRouting();
@@ -1153,13 +1337,15 @@ export function renderAppsTab(host, api, ui = {}) {
         }
         if (t.dataset.alv) {
             const k = t.dataset.alv;
-            if (isBadKey(k) || !p.kit || !hasOwn(KIT_LEVERS, p.kit) || !hasOwn(KIT_LEVERS[p.kit], k)) return;
+            const defs = p.kit ? kitLeverDefs(p.kit) : null;
+            if (isBadKey(k) || !defs || !hasOwn(defs, k)) return;
             if (t.type === 'number' && badNum(t)) { restoreLever(t); return; }
             let nextVal = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;
             let needRedraw = false;
-            if (p.kit === 'forum' && k === 'preset') {
+            if (k === 'preset' && hasOwn(KIT_PRESET_MAP, p.kit)) {
+                const [vals] = KIT_PRESET_MAP[p.kit];
                 const low = String(nextVal || '').toLowerCase();
-                if (!FORUM_PRESETS.includes(low)) { restoreLever(t); return; }
+                if (!vals.includes(low)) { restoreLever(t); return; }
                 nextVal = low;
                 if (t.value !== low) t.value = low;
             } else if (p.kit === 'forum' && k === 'gateLabel') {
@@ -1193,10 +1379,32 @@ export function renderAppsTab(host, api, ui = {}) {
                 if (badNum(t)) { restoreLever(t); return; }
                 nextVal = Math.max(5, Math.min(60, Math.round(Number(t.value))));
                 t.value = String(nextVal);
+            } else if (p.kit === 'tracker' && k === 'step') {
+                nextVal = clampInt(t.value, 1, 100, 5);
+                t.value = String(nextVal);
+            } else if (p.kit === 'tracker' && k === 'sharedMeters') {
+                nextVal = !!t.checked;
+            } else if (p.kit === 'bookings' && k === 'maxParty') {
+                nextVal = clampInt(t.value, 1, 50, 8);
+                t.value = String(nextVal);
+            } else if (p.kit === 'bookings' && k === 'defaultTime') {
+                const tv = normalizeBookingTime(String(nextVal ?? ''));
+                if (!tv) { restoreLever(t); return; }
+                nextVal = tv;
+                if (t.value !== tv) t.value = tv;
+            } else if (p.kit === 'bookings' && k === 'currency') {
+                nextVal = cleanBookingCurrency(nextVal);
+                if (t.value !== nextVal) t.value = nextVal;
+            } else if ((p.kit === 'wiki' || p.kit === 'tracker' || p.kit === 'bookings') && k === 'itemsPerFill') {
+                nextVal = clampInt(t.value, 1, p.kit === 'wiki' ? 30 : 24, defs.itemsPerFill || 6);
+                t.value = String(nextVal);
             }
             const lv = safeCopy(p.levers);
             lv[k] = nextVal;
-            if (k === 'passphrase' && hasOwn(lv, 'passHash')) delete lv.passHash;
+            if (k === 'passphrase') {
+                if (hasOwn(lv, 'passHash')) delete lv.passHash;
+                if (hasOwn(lv, 'gated')) delete lv.gated;
+            }
             api.saveAppProfile(p.id, { levers: lv });
             if (needRedraw) {
                 draw({ keepCode: true, keepData: true });
@@ -1219,7 +1427,7 @@ export function renderAppsTab(host, api, ui = {}) {
             else if (typeof api.openManager === 'function') api.openManager(null, parseJump(jp.dataset.jump));
             return;
         }
-        if (t.closest('[data-theme-studio-host]')) return;
+        if (t.closest('[data-theme-studio-host]') || t.closest('[data-optin-apps-host]')) return;
         const alvClr = t.closest('[data-alv-clear]');
         if (alvClr) {
             e.preventDefault(); e.stopPropagation();
@@ -1229,7 +1437,10 @@ export function renderAppsTab(host, api, ui = {}) {
             if (k !== 'passphrase' && !(cp.kit === 'forum' && k === 'gateLabel')) return;
             const lv = safeCopy(cp.levers);
             lv[k] = '';
-            if (k === 'passphrase' && hasOwn(lv, 'passHash')) delete lv.passHash;
+            if (k === 'passphrase') {
+                if (hasOwn(lv, 'passHash')) delete lv.passHash;
+                if (hasOwn(lv, 'gated')) delete lv.gated;
+            }
             api.saveAppProfile(cp.id, { levers: lv });
             draw({ keepCode: true, keepData: true });
             return;
@@ -1805,12 +2016,13 @@ export function renderAppsTab(host, api, ui = {}) {
     host.addEventListener('click', onClick);
 
     const cleanup = () => {
-        if (disposed) { preview.destroy(); destroyTheme(); return; }
+        if (disposed) { preview.destroy(); destroyTheme(); destroyOptIn(); return; }
         disposed = true;
         editSeq++;
         newSeq++;
         preview.destroy();
         destroyTheme();
+        destroyOptIn();
         clearAllDirty();
         if (ui.refreshAppsRouting === refreshRouting) ui.refreshAppsRouting = null;
         if (typeof host.removeEventListener === 'function') {

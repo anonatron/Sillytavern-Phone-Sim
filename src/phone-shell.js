@@ -20,7 +20,14 @@ const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwn
 const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v)
     && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 const isSafeKey = k => typeof k === 'string' && k.length > 0 && k.length <= 64 && !BAD_KEYS.has(k);
-const APP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/i;
+const APP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+function cleanLockedAppId(raw) {
+    if (typeof raw !== 'string') return '';
+    const id = raw.trim();
+    if (!isSafeKey(id) || !APP_ID_RE.test(id) || id.toLowerCase() === 'phxplot') return '';
+    if (BAD_PROTO_KEYS.has(id) || BAD_PROTO_LOWER.has(id.toLowerCase()) || (id in Object.prototype)) return '';
+    return id;
+}
 
 const esc = s => String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -106,6 +113,7 @@ export const MAX_DOCK = 5;
 export const FOLDER_HOLD_MS = 750;
 export const MAX_DISMISSED = 200;
 export const MAX_BLOCKED = 200;
+export const MAX_LOCKED_APPS = 40;
 export const MAX_SEARCH_ITEMS = 250;
 export const SEARCH_KIND_CAPS = Object.freeze({ texts: 100, notes: 20, mail: 20, news: 20, forum: 40, photos: 50 });
 
@@ -121,9 +129,9 @@ export const DEFAULT_WIDGETS = Object.freeze(['clock-weather']);
 
 export const HOME_FOLDERS = Object.freeze([
     Object.freeze(['Inbox', Object.freeze(['chats', 'contacts', 'phone', 'mail'])]),
-    Object.freeze(['World', Object.freeze(['news', 'board', 'login', 'browser', 'forum', 'weather', 'calendar'])]),
-    Object.freeze(['Utilities', Object.freeze(['settings', 'notes'])]),
-    Object.freeze(['Media', Object.freeze(['social', 'gallery', 'camera'])]),
+    Object.freeze(['World', Object.freeze(['news', 'board', 'login', 'browser', 'forum', 'weather', 'calendar', 'maps'])]),
+    Object.freeze(['Utilities', Object.freeze(['settings', 'notes', 'wallet', 'clock'])]),
+    Object.freeze(['Media', Object.freeze(['social', 'gallery', 'camera', 'voicememos', 'music'])]),
 ]);
 
 export const POP_MODES = Object.freeze(['float', 'compact', 'docked']);
@@ -173,6 +181,7 @@ export function defaultDeviceState(ownerId = '') {
         locked: false,
         passcode: '',
         passcodeHint: '',
+        lockedApps: [],
         readReceipts: null,
         damage: 'none',
         fx: [],
@@ -213,6 +222,18 @@ export function normalizeDeviceState(raw, ownerId = '') {
     }
     if (hasOwn(raw, 'passcodeHint') && typeof raw.passcodeHint === 'string') {
         base.passcodeHint = cleanStr(raw.passcodeHint, 80);
+    }
+    if (Array.isArray(raw.lockedApps)) {
+        const seen = new Set();
+        for (const x of raw.lockedApps) {
+            const id = cleanLockedAppId(x);
+            if (!id) continue;
+            if (!seen.has(id)) {
+                seen.add(id);
+                if (seen.size >= MAX_LOCKED_APPS) break;
+            }
+        }
+        base.lockedApps = [...seen];
     }
     if (hasOwn(raw, 'readReceipts')) {
         base.readReceipts = typeof raw.readReceipts === 'boolean' ? raw.readReceipts : null;
@@ -337,14 +358,50 @@ function hasExternalLockWith(host, oid) {
     return !!(c && hasLockTag(c.overlays));
 }
 
+function activeSnoopFor(host, ownerId) {
+    const oid = normOwner(host, ownerId);
+    if (!oid) return null;
+    const state = host?.state;
+    const pop = state?.pop;
+    if (!pop || pop.snooping !== true || !isPlain(pop.snoop)) return null;
+    if (hasOwn(pop.snoop, 'chatEpoch') && pop.snoop.chatEpoch !== null && pop.snoop.chatEpoch !== undefined) {
+        if (state.chatEpoch !== pop.snoop.chatEpoch) return null;
+    }
+    if (typeof pop.snoop.storeChatId === 'string' && pop.snoop.storeChatId) {
+        const curStoreId = (state.store && typeof state.store.chatId === 'string') ? state.store.chatId : '';
+        if (curStoreId !== pop.snoop.storeChatId) return null;
+    }
+    if (isBadBlockedId(pop.snoop.viewerId) || isBadBlockedId(pop.snoop.targetId)) return null;
+    const vid = slugId(pop.snoop.viewerId);
+    const tid = slugId(pop.snoop.targetId);
+    if (!vid || !tid || vid === tid || tid !== oid) return null;
+    return pop.snoop;
+}
+
+/** True when an explicit snoop/borrowed session targets `ownerId` (fails closed on stale-epoch sessions; ignores bare 6B `snooping`). */
+function isActiveSnoopFor(host, ownerId) {
+    const oid = normOwner(host, ownerId);
+    if (!oid) return false;
+    const pop = host?.state?.pop;
+    if (!pop || pop.snooping !== true || !isPlain(pop.snoop)) return false;
+    if (activeSnoopFor(host, oid)) return true;
+    return typeof pop.snoop.targetId === 'string' && slugId(pop.snoop.targetId) === oid;
+}
+
 /** Return true when `ownerId`'s phone is effectively locked (device state, `fx`, `LOCK` mood, or overlay) and not bypassed. */
 export function isPopLockedWith(host, ownerId = '') {
     const oid = normOwner(host, ownerId);
     if (!oid) return false;
     const pop = host?.state?.pop;
     const samePop = !!(pop && (!pop.pov || slugId(pop.pov) === oid));
-    if (samePop && pop.bypassLock === true) return false;
     const dev = getDeviceStateWith(host, oid);
+    const snoop = samePop ? activeSnoopFor(host, oid) : null;
+    if (snoop) {
+        if (snoop.unlockedDevice === true) return false;
+        if (dev.passcode) return true;
+        return deviceFxTokens(dev).includes('LOCK') || hasExternalLockWith(host, oid);
+    }
+    if (samePop && pop.bypassLock === true) return false;
     return deviceFxTokens(dev).includes('LOCK') || hasExternalLockWith(host, oid);
 }
 
@@ -377,7 +434,7 @@ export function setDeviceStateWith(host, ownerId, patch, opts = {}) {
                 merged[k] = v.trim().toLowerCase();
                 if (merged[k] === 'none') clearedDamage = true;
             }
-        } else if (k === 'fx' || k === 'blocked' || k === 'dismissed') { if (Array.isArray(v)) merged[k] = v; }
+        } else if (k === 'fx' || k === 'blocked' || k === 'dismissed' || k === 'lockedApps') { if (Array.isArray(v)) merged[k] = v; }
         else if (k === 'nowPlaying') { if (v === null || isPlain(v)) merged[k] = v; }
     }
     if (clearedDamage && !Array.isArray(patch.fx) && Array.isArray(merged.fx)) {
@@ -444,19 +501,65 @@ function hasUnlockedHiddenFor(host, oid) {
     return !!(map && typeof map === 'object' && hasOwn(map, oid) && map[oid]);
 }
 
+function hasUnlockedMemosFor(host, oid) {
+    const map = host?.state?.unlockedMemos;
+    if (!map || typeof map !== 'object' || !hasOwn(map, oid)) return false;
+    const v = map[oid];
+    return v instanceof Set ? v.size > 0 : (Array.isArray(v) ? v.length > 0 : !!v);
+}
+
+function hasUnlockedSnoopFor(host, oid) {
+    const pop = host?.state?.pop;
+    const sn = (pop && isPlain(pop.snoop) && typeof pop.snoop.targetId === 'string' && slugId(pop.snoop.targetId) === oid) ? pop.snoop : null;
+    if (!sn) return false;
+    return !!(sn.unlockedDevice || sn.unlockedHidden || sn.bypassed || pop.bypassLock
+        || (Array.isArray(sn.unlockedApps) && sn.unlockedApps.length)
+        || (Array.isArray(sn.unlockedNotes) && sn.unlockedNotes.length)
+        || (Array.isArray(sn.unlockedMemos) && sn.unlockedMemos.length));
+}
+
 function hasUnlockedSecretsFor(host, oid) {
-    return hasUnlockedNotesFor(host, oid) || hasUnlockedHiddenFor(host, oid);
+    return hasUnlockedNotesFor(host, oid) || hasUnlockedHiddenFor(host, oid)
+        || hasUnlockedMemosFor(host, oid) || hasUnlockedSnoopFor(host, oid);
 }
 
 function notifyDeviceLocked(host, oid) {
-    const had = hasUnlockedSecretsFor(host, oid);
+    let had = hasUnlockedSecretsFor(host, oid);
     if (typeof host?.onDeviceLock === 'function') {
-        try { host.onDeviceLock(oid); } catch (e) { /* ignore */ }
+        try { if (host.onDeviceLock(oid)) had = true; } catch (e) { /* ignore */ }
     } else {
         if (hasUnlockedNotesFor(host, oid)) delete host.state.unlockedNotes[oid];
         if (hasUnlockedHiddenFor(host, oid)) delete host.state.unlockedHidden[oid];
+        if (hasUnlockedMemosFor(host, oid)) delete host.state.unlockedMemos[oid];
+        const pop = host?.state?.pop;
+        if (pop && isPlain(pop.snoop) && typeof pop.snoop.targetId === 'string' && slugId(pop.snoop.targetId) === oid) {
+            pop.snoop.unlockedDevice = false;
+            pop.snoop.unlockedApps = [];
+            pop.snoop.unlockedNotes = [];
+            pop.snoop.unlockedHidden = false;
+            pop.snoop.unlockedMemos = [];
+            pop.snoop.bypassed = false;
+            pop.bypassLock = false;
+            pop.extLockedPov = '';
+        }
     }
     return had;
+}
+
+function hasHiddenOnLockAlerts(host) {
+    const m = hostMem(host);
+    return !!(m && Array.isArray(m.alerts) && m.alerts.some(a => isPlain(a) && a.active !== false && a.hideFromMe !== true && a.showOnLock === false));
+}
+
+/** Toggle whether `appId` is in `ownerId`'s per-phone `lockedApps` list. */
+export function setAppLockedWith(host, ownerId, appId, locked = true, opts = {}) {
+    const oid = normOwner(host, ownerId);
+    const aid = cleanLockedAppId(appId);
+    if (!oid || !aid) return null;
+    const cur = getDeviceStateWith(host, oid);
+    const set = new Set(cur.lockedApps);
+    if (locked) set.add(aid); else set.delete(aid);
+    return setDeviceStateWith(host, oid, { lockedApps: [...set].slice(0, MAX_LOCKED_APPS) }, opts);
 }
 
 export function setContactBlockedWith(host, ownerId, targetId, blocked = true, opts = {}) {
@@ -500,7 +603,7 @@ function mergeDismissed(existing, incoming) {
 /** Persist dismissed notification IDs for `ownerId` (capped at `MAX_DISMISSED`). */
 export function dismissNotificationsWith(host, ownerId, ids, opts = {}) {
     const oid = normOwner(host, ownerId);
-    if (!oid || isPopLockedWith(host, oid)) return null;
+    if (!oid || isActiveSnoopFor(host, oid) || isPopLockedWith(host, oid)) return null;
     const cur = getDeviceStateWith(host, oid);
     const next = mergeDismissed(cur.dismissed, ids);
     if (!next) return cur;
@@ -511,6 +614,7 @@ export function dismissNotificationsWith(host, ownerId, ids, opts = {}) {
 export function handleDeviceStateMessage(host, ownerId, msg) {
     const oid = normOwner(host, ownerId);
     if (!oid || !isPlain(msg)) return null;
+    if (isActiveSnoopFor(host, oid)) return null;
     const cur = getDeviceStateWith(host, oid);
     const effLocked = isPopLockedWith(host, oid);
     const extLocked = hasExternalLockWith(host, oid);
@@ -546,12 +650,20 @@ export function handleDeviceStateMessage(host, ownerId, msg) {
                 patch.blocked = [...set].slice(0, MAX_BLOCKED);
             }
         }
+        if (isPlain(msg.lockApp)) {
+            const aid = cleanLockedAppId(msg.lockApp.appId);
+            if (aid) {
+                const set = new Set(cur.lockedApps);
+                if (msg.lockApp.on) set.add(aid); else set.delete(aid);
+                patch.lockedApps = [...set].slice(0, MAX_LOCKED_APPS);
+            }
+        }
     }
     if (!Object.keys(patch).length) return cur;
     let shouldRefresh = msg.refresh === true;
     if (typeof patch.locked === 'boolean') {
         if (host?.state?.pop) host.state.pop.bypassLock = patch.locked === false ? extLocked : false;
-        if (patch.locked === false && effLocked && (cur.passcode || cur.dnd)) shouldRefresh = true;
+        if (patch.locked === false && effLocked && (cur.passcode || cur.dnd || hasHiddenOnLockAlerts(host))) shouldRefresh = true;
         if (patch.locked === true && (cur.passcode || hasUnlockedSecretsFor(host, oid))) shouldRefresh = true;
     }
     const res = setDeviceStateWith(host, oid, patch, { refresh: shouldRefresh });
@@ -740,7 +852,7 @@ export function resetHomeLayoutWith(host, ownerIdOrOpts = undefined, maybeOpts =
 /** Handle a validated `d.phx === 'homelayout'` message (caller checks `ownerMatches()`). */
 export function handleHomeLayoutMessage(host, ownerId, msg) {
     const oid = normOwner(host, ownerId);
-    if (!oid || !isPlain(msg) || isPopLockedWith(host, oid)) return null;
+    if (!oid || !isPlain(msg) || isActiveSnoopFor(host, oid) || isPopLockedWith(host, oid)) return null;
     const payload = isPlain(msg.patch) ? msg.patch : msg.layout;
     if (!payload) return null;
     if (msg.refresh === true && typeof host?.isPopoutOpen === 'function' && host.isPopoutOpen() && host.state?.pop) {
@@ -855,9 +967,10 @@ export function renderHomeWidgets({
 } = {}) {
     const enabled = Array.isArray(widgets) ? widgets : DEFAULT_WIDGETS;
     if (!enabled.length) return '';
-    const appIds = new Set((allApps || []).map(a => a && a.id));
-    const hasApp = id => appIds.has(id) || (allApps || []).some(a => a && a.type === id);
-    const appIdOf = (id, fb) => { const a = (allApps || []).find(x => x && (x.id === id || x.type === id)); return a ? a.id : fb; };
+    const activeApps = (allApps || []).filter(a => a && !a.disabled && a.hidden !== true);
+    const appIds = new Set(activeApps.map(a => a.id));
+    const hasApp = id => appIds.has(id) || activeApps.some(a => a.type === id);
+    const appIdOf = (id, fb) => { const a = activeApps.find(x => x.id === id || x.type === id); return a ? a.id : fb; };
     const feedOf = (id, fb) => {
         const aid = appIdOf(id, fb);
         return {
@@ -963,7 +1076,8 @@ export function renderHomeWidgets({
         } else if (wid === 'now-playing') {
             const np = normalizeNowPlaying(device && device.nowPlaying) || normalizeNowPlaying(story && story.nowPlaying);
             if (!np || !safeTxt(`${np.title} ${np.artist}`)) continue;
-            parts.push(`<div class="qt-widget qt-widget--card qt-widget--np glass" data-widget="now-playing"><small>♪ ${np.playing ? 'Now playing' : 'Paused'}</small><b>${esc(np.title)}</b>${np.artist ? `<span>${esc(np.artist)}</span>` : ''}</div>`);
+            const go = hasApp('music') ? ` data-go="${esc(appIdOf('music', 'music'))}"` : '';
+            parts.push(`<div class="qt-widget qt-widget--card qt-widget--np glass" data-widget="now-playing"${go}><small>♪ ${np.playing ? 'Now playing' : 'Paused'}</small><b>${esc(np.title)}</b>${np.artist ? `<span>${esc(np.artist)}</span>` : ''}</div>`);
         }
     }
     return parts.length ? `<div class="qt-widgets">${parts.join('')}</div>` : '';
@@ -1228,10 +1342,50 @@ export function renderNotificationCenter({
         + `</div></div>`;
 }
 
+const LOCK_ALERT_KINDS = new Set(['wea', 'curfew', 'storm', 'decree', 'lockdown', 'amber', 'custom']);
+const LOCK_ALERT_SEVS = new Set(['info', 'advisory', 'watch', 'warning', 'extreme']);
+const LOCK_ALERT_ICONS = Object.freeze({
+    wea: '⚠️', curfew: '🌙', storm: '⛈️', decree: '📜', lockdown: '🚨', amber: '🔔', custom: '📢',
+});
+
+/** Render broadcast alert cards for the lock screen; returns `''` when no eligible alerts exist. */
+export function renderLockScreenAlerts(alerts = [], { passLocked = false, limit = 3 } = {}) {
+    if (!Array.isArray(alerts) || !alerts.length) return '';
+    const max = Math.max(1, Math.min(6, Math.round(Number(limit) || 3)));
+    const cards = [];
+    const scalarStr = v => (typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v))) ? String(v) : '';
+    for (const a of alerts) {
+        if (!isPlain(a) || a.hideFromMe === true || a.active === false || a.dismissed === true || a.showOnLock === false) continue;
+        const targeted = a.isTargeted === true || (Array.isArray(a.targets) && a.targets.length > 0);
+        if (passLocked && targeted) continue;
+        const title = cleanStr(scalarStr(a.title), 120);
+        const body = cleanStr(scalarStr(a.body), 300);
+        if (!title && !body) continue;
+        const kindRaw = (scalarStr(a.kind) || 'wea').trim().toLowerCase();
+        const kind = LOCK_ALERT_KINDS.has(kindRaw) ? kindRaw : 'wea';
+        const sevRaw = (scalarStr(a.severity) || 'warning').trim().toLowerCase();
+        const sev = LOCK_ALERT_SEVS.has(sevRaw) ? sevRaw : 'warning';
+        const icon = LOCK_ALERT_ICONS[kind] || '⚠️';
+        const issuer = cleanStr(scalarStr(a.issuer) || 'Emergency Alert', 80);
+        const time = cleanStr(scalarStr(a.time), 24);
+        const id = cleanStr(scalarStr(a.id), 64);
+        cards.push(
+            `<div class="qt-lock-alert qt-alert--${sev} glass" role="alert" data-alert-kind="${kind}" data-alert-severity="${sev}"${id ? ` data-alert-id="${esc(id)}"` : ''}>`
+            + `<small>${icon} ${esc(issuer)}${time ? ' · ' + esc(time) : ''}</small>`
+            + (title ? `<b>${esc(title)}</b>` : '')
+            + (body ? `<div>${esc(body)}</div>` : '')
+            + `</div>`
+        );
+        if (cards.length >= max) break;
+    }
+    return cards.length ? `<div class="qt-lock-alerts">${cards.join('')}</div>` : '';
+}
+
 /** Render the story-date-driven lock screen (never falls back to `April 1`; supports passcode & preview suppression). */
 export function renderLockScreen({
     active = false, time = '', clock = null, day = null, startWeekday = 0,
-    carrier = 'Net', notes = [], device = {}, theme = null,
+    carrier = 'Net', notes = [], alerts = [], device = {}, theme = null,
+    hasSpoiler = null,
 } = {}) {
     const dev = normalizeDeviceState(device);
     const dateText = formatThemeDate(clock, theme, { day, startWeekday, short: false });
@@ -1241,14 +1395,16 @@ export function renderLockScreen({
     const suppress = !!(dev.dnd || hasPass);
     const noteHtml = shown.map(n => `<div class="qt-lock-note glass"><small>${esc(n.icon || '🔔')} ${esc(n.app)}${n.time ? ' · ' + esc(n.time) : ''}</small>${suppress ? '<div>Notification</div>' : `<b>${esc(n.title)}</b><div>${esc(n.text)}</div>`}</div>`).join('');
     const unlockLabel = appTerm(theme, 'lock', 'unlock', 'Tap to unlock');
+    const safeHint = (dev.passcodeHint && !(typeof hasSpoiler === 'function' && hasSpoiler(dev.passcodeHint))) ? dev.passcodeHint : '';
     const unlockHtml = hasPass
-        ? `<div class="qt-lock-pin"><input type="password" class="qt-lock-input" data-lock-input maxlength="12" placeholder="Enter passcode" aria-label="Passcode">${dev.passcodeHint ? `<small class="qt-lock-phint">Hint: ${esc(dev.passcodeHint)}</small>` : ''}<small class="qt-lock-err" data-lock-err></small><button type="button" class="qt-lock-hint" data-act="unlock">Unlock</button></div>`
+        ? `<div class="qt-lock-pin"><input type="password" class="qt-lock-input" data-lock-input maxlength="12" placeholder="Enter passcode" aria-label="Passcode">${safeHint ? `<small class="qt-lock-phint">Hint: ${esc(safeHint)}</small>` : ''}<small class="qt-lock-err" data-lock-err></small><button type="button" class="qt-lock-hint" data-act="unlock">Unlock</button></div>`
         : `<div class="qt-lock-hint" data-act="unlock">${esc(unlockLabel)}</div>`;
     return `<div class="qt-screen qt-lock-screen${active ? ' is-active' : ''}" data-screen="lock"${hasPass ? ` data-has-passcode="1" data-pass-hash="${esc(passcodeHash(dev.passcode))}"` : ''}>`
         + `<div class="qt-lock-carrier">${esc(dev.airplane ? 'Airplane' : carrier)}${dev.dnd ? ' · 🌙 Focus' : ''}</div>`
         + `<div class="qt-lock-ic">🔒</div>`
         + `<div class="qt-lock-date">${esc(dateText)}</div>`
         + `<div class="qt-lock-time">${esc(time)}</div>`
+        + renderLockScreenAlerts(alerts, { passLocked: hasPass })
         + `<div class="qt-lock-notes">${noteHtml}${more > 0 ? `<div class="qt-hint">+${more} more notification${more > 1 ? 's' : ''}</div>` : ''}</div>`
         + unlockHtml
         + `</div>`;
@@ -1264,14 +1420,27 @@ export function buildSearchIndex({
     ownerId = '', th = null, chats = [], history = [], hiddenChats = [],
     extraFeeds = {}, photoRoll = [], allApps = [], appLabelFn = (id, fb) => fb || id,
     canSee = null, isNeverFor = null, hasSpoiler = null, interactive = false,
-    notesModel = null, blockedNoteIds = null,
+    notesModel = null, blockedNoteIds = null, lockedApps = null, snoop = null,
 } = {}) {
     const oid = slugId(ownerId) || String(ownerId || '').trim();
     if (!oid) return [];
     const hid = new Set(Array.isArray(hiddenChats) ? hiddenChats : []);
     const apps = Array.isArray(allApps) ? allApps : [];
-    const appOk = (id, type) => !apps.length || apps.some(a => a && (a.id === id || a.type === type) && !a.disabled && a.hidden !== true);
+    const lockedSet = new Set();
+    if (Array.isArray(lockedApps)) {
+        for (const x of lockedApps) if (typeof x === 'string' && x.trim()) lockedSet.add(x.trim());
+    }
+    if (isPlain(snoop) && Array.isArray(snoop.stillLockedApps)) {
+        for (const x of snoop.stillLockedApps) if (typeof x === 'string' && x.trim()) lockedSet.add(x.trim());
+    }
     const appIdOf = (id, type) => { const a = apps.find(x => x && (x.id === id || x.type === type)); return a ? a.id : id; };
+    const isAppLocked = (id, type) => {
+        if (!lockedSet.size) return false;
+        if (lockedSet.has(id) || (type && lockedSet.has(type))) return true;
+        const aid = appIdOf(id, type);
+        return !!(aid && lockedSet.has(aid));
+    };
+    const appOk = (id, type) => !isAppLocked(id, type) && (!apps.length || apps.some(a => a && (a.id === id || a.type === type) && !a.disabled && a.hidden !== true));
     const safe = txt => !(typeof hasSpoiler === 'function' && txt && hasSpoiler(String(txt)));
     const out = [];
     const kindCounts = Object.create(null);
@@ -1633,10 +1802,11 @@ export function renderSettingsApp({ owner, avatarHtml = '', model = null, carrie
 
 export const safeWallpaper = v => {
     if (v != null && typeof v !== 'string') return undefined;
-    const t = String(v || '').trim().slice(0, 500);
+    const t = String(v || '').trim();
+    if (t.length > 500) return undefined;
     if (/[\u0000-\u001f\u007f\\]/.test(t) || t.startsWith('//')) return undefined;
     if (/^(?:javascript|vbscript|file|blob):/i.test(t)) return undefined;
-    if (/^data:/i.test(t) && !/^data:image\/(?:png|jpe?g|gif|webp);/i.test(t)) return undefined;
+    if (/^data:/i.test(t) && !/^data:image\/(?:png|jpe?g|gif|webp|avif|bmp);/i.test(t)) return undefined;
     if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^(?:https?|data):/i.test(t)) return undefined;
     return t;
 };
@@ -1664,7 +1834,7 @@ export function applyPhoneSettingWith(host, key, value, { ownerOk = true, hasOwn
     const pov = host?.state?.pop?.pov || '';
     if (!s) return false;
     if (!ownerOk && !(key === 'actAs' && hasOwner === false)) return false;
-    if (pov && isPopLockedWith(host, pov)) return false;
+    if (pov && (isActiveSnoopFor(host, pov) || isPopLockedWith(host, pov))) return false;
     const rerenderSettings = () => {
         if (host.state?.pop && typeof host?.isPopoutOpen === 'function' && host.isPopoutOpen()) host.state.pop.screen = 'phxsettings';
         if (typeof host?.renderPopout === 'function') host.renderPopout();
@@ -1777,29 +1947,36 @@ export function handleDiegeticSettingActionWith(host, action, { ownerOk = true }
     if (action === 'lock-now') {
         if (!ownerOk || !pov) return true;
         if (host.state?.pop) host.state.pop.bypassLock = false;
+        if (isActiveSnoopFor(host, pov)) {
+            const oid = normOwner(host, pov);
+            if (oid) notifyDeviceLocked(host, oid);
+            if (typeof host?.refreshPopout === 'function') host.refreshPopout();
+            else if (oid && typeof host?.syncChrome === 'function') host.syncChrome(oid);
+            return true;
+        }
         setDeviceStateWith(host, pov, { locked: true }, { refresh: true });
         return true;
     }
     if (action === 'homereset') {
-        if (!ownerOk || !pov || isPopLockedWith(host, pov)) return true;
+        if (!ownerOk || !pov || isActiveSnoopFor(host, pov) || isPopLockedWith(host, pov)) return true;
         resetHomeLayoutWith(host, pov, { showApps: true });
         return true;
     }
     if (action === 'theme-reset') {
-        if (!ownerOk || !pov || isPopLockedWith(host, pov)) return true;
+        if (!ownerOk || !pov || isActiveSnoopFor(host, pov) || isPopLockedWith(host, pov)) return true;
         if (host.state?.pop && host.isPopoutOpen?.()) host.state.pop.screen = 'phxsettings';
         Promise.resolve(host.resetThemeLayer?.('phone', { ownerId: pov })).catch(err => host.onError?.(err));
         return true;
     }
     if (action === 'passcode-clear') {
-        if (!ownerOk || !pov || isPopLockedWith(host, pov)) return true;
+        if (!ownerOk || !pov || isActiveSnoopFor(host, pov) || isPopLockedWith(host, pov)) return true;
         setDeviceStateWith(host, pov, { passcode: '' }, { refresh: false });
         if (host.state?.pop && host.isPopoutOpen?.()) host.state.pop.screen = 'phxsettings';
         host.renderPopout?.();
         return true;
     }
     if (action.startsWith('unblock:')) {
-        if (!ownerOk || !pov || isPopLockedWith(host, pov)) return true;
+        if (!ownerOk || !pov || isActiveSnoopFor(host, pov) || isPopLockedWith(host, pov)) return true;
         const tid = action.slice(8);
         setContactBlockedWith(host, pov, tid, false, { refresh: false });
         if (host.state?.pop && host.isPopoutOpen?.()) host.state.pop.screen = 'phxsettings';

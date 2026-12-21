@@ -10,7 +10,7 @@
  *      text people, call them, browse their apps (incl. AI-built apps), run custom actions.
  * Old ```[[PHONE:…]]``` and ```[[INTERNAL:…]]``` blocks from the v3 userscript keep working, no AI needed.
  */
-import { createEngine, hash32, slug, esc, cssUrl, HEADER_RE, DEFAULT_PATHS, IMG_BLOCKED } from './src/engine.js';
+import { createEngine, hash32, norm as engNorm, slug, esc, cssUrl, HEADER_RE, DEFAULT_PATHS, IMG_BLOCKED } from './src/engine.js';
 import { DEFAULT_LIBRARY } from './src/preset-default.js';
 import { ImageStore, chatKeyFor, folderFor } from './src/imagestore.js';
 import * as V from './src/vault.js';
@@ -50,6 +50,8 @@ import * as PT from './src/phone-theme.js';
 import * as PSH from './src/phone-shell.js';
 import * as PI from './src/phone-interactions.js';
 import * as PAA from './src/phone-app-actions.js';
+import * as PEH from './src/phone-extra-host.js';
+const { PM, PEA, PC, PERF } = PEH;
 import { containsHiddenSpoiler, redactForAuthor, hiddenMysteryIds, arcHiddenMysteryIds } from './src/ui-studio.js';
 export const { BACKGROUND_KINDS, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META } = BUD;
 export const APP_BRIDGE = AB;
@@ -123,7 +125,7 @@ const DEFAULTS = {
     dateStamps: 'both',           // date stamps between messages: both | day | date | off
     autoAcceptCast: false,        // new characters found by the AI or on your cards wait for your OK
     vision: { enabled: false, source: 'custom', customUrl: '', customModel: '', customKey: '', profileId: '', check: null }, // reading pictures to name them (off by default)
-    photos: { offerToAI: true, maxOffered: 15, rollLibrary: true, autoScan: true, scope: 'chat', eventScope: 'chat', shrink: true, shrinkMax: 2048 }, // scope: where new pictures go (chat = this chat only, story = the library, every chat); shrink: photos over shrinkMax px are resized on import // existing pictures offered to the phone AI; Photos app shows saved library pictures
+    photos: { offerToAI: true, maxOffered: 15, rollLibrary: true, autoScan: true, scope: 'chat', eventScope: 'chat', shrink: true, shrinkMax: 2048, callbacks: Object.assign({}, PC.DEFAULT_PHOTO_CALLBACKS) }, // scope: where new pictures go (chat = this chat only, story = the library, every chat); shrink: photos over shrinkMax px are resized on import
     showChip: true, showLauncher: true, autoWeather: true, autoHackFx: true, flavorChats: 4, fillerMode: 'ai', readReceipts: true, historyLines: 24,
     notifications: NOTIF.defaultNotificationSettings(),
     // narrator
@@ -154,14 +156,15 @@ const DEFAULTS = {
     memories: { enabled: false, every: 6, approve: false, maxMessages: 16, timeFormat: '24', perChar: false },
     offscreenLife: { enabled: false, every: 6, maxPeople: 2, minAbsent: 4, tokens: 1500, images: false, networks: true }, // v4.34 one call for everything due on the same message (0 = no cap)
     budget: { perMessage: 0, maxCallsPerTurn: 0, retryInBudget: true, overflow: 'defer', horizon: 12, dayTurns: 10 }, // v4.33/v4.41 Cost Center: 0 = no ceiling
-    weather: { enabled: true, every: 1, units: 'C', climate: 'auto', hemisphere: 'north', multiDayStorms: false, inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
+    weather: { enabled: true, every: 1, units: 'C', climate: 'auto', hemisphere: 'north', multiDayStorms: false, autoWeatherAlerts: false, inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
     names: { tellReal: false, leakToast: true }, // v4.30 secret names: default off so real names stay out of prompts (existing saves keep their value)
     canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {} }, // v4.28 canon and conflicts
     feeds: { newsDaily: true, forumDaily: false, // v4.27 (kept in step with schedule.news / schedule.forum)
         // v4.35 shared feeds on a schedule: mode off | day (once per story day) | every (every N of your messages)
         schedule: { news: { mode: 'day', every: 10, tokens: 1800, focus: '' }, forum: { mode: 'off', every: 12, tokens: 2600, focus: '' }, social: { mode: 'off', every: 6, tokens: 1200, focus: '' }, calendar: { mode: 'off', every: 20, tokens: 900, focus: '' }, jobs: { mode: 'off', every: 15, tokens: 1000, focus: '' } } },
-    phoneLook: { textSize: 1.15, frost: 0.55, externalFonts: false, sounds: false, popMode: 'float', shortcut: '' }, // phone display, audio, pop-out mode & shortcut
+    phoneLook: { textSize: 1.15, frost: 0.55, externalFonts: true, sounds: false, popMode: 'float', shortcut: '' }, // phone display, audio, pop-out mode & shortcut
     phoneTheme: {},    // global theme layer overrides (4-tier cascade)
+    cardOptInApps: {}, // cardKey -> { [appId]: boolean } per-card opt-in app overrides
     apps: AB.defaultAppSettings(), // custom-app PHX v2 bridge default limits & allowedFlags
     fx: true,          // screen effects master switch (per-phone override in Phones & cast)
     actAs: false,      // 🎭 record significant phone actions as the phone owner's
@@ -189,14 +192,14 @@ export const state = {
     promptLog: [], injectionBlocks: [], pendingAfterReply: false, afterReplyBusy: false, drainingDeferred: false,
     appBridge: AB.createBridgeRuntime(),
     setupPending: false, setupSessionDismissed: false, cardTheme: null, cardThemeMeta: null,
-    directorOpen: false, directorTab: 'dir', themeRev: 0,
+    directorOpen: false, directorTab: 'dir', themeRev: 0, engineRev: 0, mediaRev: 0,
     proposalUndo: AIP.createProposalUndoStack({ max: 25 }),
 };
 const isPopoutOpen = () => !!(typeof document !== 'undefined' && document.getElementById && document.getElementById('phx-popout')?.classList.contains('is-open'));
 const isDmWith = (ckey, id) => { const ck = String(ckey || ''); return ck.startsWith('D:') && ck.slice(2).split('+').includes(id); };
 state.memory.onDeleteChar = id => {
     if (!id) return;
-    PAA.clearTransientForPov(state, id);
+    PEH.clearTransientAndRestoreSnoop(state, mem(), id, { restoreViewer: false });
     if (state.popScreens) {
         delete state.popScreens[id];
         for (const k of Object.keys(state.popScreens)) {
@@ -226,7 +229,7 @@ state.memory.onDeleteChar = id => {
 };
 state.memory.onResetChar = (id, mode) => {
     if (!id) return;
-    PAA.clearTransientForPov(state, id);
+    PEH.clearTransientAndRestoreSnoop(state, mem(), id, { restoreViewer: true });
     if (state.popScreens) {
         delete state.popScreens[id];
         if (mode === 'history' || mode === 'all') {
@@ -259,9 +262,10 @@ state.memory.onResetChar = (id, mode) => {
     }
     state.swSummary = null;
 };
+state.memory.onClockTick = () => { PEH.checkAllDueAlarms(extraHost(), { save: true }); };
 
 /* ------------------------------------------------------------------ phone AI calls: usage meter + undo snapshots */
-const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'phoneTheme', 'phoneThemes', 'homeLayout', 'homeLayouts', 'deviceState', 'appState', 'hotlines', 'socialStories', 'appSchedule', 'appIdeas', 'appBlueprintDraft', 'networks', 'worldSheet', 'worldDesign', 'quests', 'clock', 'weather', 'loreInbox', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'lockedThreads', 'conflicts', 'watcher', 'photoState', 'photoSuggestions'];
+const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'phoneTheme', 'phoneThemes', 'homeLayout', 'homeLayouts', 'deviceState', 'appState', 'hotlines', 'socialStories', 'appSchedule', 'appIdeas', 'appBlueprintDraft', 'networks', 'world', 'worldSheet', 'worldDesign', 'quests', 'clock', 'weather', 'loreInbox', 'loreMap', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'povLocked', 'lockedThreads', 'conflicts', 'watcher', 'photoState', 'photoSuggestions', 'blocked', 'renamedIds', 'mergedIds', 'notDupes', 'npcPromoteNo', 'relTypes', 'turn', 'images', 'scene', 'settingsOverride', 'trigPrev', 'acts', 'suggestions', 'imageSlots', 'deferred', 'sceneSeen', 'npcSeen', 'npcUsed', 'lastOffscreenShown', 'optInApps', 'phoneOptInApps', 'extraApps', 'extraShared', 'burners', 'alerts', 'clues', 'snoopLog', 'photoCallbacks'];
 const UNDO_JSON_FIELDS = UNDO_FIELDS.filter(k => k !== 'appHistory');
 function shallowCopyAppHistory(hist) {
     if (hist === null) return null;
@@ -302,7 +306,8 @@ export function undoLast() {
         }
         if (Object.prototype.hasOwnProperty.call(restored, k)) m[k] = restored[k]; else delete m[k];
     }
-    PAA.resetTransientAppState(state);
+    PEH.ensureUndoDefaults(m);
+    PEH.resetTransientAndRestoreSnoop(state, m, validRecordsCache);
     state.scriptCache.clear();
     state.popScreens = Object.create(null);
     state.swSummary = null;
@@ -413,6 +418,7 @@ async function callPhoneAI(p, s, o = {}) {
         if (!o.noPsyche && !isPub) { try { const extra = psycheSheet(p.user, o.psycheIds || o.ids, !!(o.isolated || o.psycheOnly), psycheMeta); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] psyche', e); } }
         if (!o.noPhotos && !o.isolated && !o.noNpcs && !isPub) { try { const extra = npcSheet(o.pov); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] npc list', e); } }
         if (!o.noPhotos) { try { const extra = photoSheet({ eventId: o.eventId, eventIds: o.eventIds, text: p.user, ids: o.ids, viewer: o.viewer || o.pov, audience: o.audience, isolated: !!o.isolated, isPublic: isPub, mayPublish: !!o.mayPublish }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
+        if (!o.noPhotos && !o.noCallbacks) { try { const cb = PEH.rollCallbackForCall(extraHost(), kind, o, isPub); if (cb) p = Object.assign({}, p, { user: p.user + cb }); } catch (e) { console.warn('[Phone Sim] photo callback', e); } }
     }
     if (!o.noNames) {
         try {
@@ -799,18 +805,22 @@ export function buildStory() {
     // this chat's groups win over library groups with the same name (preserving vibe)
     const groups = PAA.mergeStoryGroups(lib.groups, mem && mem.groups);
     const groupVibes = Object.fromEntries(groups.filter(g => g.vibe && PI.isSafeKey(String(g.name).toLowerCase())).map(g => [String(g.name).toLowerCase(), g.vibe]));
-    const apps = withBuiltinApps(lib.apps);
+    const apps = withBuiltinApps(lib.apps, '', { anyPhone: true });
     const resolvedTheme = PT.resolveThemeWith(themeHost(), '', { baseApps: apps });
-    return Object.assign({}, lib, { weather: weatherModel(), renamedIds: (mem && mem.renamedIds) || {}, mergedIds: (mem && mem.mergedIds) || {}, networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, homeLayouts: (mem && mem.homeLayouts) || {}, deviceState: (mem && mem.deviceState) || {}, phoneTheme: (mem && mem.phoneTheme) || null, phoneThemes: (mem && mem.phoneThemes) || {}, globalTheme: (rawSettings() && rawSettings().phoneTheme) || null, cardTheme: AIG.activeCardThemeWith({ state, ctx }), appSkins: mem ? resolvedTheme.appSkins : {}, worldDesign: mem && isPlain(mem.worldDesign) ? WDES.normalizeWorldDesign(mem.worldDesign) : null, look: Object.assign({}, PT.DEFAULT_PHONE_LOOK, S().phoneLook || {}), theme: resolvedTheme, clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], hotlines: PI.publicHotlinesFor(mem, '', { hasSpoiler: t => hasPublicSpoiler(mem, t) }), feedPageSize: PI.FEED_PAGE_SIZE, groupVibes, photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
+    const look = Object.assign({}, PT.DEFAULT_PHONE_LOOK, S().phoneLook || {});
+    const optInApps = PEA.resolveOptInAppsFor(appHost(), '');
+    const alerts = mem ? PM.activeAlertsFor(mem, '', { clock: mem.clock, isLocked: true, passLocked: true, hasSpoiler: t => hasPublicSpoiler(mem, t) }) : [];
+    const callbackBadge = S().photos?.callbacks?.badge !== false;
+    return Object.assign({}, lib, { weather: weatherModel(), renamedIds: (mem && mem.renamedIds) || {}, mergedIds: (mem && mem.mergedIds) || {}, networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, homeLayouts: (mem && mem.homeLayouts) || {}, deviceState: (mem && mem.deviceState) || {}, phoneTheme: (mem && mem.phoneTheme) || null, phoneThemes: (mem && mem.phoneThemes) || {}, globalTheme: (rawSettings() && rawSettings().phoneTheme) || null, cardTheme: AIG.activeCardThemeWith({ state, ctx }), appSkins: mem ? resolvedTheme.appSkins : {}, worldDesign: mem && isPlain(mem.worldDesign) ? WDES.normalizeWorldDesign(mem.worldDesign) : null, look, externalFonts: WDES.isExternalFontsEnabled(look.externalFonts), callbackBadge, optInApps, alerts, theme: resolvedTheme, clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], hotlines: PI.publicHotlinesFor(mem, '', { hasSpoiler: t => hasPublicSpoiler(mem, t) }), feedPageSize: PI.FEED_PAGE_SIZE, groupVibes, photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
 }
-/** Library apps plus the built-ins every phone has (Mail, and from v4.27 the Forum). */
-function withBuiltinApps(apps) {
+/** Library apps plus the built-ins every phone has (Mail, Forum, Calendar, Weather, and enabled opt-in apps). */
+function withBuiltinApps(apps, ownerId = '', opts = null) {
     const out = [...(apps || [])];
     if (!out.some(a => a.type === 'mail')) out.push({ id: 'mail', icon: '✉️', label: 'Mail', color: '#3b82f6', type: 'mail' });
     if (!out.some(a => a.type === 'forum' || a.id === 'forum')) out.push({ id: 'forum', icon: '🗨️', label: 'Forum', color: '#ff4500', type: 'forum' });
     if (!out.some(a => a.type === 'calendar' || a.id === 'calendar')) out.push({ id: 'calendar', icon: '🗓️', label: 'Calendar', color: '#ef4444', type: 'calendar' });
     if (S().weather && S().weather.enabled !== false && !out.some(a => a.type === 'weather')) out.push({ id: 'weather', icon: '🌤️', label: 'Weather', color: '#0ea5e9', type: 'weather' });
-    return out;
+    return PEH.appendOptInApps(out, appHost(), ownerId, opts || {});
 }
 /** App ids whose content is one shared feed for every phone (News-type apps and the forum). */
 /** (Social and Jobs keep each phone's own items too; their shared items are added on top.) */
@@ -820,15 +830,15 @@ const SYSTEM_HOME_APPS = [{ id: 'camera', label: 'Camera', icon: '📷', color: 
 const SKIN_KEYS = PT.SKIN_KEYS;
 const themeOrigin = () => (typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '');
 const pickSkin = o => PT.sanitizeAppSkin(o, { origin: themeOrigin() });
-function baseThemeApps() {
-    const apps0 = withBuiltinApps(library().apps);
+function baseThemeApps(ownerId = '') {
+    const apps0 = withBuiltinApps(library().apps, ownerId);
     return [...apps0, ...SYSTEM_HOME_APPS.filter(x => !apps0.some(a => a.id === x.id || (x.type && a.type === x.type)))];
 }
 function appSkinsNow(ownerId = '') { return PT.appSkinsNowWith(themeHost(), ownerId); }
 /** Built-in apps as they show on the home screen: [{ id, type, label, icon, color, base:{label,icon,color} }]. */
 export function homeApps(ownerId = '') {
     const sk = appSkinsNow(ownerId);
-    return baseThemeApps().map(a => Object.assign({ id: a.id, type: a.type, base: { label: a.label, icon: a.icon, color: a.color } }, { label: a.label, icon: a.icon, color: a.color }, hasOwnKey(sk, a.id) ? sk[a.id] : {}));
+    return baseThemeApps(ownerId).map(a => Object.assign({ id: a.id, type: a.type, base: { label: a.label, icon: a.icon, color: a.color } }, { label: a.label, icon: a.icon, color: a.color }, hasOwnKey(sk, a.id) ? sk[a.id] : {}));
 }
 export function setAppSkin(id, patch, opts = {}) {
     const key = String(id || ''); const scope = (opts && opts.scope) || 'chat';
@@ -1016,6 +1026,7 @@ export function rebuildEngine() {
         },
         settings: { phoneLinesVisible: s.phoneLinesVisible, historyLines: s.historyLines, liveReveal: s.liveReveal, autoWeather: s.autoWeather, autoHackFx: s.autoHackFx, flavorChats: s.flavorChats, fillerMode: s.fillerMode, readReceipts: s.readReceipts },
     });
+    state.engineRev = (state.engineRev || 0) + 1;
     state.scriptCache.clear();
     state.sceneCache = null;
     return state.engine;
@@ -1076,27 +1087,11 @@ function parseCached(script, ctxText, opts) {
     let th = null; try { th = E().parseThread(script, ctxText || '', opts); } catch (e) { console.warn('[Phone Sim] parse', e); }
     state.scriptCache.set(k, th); return th;
 }
+const validRecordsCache = PERF.createValidRecordsCache({ extractBlocks, mesKey, extractKey: () => (S().narrator.legacyTags ? '1' : '0') });
 /** Valid records in story order (records whose message was deleted or swiped away are skipped). */
 export function validRecords() {
     const m = mem(); if (!m) return [];
-    const blocks = Object.values(m.blocks);
-    const out = [];
-    const storyBlocks = [];
-    for (const r of blocks) {
-        if (!r || r.cleared) continue;
-        if (r.kind === 'user' || r.kind === 'action' || r.kind === 'event' || r.kind === 'rule' || String(r.key || '').startsWith('u:')) { out.push(Object.assign({}, r, { _order: r.order })); continue; }
-        storyBlocks.push(r);
-    }
-    if (storyBlocks.length) {
-        const chat = ctx().chat || [];
-        const byKey = new Map();
-        chat.forEach((msg, i) => { if (!msg || msg.is_system) return; extractBlocks(msg.mes).forEach(b => byKey.set(mesKey(msg, b.idx), { i, b })); });
-        for (const r of storyBlocks) {
-            const hit = byKey.get(r.key); if (!hit || hit.b.srcHash !== r.srcHash) continue;
-            out.push(Object.assign({}, r, { _order: hit.i + hit.b.idx / 100 }));
-        }
-    }
-    return out.sort((a, b) => a._order - b._order || (a.at || 0) - (b.at || 0));
+    return validRecordsCache.get(m, ctx().chat || []);
 }
 function recordScripts(r) { return [r.script, ...(r.extra || [])].filter(Boolean); }
 /** chat summaries for history: [{ckey, title, members, lines, time}] oldest->newest, merged per chat */
@@ -1234,13 +1229,21 @@ const EXPANSION = {
 };
 
 /** Apply the bookkeeping parts of any phone-AI JSON reply to memory. */
-function applyWorldUpdates(j) {
+function applyWorldUpdates(j, opts = null) {
     const M = state.memory;
     (j.cast || []).forEach(c => M.upsertChar(c, 'ai'));
     (j.relationships || []).forEach(r => M.setRelationship(r));
     (j.groups || []).forEach(g => M.addGroup(g));
-    let appsAdded = 0;
-    (j.apps || []).forEach(a => { if (a && a.owner && a.app && Array.isArray(a.items) && appEnabled(a.app)) { const res = M.addFeed(slug(a.owner), a.app, a.items); if (Array.isArray(res)) appsAdded += res.length; } });
+    let appsAdded = 0; const socId = sharedAppId('social'); const curTurn = (mem() && mem().turn) || 0;
+    const savedApps = opts && Array.isArray(opts.savedApps) ? opts.savedApps : null;
+    (j.apps || []).forEach(a => {
+        if (!a || typeof a.owner !== 'string' || !a.owner || typeof a.app !== 'string' || !a.app || !Array.isArray(a.items) || !appEnabled(a.app)) return;
+        const ak = slug(a.app); const isSoc = ak === socId || ak === 'social';
+        const vb = isSoc ? PEH.validateSocialBatch(extraHost(), a.items, { defaultBy: slug(a.owner), eventId: opts && opts.eventId, eventIds: opts && opts.eventIds }) : null;
+        const toSave = vb ? vb.items.map(it => (isPlain(it) ? Object.assign({}, it, { turn: curTurn }) : it)) : a.items;
+        const res = M.addFeed(slug(a.owner), a.app, toSave);
+        if (Array.isArray(res)) { appsAdded += res.length; if (vb) PEH.recordSavedSocialCallbacks(mem(), res, vb.usedByItem); if (savedApps && res.length) savedApps.push({ owner: slug(a.owner), app: a.app, items: res }); }
+    });
     M.addNotes(j.notes);
     if (j.clock && typeof j.clock === 'object') M.tick({ day: Number(j.clock.day) || null, time: j.clock.time || null, date: /^\d{4}-\d{2}-\d{2}$/.test(String(j.clock.date || '')) ? j.clock.date : null });
     if (j.world && typeof j.world === 'object') Object.assign(mem().world, clean({ networkName: j.world.networkName, chatAppName: j.world.chatAppName, socialAppName: j.world.socialAppName }));
@@ -1276,7 +1279,10 @@ export async function generateForMessage(mesId, { force = false, quiet = false }
     try {
         const e = E();
         const povIds = [...new Set(todo.map(b => e.getChar(b.attrs.pov || '').id).filter(Boolean))];
-        const audIds = [...new Set([...povIds, ...todo.flatMap(b => String(b.attrs.with || '').split(/[,;+]/).map(v => v.trim()).filter(Boolean).map(v => e.getChar(v).id))])];
+        const grpAttrs = [...new Set(todo.map(b => String(b.attrs.group || b.attrs.chat || '').trim()).filter(Boolean))];
+        const grpNorms = new Set(grpAttrs.map(engNorm).filter(Boolean));
+        const grpIds = grpNorms.size ? (e.GROUPS || []).filter(g => grpNorms.has(engNorm(g.name || ''))).flatMap(g => g.real || [...(g.set || [])]) : [];
+        const audIds = [...new Set([...povIds, ...grpIds, ...todo.flatMap(b => String(b.attrs.with || '').split(/[,;+]/).map(v => v.trim()).filter(Boolean).map(v => e.getChar(v).id))])];
         const context = storyContext(s.ai.contextMessages, mesId, { viewer: povIds, kind: 'expand' });
         const sys = P.fillTemplate(P.EXPAND_SYSTEM, { dsl: P.PHONE_DSL, expansionRule: EXPANSION[s.ai.expansion] || EXPANSION.light, imageRule: s.images.enabled ? P.EXPAND_IMAGE_RULE : '' });
         const user = P.fillTemplate(P.EXPAND_USER, {
@@ -1285,7 +1291,7 @@ export async function generateForMessage(mesId, { force = false, quiet = false }
             scene: sceneSheet(), clock: clockText(), world: worldFor('texts'), mind: povIds.map(id => `${nameOf(id)}:\n${mindSheet(id)}`).join('\n'),
         });
         seed = questSeed('expand', { targets: audIds, pov: povIds[0] || '', location: currentLocation(), mesId });
-        const text = await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'expand', label: 'expand phone', ids: povIds, pov: povIds[0], viewer: povIds, audience: audIds });
+        const text = await callPhoneAI({ system: sys, user: user + seed.text }, s, { kind: 'expand', label: 'expand phone', ids: povIds, pov: povIds[0], viewer: povIds, audience: audIds, callbackOpts: grpAttrs.length ? { mode: 'group', surface: PEH.groupSurfaceKey(grpAttrs[0]) } : undefined });
         if (epoch !== state.chatEpoch || !mem()) return;
         const j = parseJsonLoose(text);
         const appsAdded = applyWorldUpdates(j);
@@ -1320,15 +1326,22 @@ export async function generateForMessage(mesId, { force = false, quiet = false }
     }
 }
 function saveRecord(msg, b, script, extra = {}) {
-    const th = parseCached(script, msg.mes, { allowEmpty: true });
+    const eh = extraHost();
+    const cbRes = PEH.resolveScriptCallbacksWith(eh, script, { ctxText: msg.mes, record: true });
+    const effScript = cbRes.script;
+    const effExtra = Array.isArray(extra.extra) && extra.extra.length
+        ? Object.assign({}, extra, { extra: extra.extra.map(sc => PEH.resolveScriptCallbacksWith(eh, sc, { ctxText: msg.mes, record: true }).script) })
+        : extra;
+    const th = parseCached(effScript, msg.mes, { allowEmpty: true });
     const key = mesKey(msg, b.idx);
     if (th) {
         state.memory.tick({ day: th.day || null, time: th.headerTime || null });
         if (isNewestMsg(msg)) PSH.syncRecordDeviceFxWith(shellHost(), th);
     }
     const prev = mem().blocks[key];
-    mem().blocks[key] = Object.assign({ key, sendDate: msg.send_date, idx: b.idx, srcHash: b.srcHash, kind: b.kind, script, pov: th ? th.owner.id : null, ckey: th ? th.ckey : null, at: Date.now() }, clockStamp(prev), extra);
-    if (!extra.fallback) delete mem().blocks[key].fallback;
+    const turn = (prev && prev.turn != null) ? prev.turn : (mem().turn || 0);
+    mem().blocks[key] = Object.assign({ key, sendDate: msg.send_date, idx: b.idx, srcHash: b.srcHash, kind: b.kind, script: effScript, pov: th ? th.owner.id : null, ckey: th ? th.ckey : null, at: Date.now(), turn }, clockStamp(prev), effScript !== script ? { cbResolved: true } : {}, effExtra);
+    if (!effExtra.fallback) delete mem().blocks[key].fallback;
     return mem().blocks[key];
 }
 const isNewestAssistant = mesId => { const chat = ctx().chat; for (let i = chat.length - 1; i >= 0; i--) { if (!chat[i].is_user && !chat[i].is_system) return i === mesId; } return false; };
@@ -1388,8 +1401,15 @@ export function decorateMessage(mesId) {
         slot.className = 'phx-slot';
         const key = mesKey(msg, b.idx); const busy = state.generating.has(mesKey(msg, 'all')) && b.kind === 'tag';
         const r = mem() && mem().blocks[key];
-        if (b.kind === 'internal') { const im = /\[\[\s*INTERNAL\s*:\s*([^:\]]+)/i.exec(b.body || ''); const ownerId = im ? E().getChar(im[1].trim()).id : ''; renderInlineFrame(slot, 'INTERNAL', E().expandInternal(b.body), key, false, { ownerId }); return; }
-        const script = b.kind === 'phone' ? b.body : (r && r.srcHash === b.srcHash ? r.script : tagToScript(b));
+        const eh = extraHost();
+        if (b.kind === 'internal') {
+            const im = /\[\[\s*INTERNAL\s*:\s*([^:\]]+)/i.exec(b.body || ''); const ownerId = im ? E().getChar(im[1].trim()).id : '';
+            const isig = PEH.inlineInternalSig(eh, { body: b.body, ownerId, key });
+            if (slot.dataset.sig === isig) return;
+            slot.dataset.sig = isig; slot.dataset.key = key; slot.dataset.mesid = mesId;
+            renderInlineFrame(slot, 'INTERNAL', E().expandInternal(b.body), key, false, { ownerId }); return;
+        }
+        const script = b.kind === 'phone' ? ((r && r.srcHash === b.srcHash && r.cbResolved) ? r.script : b.body) : (r && r.srcHash === b.srcHash ? r.script : tagToScript(b));
         const th = parseCached(script, msg.mes);
         if (!th) { slot.innerHTML = chipHtml('Phone', 'could not read this phone block', false); return; }
         const n = th.messages.filter(x => x.kind !== 'event').length;
@@ -1397,19 +1417,23 @@ export function decorateMessage(mesId) {
         const hidAt = hiddenFor(th.owner.id)[th.ckey]; const gone = hidAt != null && recordOrder(mesId, b.idx) <= hidAt; // deleted on this phone
         const sub = busy ? 'phone AI is filling in the screen…' : `${n} text${n === 1 ? '' : 's'}${th.headerTime ? ' · ' + th.headerTime : ''}${r && r.fallback ? ' · plain version' : ''}${gone ? ' · deleted from this phone' : ''}`;
         const want = !gone && S().inline && (INLINE_OPEN.has(key) || (recent && !INLINE_OPEN.has('x' + key)));
-        const lk = S().phoneLook || {};
-        const sig = hash32([script, busy, want, n, S().phoneLinesVisible, effFx(th.owner.id), S().dateStamps, r && r.day, r && r.date, state.themeRev || 0, lk.textSize, lk.frost, !!lk.externalFonts, JSON.stringify(hiddenFor(th.owner.id))].join('|'));
+        const order = recordOrder(mesId, b.idx);
+        const mm = mem(); const optInApps = (want && !busy) ? PEA.resolveOptInAppsFor(appHost(), th.owner.id) : null;
+        const inLocked = PSH.hasLockTag(th.moods);
+        const inlineAlerts = (want && !busy && mm) ? PM.activeAlertsFor(mm, th.owner.id, { clock: mm.clock, isLocked: inLocked, passLocked: inLocked, hasSpoiler: t => (inLocked ? hasPublicSpoiler(mm, t) : PAA.hasAudienceSpoiler(appHost(), mm, [th.owner.id], t)) }) : [];
+        const recs = (want && !busy) ? validRecords() : null;
+        const sig = PEH.inlinePhoneSig(eh, { script, ownerId: th.owner.id, key, busy, want, n, r, th, gone, recs, upToOrder: order, alerts: inlineAlerts, optInApps });
         if (slot.dataset.sig === sig) return;
         slot.dataset.sig = sig; slot.dataset.key = key; slot.dataset.mesid = mesId;
         slot.innerHTML = S().showChip || !want || busy ? chipHtml(label, sub, busy) : '';
         if (want && !busy) {
-            const history = threadSummaries(recordOrder(mesId, b.idx), th.owner.id).filter(s => s.members.includes(th.owner.id)).reverse();
+            const history = threadSummaries(order, th.owner.id, recs).filter(s => s.members.includes(th.owner.id)).reverse();
             const prior = ((history.find(s => s.ckey === th.ckey) || {}).lines || []).slice(-S().historyLines);
             const stamp = stampLabel(r, th);
             const live = isNewestAssistant(mesId) && !state.attempted.has('live' + key) && (Date.now() - ((r && r.at) || 0) < 60000);
             if (live) state.attempted.add('live' + key);
             const ph = phoneOf(th.owner.id); const roll = photoRoll(th.owner.id);
-            renderInlineFrame(slot, 'PHONE', E().renderPhone(th, { prior, history, live, deviceState: null, extraFeeds: PAA.scrubInlineFeeds(appHost(), th.owner.id, ph.feeds, roll), ...appsFor(th.owner.id), appState: ph.appState, allowedAppImgs: appId => allowedAppImageUrlsFor(th.owner.id, appId), allowAppAvatars: allowAppAvatarsFor, registeredNamespaces: AB.listCapabilityNamespaces(), noFx: !effFx(th.owner.id), stamp, backlog: backlogView(th.owner.id), photoRoll: roll, hiddenChats: activeHiddenChats(th.owner.id, history, th.ckey) }), key, true, { ownerId: th.owner.id });
+            renderInlineFrame(slot, 'PHONE', E().renderPhone(th, { prior, history, live, deviceState: null, alerts: inlineAlerts, optInApps, callbackBadge: S().photos?.callbacks?.badge !== false, extraFeeds: PAA.scrubInlineFeeds(appHost(), th.owner.id, ph.feeds, roll), ...appsFor(th.owner.id), appState: ph.appState, allowedAppImgs: appId => allowedAppImageUrlsFor(th.owner.id, appId), allowAppAvatars: allowAppAvatarsFor, registeredNamespaces: AB.listCapabilityNamespaces(), noFx: !effFx(th.owner.id), stamp, backlog: backlogView(th.owner.id), photoRoll: roll, hiddenChats: activeHiddenChats(th.owner.id, history, th.ckey) }), key, true, { ownerId: th.owner.id });
         }
     });
 }
@@ -1441,8 +1465,10 @@ export function runWeather(force = false, { silent = false } = {}) {
     if (!w.climate) w.climate = weatherClimate();
     WX.updateWeather(w, today, { des: s.integrations.des.enabled && s.integrations.des.weather ? state.des : null, climate: s.weather.climate && s.weather.climate !== 'auto' ? s.weather.climate : w.climate, seed: (state.store && state.store.chatId) || '', hemisphere: s.weather.hemisphere || 'north', multiDayStorms: !!s.weather.multiDayStorms });
     const wxRes = NOTIF.syncWeatherSeq(m, { prevSig, baselineIfUnset: false });
+    const alRes = PEH.syncWeatherAlerts(extraHost(), m, null, { autoWeatherAlerts: s.weather.autoWeatherAlerts === true });
+    const alertsChanged = !!(alRes && ((alRes.created && alRes.created.length) || (alRes.deactivated && alRes.deactivated.length)));
     w.lastTurn = turn; state.memory.save();
-    if (wxRes.bumped && !silent && state.engine) {
+    if ((wxRes.bumped || alertsChanged) && !silent && state.engine) {
         rebuildEngine();
         if (isPopoutOpen()) refreshPopout();
         else notifyUnreadUi();
@@ -1474,6 +1500,7 @@ export function setStoryStart({ mmdd, time, weekday, year, skipWeather = false }
     m.clock = m.clock || {}; m.clock.date = date; m.clock.dateText = null; if (!m.clock.day) m.clock.day = 1;
     if (normTime) m.clock.time = normTime;
     m.startSet = true; state.setupPending = false; if (m.weather) { m.weather.days = {}; m.weather.lastTurn = null; }
+    PEH.checkAllDueAlarms(extraHost(), { save: false });
     state.memory.save(); if (!skipWeather) runWeather(true, { silent: true }); rebuildEngine(); updateInjection({ skipBadge: true }); refreshPopout();
     return date;
 }
@@ -1503,7 +1530,7 @@ function disabledAppsSet() {
     return out;
 }
 function knownAppIds(pov = null) {
-    const out = new Set(notifApps().map(a => a.id).filter(Boolean));
+    const out = new Set((pov ? homeApps(pov) : notifApps()).map(a => a.id).filter(Boolean));
     const m = mem();
     if (m && pov && m.phones && Object.prototype.hasOwnProperty.call(m.phones, pov)) {
         const ph = m.phones[pov];
@@ -1789,7 +1816,7 @@ export function migrateImportedMemory(imported, target = mem(), opts = {}) {
     target.photoSuggestions = AM.normalizePhotoSuggestions(target.photoSuggestions);
     if (isPlain(target.appProfiles)) {
         const impPolicy = capPolicySets({ imported: true });
-        for (const p of Object.values(target.appProfiles)) {
+        for (const [aid, p] of Object.entries(target.appProfiles)) {
             if (!isPlain(p)) continue;
             if (isPlain(p.permissions)) {
                 p.permissions = (trustPermissions || !hasImportedProfiles)
@@ -1803,7 +1830,8 @@ export function migrateImportedMemory(imported, target = mem(), opts = {}) {
                     if (p.limits.requireUserGesture === false) p.limits.requireUserGesture = true;
                 }
             }
-            if (!trustPermissions && hasImportedProfiles && p.source === 'custom' && !p.imported && !p.importedAt) {
+            const isCustom = p.source === 'custom' || aid.startsWith('x-') || !!(p.kit || p.html || p.css || p.js);
+            if (!trustPermissions && hasImportedProfiles && isCustom && !p.imported && !p.importedAt) {
                 p.imported = true;
             }
         }
@@ -1811,8 +1839,12 @@ export function migrateImportedMemory(imported, target = mem(), opts = {}) {
     target.worldDesign = isPlain(target.worldDesign) ? WDES.normalizeWorldDesign(target.worldDesign) : null;
     PT.normalizeImportedPhoneState(target, imported, { origin: themeOrigin(), normalizeHomeLayout: PSH.normalizeHomeLayout, normalizeDeviceState: PSH.normalizeDeviceState });
     PI.normalizeImportedInteractions(target, imported);
-    state.appBridge = AB.resetBridgeRuntime(state.appBridge);
-    PAA.resetTransientAppState(state);
+    PEH.normalizeImported6C(target, imported, { library: library() });
+    const skipStateReset = !!(opts && opts.skipStateReset === true);
+    if (!skipStateReset) {
+        state.appBridge = AB.resetBridgeRuntime(state.appBridge);
+        PEH.resetTransientAndRestoreSnoop(state, target, validRecordsCache);
+    }
     if (prevId && prevId !== chatId) {
         target.ancestorChatIds = [...new Set([...(Array.isArray(target.ancestorChatIds) ? target.ancestorChatIds : []), prevId])];
     }
@@ -1828,11 +1860,13 @@ export function migrateImportedMemory(imported, target = mem(), opts = {}) {
         }
     }
     NOTIF.migrateNotifications(target, { forceLegacy: notifV0 < NOTIF.NOTIF_VERSION || !hasSeq || !hasSeen });
-    state.popScreens = Object.create(null);
-    state.swSummary = null;
-    state.sceneCache = null;
-    state.themeRev = (state.themeRev || 0) + 1;
-    if (state.pop) { state.pop.bypassLock = false; state.pop.extLocked = false; }
+    if (!skipStateReset) {
+        state.popScreens = Object.create(null);
+        state.swSummary = null;
+        state.sceneCache = null;
+        state.themeRev = (state.themeRev || 0) + 1;
+        if (state.pop) { state.pop.bypassLock = false; state.pop.extLocked = false; }
+    }
     return true;
 }
 /** Mark one phone, shared-only (`'shared'` / `{ sharedOnly: true }`), or all phones + shared (`null`) read. */
@@ -2578,8 +2612,9 @@ function switchPopPov(id, { returnFocus = false } = {}) {
     if (!NOTIF.isSafeKey(next)) return;
     setSwitcherOpen(false, { returnFocus });
     if (state.pop && state.pop.pov === next) return;
-    PAA.clearTransientForPov(state, state.pop && state.pop.pov);
-    state.pop = { pov: next, ckey: null, key: null, screen: null, activeScreen: null, fresh: null, bypassLock: false, extLocked: false };
+    const keepSnoop = PM.getSnoopSession(state, next);
+    PEH.clearTransientForPovSwitch(state, next);
+    state.pop = Object.assign({ pov: next, ckey: null, key: null, screen: null, activeScreen: null, fresh: null, bypassLock: false, extLocked: false }, keepSnoop ? { snooping: true, snoop: keepSnoop } : {});
     renderPopout();
 }
 function syncAndPlacePopout(host, pov, isLocked) {
@@ -2608,7 +2643,7 @@ export function renderPopout(opts = {}) {
     let pov = defaultPov(batch);
     const hasExplicitKey = !!state.pop.key;
     if (state.pop.key) { const r = mem().blocks[state.pop.key]; if (r) { pov = r.pov || pov; const th = parseCached(r.script); if (th) state.pop.ckey = th.ckey; } }
-    PAA.switchPovTransient(state, pov);
+    if (PEH.clearTransientForPovSwitch(state, pov)) { state.pop.bypassLock = false; state.pop.extLocked = false; }
     state.pop.pov = pov;
     const remembered = getRememberedScreen(pov);
     const ids = [...new Set([...povList(), pov])];
@@ -2638,29 +2673,38 @@ export function renderPopout(opts = {}) {
     const bypassLock = !!state.pop.bypassLock;
     const extLocked = PSH.hasLockTag(th.moods) || PSH.hasLockTag(th.owner && th.owner.overlays);
     state.pop.extLocked = extLocked; state.pop.extLockedPov = extLocked ? slug(pov) : '';
-    const isLocked = !bypassLock && (extLocked || PSH.deviceFxTokens(dev).includes('LOCK'));
+    const snoopSess = PM.getSnoopSession(state, pov);
+    const isLocked = PSH.isPopLockedWith(shellHost(), pov);
+    const effBypassLock = bypassLock || !!(snoopSess && snoopSess.unlockedDevice === true);
+    const noTrace = PM.isSnoopLeaveNoTrace(state, pov);
     const appList = notifApps();
     const povKey = slug(pov);
-    let summary = unreadSummary({ ids, batch, apps: appList, persist: false, mutate: true });
-    let uInfo = (summary.byPhone && Object.prototype.hasOwnProperty.call(summary.byPhone, povKey)) ? summary.byPhone[povKey] : phoneUnreadDetail(pov, { persist: false, mutate: true, apps: appList, batch });
-    let needSave = !!(summary.dirty || uInfo.dirty);
+    let summary = unreadSummary({ ids, batch, apps: appList, persist: false, mutate: !noTrace });
+    let uInfo = (summary.byPhone && Object.prototype.hasOwnProperty.call(summary.byPhone, povKey)) ? summary.byPhone[povKey] : phoneUnreadDetail(pov, { persist: false, mutate: !noTrace, apps: appList, batch });
+    let needSave = !noTrace && !!(summary.dirty || uInfo.dirty);
     let marked = false;
-    if (!isLocked) {
+    const snoopLocked = aid => !!(snoopSess && aid && PM.isAppLockedForSnoop(mem(), state, pov, aid, { device: dev }));
+    if (!isLocked && !noTrace) {
+        let startLocked = false;
         if (start === 'chat') {
+            startLocked = snoopLocked('chats');
             const cUnread = uInfo.chats && Object.prototype.hasOwnProperty.call(uInfo.chats, th.ckey) ? (Number(uInfo.chats[th.ckey]) || 0) : 0;
-            if (cUnread > 0 && sums.some(su => su.ckey === th.ckey) && markAppSeen(pov, 'c:' + th.ckey, { silent: true, save: false, batch, apps: appList })) { needSave = true; marked = true; }
+            if (!startLocked && cUnread > 0 && sums.some(su => su.ckey === th.ckey) && markAppSeen(pov, 'c:' + th.ckey, { silent: true, save: false, batch, apps: appList })) { PEH.recordSnoopRead(mem(), snoopSess, pov, 'c:' + th.ckey); needSave = true; marked = true; }
         } else if (start !== 'apps' && start !== 'chats') {
             const known = knownAppIds(pov);
             const startApp = NOTIF.baseAppOfScreen(start, known);
-            if (startApp && startApp !== 'chats' && startApp !== 'contacts' && known.has(startApp) && !hiddenSet.has(startApp)) {
+            startLocked = snoopLocked(startApp);
+            if (!startLocked && startApp && startApp !== 'chats' && startApp !== 'contacts' && known.has(startApp) && !hiddenSet.has(startApp)) {
                 const nPhone = startApp === 'phone' ? th.messages.filter(x => x.kind === 'event' && x.ev === 'CALL' && /missed|voicemail/.test(x.state)).length : null;
                 const appUnread = startApp === 'phone'
                     ? Math.max(0, nPhone - ((uInfo.seenCompat && Number(uInfo.seenCompat.phone)) || 0))
                     : ((uInfo.apps && Object.prototype.hasOwnProperty.call(uInfo.apps, startApp) && Number(uInfo.apps[startApp].unread)) || 0);
-                if (appUnread > 0 && markAppSeen(pov, startApp, { silent: true, save: false, n: nPhone, batch, apps: appList })) { needSave = true; marked = true; }
+                if (appUnread > 0 && markAppSeen(pov, startApp, { silent: true, save: false, n: nPhone, batch, apps: appList })) { PEH.recordSnoopRead(mem(), snoopSess, pov, startApp); needSave = true; marked = true; }
             }
-        }
-        if (recordActiveScreen(pov, { screen: start, ckey: th.ckey }, { persist: true, save: false })) needSave = true;
+        } else if (start === 'chats') { startLocked = snoopLocked('chats'); }
+        if (!startLocked && recordActiveScreen(pov, { screen: start, ckey: th.ckey }, { persist: true, save: false })) needSave = true;
+    } else if (!isLocked) {
+        if (!snoopLocked(start === 'chat' ? 'chats' : NOTIF.baseAppOfScreen(start, knownAppIds(pov)))) recordActiveScreen(pov, { screen: start, ckey: th.ckey }, { persist: false, save: false });
     } else {
         state.pop.activeScreen = 'lock';
     }
@@ -2674,12 +2718,12 @@ export function renderPopout(opts = {}) {
     const passLocked = isLocked && !!dev.passcode;
     const history = passLocked ? [] : sums.filter(su => su.ckey !== th.ckey).reverse();
     const ph = passLocked ? { feeds: {}, apps: [], appState: {} } : phoneOf(pov);
-    if (!passLocked && s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !state.memory.noPhoneContent(pov) && !ph.backlogAt && !(state.backlogBusy || {})[pov] && bgAllowed(s)) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
+    if (!passLocked && !snoopSess && !noTrace && s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !state.memory.noPhoneContent(pov) && !ph.backlogAt && !(state.backlogBusy || {})[pov] && bgAllowed(s)) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
     const allRoll = passLocked ? [] : photoRoll(pov, { baseUses: batchUses(batch), neverMap: batchNever(batch), includeHidden: true, includeDeleted: true });
     const povTheme = PT.resolveThemeWith(themeHost(), pov);
     const povLayout = getHomeLayout(pov);
-    const appCtx = PAA.buildPopoutAppContext(appHost(), pov, { passLocked, isLocked, ph, allRoll, povTheme, appList, th });
-    const html = e.renderPhone(th, { settingsModel: passLocked ? null : settingsModel(pov, sums), theme: povTheme, deviceState: dev, bypassLock, homeLayout: povLayout, sharedUpdates: passLocked ? [] : summary.sharedUpdates, noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, seen: uInfo.seenCompat, badges: uInfo.apps, chatUnread: uInfo.chats, ...appCtx, backlog: passLocked ? null : backlogView(pov), hiddenChats: passLocked ? [] : activeHiddenChats(pov, sums, th.messages && th.messages.length ? th.ckey : ''), ...(passLocked ? { customApps: [], hiddenApps: povApps.hiddenApps } : povApps), appState: passLocked ? {} : ph.appState, allowedAppImgs: passLocked ? () => [] : (appId => allowedAppImageUrlsFor(pov, appId, { neverMap: batchNever(batch) })), allowAppAvatars: allowAppAvatarsFor, registeredNamespaces: AB.listCapabilityNamespaces(), openPhoto: passLocked ? '' : (state.pop.openPhoto || ''), picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: start });
+    const appCtx = PAA.buildPopoutAppContext(appHost(), pov, { passLocked, isLocked, ph, allRoll, povTheme, appList: homeApps(pov), th });
+    const html = e.renderPhone(th, { settingsModel: passLocked ? null : settingsModel(pov, sums), theme: povTheme, deviceState: dev, bypassLock: effBypassLock, callbackBadge: s.photos?.callbacks?.badge !== false, homeLayout: povLayout, sharedUpdates: passLocked ? [] : summary.sharedUpdates, noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, seen: uInfo.seenCompat, badges: uInfo.apps, chatUnread: uInfo.chats, ...appCtx, backlog: passLocked ? null : backlogView(pov), hiddenChats: passLocked ? [] : activeHiddenChats(pov, sums, th.messages && th.messages.length ? th.ckey : ''), ...(passLocked ? { customApps: [], hiddenApps: povApps.hiddenApps } : povApps), appState: passLocked ? {} : ph.appState, allowedAppImgs: passLocked ? () => [] : (appId => allowedAppImageUrlsFor(pov, appId, { neverMap: batchNever(batch) })), allowAppAvatars: allowAppAvatarsFor, registeredNamespaces: AB.listCapabilityNamespaces(), openPhoto: passLocked ? '' : (state.pop.openPhoto || ''), picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: start });
     state.pop.screen = null; state.pop.openPhoto = null; state.pop.lockOnce = false; state.pop.event = false; state.pop.key = null;
     const emp = body && body.querySelector('.phx-empty'); if (emp) emp.remove();
     let f = host.querySelector('iframe.phx-pop-frame');
@@ -2709,13 +2753,13 @@ export function openPopout(opt = {}) {
     const rawScreen = wantPlot ? 'apps' : opt.screen;
     const nextScreen = rawScreen ? NOTIF.sanitizeScreen(rawScreen) : ((opt.key || opt.ckey) ? 'chat' : (opt.pov ? null : state.pop.screen));
     const povChanged = !!(opt.pov && opt.pov !== state.pop.pov);
-    if (povChanged && state.pop.pov) PAA.clearTransientForPov(state, state.pop.pov);
+    if (povChanged && state.pop.pov) PEH.clearTransientForPovSwitch(state, opt.pov);
     Object.assign(state.pop, { key: opt.key || null, fresh: null, lockOnce: !!opt.lock, event: !!opt.lock, screen: nextScreen || null }, opt.pov ? { pov: opt.pov, ckey: opt.ckey || null } : {}, opt.ckey ? { ckey: opt.ckey } : {}, (povChanged || opt.lock) ? { bypassLock: false } : {}, povChanged ? { extLocked: false } : {});
     host.classList.add('is-open'); S().popout.open = true; saveSettings();
     renderPopout();
     placePopout(host);
 }
-export function closePopout() { setSwitcherOpen(false); state.popRenderSeq = (state.popRenderSeq || 0) + 1; const h = document.getElementById('phx-popout'); if (h) h.classList.remove('is-open'); if (state.pop) { state.pop.activeScreen = null; state.pop.screen = null; } S().popout.open = false; saveSettings(); }
+export function closePopout() { setSwitcherOpen(false); state.popRenderSeq = (state.popRenderSeq || 0) + 1; const h = document.getElementById('phx-popout'); PEH.closePopoutFrame(h, state, postToPop, mem()); if (h) h.classList.remove('is-open'); if (state.pop) { state.pop.activeScreen = null; state.pop.screen = null; } S().popout.open = false; saveSettings(); }
 function placePopout(host) {
     if (!host || !host.style || typeof innerWidth === 'undefined' || typeof host.getBoundingClientRect !== 'function') return;
     const s = S();
@@ -3068,13 +3112,14 @@ function onTrayClick(ev) {
 }
 
 /* ------------------------------------------------------------------ messages from phone iframes */
-function addUserRecord(kind, script, extra = {}) {
+function addUserRecord(kind, script, extra = {}, cbOpts = null) {
     const chat = ctx().chat || [];
     const key = 'u:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    const th = parseCached(script, '', { allowEmpty: true });
+    const effScript = (cbOpts && cbOpts.skipCallback) ? script : PEH.resolveScriptCallbacksWith(extraHost(), script, Object.assign({ record: true }, PEH.safeCopyDefined(cbOpts))).script;
+    const th = parseCached(effScript, '', { allowEmpty: true });
     if (th) state.memory.tick({ time: th.headerTime || null });
     const order = PI.nextUserRecordOrder(mem(), chat.length, th ? th.ckey : '');
-    mem().blocks[key] = Object.assign({ key, kind, order, script, pov: th ? th.owner.id : null, ckey: th ? th.ckey : null, at: Date.now() }, clockStamp(), extra);
+    mem().blocks[key] = Object.assign({ key, kind, order, script: effScript, pov: th ? th.owner.id : null, ckey: th ? th.ckey : null, at: Date.now(), turn: mem().turn || 0 }, clockStamp(), extra);
     return mem().blocks[key];
 }
 /** Time for a new phone text: just after the chat's last line, or the story clock when the story has moved on (later time or a later day). */
@@ -3228,7 +3273,7 @@ async function runSubscriptionCadence(c, { manual = false, deferredCount = 0, qu
 async function runCadence() {
     const epoch = state.chatEpoch; const m = mem(); const s = S(); if (!m || !bgAllowed(s)) return;
     const turn = m.turn || 0;
-    const day = AB.clockDayNumber(m.clock);
+    const day = AB.clockDayNumber(m.clock); let lazyEnv = null;
     for (const c of cadenceList()) {
         if (!c.enabled || c.paused || !(Number(c.every) > 0)) continue;
         if (hasDeferred('cadence:' + c.id)) continue;
@@ -3240,13 +3285,14 @@ async function runCadence() {
             if (c.last != null && turn - c.last < Number(c.every)) continue;
             if (c.last == null) { c.last = turn; continue; } // start counting from now
         }
-        if ((c.triggers || []).length && !triggersHold(c.triggers, c.trigMatch, eventEnv(), { lastTurn: c.last })) continue;
+        if ((c.triggers || []).length && !triggersHold(c.triggers, c.trigMatch, lazyEnv || (lazyEnv = eventEnv()), { lastTurn: c.last })) continue;
         if (AB.isSubscriptionCadence(c)) {
             await runSubscriptionCadence(c, { quiet: true });
         } else {
             const cev = cadenceEvent(c);
             await fireEvent(cev, { quiet: true, onDone: () => { c.last = turn; }, deferItem: { type: 'cadence', kind: 'cadence', dedupeKey: 'cadence:' + c.id, label: cev.name, payload: { id: c.id } } });
         }
+        lazyEnv = null;
         if (epoch !== state.chatEpoch || mem() !== m) return;
     }
 }
@@ -3815,7 +3861,7 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         if (epoch !== state.chatEpoch || mem() !== m) return false;
         const rawScripts = (j.phones || []).map(p => typeof p === 'string' ? p : p && p.script).filter(x => x && HEADER_RE.test(x));
         const scripts = PAA.filterBlockedEventScripts(m, rawScripts, parseCached);
-        if (preview) return { scripts, j };
+        if (preview) return { scripts: scripts.map(sc => PEH.resolveScriptCallbacksWith(extraHost(), sc, { record: false, eventId: ev.id, eventIds: evIds }).script), j };
         const worldUpd = Object.assign({}, j, { phones: [] });
         if (!allowPubFeed && Array.isArray(worldUpd.apps)) worldUpd.apps = worldUpd.apps.filter(a => a && !state.memory.sharedFeeds.has(slug(a.app)));
         const countAppItems = list => (Array.isArray(list) ? list.reduce((n, a) => n + (a && Array.isArray(a.items) ? a.items.length : 0), 0) : 0);
@@ -3823,22 +3869,24 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         if (Array.isArray(worldUpd.apps)) worldUpd.apps = PAA.filterBlockedEventApps(m, worldUpd.apps, ev);
         const keptAppItems = countAppItems(worldUpd.apps);
         const hadBlocked = rawScripts.length > scripts.length || rawAppItems > keptAppItems;
-        if (hadBlocked && !scripts.length && !keptAppItems && !(allowPubFeed && (j.public || []).some(pf => pf && Array.isArray(pf.items) && pf.items.length)) && !(Array.isArray(j.offscreen) && j.offscreen.length)) return false;
-        const appsAdded = applyWorldUpdates(worldUpd); rebuildEngine();
+        if (hadBlocked && !scripts.length && !keptAppItems && !(allowPubFeed && (j.public || []).some(pf => pf && Array.isArray(pf.items) && pf.items.length)) && !(Array.isArray(j.offscreen) && j.offscreen.length) && !PEH.hasEventAlert(ev, isAppEv)) return false;
+        const cbBefore = m.photoCallbacks ? JSON.stringify(m.photoCallbacks) : null;
+        const savedApps = []; const savedPublic = [];
+        const appsAdded = applyWorldUpdates(worldUpd, { eventId: ev.id, eventIds: evIds, savedApps }); rebuildEngine();
         const isRoutine = !!(ev.routine || ev.outreachFrom || ev.cadence || ev.offscreenLife || (ev.batchOf && ev.batchOf.length && ev.batchOf.every(x => x.routine || x.outreachFrom || x.cadence || x.offscreenLife)));
         const log = { id: 'el' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), eventId: ev.id, name: ev.name, routine: isRoutine, at: Date.now(), turn: env.turn, day: m.clock && m.clock.day, summary: j.summary || ev.name, recordKeys: [], publicIds: [], queueId: null, flags: [], ...(ev.hideFromMe ? { hideFromMe: true } : {}), ...(ev.redactLog ? { redactLog: true } : {}) };
-        scripts.forEach(sc => { const r = addUserRecord('event', sc, { eventLog: log.id }); log.recordKeys.push(r.key); });
+        scripts.forEach(sc => { const r = addUserRecord('event', sc, { eventLog: log.id }, { eventId: ev.id, eventIds: evIds }); log.recordKeys.push(r.key); });
         if (allowPubFeed) (j.public || []).forEach(pf => {
-            if (!pf || !Array.isArray(pf.items)) return;
+            if (!pf || !Array.isArray(pf.items) || (pf.app != null && typeof pf.app !== 'string')) return;
             const rawK = pf.app === 'alert' ? 'news' : pf.app || 'news';
-            if (!NOTIF.isSafeKey(String(rawK))) return;
+            if (!NOTIF.isSafeKey(rawK)) return;
             let k = slug(rawK) || 'news'; if (k === 'guild') k = 'jobs'; if (k === NOTIF.WEATHER_KEY) k = 'news';
             if (!NOTIF.isSafeKey(k)) return;
             const list = Array.isArray(m.publicFeeds[k]) ? m.publicFeeds[k] : (m.publicFeeds[k] = []);
             const prevLen = list.length; const pushed = [];
             const isSoc = k === sharedAppId('social') || k === 'social';
-            pf.items.forEach(it => { const id = 'pf' + Math.random().toString(36).slice(2, 8); const obj = Object.assign({}, isSoc ? PAA.stampSocialClock(m, it) : it, { _id: id, _ev: log.id }); list.push(obj); pushed.push(obj); log.publicIds.push(id); });
-            if (pushed.length) NOTIF.bumpSharedSeq(m, k, pushed.length, { prevLen, items: pushed });
+            pf.items.forEach(it => { const id = 'pf' + Math.random().toString(36).slice(2, 8); const srcIt = isSoc ? PEH.validateSocialItem(extraHost(), it, { allowNewImg: !!s.images.enabled, eventId: ev.id, eventIds: evIds, record: true }).item : it; const obj = Object.assign({}, isSoc ? PAA.stampSocialClock(m, srcIt) : srcIt, { _id: id, _ev: log.id, turn: m.turn || 0 }); list.push(obj); pushed.push(obj); log.publicIds.push(id); });
+            if (pushed.length) { NOTIF.bumpSharedSeq(m, k, pushed.length, { prevLen, items: pushed }); savedPublic.push({ app: k, items: pushed }); }
             m.publicFeeds[k] = (isSoc ? PI.sortFeedChronological(list) : list).slice((k === sharedAppId('forum') || k === 'forum') ? -120 : -60);
         });
         if (scripts.length || log.publicIds.length || appsAdded > 0) seed.done(j);
@@ -3858,6 +3906,9 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         }
         const q = queueStory({ kind: 'event', text: `${ev.name}: ${j.summary || ev.prompt}`, chars: who.length ? who : safeTgIds, knowers, by: who[0] || activePovNow() || defaultPov() });
         log.queueId = q ? q.id : null; log.knowers = knowers;
+        const alertIds = PEH.createEventAlerts(extraHost(), m, ev, { isAppEv, safeTgIds, quiet: effQuiet });
+        if (alertIds.length) { log.alertIds = alertIds; rebuildEngine(); }
+        PEH.recordEventCallbackUndo(log, cbBefore, m);
         m.eventLog.push(log); m.eventLog = m.eventLog.slice(-80);
         if (ev.batchOf) log.eventIds = ev.batchOf.map(x => x.id);
         if (Array.isArray(j.offscreen)) for (const o of j.offscreen) { const id = o && state.memory.resolveId(o.id || ''); const c = id && m.cast[id]; if (c && o.did) { c.offscreen = [...(c.offscreen || []), { day: (m.clock || {}).day || null, turn: env.turn, text: String(o.did).slice(0, 300), src: 'phone' }].slice(-20); (c.offLife = c.offLife || {}).last = env.turn; } }
@@ -3874,7 +3925,7 @@ export async function fireEvent(ev, { prompt, env, quiet = false, preview = fals
         state.memory.save(); updateInjection();
         if (isAppEv || ev.outreachFrom || ev.routine || (ev.batchOf && ev.batchOf.every(x => x.outreachFrom || x.routine))) { /* routine outreach / rules / app events: no lorebook drafts */ } else if (knowers.includes('public')) draftLore('events', `${ev.name}: ${j.summary || ev.prompt}`, { knowers: ['public'], ref: log.id });
         else { const lead = knowers[0]; if (lead) draftLore(loreOn('events') ? 'events' : 'characters', `${ev.name}: ${j.summary || ev.prompt}`, { charId: loreOn('events') ? null : lead, knowers, ref: log.id }); }
-        if (!isAppEv && !ev.noMediaGenerate) imagesPass({ scripts, j: Object.assign({}, j, { apps: worldUpd.apps }), event: { event: ev.id, cond: ev.timing && ev.timing.kind !== 'none' ? ev.timing.kind + (ev.timing.when ? '-' + ev.timing.when : '') : (ev.conditions && ev.conditions.keywords ? 'keywords' : 'manual') } });
+        if (!isAppEv && !ev.noMediaGenerate) imagesPass({ scripts, j: Object.assign({}, j, { apps: savedApps, public: savedPublic }), event: { event: ev.id, cond: ev.timing && ev.timing.kind !== 'none' ? ev.timing.kind + (ev.timing.when ? '-' + ev.timing.when : '') : (ev.conditions && ev.conditions.keywords ? 'keywords' : 'manual') } });
         if (scripts.length && S().autoPopout && !effQuiet) openPopout({ key: log.recordKeys[log.recordKeys.length - 1], lock: true }); else refreshPopout();
         decorateAll();
         return true;
@@ -3948,6 +3999,8 @@ export function undoEvent(logId) {
         dropFlags = new Set(['fired:' + log.eventId, ...(log.eventIds || []).map(x => 'fired:' + x)].filter(f => !stillFired.has(f)));
     }
     if (dropFlags.size && Array.isArray(m.flags)) m.flags = m.flags.filter(f => !dropFlags.has(f));
+    if (Array.isArray(log.alertIds)) log.alertIds.forEach(aid => PM.clearAlert(m, aid, { remove: true }));
+    PEH.restoreEventCallbackUndo(m, log);
     m.eventLog = m.eventLog.filter(l => l.id !== logId);
     state.memory.save(); rebuildEngine(); updateInjection(); refreshPopout(); decorateAll();
 }
@@ -4478,13 +4531,10 @@ function looksSheet(ids) {
 export async function imagesPass({ scripts = [], j = {}, event = null } = {}) {
     try {
         const s = S(); const im = s.images; const m = mem(); if (!m || !im.enabled) return [];
-        const threads = scripts.map(sc => parseCached(sc)).filter(Boolean);
-        const feeds = {};
-        (j.apps || []).forEach(a => { if (a && a.owner && Array.isArray(a.items)) { const o = feeds[slug(a.owner)] || (feeds[slug(a.owner)] = {}); o[a.app] = [...(o[a.app] || []), ...a.items]; } });
-        (j.public || []).forEach(pf => { if (pf && Array.isArray(pf.items)) { const o = feeds.public || (feeds.public = {}); const k = pf.app === 'alert' ? 'news' : pf.app || 'news'; o[k] = [...(o[k] || []), ...pf.items]; } });
+        const { threads, feeds, skipIds } = PEH.filterImagesPassInputs(scripts, j, parseCached);
         const waiting = new Set((m.imageSlots || []).map(x => x.id));
         const exists = (k, owner) => { const ow = owner === 'public' ? 'shared' : (owner || 'shared'); const toks = storyTokens(); return !!(state.media && ((state.media.byId && state.media.byId.has(k)) || (state.media.resolve && state.media.resolve(k)))) || !!(state.store && state.store.find && (state.store.find(ow, ['photo', k], toks) || state.store.find('shared', ['photo', k], toks))); };
-        const slots = findSlots({ threads, feeds, images: m.images, uses: im.uses, exists }).filter(x => !waiting.has(x.id)).map(x => event ? Object.assign(x, event) : x);
+        const slots = findSlots({ threads, feeds, images: m.images, uses: im.uses, exists }).filter(x => !waiting.has(x.id) && !skipIds.has(x.id)).map(x => event ? Object.assign(x, event) : x);
         if (!slots.length) return [];
         const env = { turn: m.turn, day: (m.clock && m.clock.day) || 0 };
         const go = [];
@@ -5022,7 +5072,7 @@ async function remapCharMediaAndState(oldId, newId, label) {
         const parts = [...new Set(ck.slice(2).split('+').map(x => x === oldId ? newId : x))].sort();
         return 'D:' + parts.join('+');
     };
-    PAA.clearTransientForPov(state, oldId); PAA.clearTransientForPov(state, newId);
+    PEH.clearTransientAndRestoreSnoop(state, mem(), oldId); PEH.clearTransientAndRestoreSnoop(state, mem(), newId);
     if (state.pop) {
         if (state.pop.pov === oldId) state.pop.pov = newId;
         if (typeof state.pop.ckey === 'string') state.pop.ckey = remapDm(state.pop.ckey);
@@ -5240,23 +5290,24 @@ async function onPhoneMessage(d) {
     if (!isPlain(d) || !mem() || !state.pop.pov || !PI.safeOwnerId(state.pop.pov)) return;
     const e = E();
     const ownerMatches = () => !!(state.pop && state.pop.pov) && PI.isSafeKey(d.owner) && !!PI.safeOwnerId(d.owner) && (d.owner === e.charById(state.pop.pov).key || PI.safeOwnerId(d.owner) === PI.safeOwnerId(state.pop.pov));
-    if (PSH.isPopLockedWith(shellHost(), state.pop.pov) && d.phx !== 'devicestate' && !(d.phx === 'screen' && d.screen === 'lock')) return;
+    if (PSH.isPopLockedWith(shellHost(), state.pop.pov) && d.phx !== 'devicestate' && !(d.phx === 'screen' && d.screen === 'lock') && !PEH.isSnoopLockedAllowed(d)) return;
     const ownerOk = ownerMatches();
     if (d.owner !== undefined && !ownerOk && d.phx !== 'setting' && d.phx !== 'setaction') return;
     const allowNoOwner = d.phx === 'app' || d.phx === 'setting' || d.phx === 'setaction' || (!hasOwnKey(d, 'owner') && PAA.isLegacyBareNote(d));
     if (!ownerOk && !allowNoOwner) return;
     try {
         if (PAA.HANDLED_PHX.has(d.phx)) { await PAA.handleAppMessage(appHost(), d, { ownerOk }); return; }
+        if (PEH.guardSnoopMessage(extraHost(), d, state.pop.pov)) return;
         if (d.phx === 'openchat') { if (!PAA.canAccessChat(appHost(), state.pop.pov, d.target)) return; state.pop.ckey = d.target; state.pop.key = null; state.pop.fresh = null; state.pop.screen = 'chat'; return renderPopout(); }
         if (d.phx === 'newchat') { const cid = PAA.resolveValidPeer(appHost(), mem(), state.pop.pov, d.cid); if (!cid) return; const ck = ckeyFor(state.pop.pov, [cid]); state.pop.ckey = ck; state.pop.key = null; state.pop.fresh = 'WITH=' + cid; state.pop.screen = 'chat'; return renderPopout(); }
-        if (d.phx === 'send') return await phoneSend(d.text, { useAi: d.useAi, id: d.id, busyId: d.busyId, logAct: true });
+        if (d.phx === 'send') return await phoneSend(d.text, { useAi: d.useAi, id: d.id, busyId: d.busyId, burnerId: d.burnerId, logAct: true });
         if (d.phx === 'msgop') return messageOp(d, { fromFrame: true });
         if (d.phx === 'delchat' && d.ckey) { const epoch = state.chatEpoch; const m = mem(); const pov = state.pop.pov; const ck = PI.cleanId(d.ckey, 96); if (!ck || !PAA.canAccessChat(appHost(), pov, ck)) return; const ok = await ctx().callGenericPopup(d.everyone ? `Delete “${esc(d.name || '')}” from every phone in it? Texts made on the phones are removed; narrator-written ones are only hidden (your story messages never change).` : `Delete “${esc(d.name || '')}” from ${esc(e.charById(pov).name)}'s phone? Other people keep their copy. New texts start a fresh chat.`, ctx().POPUP_TYPE.CONFIRM); if (ok && epoch === state.chatEpoch && mem() === m && PAA.canAccessChat(appHost(), pov, ck)) { deleteChat(pov, ck, !!d.everyone); toastr.success('Chat deleted.', 'Phone Sim'); } return; }
         if (d.phx === 'setting') return applyPhoneSetting(d.key, d.value, { ownerOk, hasOwner: d.owner !== undefined });
         if (d.phx === 'setaction') return phoneSettingAction(d.a, { ownerOk });
         if (d.phx === 'editgroup') return openManager(state.pop.pov, { tab: 'groups', group: d.title });
-        if (d.phx === 'call') return await phoneCall(d.cid, { id: d.id, busyId: d.busyId, logAct: true });
-        if (d.phx === 'post') { const pov = state.pop.pov; return await PAA.withBusy(appHost(), 'post', d.busyId || d.id || d.app || 'social', async () => { const it = await socialPost(pov, d.app, d.text); if (it && mem()) { PI.recordAct(mem(), { what: 'post', who: pov, app: PAA.resolveAppKey(appHost(), d.app, 'social') || 'social', target: it.id || '' }); state.memory.save(); } return it; }, { op: 'post', pov }); }
+        if (d.phx === 'call') return await phoneCall(d.cid, { id: d.id, busyId: d.busyId, burnerId: d.burnerId, logAct: true });
+        if (d.phx === 'post') { const pov = state.pop.pov; return await PAA.withBusy(appHost(), 'post', d.busyId || d.id || d.app || 'social', async () => { const it = await socialPost(pov, d.app, d.text, { burnerId: d.burnerId }); if (it && !it.burner && mem()) { PI.recordAct(mem(), { what: 'post', who: pov, app: PAA.resolveAppKey(appHost(), d.app, 'social') || 'social', target: it.id || '' }); state.memory.save(); } return it; }, { op: 'post', pov }); }
         if (d.phx === 'forumfav') { setForumFav(state.pop.pov, d.board, !!d.on); return; }
         if (d.phx === 'seen' && typeof d.key === 'string' && d.key && !PI.isBadKey(d.key)) {
             markAppSeen(state.pop.pov, d.key, { n: d.key === 'phone' ? d.n : null, fromFrame: true });
@@ -5277,10 +5328,9 @@ async function onPhoneMessage(d) {
             if (!appId || PI.isBadKey(appId)) return;
             const pov = state.pop && state.pop.pov ? String(state.pop.pov) : '';
             if (!pov || PI.isBadKey(pov)) return;
-            const ph = state.memory.phone(pov);
             if (d.kind === 'save') {
                 const chk = AB.validateAppState(d.state);
-                if (chk.ok) { ph.appState[appId] = sanitizeJsonObject(chk.value); state.memory.save(); }
+                if (chk.ok) { state.memory.phone(pov).appState[appId] = sanitizeJsonObject(chk.value); state.memory.save(); }
                 else console.warn('[Phone Sim] app state rejected', chk.error);
                 return;
             }
@@ -5291,7 +5341,7 @@ async function onPhoneMessage(d) {
                 if (rt.consoleLog.length > 100) rt.consoleLog = rt.consoleLog.slice(-100);
                 return;
             }
-            if (['post', 'score', 'order'].includes(d.kind)) { if (onKitAction(pov, Object.assign({}, d, { appId }))) logAct(d); return; }
+            if (['post', 'score', 'order', 'entry', 'log', 'meter', 'booking'].includes(d.kind)) { if (onKitAction(pov, Object.assign({}, d, { appId }))) logAct(d); return; }
             if (d.kind === 'act') {
                 const txt = BUD.sliceSafeHead(String(d.text || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim(), 300);
                 if (!txt) return;
@@ -5321,13 +5371,13 @@ async function onPhoneMessage(d) {
                     visible: rawHg.visible === true,
                     hasUserActivationApi: hasUaApi,
                 };
-                const m0 = mem();
+                const m0 = mem(); const wasNoTrace = PM.isSnoopLeaveNoTrace(state, pov);
                 const res = await dispatchAppBridge({
                     appId, owner: pov, method, payload,
                     gesture: d.gesture, hostGesture,
                     onAllowImg: urls => { if (samePop()) postToPop({ phxAllowImg: true, appId, urls }); },
                 });
-                if (res && res.ok && epoch === state.chatEpoch && mem() === m0) logAct(d);
+                if (res && res.ok && samePop() && mem() === m0 && !wasNoTrace && !PM.isSnoopLeaveNoTrace(state, pov)) logAct(d);
                 if (requestId && samePop()) {
                     postToPop({
                         phxAppRes: true, appId, requestId,
@@ -5405,14 +5455,25 @@ export async function phoneSend(rawText, opts = {}) {
                 return false;
             }
         }
+        const eh = extraHost(); const brn = PEH.resolveOutgoingBurner(eh, pov, 'chats', o.burnerId);
+        if (brn.use && !brn.ok) { sendErr = brn.error; toastr.warning(sendErr, 'Phone Sim', { escapeHtml: true }); return false; }
+        const bId = brn.ident;
+        if (bId && !others.length) { sendErr = 'Pick a recipient for a burner message.'; return false; }
         const text = PAA.sanitizeOutgoingText(ah, rawText, pov, others, 2000);
         if (!text) { sendErr = 'Empty message.'; return false; }
-        const time = nextTime(su.lines); const head = headerFor(pov, th);
-        addUserRecord('user', `${head}\n[${pov}] ${time}** ${text}`);
+        const senderTag = bId ? PEH.burnerTagOf(bId) : pov; const senderName = bId ? bId.handle : e.charById(pov).name;
+        const time = nextTime(su.lines); const head = bId ? PEH.burnerHeaderFor(bId, th, others) : headerFor(pov, th);
+        const recExtra = bId ? { burner: true, burnerId: bId.id, anon: true } : {};
+        const cbPre = PEH.resolveScriptCallbacksWith(eh, `${head}\n[${senderTag}] ${time}** ${text}`, { record: false, defaultSender: senderTag });
+        const sentBody = cbPre.script.replace(HEADER_RE, '').trim();
+        const sentText = (cbPre.dropped || (cbPre.used && cbPre.used.length)) ? sentBody.replace(/^[^\n]*?\*\*\s?/, '').trim() : text;
+        if (cbPre.dropped && !sentText) { sendErr = 'No eligible photo for callback.'; return false; }
+        const sentRec = addUserRecord('user', cbPre.script, recExtra, { defaultSender: senderTag });
+        const queueText = (txt, detail = '') => { if (bId) { const st = PEH.burnerStory(bId, txt, others, 'text'); if (st) queueStory(detail ? Object.assign(st, { detail }) : st); } else queueStory(Object.assign({ kind: 'text', by: pov, text: txt, chars: members, knowers: members }, detail ? { detail } : {})); };
         PAA.clearChatDraft(m, pov, th && th.ckey);
-        if (o.logAct) PI.recordAct(m, { what: 'text', who: pov, to: others, app: 'chats' });
+        if (o.logAct && !bId) PI.recordAct(m, { what: 'text', who: pov, to: others, app: 'chats' });
         state.memory.save();
-        if (o.useAi === false || !s.ai.enabled || !s.ai.replies || !others.length) { queueStory({ kind: 'text', by: pov, text: `${e.charById(pov).name} texted ${th ? th.chat.title : 'someone'}: "${text}".`, chars: members, knowers: members }); PAA.postIfSamePop(ah, snap, { phxStatus: 'Delivered' }); sendOk = true; return true; }
+        if (o.useAi === false || !s.ai.enabled || !s.ai.replies || !others.length) { queueText(`${senderName} texted ${th ? th.chat.title : 'someone'}: "${sentText}".`); PAA.postIfSamePop(ah, snap, { phxStatus: 'Delivered' }); sendOk = true; return true; }
         PAA.postIfSamePop(ah, snap, { phxStatus: 'Delivered' }); let replied = false;
         typingTimer = setTimeout(() => { if (!replied && epoch === state.chatEpoch) PAA.postIfSamePop(ah, snap, { phxTyping: true }); }, 900);
         try {
@@ -5421,29 +5482,31 @@ export async function phoneSend(rawText, opts = {}) {
             const ctxText = absent
                 ? `(Not given on purpose. The responder(s) are away from the current scene and know only public events and their own list below.)\n\nPUBLIC EVENTS:\n${publicEventsSheet(6)}\n\nWHAT THEY KNOW:\n${others.slice(0, 5).map(id => `${nameOf(id)}:\n${knowledgeSheet(id)}`).join('\n\n')}`
                 : storyContext(s.ai.contextMessages, null, { viewer: others, kind: 'replies' });
-            const castText = absent ? relevantCastSheet('', { ids: members, only: true }) : relevantCastSheet(ctxText + ' ' + others.join(' '), { ids: members });
-            const sys = P.fillTemplate(P.REPLY_SYSTEM, { dsl: P.PHONE_DSL, userName: ctx().name1 || 'The user', povName: e.charById(pov).name });
+            const pMembers = bId ? others : members;
+            const castText = (absent || bId) ? relevantCastSheet('', { ids: pMembers, only: true, includeUnknown: !!bId }) : relevantCastSheet(ctxText + ' ' + others.join(' '), { ids: pMembers });
+            const sys = P.fillTemplate(P.REPLY_SYSTEM, { dsl: P.PHONE_DSL, userName: bId ? 'Someone (unknown alias line)' : (ctx().name1 || 'The user'), povName: senderName });
+            const histKey = bId ? (sentRec && sentRec.ckey) : th.ckey;
             const user = P.fillTemplate(P.REPLY_USER, {
-                context: ctxText, cast: castText, chatTitle: th.chat.title, members: th.chat.members.join(', '),
-                world: worldFor('texts', { includeHidden: !absent }), history: (threadSummaries().find(x => x.ckey === th.ckey) || { lines: [] }).lines.slice(-20).map(l => `[${l.sid}] ${l.time} ${l.text}`).join('\n'), povName: e.charById(pov).name, sent: `[${pov}] ${time}** ${text}`,
+                context: ctxText, cast: castText, chatTitle: th.chat.title, members: bId ? [...others, senderName].join(', ') : th.chat.members.join(', '),
+                world: worldFor('texts', { includeHidden: !absent }), history: (threadSummaries().find(x => x.ckey === histKey) || { lines: [] }).lines.slice(-20).map(l => `[${l.sid}] ${l.time} ${l.text}`).join('\n'), povName: senderName, sent: `[${senderTag}] ${time}** ${sentText}`,
             });
-            const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 700, kind: 'replies', label: `reply in ${th.chat.title}`, manual: true, isolated: absent, psycheIds: others, psycheOnly: true, ids: members, audience: members, viewer: others, pov: others[0] || pov }));
+            const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 700, kind: 'replies', label: `reply in ${th.chat.title}`, manual: true, isolated: absent, psycheIds: others, psycheOnly: true, ids: pMembers, audience: pMembers, viewer: others, pov: others[0] || pov, noCallbacks: !!bId, callbackOpts: { mode: th.chat.kind === 'group' ? 'group' : 'dm', surface: PEH.surfaceKeyForThread(th) } }));
             replied = true;
             if (epoch !== state.chatEpoch || mem() !== m) return false;
             if (th.chat.kind === 'dm' && others[0] && PI.blockReason(m, pov, others[0])) return false;
             applyWorldUpdates(j);
             const escRe = v => String(v).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             let body = String(j.script || '').replace(HEADER_RE, '').trim();
-            body = body.split('\n').filter(l => !new RegExp('^\\[' + escRe(pov) + '\\]\\s*' + escRe(time) + '\\*\\*\\s*' + escRe(text.slice(0, 12)), 'i').test(l.trim())).join('\n');
-            if (body) addUserRecord('user', `${head}\n${body}`);
-            queueStory({ kind: 'text', by: pov, text: `${e.charById(pov).name} texted ${th.chat.title}: "${text}".${j.summary ? ' ' + j.summary : ''}`, detail: body, chars: members, knowers: members });
+            body = body.split('\n').filter(l => !new RegExp('^\\[' + escRe(senderTag) + '\\]\\s*' + escRe(time) + '\\*\\*\\s*' + escRe(sentText.slice(0, 12)), 'i').test(l.trim())).join('\n');
+            if (body) addUserRecord('user', `${head}\n${body}`, recExtra);
+            queueText(`${senderName} texted ${th.chat.title}: "${sentText}".${j.summary ? ' ' + j.summary : ''}`, body);
             sendOk = true; needRefresh = true;
         } catch (err) {
             replied = true;
             if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return false;
             sendErr = redactSecrets(String((err && err.message) || err), s);
             console.error('[Phone Sim] reply failed', sendErr); toastr.warning(sendErr, 'Phone Sim: no reply', { escapeHtml: true });
-            queueStory({ kind: 'text', by: pov, text: `${e.charById(pov).name} texted ${th.chat.title}: "${text}" (no answer yet).`, chars: members, knowers: members });
+            queueText(`${senderName} texted ${th.chat.title}: "${sentText}" (no answer yet).`);
             needRefresh = true;
         }
     } finally { clearTimeout(typingTimer); if (!o.skipBusy) PAA.postBusy(ah, epoch, 'send', busyId, sendOk, sendErr, { op: 'send', snap }); }
@@ -5464,27 +5527,38 @@ export async function phoneCall(rawCid, opts = {}) {
         const postBlocked = br => { const isYou = br === 'you_blocked'; callErr = PAA.blockedMessage(ah, br, cid); toastr.warning(callErr, 'Phone Sim', { escapeHtml: true }); PAA.postIfSamePop(ah, snap, { phxCall: true, answered: false, blocked: isYou, status: isYou ? 'blocked' : 'no_answer', reason: PAA.publicBlockReason(br), error: callErr }); };
         const br = PI.blockReason(m, pov, cid);
         if (br) { postBlocked(br); return false; }
+        const brn = PEH.resolveOutgoingBurner(extraHost(), pov, 'phone', o.burnerId);
+        if (brn.use && !brn.ok) { callErr = brn.error; PAA.postIfSamePop(ah, snap, { phxCall: true, answered: false, status: 'no_answer', error: callErr }); return false; }
+        const bId = brn.ident; const callerTag = bId ? PEH.burnerTagOf(bId) : pov; const callerName = bId ? (bId.number ? `${bId.handle} (${bId.number})` : bId.handle) : e.charById(pov).name;
         if (!s.ai.enabled || !s.ai.calls) { callErr = 'AI calls are turned off.'; PAA.postIfSamePop(ah, snap, { phxCall: true, answered: false, status: 'no_answer' }); return false; }
-        const members = [pov, cid];
+        const members = bId ? [cid] : [pov, cid];
         const present = scene().present || scene().top || [];
         const absent = present.length > 0 && !present.includes(cid);
         const ctxText = absent
             ? `(Not given on purpose. ${callee.name} is away from the current scene and knows only public events and their own list below.)\n\nPUBLIC EVENTS:\n${publicEventsSheet(6)}\n\nWHAT ${callee.name.toUpperCase()} KNOWS:\n${knowledgeSheet(cid)}`
             : storyContext(s.ai.contextMessages, null, { viewer: [cid], kind: 'calls' });
-        const castText = absent ? relevantCastSheet('', { ids: members, only: true }) : relevantCastSheet(callee.name, { ids: members });
-        const sys = P.fillTemplate(P.CALL_SYSTEM, { povName: e.charById(pov).name, calleeName: callee.name });
-        const user = `STORY SO FAR:\n${ctxText}\n\nCAST:\n${castText}\n\nRecent texts between them:\n${historySheet([pov, cid], 2, 10, { requireAll: true })}\n\nWrite the JSON now.`;
+        const castText = (absent || bId) ? relevantCastSheet('', { ids: members, only: true, includeUnknown: !!bId }) : relevantCastSheet(callee.name, { ids: members });
+        const sys = P.fillTemplate(P.CALL_SYSTEM, { povName: callerName, calleeName: callee.name });
+        const user = `STORY SO FAR:\n${ctxText}\n\nCAST:\n${castText}\n\nRecent texts between them:\n${bId ? '(none — unfamiliar/burner line)' : historySheet([pov, cid], 2, 10, { requireAll: true })}\n\nWrite the JSON now.`;
         const j = parseJsonLoose(await callPhoneAI({ system: sys, user }, s, { maxTokens: 400, kind: 'calls', label: `call ${callee.name}`, manual: true, isolated: absent, psycheIds: [cid], psycheOnly: true, ids: members, audience: members, viewer: [cid], pov: cid }));
         if (epoch !== state.chatEpoch || mem() !== m) return false;
         const brPost = PI.blockReason(m, pov, cid);
         if (brPost) { postBlocked(brPost); return false; }
+        if (!PEH.recheckBurner(extraHost(), pov, 'phone', bId)) { callErr = 'Burner unavailable.'; PAA.postIfSamePop(ah, snap, { phxCall: true, answered: false, status: 'no_answer', error: callErr }); return false; }
         const transcript = String(j.transcript || '');
         if (PAA.hasAudienceSpoiler(ah, m, members, [transcript, j.summary || ''].join('\n'))) { callErr = 'Call response contained restricted content.'; PAA.postIfSamePop(ah, snap, { phxCall: true, answered: false, error: callErr }); return false; }
         PAA.postIfSamePop(ah, snap, { phxCall: true, answered: j.answered !== false, transcript });
-        const su = threadSummaries().find(x => x.members.length === 2 && x.members.includes(pov) && x.members.includes(cid)) || { lines: [] };
-        addUserRecord('user', `[[PHONE:${pov.toUpperCase()}:WITH=${cid}]]\n[${pov}] ${nextTime(su.lines)}** [CALL:${cid}:outgoing|"${PAA.cleanDslToken(j.answered === false ? '(no answer)' : transcript, 500)}"]`);
-        if (o.logAct) PI.recordAct(m, { what: 'call', who: pov, to: [cid], app: 'phone' });
-        queueStory({ kind: 'call', by: pov, text: `${e.charById(pov).name} called ${callee.name}. ${j.answered === false ? 'No answer.' : 'They picked up: "' + transcript + '".'} ${j.summary || ''}`.trim(), chars: members, knowers: members });
+        const su = bId ? { lines: [] } : (threadSummaries().find(x => x.members.length === 2 && x.members.includes(pov) && x.members.includes(cid)) || { lines: [] });
+        const callNote = PAA.cleanDslToken(j.answered === false ? '(no answer)' : transcript, 500);
+        if (bId) {
+            addUserRecord('user', `[[PHONE:${cid.toUpperCase()}:WITH=${callerTag}]]\n[${callerTag}] ${nextTime(su.lines)}** [CALL:${cid}:incoming|"${callNote}"]`, { burner: true, burnerId: bId.id, anon: true });
+            const st = PEH.burnerStory(bId, `${callerName} called ${callee.name}. ${j.answered === false ? 'No answer.' : 'They picked up: "' + transcript + '".'} ${j.summary || ''}`.trim(), [cid], 'call');
+            if (st) queueStory(st);
+        } else {
+            addUserRecord('user', `[[PHONE:${pov.toUpperCase()}:WITH=${cid}]]\n[${pov}] ${nextTime(su.lines)}** [CALL:${cid}:outgoing|"${callNote}"]`);
+            if (o.logAct) PI.recordAct(m, { what: 'call', who: pov, to: [cid], app: 'phone' });
+            queueStory({ kind: 'call', by: pov, text: `${callerName} called ${callee.name}. ${j.answered === false ? 'No answer.' : 'They picked up: "' + transcript + '".'} ${j.summary || ''}`.trim(), chars: members, knowers: members });
+        }
         state.memory.save(); callOk = true; return true;
     } catch (err) { if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return false; callErr = redactSecrets(String((err && err.message) || err), S()); PAA.postIfSamePop(ah, snap, { phxCall: true, answered: false, error: callErr }); toastr.warning(callErr, 'Phone Sim: call failed', { escapeHtml: true }); return false; }
     finally { if (!o.skipBusy) PAA.postBusy(ah, epoch, 'call', busyId, callOk, callErr, { op: 'call', snap }); }
@@ -5653,14 +5727,18 @@ export async function refreshSharedFeed(kind, { quiet = false, manual = false, d
     let seed = null;
     try {
         const f = feedCfg(kind); const prev = ((m.publicFeeds || {})[id] || []).slice(-12).map(x => '- ' + ((x && (x.title || x.text)) || x)).join('\n') || '(none yet)';
-        const pub = Object.values(m.cast).filter(c => c && c.kind !== 'mystery' && (!state.memory.noPhoneContent(c.id) || c.kind === 'entity')).filter(c => !NAMES.secretOf(c)).slice(0, 40).map(c => { const bio = c.kind === 'entity' ? (c.publicBio || c.bio) : c.publicBio; return `${c.id} = ${c.name || c.id}${c.kind && c.kind !== 'character' ? ' (' + c.kind + ')' : ''}${bio ? ': ' + String(bio).slice(0, 80) : ''}`; }).join('\n');
-        const what = { social: 'public social media posts (each { "by": "id from PEOPLE or a new public account handle", "text": "", "comments": [{ "by": "", "text": "" }] }) from public figures, organisations and the people below, about everyday life and public happenings', calendar: `public dates in this world (each { "date": "YYYY-MM-DD", "title": "", "body": "one line", "kind": "holiday|sports|school|work|local|culture|deadline" }) from ${storyDate() || 'now'} to about six weeks ahead: holidays, matches, festivals, term dates, public deadlines`, jobs: 'job or task postings (each { "title": "", "body": "", "where": "place", "reward": "pay", "rank": "S|A|B|C|D|E if the world ranks jobs, else omit", "area": "optional" }) that fit this world' }[kind];
+        const pubCast = Object.values(m.cast).filter(c => c && c.kind !== 'mystery' && (!state.memory.noPhoneContent(c.id) || c.kind === 'entity')).filter(c => !NAMES.secretOf(c)).slice(0, 40);
+        const pub = pubCast.map(c => { const bio = c.kind === 'entity' ? (c.publicBio || c.bio) : c.publicBio; return `${c.id} = ${c.name || c.id}${c.kind && c.kind !== 'character' ? ' (' + c.kind + ')' : ''}${bio ? ': ' + String(bio).slice(0, 80) : ''}`; }).join('\n');
+        const what = { social: 'public social media posts (each { "by": "id from PEOPLE or a new public account handle", "text": "", "img": "optional photo id", "callback": "optional true for a throwback", "throwback": "optional original stamp", "comments": [{ "by": "", "text": "" }] }) from public figures, organisations and the people below, about everyday life and public happenings', calendar: `public dates in this world (each { "date": "YYYY-MM-DD", "title": "", "body": "one line", "kind": "holiday|sports|school|work|local|culture|deadline" }) from ${storyDate() || 'now'} to about six weeks ahead: holidays, matches, festivals, term dates, public deadlines`, jobs: 'job or task postings (each { "title": "", "body": "", "where": "place", "reward": "pay", "rank": "S|A|B|C|D|E if the world ranks jobs, else omit", "area": "optional" }) that fit this world' }[kind];
         seed = questSeed(kind, { isPublic: true, places: castAreas(), location: currentLocation() });
-        const user = `WORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}${storyDate() ? ' · date ' + storyDate() : ''}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nPEOPLE AND ACCOUNTS:\n${pub || '(none)'}\n\nALREADY IN THE APP (do not repeat):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(ctxMsgs(s, 6), null, { viewer: 'public', kind: 'feed:' + kind })}${feedRules(f)}\n\nWrite 3 to 6 new items: ${what}. Reply with ONLY JSON: { "items": [ ... ]${seed.text ? ', "seed": { "where": "...", "text": "..." } | null' : ''} }${sceneNetworksFocus()}${seed.text}`;
+        const cbText = kind === 'social' ? PEH.rollSocialCallback(extraHost(), pubCast.map(c => c.id)) : '';
+        const user = `WORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}${storyDate() ? ' · date ' + storyDate() : ''}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nPEOPLE AND ACCOUNTS:\n${pub || '(none)'}\n\nALREADY IN THE APP (do not repeat):\n${prev}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(ctxMsgs(s, 6), null, { viewer: 'public', kind: 'feed:' + kind })}${feedRules(f)}\n\nWrite 3 to 6 new items: ${what}. Reply with ONLY JSON: { "items": [ ... ]${seed.text ? ', "seed": { "where": "...", "text": "..." } | null' : ''} }${sceneNetworksFocus()}${seed.text}${cbText}`;
         const j = parseJsonLoose(await callPhoneAI({ system: P.SHARED_FEED_SYSTEM, user }, s, { maxTokens: Number(f.tokens) || 1000, label: kind, kind: 'feed:' + kind, isPublic: true, noPsyche: true, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
-        const items = (j.items || []).filter(x => x && (x.title || x.text)).map(x => { const row = clean(Object.assign({}, x, { by: x.by ? slug(x.by) : undefined, day: m.clock && m.clock.day })); return kind === 'social' ? PAA.stampSocialClock(m, row) : row; });
-        const added = state.memory.addPublic(id, items); if (added.length && kind === 'social' && Array.isArray(m.publicFeeds[id])) m.publicFeeds[id] = PI.sortFeedChronological(m.publicFeeds[id]).slice(-PI.PUBLIC_FEED_CAP); if (added.length) seed.done(j); state.memory.save(); rebuildEngine(); refreshPopout(); if (added.length && kind === 'social') imagesPass({ j: { public: [{ app: id, items: added }] } });
+        const rawItems = (j.items || []).filter(x => x && (x.title || x.text)).map(x => { const row = clean(Object.assign({}, x, { by: x.by ? slug(x.by) : undefined, day: m.clock && m.clock.day, turn: m.turn || 0 })); return kind === 'social' ? PAA.stampSocialClock(m, row) : row; });
+        const vb = kind === 'social' ? PEH.validateSocialBatch(extraHost(), rawItems, { allowNewImg: !!s.images.enabled }) : null;
+        const items = vb ? vb.items : rawItems;
+        const added = state.memory.addPublic(id, items); if (vb && added.length) PEH.recordSavedSocialCallbacks(m, added, vb.usedByItem); if (added.length && kind === 'social' && Array.isArray(m.publicFeeds[id])) m.publicFeeds[id] = PI.sortFeedChronological(m.publicFeeds[id]).slice(-PI.PUBLIC_FEED_CAP); if (added.length) seed.done(j); state.memory.save(); rebuildEngine(); refreshPopout(); if (added.length && kind === 'social') imagesPass({ j: { public: [{ app: id, items: added }] } });
         if (!quiet) toastr.success(`${added.length} new in ${app.label}.`, 'Phone Sim', { escapeHtml: true });
         if (_status) _status.ok = true;
         return added.length;
@@ -5771,34 +5849,39 @@ function setForumFav(pov, board, on) {
 /** v4.39: post a photo the character already has (or one from your device) with the caption exactly as typed. No AI call. */
 export function socialPostPhoto(pov, appId, text, opts = {}) { return PAA.socialPostPhotoWith(appHost(), pov, appId, text, opts); }
 function pickPostPhoto(pov, appId, text) { return PAA.pickPostPhotoWith(appHost(), pov, appId, text); }
-export async function socialPost(pov, appId, text) {
+export async function socialPost(pov, appId, text, opts = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !pov || !text) return null;
     const ah = appHost(); const k = PAA.resolveAppKey(ah, appId, 'social'); if (!k) return null;
-    const snap = PAA.capturePop(ah, pov); const e = E(); const name = e.charById(pov).name;
+    const eh = extraHost(); const brn = PEH.resolveOutgoingBurner(eh, pov, 'social', isPlain(opts) ? opts.burnerId : undefined);
+    if (brn.use && !brn.ok) { toastr.warning(brn.error, 'Phone Sim', { escapeHtml: true }); return null; }
+    const bId = brn.ident;
+    const snap = PAA.capturePop(ah, pov); const e = E(); const name = bId ? bId.handle : e.charById(pov).name;
     const pics = !!(s.images && s.images.enabled && s.images.backend !== 'off');
     const t = toastr.info(pics ? 'Writing the post and taking the picture…' : 'Writing the post…', '📸 Phone Sim', { timeOut: 0 });
     let j = null;
     try {
         try {
-            const user = `CHARACTER:\n${charSheetFor(pov)}\n\nWHAT THEY KNOW:\n${mindSheet(pov)}\n\nWORLD:\n${worldFor('social', { includeHidden: false })}\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages), null, { viewer: [pov], kind: 'actions' })}\n\nPICTURES: ${pics ? 'on' : 'off (text post only, keep it short)'}\nTHE POST IS ABOUT: ${text}\n\nWrite the JSON now.`;
-            j = parseJsonLoose(await callPhoneAI({ system: P.SOCIAL_POST_SYSTEM, user }, s, { maxTokens: 900, label: `post by ${name}`, kind: 'actions', manual: true, noPhotos: true, isPublic: true, noPsyche: true, ids: [pov], pov }));
+            const user = `CHARACTER:\n${bId ? `Anonymous alt/burner handle "${bId.handle}" (never reveal or hint at the real owner).` : charSheetFor(pov)}${bId ? '' : `\n\nWHAT THEY KNOW:\n${mindSheet(pov)}`}\n\nWORLD:\n${worldFor('social', { includeHidden: false })}\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages), null, { viewer: bId ? 'public' : [pov], kind: 'actions' })}\n\nPICTURES: ${pics ? 'on' : 'off (text post only, keep it short)'}\nTHE POST IS ABOUT: ${text}\n\nWrite the JSON now.`;
+            j = parseJsonLoose(await callPhoneAI({ system: P.SOCIAL_POST_SYSTEM, user }, s, { maxTokens: 900, label: `post by ${name}`, kind: 'actions', manual: true, noPhotos: true, isPublic: true, noPsyche: true, ids: bId ? [] : [pov], viewer: bId ? 'public' : undefined, pov: bId ? undefined : pov, redactLog: !!bId }));
         } catch (err) {
             if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return null;
             toastr.warning(redactSecrets(String((err && err.message) || err), s), 'Phone Sim: post written as typed', { escapeHtml: true });
         }
         if (epoch !== state.chatEpoch || mem() !== m) return null;
+        if (!PEH.recheckBurner(eh, pov, 'social', bId)) { toastr.warning('Burner unavailable.', 'Phone Sim', { escapeHtml: true }); return null; }
         const cap = String((j && j.text) || text).trim();
         if (PAA.hasPublicPostSpoiler(ah, m, cap)) { toastr.warning('Post contains restricted content.', 'Phone Sim', { escapeHtml: true }); return null; }
-        const draft = { by: pov, text: cap, likes: 0 };
-        if (j && Array.isArray(j.comments)) draft.comments = j.comments.filter(c => c && c.text).slice(0, 4).map(c => ({ by: state.memory.resolveId(c.by) || c.by, text: c.text }));
+        const draft = { by: bId ? bId.handle : pov, text: cap, likes: 0 };
+        if (j && Array.isArray(j.comments)) draft.comments = j.comments.filter(c => isPlain(c) && typeof c.text === 'string' && c.text).slice(0, 4).map(c => ({ by: typeof c.by === 'string' ? (state.memory.resolveId(c.by) || c.by) : '', text: c.text }));
         if (pics && j && j.image) {
-            try { const key = await paintMedia({ prompt: j.image, desc: cap.slice(0, 60), type: j.type || 'post', share: 'public' }, { request: text, owner: pov, kind: SCHEMA_TYPES[String(j.type || 'post').toLowerCase()] || 'post', skipRefresh: true }); if (epoch !== state.chatEpoch || mem() !== m) return null; const it = key && state.media.byKey.get(key); if (it) draft.img = it.id; }
+            try { const key = await paintMedia({ prompt: j.image, desc: cap.slice(0, 60), type: j.type || 'post', share: 'public' }, { request: text, owner: bId ? 'shared' : pov, kind: SCHEMA_TYPES[String(j.type || 'post').toLowerCase()] || 'post', skipRefresh: true }); if (epoch !== state.chatEpoch || mem() !== m) return null; const it = key && state.media.byKey.get(key); if (it) draft.img = it.id; }
             catch (err) { if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return null; toastr.warning(redactSecrets(String((err && err.message) || err), s), 'Phone Sim: posted without the picture', { escapeHtml: true }); }
         }
         if (epoch !== state.chatEpoch || mem() !== m) return null;
-        const item = PAA.publishPublicSocial(ah, pov, k, draft);
+        if (!PEH.recheckBurner(eh, pov, 'social', bId)) { toastr.warning('Burner unavailable.', 'Phone Sim', { escapeHtml: true }); return null; }
+        const item = bId ? PEH.publishBurnerSocial(eh, pov, k, draft, bId) : PAA.publishPublicSocial(ah, pov, k, Object.assign(draft, { turn: m.turn || 0 }));
         if (!item) return null;
-        queueStory({ kind: 'post', by: pov, text: `${name} posted on social media: "${cap}"${item.img ? ' (with a photo)' : ''}.`, chars: [pov], knowers: ['public'] });
+        if (!bId) queueStory({ kind: 'post', by: pov, text: `${name} posted on social media: "${cap}"${item.img ? ' (with a photo)' : ''}.`, chars: [pov], knowers: ['public'] });
         state.memory.save(); rebuildEngine(); if (isPopoutOpen() && PAA.samePop(ah, snap)) state.pop.screen = k; refreshPopout();
         return item;
     } finally { toastr.clear(t); }
@@ -5871,6 +5954,7 @@ export function resetChatTransientState({ resetScope = true, keepOtherChatUndo =
     state.popRenderSeq = (state.popRenderSeq || 0) + 1;
     state.appBridge = AB.resetBridgeRuntime(state.appBridge);
     PAA.resetTransientAppState(state);
+    PEH.clearExtraTransient(state, mem(), validRecordsCache);
     lastInjectionRaw = []; state.promptLog = []; state.injectionBlocks = []; state.pendingAfterReply = false; state.afterReplyBusy = false; state.drainingDeferred = false;
     state.copilotAi = []; state.copilotDismissed = []; state.activeLore = [];
     state.desSig = null; state.des = null; state.groupBeat = null; state.hintQuests = []; state.inflightHintQuests = null; state.inflightSeeds = new Set();
@@ -5990,7 +6074,8 @@ export function onReceived(mesId) {
         }
     }
     const tags = extractBlocks(msg.mes).filter(b => b.kind === 'tag');
-    if (!tags.length) { syncRecords(); refreshPopout(); return; }
+    if (!tags.length) { syncRecords(); PEH.checkAllDueAlarms(extraHost(), { save: true }); refreshPopout(); return; }
+    PEH.checkAllDueAlarms(extraHost(), { save: true });
     if (s.ai.enabled && s.ai.auto) generateForMessage(mesId);
     else { syncRecords(); decorateMessage(mesId); if (s.autoPopout) { const r = mem().blocks[mesKey(msg, tags[tags.length - 1].idx)]; if (r) openPopout({ key: r.key }); } }
 }
@@ -6571,7 +6656,7 @@ function registerCommands() {
     }, [SA.fromProps({ description: 'photo id / what it shows', typeList: [T.STRING], isRequired: true })], [SNA.fromProps({ name: 'pov', description: 'whose phone', typeList: [T.STRING] })]);
     add('phone-text', 'Text from a phone. <code>/phone-text pov=Sam to=Alex are you alive</code>', async (a, v) => {
         const e = E(); if (!mem()) return ''; const pov = e.getChar(a.pov || defaultPov()).id; const to = e.getChar(a.to || '').id;
-        PAA.switchPovTransient(state, pov);
+        if (PEH.clearTransientForPovSwitch(state, pov)) { state.pop.bypassLock = false; state.pop.extLocked = false; }
         state.pop.pov = pov; state.pop.ckey = ckeyFor(pov, [to]); state.pop.screen = 'chat'; if (!document.getElementById('phx-popout')?.classList.contains('is-open')) openPopout({ pov, ckey: state.pop.ckey, screen: 'chat' });
         state.pop.fresh = 'WITH=' + to; await phoneSend(String(v || '')); return '';
     }, [SA.fromProps({ description: 'text', typeList: [T.STRING], isRequired: true })], [SNA.fromProps({ name: 'pov', description: 'whose phone', typeList: [T.STRING] }), SNA.fromProps({ name: 'to', description: 'who to text', typeList: [T.STRING] })]);
@@ -6837,6 +6922,8 @@ export async function runRule(r, { env, force = false, manual = false, deferredC
             const txt = P.fillTemplate(t.text || r.name, { pov: nameOf(pov), user: ctx().name1, char: ctx().name2 }).replace(/"/g, '\u201d');
             addUserRecord('rule', `[[PHONE:${String(pov).toUpperCase()}]]\n[ALERT:${String(t.app || 'Phone').replace(/[|\]]/g, '')}|"${txt}"]`, { rule: r.id });
             rebuildEngine(); refreshPopout(); ok = true;
+        } else if (t.action === 'alert') {
+            ok = PEH.runRuleAlert(extraHost(), r, { pov, appId });
         } else if (t.action === 'event') {
             const ev = (m.events || []).find(x => x.id === t.eventId); if (!ev) { toastr.warning(`Rule “${r.name}”: pick an event.`, 'Phone Sim', { escapeHtml: true }); return false; }
             let evPrompt = approvedPrompt != null ? approvedPrompt : (t.prompt || ev.prompt);
@@ -7344,7 +7431,7 @@ export function suggestRules(prompt = '', opts = {}) { return AIG.suggestRulesWi
 /* ------------------------------------------------------------------ v4.11 Apps tab: app profiles, install sync, kits */
 const SYSTEM_APP_TYPES = new Set(['plot']);
 const CORE_SYSTEM_TYPES = new Set(['chats', 'contacts', 'settings']);
-const NON_FILLABLE_APP_TYPES = new Set(['camera', 'weather', 'phone', 'chats', 'contacts', 'settings', 'plot', 'gallery', 'photos']);
+const NON_FILLABLE_APP_TYPES = new Set(['camera', 'weather', 'phone', 'chats', 'contacts', 'settings', 'plot', 'gallery', 'photos', 'clock']);
 const hasOwnKey = (o, k) => !!o && typeof o === 'object' && !BAD_KEYS.has(String(k)) && Object.prototype.hasOwnProperty.call(o, k);
 function capPolicySets({ imported = false } = {}) {
     const offCaps = [];
@@ -7396,7 +7483,7 @@ export function appProfiles(ownerId = '') {
     const hasOwn = (o, k) => !!o && !BAD_KEYS.has(k) && Object.prototype.hasOwnProperty.call(o, k);
     const skinOf = k => (hasOwn(sk, k) ? pickSkin(sk[k]) : {});
     const out = new Map();
-    const baseApps = buildStory().apps || [];
+    const baseApps = withBuiltinApps(library().apps, ownerId);
     const mergedBase = [
         ...baseApps,
         ...SYSTEM_HOME_APPS.filter(x => !baseApps.some(a => a.id === x.id || (x.type === 'settings' && a.type === 'settings') || (x.type === 'camera' && a.type === 'camera'))),
@@ -7457,7 +7544,7 @@ export function saveAppProfile(id, patch) {
         if (!isCustom) {
             m.appSkins = m.appSkins || {};
             const th = themeHost();
-            const base = withBuiltinApps(library().apps).find(a => a.id === key) || SYSTEM_HOME_APPS.find(a => a.id === key);
+            const base = withBuiltinApps(library().apps, '', { anyPhone: true }).find(a => a.id === key) || SYSTEM_HOME_APPS.find(a => a.id === key);
             const parentMap = PT.resolveTheme({ global: (rawSettings() || {}).phoneTheme, card: AIG.activeCardThemeWith({ state, ctx }), chat: m.phoneTheme?.pack ? { pack: m.phoneTheme.pack } : null, origin: themeOrigin(), isChatIcon: ref => PT.isChatIconWith(th, ref) }).appSkins;
             const ct = hasOwnKey(parentMap, key) && isPlain(parentMap[key]) ? pickSkin(parentMap[key]) : null;
             const sk = pickSkin(hasOwnKey(m.appSkins, key) ? m.appSkins[key] : null);
@@ -7527,6 +7614,7 @@ function hiddenAppsFor(ownerId, skins = null) {
     const skMap = skins || appSkinsNow(ownerId);
     for (const [k, p] of Object.entries(ap)) if (p && p.hidden === true && !(hasOwnKey(skMap, k) && skMap[k] && skMap[k].hidden === false)) out.add(k);
     for (const [k, sk] of Object.entries(skMap)) if (sk && sk.hidden === true) out.add(k);
+    for (const id of PEH.disabledOptInAppsFor(appHost(), ownerId)) out.add(id);
     return [...out];
 }
 function appsFor(ownerId) {
@@ -7541,7 +7629,7 @@ function appsFor(ownerId) {
         return Object.keys(sk).length ? Object.assign({}, a, sk) : a;
     }).filter(Boolean);
     const hiddenApps = hiddenAppsFor(ownerId, allSk);
-    return PAA.sanitizeKitAppsForRender({ customApps, hiddenApps });
+    return PAA.sanitizeKitAppsForRender({ customApps, hiddenApps }, { ownerId });
 }
 const appEnabled = id => { const p = ((mem() || {}).appProfiles || {})[slug(id)] || ((mem() || {}).appProfiles || {})['x-' + slug(id)]; return !(p && p.disabled); };
 /** Story context for enabled app profiles (renamed brands line + profiles with story context). */
@@ -8608,6 +8696,12 @@ export async function editAppAI(id, change, opts = {}) {
 }
 /** Fill or refresh an app's content: kit data (boards, catalog, NPC scores) or a library app's feed for each phone that has it. */
 export async function fillApp(id, request = '', opts = {}) {
+    const lowId = typeof id === 'string' ? id.trim().toLowerCase() : '';
+    if (PEA.EXTRA_APPS_PHX.has(lowId)) {
+        const res = await PEH.fillExtraAppWith(extraHost(), lowId, Object.assign({ request, manual: !!(opts && opts.manual) }, PEH.safeCopyDefined(opts)));
+        if (!res.ok && !res.aborted && res.error) toastr.info(res.error, 'Phone Sim', { escapeHtml: true });
+        return !!res.ok;
+    }
     const epoch = state.chatEpoch; const s = S(); const m = mem(); const p = appProfiles().find(x => x.id === id); if (!p) return false;
     if (p.disabled) { toastr.info(`${p.label} is disabled.`, 'Phone Sim', { escapeHtml: true }); return false; }
     if (!p.canFill) { toastr.info(`${p.label} does not support AI content fill.`, 'Phone Sim', { escapeHtml: true }); return false; }
@@ -8630,7 +8724,7 @@ export async function fillApp(id, request = '', opts = {}) {
         if (p.kit) {
             const lv = Object.assign({}, KIT_LEVERS[p.kit] || {}, p.levers || {}); const data = Object.assign(kitDefaults(p.kit), p.data || {});
             const { lv: promptLv, dataSummary } = PAA.stripKitForPrompt(p.kit, lv, data);
-            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_FILL_SYSTEM, user: `APP: ${p.label} (${p.kit})${p.about ? ' – ' + p.about : ''}\nLEVERS: ${JSON.stringify(promptLv)}\nINSTALLED ON: ${(p.installedOn || []).join(', ') || 'nobody yet'}\nCURRENT DATA (summary): ${JSON.stringify(dataSummary).slice(0, 2500)}\n${request ? 'REQUEST: ' + request + '\n' : ''}\nCAST:\n${cast}\n\nSTORY:\n${ctxText}${seed.text}\n\nWrite the JSON now.` }, s, { maxTokens: 2200, kind: 'appfill', label: `fill ${p.label}`, isPublic: true, noPsyche: true, manual: !!(opts && opts.manual) }));
+            const j = parseJsonLoose(await callPhoneAI({ system: P.KIT_FILL_SYSTEM, user: `APP: ${p.label} (${p.kit})${p.about ? ' – ' + p.about : ''}\nLEVERS: ${JSON.stringify(promptLv)}\nINSTALLED ON: ${(p.installedOn || []).join(', ') || 'nobody yet'}\nCURRENT DATA (summary): ${JSON.stringify(dataSummary).slice(0, 2500)}\n${request ? 'REQUEST: ' + request + '\n' : ''}${PEH.extraKitFillHint(p.kit)}\nCAST:\n${cast}\n\nSTORY:\n${ctxText}${seed.text}\n\nWrite the JSON now.` }, s, { maxTokens: 2200, kind: 'appfill', label: `fill ${p.label}`, isPublic: true, noPsyche: true, manual: !!(opts && opts.manual) }));
             if (epoch !== state.chatEpoch || mem() !== m) return false;
             let kitAdded = 0;
             if (p.kit === 'forum') {
@@ -8667,6 +8761,8 @@ export async function fillApp(id, request = '', opts = {}) {
                 data.scores = Array.isArray(data.scores) ? data.scores.filter(isPlain) : [];
                 if (lv.npcScores !== false) (Array.isArray(j.scores) ? j.scores : []).forEach(sc => { if (isPlain(sc) && sc.by) data.scores.push({ by: slug(sc.by), score: Number(sc.score) || 0, when: sc.when || '' }); });
                 data.scores = data.scores.slice(-100);
+            } else {
+                kitAdded += PEH.mergeExtraKitFill(p.kit, data, j, { hasSpoiler: t => PAA.hasPublicPostSpoiler(appHost(), m, t), when: clockText() });
             }
             saveAppProfile(id, { data });
             if (kitAdded > 0) seed.done(j);
@@ -8925,16 +9021,11 @@ function makeBridgeHost(epoch, m) {
     const alive = () => epoch === state.chatEpoch && mem() === m;
     const popPov = state.pop ? state.pop.pov : null;
     const popSeq = state.popRenderSeq || 0;
+    const wasSnooping = !!(PM.getSnoopSession(state, popPov) || PM.getSnoopSession(state));
     const stripTag = (str, tag) => String(str || '').replace(new RegExp(`<\\s*\\/?\\s*${tag}\\b[^>]*>`, 'gi'), '');
-    const stripDsl = str => String(str || '')
-        .replace(/<br\s*\/?>/gi, ' ')
-        .replace(/\[\[\s*(?:PHONE|INTERNAL)\b[^\]]*\]\]/gi, '')
-        .replace(/\[\s*\/?\s*phone\b[^\]]*\]/gi, '')
-        .replace(/<\s*\/?\s*phone\b[^>]*>/gi, '')
-        .replace(/\[\s*(?:SOCIAL|PHOTO|IMG|IMAGE|ALERT|CALL|MEME|LOC|UNSENT|DRAFT|DAY|TIME|SYS|SYSTEM|FX|MECH|TXTT|FEED|APP)\s*:[^\]]*\]/gi, '')
-        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, ' ');
+    const stripDsl = PEH.stripBridgeDsl;
     return {
-        runtime: rt,
+        state, runtime: rt,
         origin: currentOrigin(),
         getChatId: currentMediaChatId,
         redactError: (err, fallback = 'Request failed.') => {
@@ -8957,7 +9048,7 @@ function makeBridgeHost(epoch, m) {
             try { toastr.info(String(body || ''), String(head || 'Phone Sim'), { timeOut: 3500, escapeHtml: true }); } catch (e) { /* */ }
         },
         confirm: confirmAppCapability,
-        savePermission: (appId, cap, mode) => { if (alive()) saveAppPermissions(appId, { [cap]: mode }); },
+        savePermission: (appId, cap, mode) => { if (alive() && !wasSnooping && !PM.getSnoopSession(state, popPov) && !PM.getSnoopSession(state)) saveAppPermissions(appId, { [cap]: mode }); },
         cleanAutomation,
         loreBookFor,
         loreDefaults: (src, cid) => loreCfg(src, cid),
@@ -9153,9 +9244,9 @@ export function buildCustomAppPreview({ app = null, appId = '', draft = null, ow
         levers: kit ? Object.assign({}, KIT_LEVERS[kit] || {}, base.levers || {}) : (base.levers || {}),
         data: data !== undefined ? data : (base.data != null ? base.data : (kit ? kitDefaults(kit) : {})),
     };
-    const appObj = PAA.sanitizeKitAppsForRender({ customApps: [rawAppObj] }).customApps[0];
     const fallbackOwner = (m && (state.pop.pov || Object.keys(m.cast || {})[0])) || 'preview';
     const oid = slug(String(ownerId || fallbackOwner)) || 'preview';
+    const appObj = PAA.sanitizeKitAppsForRender({ customApps: [rawAppObj] }, { ownerId: oid }).customApps[0];
     const owner = e.charById(oid);
     const ph = m && m.phones && hasOwnKey(m.phones, oid) ? m.phones[oid] : null;
     const savedState = (ph && ph.appState && hasOwnKey(ph.appState, key)) ? ph.appState[key] : {};
@@ -9269,7 +9360,7 @@ export function handleAppPreviewMessage(session, ev, opts = {}) {
     return session.handleMessage(ev, opts);
 }
 /** Actions coming back from kit apps (PHX.send). */
-const KIT_ACTION_MAP = Object.assign(Object.create(null), { post: 'forum', score: 'game', order: 'shop' });
+const KIT_ACTION_MAP = Object.assign(Object.create(null), { post: 'forum', score: 'game', order: 'shop', entry: 'wiki', log: 'tracker', meter: 'tracker', booking: 'bookings' });
 function onKitAction(pov, d) {
     const m = mem();
     if (!m || !d || !pov || PI.isBadKey(String(pov)) || PI.isBadKey(String(d.appId || ''))) return false;
@@ -9345,7 +9436,7 @@ function onKitAction(pov, d) {
         const note = cleanStr(x.note, 240);
         const status = kx.status || 'placed';
         if (!Array.isArray(data.orders)) data.orders = [];
-        data.orders.push(Object.assign({ id: kx.id, by: pov, items, total, status, note, when: clockText() }, kx.paidVia ? { paidVia: kx.paidVia } : {}));
+        data.orders.push(Object.assign({ id: kx.id, by: pov, items, total, status, note, when: clockText() }, kx.paidVia ? { paidVia: kx.paidVia } : {}, kx.receiptId ? { receiptId: kx.receiptId } : {}));
         if (data.orders.length > 100) data.orders = data.orders.slice(-100);
         const inv = (isPlain(m.inventory) ? m.inventory : (m.inventory = {}));
         const list = hasOwnKey(inv, pov) && Array.isArray(inv[pov]) ? inv[pov] : (inv[pov] = []);
@@ -9353,7 +9444,7 @@ function onKitAction(pov, d) {
         inv[pov] = list.slice(-80);
         if (tell) queueStory({ kind: 'act', minor, text: `${who} ordered ${items.map(i => `${i.n}× ${i.name}`).join(', ')} on ${p.label}${total ? ` (${(p.levers && p.levers.currency) || '$'}${total.toFixed(2)})` : ''}${note ? ` – note: "${note}"` : ''}. It should arrive soon.`, chars: [pov], knowers: [pov] });
         toastr.success(`Order placed. Added to ${who}'s inventory.`, 'Phone Sim', { timeOut: 2500, escapeHtml: true });
-    }
+    } else return false;
     state.memory.save(); rebuildEngine();
     return true;
 }
@@ -9781,6 +9872,7 @@ export async function scanMedia() {
     state.store.setAliases(state.media.store.files);
     _mediaSig = castSig();
     if (state.media.scannedAt > 0 && state.media.scannedFor === chatId) state.mediaReady = true;
+    state.mediaRev = (state.mediaRev || 0) + 1;
     return state.media.items;
 }
 /** The cast changed: re-match the pictures already found (no new requests). */
@@ -9788,7 +9880,7 @@ function rematchMedia() {
     if (!state.media.raw) return; const sig = castSig(); if (sig === _mediaSig) return; _mediaSig = sig;
     state.media.renamed = (mem() && mem().renamedIds) || {};
     state.media.uidCast = (mem() && mem().cast) || null;
-    state.media.cast = castForMedia(); state.media.castIds = new Set(state.media.cast.map(c => c.id)); state.media.rebuild(); rebuildEngine();
+    state.media.cast = castForMedia(); state.media.castIds = new Set(state.media.cast.map(c => c.id)); state.media.rebuild(); state.mediaRev = (state.mediaRev || 0) + 1; rebuildEngine();
 }
 /** Every photo shown on a phone so far: id -> [{ by, where, members, stamp, day, order, how }] (pov: skip chats deleted on that phone). */
 export function photoUses(pov = null, recs = null) {
@@ -9804,20 +9896,21 @@ export function photoUses(pov = null, recs = null) {
             const members = [...new Set([th.owner.id, ...th.chat.members])];
             const msgs = th.messages || [];
             msgs.forEach((msg, i) => {
-                if (msg.kind !== 'social' || !msg.social || msg.social.type !== 'IMAGE') return;
+                const refs = PEH.messagePhotoRefs(msg); if (!refs.length) return;
                 const near = msgs.slice(Math.max(0, i - 3), i + 4).filter(x => x.kind === 'text').map(x => `${(x.cfg && x.cfg.handle) || ''}: ${x.text}`).join('\n');
-                add(msg.social.trigger, { near, by: (msg.cfg && msg.cfg.id) || th.owner.id, group: th.chat.kind === 'group', title: th.chat.kind === 'group' ? th.chat.title : '', ckey: th.ckey, members, stamp: stampLabel(r, th), day: r.day != null ? r.day : th.day, order: r._order, how: 'sent' });
+                const base = Object.assign({ near, by: (msg.cfg && msg.cfg.id) || th.owner.id, group: th.chat.kind === 'group', title: th.chat.kind === 'group' ? th.chat.title : '', ckey: th.ckey, members, stamp: stampLabel(r, th), day: r.day != null ? r.day : th.day, order: r._order, how: 'sent' }, r.turn != null ? { turn: r.turn } : {});
+                refs.forEach(rf => add(rf.id, rf.callback ? Object.assign({}, base, { callback: true }) : base));
             });
         }
     }
     const socId = sharedAppId('social');
     for (const [owner, ph] of Object.entries(m.phones || {})) {
         for (const [app, items] of Object.entries((ph && ph.feeds) || {})) {
-            (items || []).forEach(it => { if (it && typeof it === 'object' && it.img) add(it.img, { near: [it.title, it.text, it.body, it.caption].filter(Boolean).join(' · '), by: slug(it.by || owner) || owner, title: app, members: [owner], how: (app === socId || app === 'social') ? 'posted' : app === 'camera' ? 'taken' : 'app', stamp: it.stamp || '', order: Number.MAX_SAFE_INTEGER, owner }); });
+            (items || []).forEach(it => { if (it && typeof it === 'object' && it.img) add(it.img, Object.assign({ near: [it.title, it.text, it.body, it.caption].filter(Boolean).join(' · '), by: slug(it.by || owner) || owner, title: app, members: [owner], how: (app === socId || app === 'social') ? 'posted' : app === 'camera' ? 'taken' : 'app', stamp: it.stamp || '', order: Number.MAX_SAFE_INTEGER, owner }, it.turn != null ? { turn: it.turn } : {}, it.callback === true ? { callback: true } : {})); });
         }
     }
     for (const [app, items] of Object.entries(m.publicFeeds || {})) {
-        (items || []).forEach(it => { if (it && typeof it === 'object' && it.img) add(it.img, { near: [it.title, it.text, it.body, it.caption].filter(Boolean).join(' · '), by: slug(it.by || '') || 'public', title: app, members: [], how: (app === socId || app === 'social') ? 'posted' : 'news', stamp: it.stamp || '', order: Number.MAX_SAFE_INTEGER, pub: true }); });
+        (items || []).forEach(it => { if (it && typeof it === 'object' && it.img) add(it.img, Object.assign({ near: [it.title, it.text, it.body, it.caption].filter(Boolean).join(' · '), by: slug(it.by || '') || 'public', title: app, members: [], how: (app === socId || app === 'social') ? 'posted' : 'news', stamp: it.stamp || '', order: Number.MAX_SAFE_INTEGER, pub: true }, it.turn != null ? { turn: it.turn } : {}, it.callback === true ? { callback: true } : {})); });
     }
     return out;
 }
@@ -9856,7 +9949,7 @@ export function neededPhotos() {
     const m = mem(); if (!m) return [];
     const out = [];
     for (const [id, list] of photoUses()) {
-        if (/[/.]/.test(id) || (m.images || {})[id] || state.media.byId.has(id) || (state.media.resolve && state.media.resolve(id))) continue;
+        if (list.every(u => u && u.callback) || /[/.]/.test(id) || (m.images || {})[id] || state.media.byId.has(id) || (state.media.resolve && state.media.resolve(id))) continue;
         const by = list[0].by; const owner = by && m.cast[by] ? by : 'shared';
         if (state.store.find(owner, ['photo', id], storyTokens()) || state.store.find('shared', ['photo', id], storyTokens())) continue;
         const u0 = list[0];
@@ -9886,7 +9979,7 @@ function photoSheet(o = {}) {
         if (o.isPublic && it.share !== 'public') return false;
         const evs = [...(Array.isArray(it.eventIds) ? it.eventIds : []), it.eventId].filter(Boolean);
         const forEv = evs.some(e => evSet.has(normEv(e)));
-        return near.has(ow) || ow === 'shared' || (!o.isolated && isOffered(it)) || (o.isolated ? forEv : evs.length > 0);
+        return PC.photoSheetMatchesNear(it, near, { m, uses, owner: ow, includeShared: true }) || (!o.isolated && isOffered(it)) || (o.isolated ? forEv : evs.length > 0);
     })
         .filter(it => pictureGate(it, viewer, 'ai', { eventId: o.eventId, eventIds: evIds, neverMap, audience: o.audience, isPublic: !!o.isPublic }).ok)
         .map(it => { const ow = AM.resolveAssetOwner(it, m); const evs = [...(Array.isArray(it.eventIds) ? it.eventIds : []), it.eventId].filter(Boolean); return { it, ow, offered: isOffered(it) ? 1 : 0, used: (uses.get(it.id) || []).length, ev: evs.some(e => evSet.has(normEv(e))) ? 1 : 0, rank: top.indexOf(ow) < 0 ? 99 : top.indexOf(ow), fit: (it.tags || []).filter(t => t.length > 2 && sceneWords.has(t)).length }; })
@@ -10976,7 +11069,7 @@ function themeHost() {
 function shellHost() {
     return {
         state, mem, S, isPopoutOpen, plotModel, onPlotAction, setThemeField, resetThemeLayer,
-        onDeviceLock: oid => PAA.clearTransientForPov(state, oid),
+        onDeviceLock: oid => PAA.clearTransientForPov(state, oid, { preserveSnoopSession: true }),
         toast: msg => { if (typeof toastr !== 'undefined' && toastr.info) toastr.info(String(msg || ''), 'Phone Sim', { escapeHtml: true }); },
         onError: err => { if (typeof toastr !== 'undefined' && toastr.error) toastr.error(redactSecrets(String((err && err.message) || err), S()), 'Phone Sim', { escapeHtml: true }); },
         syncChrome: oid => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; const p = oid || state.pop?.pov || ''; if (h) PSH.syncPopoutChrome(h, shellHost(), { pov: p, isLocked: PSH.isPopLockedWith(shellHost(), p) }); },
@@ -10993,7 +11086,7 @@ export const {
     createThemeProposeProvider,
 } = PT;
 export const inspectThemePack = (raw, opts) => PT.inspectThemePackWith(themeHost(), raw, opts);
-export const buildThemePreviewDoc = opts => PT.buildThemePreviewDoc(Object.assign({ origin: themeOrigin() }, isPlain(opts) ? Object.fromEntries(Object.entries(opts).filter(([k, v]) => !BAD_KEYS.has(k) && v !== undefined)) : {}));
+export const buildThemePreviewDoc = opts => PT.buildThemePreviewDoc(Object.assign({ origin: themeOrigin(), externalFonts: WDES.isExternalFontsEnabled((S().phoneLook || {}).externalFonts) }, isPlain(opts) ? Object.fromEntries(Object.entries(opts).filter(([k, v]) => !BAD_KEYS.has(k) && v !== undefined)) : {}));
 export const {
     LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS,
     parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex,
@@ -11018,10 +11111,10 @@ export const setContactBlocked = (ownerId, targetId, blocked, opts) => PSH.setCo
 function appHost() {
     return {
         state, mem, S, E, ctx, esc, cssUrl, library, shellHost, SHARED_FEEDS,
-        builtinApps: () => withBuiltinApps(library().apps), homeApps, appProfiles, appsFor, appEnabled, origin: themeOrigin,
+        builtinApps: (oid = '') => withBuiltinApps(library().apps, oid, oid ? null : { anyPhone: true }), homeApps, appProfiles, appsFor, appEnabled, origin: themeOrigin,
         resolveTheme: oid => PT.resolveThemeWith(themeHost(), oid || ''),
         isPopoutOpen, postToPop, nameOf, clockText, storyDate, currentLocation,
-        worldSheet, worldFor, loreChatAllowed, scene, storyContext, relevantCastSheet,
+        worldSheet, worldFor: PEH.adaptWorldFor(worldFor), loreChatAllowed, scene, storyContext, relevantCastSheet,
         publicEventsSheet, knowledgeSheet, charSheetFor,
         callPhoneAI, parseJsonLoose, redactSecrets, hasPublicSpoiler, containsHiddenSpoiler,
         pictureGate, pictureVisible, photoNeverMap, photoRoll, createMedia, paintMedia, askImage, uploadPicture,
@@ -11029,6 +11122,7 @@ function appHost() {
         phoneSend, phoneCall, phoneSearch, socialPostPhoto,
         refreshNews, refreshForum, runSharedFeed, fillApp, runWeather, fireEvent, approveEvent, eventEnv, recordPhotoViewed,
         pinArcClue, queueStory, snapshot, setContactBlocked, listAppSubscriptions, unsubscribeApp,
+        rawSettings, cardThemeInfo, saveSettings, questSeed, castAreas, charPlaces, learn: (cid, txt, from) => state.memory.learn(cid, txt, from),
         saveMemory: () => state.memory.save(), rebuildEngine, renderPopout, refreshPopout, decorateAll, updateInjection,
     };
 }
@@ -11058,11 +11152,42 @@ export const getPopoutAppContext = (pov, opts = {}) => {
     const isLocked = o.isLocked !== undefined ? !!o.isLocked : PSH.isPopLockedWith(shellHost(), pov);
     const passLocked = o.passLocked !== undefined ? !!o.passLocked : (isLocked && !!dev.passcode);
     const allRoll = passLocked ? [] : photoRoll(pov, { includeHidden: true, includeDeleted: true });
-    return PAA.buildPopoutAppContext(appHost(), pov, { passLocked, isLocked, ph: passLocked ? null : phoneOf(pov), allRoll, povTheme: passLocked ? null : PT.resolveThemeWith(themeHost(), pov), appList: passLocked ? [] : notifApps() });
+    return Object.assign(PAA.buildPopoutAppContext(appHost(), pov, { passLocked, isLocked, ph: passLocked ? null : phoneOf(pov), allRoll, povTheme: passLocked ? null : PT.resolveThemeWith(themeHost(), pov), appList: passLocked ? [] : homeApps(pov) }), { callbackBadge: S().photos?.callbacks?.badge !== false });
 };
+function extraHost() {
+    return {
+        state, mem, S, rawSettings, ctx, library, origin: themeOrigin, appHost, shellHost, themeHost,
+        validRecordsCache, cardThemeInfo, activeCardTheme: () => AIG.activeCardThemeWith({ state, ctx }),
+        nameOf, clockText, defaultPov, currentLocation, castAreas, charPlaces, worldFor, appEnabled,
+        appSkinsNow, hiddenFor, effFx, parseCached, expandTargets, questSeed, weatherModel, todayWeather,
+        callPhoneAI, parseJsonLoose, redactSecrets, hasPublicSpoiler, containsHiddenSpoiler, assetAboutIds,
+        pictureGate, photoNeverMap, photoUses, resolveAsset, pinArcClue, queueStory, postToPop, recordActiveScreen,
+        markAppSeen, knownAppIds, galleryAppId: () => galleryAppIdOf(notifApps()),
+        migrateImportedMemory, resetChatTransientState, snapshot,
+        saveMemory: () => state.memory.save(), saveSettings, rebuildEngine, refreshPopout, decorateAll, updateInjection, updateBadge,
+    };
+}
+const extraApi = PEH.createExtraApi(extraHost);
+export const {
+    PHONE_MECHANICS, PHONE_EXTRA_APPS, PHOTO_CALLBACKS, SERIES_CARRY,
+    OPT_IN_APPS, OPT_IN_APP_IDS, EXTRA_SEED_SURFACES, SHARE_MODES,
+    BURNER_CHANNELS, ALERT_KINDS, ALERT_SEVERITIES, SNOOP_MODES, CLUE_STATUSES,
+    DEFAULT_PHOTO_CALLBACKS, DEFAULT_CARRY_SECTIONS, SERIES_SCHEMA,
+    THEME_PREVIEW_CSP_FONTS, GOOGLE_FONTS_URL, GOOGLE_FONTS_LINK, isExternalFontsEnabled,
+    EXTRA_PHONE_ACTS, ALL_PHONE_ACTS, WIKI_PRESETS, TRACKER_PRESETS, BOOKINGS_PRESETS, BOOKING_STATUSES,
+    startSnoopSession, endSnoopSession, setSnoopOptions, bypassSnoop, recordSnoopDiscovery, getSnoopLog, markSnoopCaught, setAppLocked,
+    getBurners, saveBurner, createBurner, updateBurner, deleteBurner, toggleBurner, selectBurner,
+    createAlert, clearAlert, dismissAlert, activeAlertsFor, syncWeatherAdvisoryAlerts,
+    getClues, addClue, updateClue, linkClueToArc, unlinkClueFromArc, toggleClueSolved, removeClue,
+    resolveOptInApps, isOptInAppEnabled, setOptInApp, getOwnerExtraApps, checkDueAlarms, buildExtraAppFillPrompt, applyExtraAppFill, fillExtraApp,
+    previewCallbackCandidates, getPhotoCallbacks,
+    exportSeriesSnapshot, inspectSeriesSnapshot, importSeriesSnapshot, applySeriesSnapshot, getLibraryMediaItems,
+} = extraApi;
+export { PERF };
 AIP.registerThemeProposeProvider(PT.createThemeProposeProvider(themeHost));
+PEH.registerExtraCapabilities({ appHost, AIP });
 
-export const api = { PHONE_INTERACTIONS: PI, PHONE_APP_ACTIONS: PAA, FEED_PAGE_SIZE, PUBLIC_FEED_CAP, FORUM_FEED_CAP, JOB_STATUSES, MAIL_FOLDERS, NOTE_TINTS, CAMERA_MODES, CAMERA_FACINGS, MAX_LIVE_CALL_TURNS, MAX_UPLOAD_PHOTO_BYTES, stableItemId, paginateItems, storyClockTimestamp, sortFeedChronological, normalizePhoneNumber, registerWalletPayoutHook, getWalletPayoutHook, isContactBlocked, isBlockedEitherWay, getOwnerAppState, getHotlines, saveHotline, deleteHotline, setWeatherDay, clearWeatherDay, getWeatherModel, setWeatherCustomConditions, searchLocalWeb, onAppSchedule, uploadPhoto, getPopoutAppContext, PHONE_THEME: PT, PHONE_SHELL: PSH, THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES, APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK, LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS, resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets, buildThemePreviewDoc, inspectThemePack, createThemeProposeProvider, resolveIconImage, getThemeModel, setThemeField, patchThemeLayer, resetThemeField, resetThemeLayer, promoteChatThemeToCard, copyCardThemeToChat, exportThemePack, importThemePack, deleteActiveCardTheme, appsSheet, getHomeLayout, setHomeLayout, getDeviceState, setDeviceState, resetDeviceState, syncDeviceFx, setContactBlocked, setPopMode, placePopout: () => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; if (h && h.classList?.contains('is-open')) placePopout(h); }, togglePopout, toggleDirectorDrawer, parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex, AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { ...extraApi, PHONE_INTERACTIONS: PI, PHONE_APP_ACTIONS: PAA, FEED_PAGE_SIZE, PUBLIC_FEED_CAP, FORUM_FEED_CAP, JOB_STATUSES, MAIL_FOLDERS, NOTE_TINTS, CAMERA_MODES, CAMERA_FACINGS, MAX_LIVE_CALL_TURNS, MAX_UPLOAD_PHOTO_BYTES, stableItemId, paginateItems, storyClockTimestamp, sortFeedChronological, normalizePhoneNumber, registerWalletPayoutHook, getWalletPayoutHook, isContactBlocked, isBlockedEitherWay, getOwnerAppState, getHotlines, saveHotline, deleteHotline, setWeatherDay, clearWeatherDay, getWeatherModel, setWeatherCustomConditions, searchLocalWeb, onAppSchedule, uploadPhoto, getPopoutAppContext, PHONE_THEME: PT, PHONE_SHELL: PSH, THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES, APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK, LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS, resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets, buildThemePreviewDoc, inspectThemePack, createThemeProposeProvider, resolveIconImage, getThemeModel, setThemeField, patchThemeLayer, resetThemeField, resetThemeLayer, promoteChatThemeToCard, copyCardThemeToChat, exportThemePack, importThemePack, deleteActiveCardTheme, appsSheet, getHomeLayout, setHomeLayout, getDeviceState, setDeviceState, resetDeviceState, syncDeviceFx, setContactBlocked, setPopMode, placePopout: () => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; if (h && h.classList?.contains('is-open')) placePopout(h); }, togglePopout, toggleDirectorDrawer, parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex, AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

@@ -1581,6 +1581,11 @@ export function rewriteAppActivityChar(list, oldId, newId, { merge = false, swEv
         for (const f of ['owner', 'a', 'b', 'from', 'target', 'charId']) {
             if (typeof u[f] === 'string') u[f] = sw(u[f]);
         }
+        if (u.kind === 'ext' && isPlain(u.data)) {
+            for (const f of ['ownerId', 'owner', 'charId', 'target', 'from', 'peerId']) {
+                if (typeof u.data[f] === 'string') u.data[f] = sw(u.data[f]);
+            }
+        }
         if (typeof u.evId === 'string') u.evId = swEventId(u.evId);
         if (isScopedId(u.id)) u.id = swEventId(u.id);
         if (u.prevItem) swRec(u.prevItem);
@@ -1645,10 +1650,17 @@ export function pruneAppActivityChar(list, id) {
         const hitsPrimary = [u.owner, u.a, u.b, u.from, u.target, u.charId].includes(id)
             || (u.prev && [u.prev.owner, u.prev.target, u.prev.who].includes(id))
             || (u.prevItem && [u.prevItem.owner, u.prevItem.charId].includes(id));
-        if (hitsPrimary && ['web', 'lore', 'reply-dm', 'reply-mail', 'schedule', 'unschedule', 'subscribe', 'unsubscribe'].includes(u.kind)) {
+        const extHits = u.kind === 'ext' && isPlain(u.data)
+            && [u.data.ownerId, u.data.owner, u.data.charId, u.data.target].includes(id);
+        if (extHits || (hitsPrimary && ['web', 'lore', 'reply-dm', 'reply-mail', 'schedule', 'unschedule', 'subscribe', 'unsubscribe'].includes(u.kind))) {
             entry.undoable = false;
             entry.undoData = null;
             continue;
+        }
+        if (u.kind === 'ext' && isPlain(u.data)) {
+            for (const f of ['from', 'peerId']) {
+                if (u.data[f] === id) u.data[f] = '';
+            }
         }
         for (const f of ['owner', 'a', 'b', 'from', 'target', 'charId']) {
             if (u[f] === id) u[f] = '';
@@ -2185,6 +2197,13 @@ const BUILTIN_METHODS = Object.freeze({
     'ai.ask': { cap: 'ai', readOnly: false, mutating: false, ai: true },
 });
 
+/** True only for registered, non-mutating, non-AI read-only bridge RPC methods. */
+export function isReadOnlyBridgeMethod(method) {
+    if (typeof method !== 'string' || !method) return false;
+    const spec = hasOwn(BUILTIN_METHODS, method) ? BUILTIN_METHODS[method] : _extMethods.get(method);
+    return !!(spec && spec.readOnly === true && spec.mutating !== true && spec.ai !== true);
+}
+
 function validateBuiltinPayload(method, p, { appId, owner, limits, cast, m = null }) {
     switch (method) {
         case 'capabilities':
@@ -2361,6 +2380,7 @@ function validateBuiltinPayload(method, p, { appId, owner, limits, cast, m = nul
             if (!isPlain(p.then)) return bad('"then" must be an object with a valid "action".');
             const action = typeof p.then.action === 'string' ? p.then.action.trim() : '';
             if (!RULE_ACTION_SET.has(action)) return bad(`Unsupported rule action "${action}".`);
+            if (action === 'alert') return bad('Custom apps cannot create broadcast alert rules.');
             const blank = newRule.blank();
             const then = Object.assign({}, blank.then, { action });
             then.prompt = cleanBlock(p.then.prompt || '', 1000);
@@ -2807,7 +2827,14 @@ async function executeDryRun(method, val, { appId, appLabel, owner, m, sandbox, 
     const sb = sandbox || createAppSandbox({ appId, ownerId: owner });
     if (extSpec) {
         if (typeof extSpec.dryRun === 'function') {
-            return { ok: true, result: await extSpec.dryRun(val, { appId, owner, sandbox: sb, method }) };
+            const out = await extSpec.dryRun(val, { appId, owner, sandbox: sb, method });
+            if (isPlain(out) && out.ok === false) {
+                const msg = (host && typeof host.redactError === 'function')
+                    ? host.redactError(out.error, 'Capability request failed.')
+                    : (cleanLine(out.error || '', 240) || 'Capability request failed.');
+                return bad(msg, out.code || 'error');
+            }
+            return { ok: true, result: isPlain(out) && hasOwn(out, 'result') ? out.result : out };
         }
         return { ok: true, result: { ok: true, dryRun: true, method } };
     }
@@ -4308,7 +4335,7 @@ export function createPreviewSessionController({
             return true;
         }
 
-        if (kind === 'post' || kind === 'score' || kind === 'order') {
+        if (kind === 'post' || kind === 'score' || kind === 'order' || kind === 'entry' || kind === 'log' || kind === 'meter' || kind === 'booking') {
             const chk = validateRawPayload(d.data || {});
             if (!chk.ok) { pushLog({ kind: 'kit', ok: false, summary: `PHX.send(${kind}) rejected: ${chk.error}` }); return true; }
             if (dryRun) {

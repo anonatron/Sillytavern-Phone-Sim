@@ -944,9 +944,18 @@ test('P6A: promoteChatThemeToCard, copyCardThemeToChat, export/inspect/importThe
             owner: { name: 'Maya <script>' },
             screen,
         });
-        assert.ok(doc.includes(PT.THEME_PREVIEW_CSP));
+        assert.ok(doc.includes(PT.THEME_PREVIEW_CSP_FONTS));
+        assert.ok(doc.includes(PT.GOOGLE_FONTS_LINK));
         assert.ok(!/<script\b/i.test(doc), `screen ${screen} must have zero <script>`);
         assert.ok(!/\son[a-z]+\s*=/i.test(doc), `screen ${screen} must have zero inline handlers`);
+        const docOff = IDX.buildThemePreviewDoc({
+            theme: { pack: 'cyberpunk-terminal', customCss: '</style><script>bad()</script>.qt-app{opacity:.9}', appSkins: { chats: { label: 'Ping', iconImage: PNG_1X1 } } },
+            owner: { name: 'Maya <script>' },
+            screen,
+            externalFonts: false,
+        });
+        assert.ok(docOff.includes(PT.THEME_PREVIEW_CSP));
+        assert.ok(!docOff.includes('fonts.googleapis.com') && !docOff.includes('fonts.gstatic.com'));
     }
 });
 
@@ -1030,7 +1039,7 @@ test('P6A: createThemeProposeProvider registered by default and works with propo
 });
 
 /* ------------------------------------------------------------------ 5. Tokenization & Brand Propagation */
-test('P6A: tokenization, externalFonts default OFF, appLabel propagation, and appsSheet Brands line', async () => {
+test('P6A: tokenization, externalFonts default ON, appLabel propagation, and appsSheet Brands line', async () => {
     const { m, s } = resetSt();
     const appsCssSrc = fs.readFileSync(path.join(REPO, 'src/phone-apps-css.js'), 'utf8');
     const phoneCssSrc = PHONE_CSS_FN();
@@ -1091,24 +1100,27 @@ test('P6A: tokenization, externalFonts default OFF, appLabel propagation, and ap
     const targets = PT.shareSheetTargets(IDX.getThemeModel('alex').resolved, IDX.homeApps('alex'));
     assert.ok(targets.some(t => t.id === 'chats' && t.label === 'Chirp'));
 
-    // externalFonts default OFF, frame-src 'none'-only CSP, scoped customCss, INTERNAL tokens.
-    assert.equal(IDX.api.DEFAULTS.phoneLook.externalFonts, false);
-    const docOff = e.buildSrcdoc('PHONE', html, 'popout');
-    assert.ok(!docOff.includes('fonts.googleapis.com'));
-    assert.ok(docOff.includes('content="frame-src \'none\'"'));
-    assert.ok(docOff.includes('<body class="qt-phone">'));
-    assert.ok(docOff.includes('<style data-phx-custom>'));
-    assert.ok(docOff.includes('.qt-phone .qt-bubble'));
+    // externalFonts default ON (offline switch via false), frame-src 'none'-only CSP, scoped customCss, INTERNAL tokens.
+    assert.equal(IDX.api.DEFAULTS.phoneLook.externalFonts, true);
+    const docOn = e.buildSrcdoc('PHONE', html, 'popout');
+    assert.ok(docOn.includes('fonts.googleapis.com'));
+    assert.ok(docOn.includes('content="frame-src \'none\'"'));
+    assert.ok(docOn.includes('<body class="qt-phone">'));
+    assert.ok(docOn.includes('<style data-phx-custom>'));
+    assert.ok(docOn.includes('.qt-phone .qt-bubble'));
 
     const internalHtml = e.expandInternal('[[INTERNAL:ALEX:CALM]]\nTHOUGHT: Quiet night.');
     assert.ok(internalHtml.includes('var(--phx-surface'));
     assert.ok(internalHtml.includes('var(--phx-font-body'));
-    const intDoc = e.buildSrcdoc('INTERNAL', internalHtml, 'int-1');
-    assert.ok(!intDoc.includes('fonts.googleapis.com'));
+    const intDocOn = e.buildSrcdoc('INTERNAL', internalHtml, 'int-1');
+    assert.ok(intDocOn.includes('fonts.googleapis.com'));
 
-    s.phoneLook.externalFonts = true;
-    const docOn = IDX.rebuildEngine().buildSrcdoc('PHONE', html, 'popout');
-    assert.ok(docOn.includes('fonts.googleapis.com'));
+    s.phoneLook.externalFonts = false;
+    const eOff = IDX.rebuildEngine();
+    const docOff = eOff.buildSrcdoc('PHONE', html, 'popout');
+    assert.ok(!docOff.includes('fonts.googleapis.com'));
+    const intDocOff = eOff.buildSrcdoc('INTERNAL', internalHtml, 'int-1');
+    assert.ok(!intDocOff.includes('fonts.googleapis.com'));
 });
 
 /* ------------------------------------------------------------------ 6. OS Shell: Home, Widgets, NC/CC, Lock, Search */

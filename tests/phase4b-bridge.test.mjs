@@ -253,13 +253,13 @@ test('P4B.2: customAppDoc sandbox, strict CSP, escaping, worldDesignCss, POV scr
         '/user/images/PhoneSim_library/a\\b.png',
     ]);
 
-    // Strict CSP & no <base> / no Google Fonts / no unsafe-eval
+    // Default-on externalFonts CSP (widens only style-src + font-src for Google Fonts) & strict offline CSP when false
     for (const dir of [
         "default-src 'none'",
         "script-src 'unsafe-inline'",
-        "style-src 'unsafe-inline'",
+        "style-src 'unsafe-inline' https://fonts.googleapis.com;",
         'img-src data: blob:',
-        'font-src data:',
+        'font-src data: https://fonts.gstatic.com;',
         'media-src data: blob:',
         "connect-src 'none'",
         "base-uri 'none'",
@@ -270,8 +270,17 @@ test('P4B.2: customAppDoc sandbox, strict CSP, escaping, worldDesignCss, POV scr
         assert.ok(doc.includes(dir), `CSP missing ${dir}`);
     }
     assert.ok(!doc.includes('unsafe-eval'));
-    assert.ok(!doc.includes('fonts.googleapis.com'));
-    assert.ok(!doc.includes('fonts.gstatic.com'));
+    assert.ok(doc.includes(WD.GOOGLE_FONTS_LINK));
+    assert.ok(doc.includes('fonts.googleapis.com'));
+    assert.ok(doc.includes('fonts.gstatic.com'));
+    const { doc: docOff } = eng.customAppDoc(app, 'alice', {}, [], { externalFonts: false });
+    assert.ok(docOff.includes("style-src 'unsafe-inline';"));
+    assert.ok(docOff.includes('font-src data:;'));
+    assert.ok(docOff.includes("connect-src 'none'"));
+    assert.ok(!docOff.includes('unsafe-eval'));
+    assert.ok(!docOff.includes('fonts.googleapis.com'));
+    assert.ok(!docOff.includes('fonts.gstatic.com'));
+    assert.equal((docOff.match(/<\/style/gi) || []).length, 2);
     assert.ok(!/<base\b/i.test(doc));
     assert.ok(!doc.includes('document.baseURI'));
 

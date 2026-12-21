@@ -1221,6 +1221,128 @@ function hasMeaningfulAppStateValue(v, depth = 0) {
     return false;
 }
 
+const OPT_IN_APP_ID_SET = new Set(['wallet', 'maps', 'voicememos', 'music', 'clock']);
+const BAD_KEYS_6C = new Set([
+    '__proto__', 'constructor', 'prototype', 'tostring', 'valueof',
+    'hasownproperty', 'isprototypeof', 'propertyisenumerable', 'tolocalestring',
+    '__definegetter__', '__definesetter__', '__lookupgetter__', '__lookupsetter__',
+]);
+const CTRL_CHAR_6C_RE = /[\x00-\x1f\x7f]/;
+const DECIMAL_6C_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+const ACTIVE_SHARE_MODES_6C = new Set(['selected', 'friends']);
+const MAX_MONEY_6C = 1_000_000_000;
+function isStrictPlain(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    const p = Object.getPrototypeOf(v);
+    return p === Object.prototype || p === null;
+}
+function isSafe6CKey(k, max = 128) {
+    if (typeof k !== 'string') return false;
+    const t = k.trim();
+    return t.length > 0 && t.length <= max && !CTRL_CHAR_6C_RE.test(k) && !BAD_KEYS_6C.has(t.toLowerCase());
+}
+const hasNonEmptyStr = v => typeof v === 'string' && v.trim().length > 0;
+const hasNonEmptyPlain = v => isStrictPlain(v) && Object.keys(v).some(k => isSafe6CKey(k));
+const hasMeaningfulList = arr => Array.isArray(arr) && arr.some(x => (typeof x === 'string' ? x.trim().length > 0 : hasNonEmptyPlain(x)));
+function isNonZeroBalance6C(v) {
+    let n;
+    if (typeof v === 'number') {
+        if (!Number.isFinite(v)) return false;
+        n = v;
+    } else if (typeof v === 'string') {
+        const s = v.trim();
+        if (!s || !DECIMAL_6C_RE.test(s)) return false;
+        n = Number(s);
+        if (!Number.isFinite(n)) return false;
+    } else {
+        return false;
+    }
+    // Mirrors phone-extra-apps toCentsClamped: finite decimals beyond +/-1e9 clamp to non-zero max.
+    if (Math.abs(n) > MAX_MONEY_6C) return true;
+    return Math.round(Math.abs(n) * 100) !== 0;
+}
+function hasMeaningfulMechanics6C(mem) {
+    if (hasOwn(mem, 'burners') && Array.isArray(mem.burners) && mem.burners.some(x => isStrictPlain(x) && isSafe6CKey(x.ownerId) && (hasNonEmptyStr(x.handle) || hasNonEmptyStr(x.number)))) return true;
+    if (hasOwn(mem, 'alerts') && Array.isArray(mem.alerts) && mem.alerts.some(x => isStrictPlain(x) && (hasNonEmptyStr(x.title) || hasNonEmptyStr(x.body)))) return true;
+    if (hasOwn(mem, 'clues') && Array.isArray(mem.clues) && mem.clues.some(x => isStrictPlain(x) && (x.scope === 'author' || isSafe6CKey(x.ownerId)) && (hasNonEmptyStr(x.title) || hasNonEmptyStr(x.snippet) || hasNonEmptyStr(x.text) || hasNonEmptyStr(x.note) || hasNonEmptyStr(x.img) || hasNonEmptyStr(x.url)))) return true;
+    if (hasOwn(mem, 'snoopLog') && Array.isArray(mem.snoopLog) && mem.snoopLog.some(x => isStrictPlain(x) && isSafe6CKey(x.targetId) && isSafe6CKey(x.viewerId) && x.targetId.trim().toLowerCase() !== x.viewerId.trim().toLowerCase())) return true;
+    return false;
+}
+function hasOptInFlag(map) {
+    if (!isStrictPlain(map)) return false;
+    for (const [k, v] of Object.entries(map)) {
+        if (OPT_IN_APP_ID_SET.has(k) && typeof v === 'boolean') return true;
+    }
+    return false;
+}
+function isNonNegTurn(v) {
+    if (typeof v === 'number') return Number.isFinite(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER;
+    if (typeof v === 'string' && v.trim()) {
+        const n = Number(v.trim());
+        return Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER;
+    }
+    return false;
+}
+function hasMeaningfulPhotoCallbacks(raw) {
+    if (!isStrictPlain(raw)) return false;
+    if (isNonNegTurn(raw.lastTurn)) return true;
+    for (const field of ['byPhoto', 'bySurface']) {
+        if (!isStrictPlain(raw[field])) continue;
+        for (const [k, v] of Object.entries(raw[field])) {
+            if (isSafe6CKey(k) && isNonNegTurn(v)) return true;
+        }
+    }
+    if (Array.isArray(raw.history) && raw.history.some(h => isStrictPlain(h) && isSafe6CKey(h.id))) return true;
+    return false;
+}
+function hasMeaningfulOwnerExtra(raw) {
+    if (!isStrictPlain(raw)) return false;
+    const w = isStrictPlain(raw.wallet) ? raw.wallet : null;
+    if (w) {
+        if (isNonZeroBalance6C(w.balance)) return true;
+        if (typeof w.currency === 'string' && w.currency.trim() && w.currency.trim() !== '$') return true;
+        if (w.allowNegative === true) return true;
+        for (const k of ['accounts', 'ledger', 'passes', 'receipts']) if (hasMeaningfulList(w[k])) return true;
+    }
+    const mp = isStrictPlain(raw.maps) ? raw.maps : null;
+    if (mp) {
+        if (hasNonEmptyStr(mp.mapImage) || hasNonEmptyStr(mp.lastCheckIn) || (typeof mp.shareMode === 'string' && ACTIVE_SHARE_MODES_6C.has(mp.shareMode.trim().toLowerCase()))) return true;
+        for (const k of ['pins', 'places', 'favorites', 'shareLocationWith']) if (hasMeaningfulList(mp[k])) return true;
+    }
+    if (isStrictPlain(raw.voicememos) && hasMeaningfulList(raw.voicememos.items)) return true;
+    const mu = isStrictPlain(raw.music) ? raw.music : null;
+    if (mu) {
+        if (isStrictPlain(mu.current) && (hasNonEmptyStr(mu.current.title) || hasNonEmptyStr(mu.current.artist))) return true;
+        for (const k of ['tracks', 'playlists', 'episodes', 'liked']) if (hasMeaningfulList(mu[k])) return true;
+    }
+    const cl = isStrictPlain(raw.clock) ? raw.clock : null;
+    if (cl) {
+        for (const k of ['alarms', 'zones', 'countdowns']) if (hasMeaningfulList(cl[k])) return true;
+    }
+    return false;
+}
+function hasMeaningfulExtraApps(mem) {
+    if (hasOptInFlag(mem.optInApps)) return true;
+    if (isStrictPlain(mem.phoneOptInApps)) {
+        for (const [k, v] of Object.entries(mem.phoneOptInApps)) {
+            if (isSafe6CKey(k) && hasOptInFlag(v)) return true;
+        }
+    }
+    if (isStrictPlain(mem.extraShared)) {
+        const sh = mem.extraShared;
+        if (hasNonEmptyStr(sh.mapImage)) return true;
+        for (const k of ['mapPins', 'places', 'stations', 'episodes', 'sharedPlaylists']) {
+            if (hasMeaningfulList(sh[k])) return true;
+        }
+    }
+    if (isStrictPlain(mem.extraApps)) {
+        for (const [k, v] of Object.entries(mem.extraApps)) {
+            if (isSafe6CKey(k) && hasMeaningfulOwnerExtra(v)) return true;
+        }
+    }
+    return false;
+}
+
 /** True when `mem` holds real chat data (prevents overwriting a good backup with an empty shell). */
 export function isMeaningfulMemory(mem) {
     if (!isPlain(mem)) return false;
@@ -1229,6 +1351,10 @@ export function isMeaningfulMemory(mem) {
         if (isPlain(mem[k]) && Object.keys(mem[k]).length > 0) return true;
     }
     if (isPlain(mem.appState) && hasMeaningfulAppStateValue(mem.appState, 0)) return true;
+    if (isStrictPlain(mem.deviceState) && Object.entries(mem.deviceState).some(([k, ds]) => isSafe6CKey(k) && isStrictPlain(ds) && Array.isArray(ds.lockedApps) && ds.lockedApps.some(x => isSafe6CKey(x)))) return true;
+    if (hasMeaningfulMechanics6C(mem)) return true;
+    if (hasMeaningfulExtraApps(mem)) return true;
+    if (hasMeaningfulPhotoCallbacks(mem.photoCallbacks)) return true;
     if (isPlain(mem.weather)) {
         if (Array.isArray(mem.weather.customConditions) && mem.weather.customConditions.length > 0) return true;
         if (isPlain(mem.weather.days) && Object.values(mem.weather.days).some(d => isPlain(d) && d.src === 'user')) return true;
@@ -2915,7 +3041,7 @@ async function listDiskFolders(headers) {
     return { map, ok: true, errors, failedFolders };
 }
 
-function collectMemoryRefs(m) {
+function collectMemoryRefs(m, { origin = '' } = {}) {
     const refs = [];
     if (!isPlain(m)) return refs;
     for (const [id, rec] of Object.entries(m.images || {})) {
@@ -2937,6 +3063,52 @@ function collectMemoryRefs(m) {
         if (!isPlain(c)) continue;
         for (const f of ['avatar', 'bgDay', 'bgNight']) {
             if (typeof c[f] === 'string' && /PhoneSim_/.test(c[f])) refs.push({ ref: c[f], where: `cast.${cid}.${f}` });
+        }
+    }
+    const effOrigin = typeof origin === 'string' && origin !== 'null' ? origin.trim() : '';
+    const isHiddenOwner = cid => {
+        if (typeof cid !== 'string' || !cid.trim() || !isPlain(m.cast)) return false;
+        const k = cid.trim();
+        if (!hasOwn(m.cast, k) || !isPlain(m.cast[k])) return false;
+        const c = m.cast[k];
+        return c.hideFromMe === true || (isPlain(c.mystery) && c.mystery.hideFromMe === true);
+    };
+    const hiddenArcIds = new Set();
+    if (Array.isArray(m.quests)) {
+        for (const q of m.quests) {
+            if (isPlain(q) && q.hideFromMe === true && typeof q.id === 'string' && q.id.trim()) hiddenArcIds.add(q.id.trim());
+        }
+    }
+    const pushMediaRef = (raw, where) => {
+        if (typeof raw !== 'string') return;
+        const s = raw.trim();
+        if (!s || /^\/?thumbnail\?/i.test(s)) return;
+        if (/^(?:https?:)?\/\//i.test(s)) {
+            if (s.startsWith('//') || !effOrigin) return;
+            try {
+                const u = new URL(s);
+                if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin === effOrigin && /^\/user\/images\/PhoneSim_/i.test(u.pathname)) {
+                    refs.push({ ref: s, where });
+                }
+            } catch (_e) { /* ignore malformed URL */ }
+            return;
+        }
+        if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return;
+        if (s.startsWith('/') && !/PhoneSim_/.test(s)) return;
+        refs.push({ ref: s, where });
+    };
+    if (isStrictPlain(m.extraShared)) pushMediaRef(m.extraShared.mapImage, 'extraShared.mapImage');
+    if (isStrictPlain(m.extraApps)) {
+        for (const [cid, ea] of Object.entries(m.extraApps)) {
+            if (!isSafe6CKey(cid) || isHiddenOwner(cid) || !isStrictPlain(ea) || !isStrictPlain(ea.maps)) continue;
+            pushMediaRef(ea.maps.mapImage, `extraApps.${cid}.maps.mapImage`);
+        }
+    }
+    if (Array.isArray(m.clues)) {
+        for (const cl of m.clues) {
+            if (!isStrictPlain(cl) || cl.hideFromMe === true || isHiddenOwner(cl.ownerId)) continue;
+            if (typeof cl.arcId === 'string' && hiddenArcIds.has(cl.arcId.trim())) continue;
+            pushMediaRef(cl.img, `clue:${typeof cl.id === 'string' && cl.id ? cl.id : '?'}`);
         }
     }
     return refs;
@@ -3177,7 +3349,10 @@ export async function auditStorageHealthWith(host, { checkDisk = true, checkHash
         return false;
     };
     if (diskOk && !storeError) {
-        for (const r of collectMemoryRefs(m)) {
+        const auditOrigin = typeof host.origin === 'string'
+            ? host.origin
+            : (typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '');
+        for (const r of collectMemoryRefs(m, { origin: auditOrigin })) {
             if (!resolves(r.ref)) brokenRefs.push({ ref: r.ref, where: r.where, reason: 'missing-target' });
         }
     }

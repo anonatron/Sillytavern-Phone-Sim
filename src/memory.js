@@ -29,8 +29,42 @@ import { NOTIF_VERSION, migrateNotifications, bumpSharedSeq, bumpPrivateSeq, onS
 import { normalizeAppHistory, pruneOrphanAppHistory } from './app-patch.js';
 import { normalizeWorldDesign } from './world-design.js';
 import { normalizeAppActivity, normalizeAppFlags, rewriteAppActivityChar, pruneAppActivityChar, isSubscriptionCadence, appSourceIdOf } from './app-bridge.js';
-import { normalizeAppStateMap, normalizeHotlines, normalizeSocialStories, rewriteInteractionsCharId, pruneInteractionsChar, resetInteractionsChar } from './phone-interactions.js';
+import { isBadKey, normalizeAppStateMap, normalizeHotlines, normalizeSocialStories, rewriteInteractionsCharId, pruneInteractionsChar, resetInteractionsChar } from './phone-interactions.js';
 import { sanitizeWeatherStore } from './weather.js';
+import * as PM from './phone-mechanics.js';
+import * as PEA from './phone-extra-apps.js';
+import * as PC from './photo-callbacks.js';
+
+function forEachEventLogCallbacks(m, fn) {
+    if (!m || !Array.isArray(m.eventLog)) return;
+    for (const l of m.eventLog) {
+        if (!l || typeof l !== 'object') continue;
+        for (const k of ['prevPhotoCallbacks', 'afterPhotoCallbacks']) {
+            if (l[k] && typeof l[k] === 'object' && !Array.isArray(l[k])) {
+                const box = { photoCallbacks: l[k] };
+                if (fn(box)) l[k] = box.photoCallbacks;
+            }
+        }
+    }
+}
+
+function pruneKitDataForChar(m, id, { clearEntries = false, clearMeters = true } = {}) {
+    if (!m || !id || !m.appProfiles || typeof m.appProfiles !== 'object') return;
+    for (const ap of Object.values(m.appProfiles)) {
+        if (!ap || typeof ap !== 'object' || !ap.data || typeof ap.data !== 'object') continue;
+        const d = ap.data;
+        if (Array.isArray(d.bookings)) d.bookings = d.bookings.filter(b => !(b && typeof b === 'object' && b.by === id));
+        if (Array.isArray(d.logs)) d.logs = d.logs.filter(l => !(l && typeof l === 'object' && l.by === id));
+        if (clearMeters && d.metersByOwner && typeof d.metersByOwner === 'object' && !Array.isArray(d.metersByOwner) && Object.prototype.hasOwnProperty.call(d.metersByOwner, id)) {
+            delete d.metersByOwner[id];
+        }
+        if (clearEntries && Array.isArray(d.entries)) {
+            for (const e of d.entries) {
+                if (e && typeof e === 'object' && !e.anon && e.by === id) e.by = '';
+            }
+        }
+    }
+}
 
 const ctx = () => SillyTavern.getContext();
 export const MEMORY_VERSION = 2;
@@ -84,6 +118,15 @@ export function emptyMemory(chatId) {
         deferred: [],   // persistent budget-deferred background AI jobs (see budget.js)
         photoState: {}, // assetId|key|id -> per-chat { revealState, holders, never, offeredToAi, triggerFired, triggerFiredAt, viewedBy, onViewedBy, onViewedFired }
         photoSuggestions: [], // suggest-in-inbox photo trigger items awaiting author review
+        optInApps: {},  // appId -> boolean chat-level opt-in app overrides (see phone-extra-apps.js)
+        phoneOptInApps: {}, // charId -> { [appId]: boolean } per-phone opt-in app overrides
+        extraApps: {},  // charId -> { wallet, maps, voicememos, music, clock }
+        extraShared: PEA.emptyExtraShared(), // shared map image/pins/places/stations/episodes/playlists
+        burners: [],    // secondary lines & alt-account handles (see phone-mechanics.js)
+        alerts: [],     // emergency / broadcast alerts (see phone-mechanics.js)
+        clues: [],      // in-world pinned clue / evidence collection (see phone-mechanics.js)
+        snoopLog: [],   // snooping / borrowed-phone audit log (see phone-mechanics.js)
+        photoCallbacks: PC.emptyPhotoCallbacks(), // living-world photo-bank callback cooldowns & history
     };
 }
 
@@ -247,7 +290,15 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
         if (!c || typeof c !== 'object') continue;
         for (const f of ['rel', 'nick', 'num', 'feel', 'lastSeen']) swMap(c[f]);
         swMap(c.knows, sw, (keep, drop) => [...(keep || []), ...(drop || [])].slice(-20));
-        for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => { if (k && typeof k === 'object') { if (Array.isArray(k.with)) k.with = swArr(k.with); swSrcOwner(k); } });
+        for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => {
+            if (!k || typeof k !== 'object') return;
+            if (Array.isArray(k.with)) k.with = swArr(k.with);
+            if (typeof k.from === 'string') {
+                const pref = 'snoop:' + oldId;
+                if (k.from === pref || k.from.startsWith(pref + ':')) k.from = 'snoop:' + newId + k.from.slice(pref.length);
+            }
+            swSrcOwner(k);
+        });
         swMap(c.relHistory, sw, (keep, drop) => [...(drop || []), ...(keep || [])].slice(-30));
         swMap(c.userSet, swUserSet);
         if (Array.isArray(c.beliefs)) c.beliefs.forEach(b => { if (b && b.about) b.about = sw(b.about); });
@@ -425,6 +476,7 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
     (m.imageSlots || []).forEach(x => { if (x && x.owner) x.owner = sw(x.owner); });
     (m.outreachLog || []).forEach(x => { if (!x) return; if (x.from) x.from = sw(x.from); if (Array.isArray(x.to)) x.to = swArr(x.to); });
     (m.ruleLog || []).forEach(x => { if (!x) return; if (x.from) x.from = sw(x.from); if (Array.isArray(x.to)) x.to = swArr(x.to); });
+    const isPlainObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
     for (const ap of Object.values(m.appProfiles || {})) {
         if (!ap || typeof ap !== 'object') continue;
         if (Array.isArray(ap.installedOn)) ap.installedOn = swArr(ap.installedOn);
@@ -435,6 +487,22 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
         if (ap.data && typeof ap.data === 'object') {
             if (Array.isArray(ap.data.scores)) ap.data.scores.forEach(s => { if (s && typeof s === 'object' && s.by) s.by = sw(s.by); });
             if (Array.isArray(ap.data.orders)) ap.data.orders.forEach(o => { if (o && typeof o === 'object' && o.by) o.by = sw(o.by); });
+            if (Array.isArray(ap.data.bookings)) ap.data.bookings.forEach(b => { if (b && typeof b === 'object' && b.by) b.by = sw(b.by); });
+            if (Array.isArray(ap.data.logs)) ap.data.logs.forEach(l => { if (l && typeof l === 'object' && l.by) l.by = sw(l.by); });
+            if (Array.isArray(ap.data.entries)) ap.data.entries.forEach(e => { if (e && typeof e === 'object' && e.by && !e.anon) e.by = sw(e.by); });
+            if (isPlainObj(ap.data.metersByOwner)) {
+                swMap(ap.data.metersByOwner, sw, (keep, drop) => {
+                    if (!isPlainObj(keep)) return drop;
+                    if (!isPlainObj(drop)) return keep;
+                    const hasOwn = Object.prototype.hasOwnProperty;
+                    const dropKeys = Object.keys(drop).filter(k => !isBadKey(k) && !hasOwn.call(keep, k));
+                    const keepKeys = Object.keys(keep).filter(k => !isBadKey(k));
+                    const ordered = [...dropKeys, ...keepKeys].slice(-40);
+                    const merged = {};
+                    for (const k of ordered) merged[k] = hasOwn.call(keep, k) ? keep[k] : drop[k];
+                    return merged;
+                });
+            }
             if (Array.isArray(ap.data.boards)) ap.data.boards.forEach(b => {
                 if (!b || !Array.isArray(b.threads)) return;
                 b.threads.forEach(th => {
@@ -561,7 +629,6 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
     if (Array.isArray(m.lastOffscreenShown)) m.lastOffscreenShown.forEach(x => { if (x && x.id) x.id = sw(x.id); });
     if (Array.isArray(m.notDupes)) m.notDupes = [...new Set(m.notDupes.map(swPair))].filter(k => k.includes('+'));
     if (Array.isArray(m.blocked)) m.blocked = swArr(m.blocked);
-    const isPlainObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
     if (isPlainObj(m.phoneThemes)) {
         swMap(m.phoneThemes, sw, (keep, drop) => {
             if (!isPlainObj(keep)) return drop;
@@ -586,10 +653,25 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
         swMap(m.deviceState, sw, (keep, drop) => {
             if (!isPlainObj(keep)) return drop;
             if (!isPlainObj(drop)) return keep;
-            const out = Object.assign({}, drop, keep);
+            const out = {};
+            for (const src of [drop, keep]) {
+                for (const [k, v] of Object.entries(src)) {
+                    if (!isBadKey(k)) out[k] = v;
+                }
+            }
             if (Array.isArray(drop.blocked) || Array.isArray(keep.blocked)) {
                 out.blocked = [...new Set([...(Array.isArray(keep.blocked) ? keep.blocked : []), ...(Array.isArray(drop.blocked) ? drop.blocked : [])])];
             }
+            if (Array.isArray(drop.lockedApps) || Array.isArray(keep.lockedApps)) {
+                out.lockedApps = [...new Set([...(Array.isArray(keep.lockedApps) ? keep.lockedApps : []), ...(Array.isArray(drop.lockedApps) ? drop.lockedApps : [])].filter(x => typeof x === 'string' && x))].slice(0, 40);
+            }
+            const passStr = v => (typeof v === 'string' ? v : (typeof v === 'number' && Number.isFinite(v) ? String(v) : ''));
+            const samePass = passStr(out.passcode) === passStr(drop.passcode);
+            const keepHint = typeof keep.passcodeHint === 'string' && keep.passcodeHint.trim() ? keep.passcodeHint : '';
+            const dropHint = typeof drop.passcodeHint === 'string' && drop.passcodeHint.trim() ? drop.passcodeHint : '';
+            if (keepHint) out.passcodeHint = keepHint;
+            else if (samePass && dropHint) out.passcodeHint = dropHint;
+            else if (Object.prototype.hasOwnProperty.call(keep, 'passcodeHint') || Object.prototype.hasOwnProperty.call(drop, 'passcodeHint')) out.passcodeHint = '';
             if (Array.isArray(drop.dismissed) || Array.isArray(keep.dismissed)) {
                 const keepList = Array.isArray(keep.dismissed) ? keep.dismissed : [];
                 const dropList = Array.isArray(drop.dismissed) ? drop.dismissed : [];
@@ -620,6 +702,10 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
     if (m.groupBeat) { if (m.groupBeat.lastKey) m.groupBeat.lastKey = swCkey(m.groupBeat.lastKey); swMap(m.groupBeat.seen, swCkey); }
     rewritePhotoStateChar(m, oldId, newId);
     rewriteInteractionsCharId(m, oldId, newId);
+    PM.rewriteMechanicsCharId(m, oldId, newId);
+    PEA.rewriteExtraAppsCharId(m, oldId, newId);
+    PC.rewritePhotoCallbacksCharId(m, oldId, newId);
+    forEachEventLogCallbacks(m, box => PC.rewritePhotoCallbacksCharId(box, oldId, newId));
 }
 
 /** Memory for the active chat. Handles renamed/branched chats by forking the file the metadata points to. */
@@ -697,6 +783,9 @@ export class PhoneMemory {
         mem.appState = normalizeAppStateMap(mem.appState);
         mem.hotlines = normalizeHotlines(mem.hotlines);
         mem.socialStories = normalizeSocialStories(mem.socialStories);
+        PM.normalizeMechanics(mem);
+        PEA.normalizeExtraApps(mem);
+        mem.photoCallbacks = PC.normalizePhotoCallbacks(mem.photoCallbacks);
         if (mem.weather != null) {
             const sw = sanitizeWeatherStore(mem.weather);
             if (sw) mem.weather = sw;
@@ -1416,6 +1505,22 @@ export class PhoneMemory {
             }
             resetInteractionsChar(this.mem, id, 'all');
         }
+        if (mode === 'history' || mode === 'apps' || mode === 'all') {
+            PM.resetMechanicsChar(this.mem, id, mode);
+            PEA.resetExtraAppsChar(this.mem, id, mode);
+            if (mode === 'history' || mode === 'all') {
+                PC.resetPhotoCallbacksChar(this.mem, id, mode);
+                forEachEventLogCallbacks(this.mem, box => PC.resetPhotoCallbacksChar(box, id, mode));
+            }
+            pruneKitDataForChar(this.mem, id, { clearEntries: mode === 'all', clearMeters: mode !== 'history' });
+        } else if (mode === 'phone') {
+            // Scoped to 6C per-phone state only; pass 'apps', 'history', or 'all' to also reset base phones/blocks.
+            PM.resetMechanicsChar(this.mem, id, 'apps');
+            PEA.resetExtraAppsChar(this.mem, id, 'apps');
+            PC.resetPhotoCallbacksChar(this.mem, id, 'phone');
+            forEachEventLogCallbacks(this.mem, box => PC.resetPhotoCallbacksChar(box, id, 'phone'));
+            pruneKitDataForChar(this.mem, id, { clearEntries: false, clearMeters: true });
+        }
         if (typeof this.onResetChar === 'function') { try { this.onResetChar(id, mode); } catch (e) { /* ignore */ } }
     }
     deleteChar(id, block) {
@@ -1423,9 +1528,15 @@ export class PhoneMemory {
         const dropped = m.cast && Object.prototype.hasOwnProperty.call(m.cast, id) ? m.cast[id] : null;
         const droppedUid = dropped && isCharUid(dropped.uid) ? dropped.uid : '';
         const droppedMerged = dropped && Array.isArray(dropped.mergedUids) ? dropped.mergedUids.filter(isCharUid) : [];
+        // Prune extra apps before removing m.cast[id] so hidden-character status remains visible.
+        PEA.pruneExtraAppsChar(m, id);
         delete m.cast[id]; delete m.phones[id]; delete m.minds[id];
         prunePhotoStateChar(m, id, droppedUid, droppedMerged);
         pruneInteractionsChar(m, id);
+        PM.pruneMechanicsChar(m, id);
+        PC.prunePhotoCallbacksChar(m, id);
+        forEachEventLogCallbacks(m, box => PC.prunePhotoCallbacksChar(box, id));
+        pruneKitDataForChar(m, id, { clearEntries: true, clearMeters: true });
         pruneOrphanAppHistory(m, slug);
         for (const ph of Object.values(m.phones || {})) {
             if (!ph || typeof ph !== 'object' || !ph.lastScreen || typeof ph.lastScreen !== 'object') continue;
@@ -1458,7 +1569,12 @@ export class PhoneMemory {
         if (m.currentPov === id) m.currentPov = '';
         Object.values(m.cast).forEach(c => {
             for (const f of ['rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory']) if (c[f]) delete c[f][id];
-            for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => { if (k && typeof k === 'object') { if (Array.isArray(k.with)) k.with = k.with.filter(x => x !== id); if (k.source && typeof k.source === 'object' && k.source.owner === id) k.source.owner = ''; } });
+            for (const list of Object.values(c.knows || {})) if (Array.isArray(list)) list.forEach(k => {
+                if (!k || typeof k !== 'object') return;
+                if (Array.isArray(k.with)) k.with = k.with.filter(x => x !== id);
+                if (typeof k.from === 'string' && (k.from === 'snoop:' + id || k.from.startsWith('snoop:' + id + ':'))) k.from = 'snoop';
+                if (k.source && typeof k.source === 'object' && k.source.owner === id) k.source.owner = '';
+            });
             if (c.userSet) for (const k of Object.keys(c.userSet)) {
                 if (/^(rel|num|nick|feel|know):/.test(k) && k.split(':')[1] === id) delete c.userSet[k];
                 else if (k.startsWith('thread:') && k.slice(7).split('+').includes(id)) {
@@ -1615,6 +1731,7 @@ export class PhoneMemory {
         // v4.32: a known calendar date moves with the story day when nothing else set it
         if (!date && c.date && day0 != null && c.day > day0) { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(c.date); if (m) { const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] + (c.day - day0))); c.date = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`; c.dateText = null; } }
         c.updated = Date.now();
+        if (typeof this.onClockTick === 'function') { try { this.onClockTick(c); } catch (e) { /* ignore */ } }
     }
     phone(id) {
         id = slug(id); const p = this.mem.phones[id] || (this.mem.phones[id] = { apps: [], feeds: {}, appState: {} });
