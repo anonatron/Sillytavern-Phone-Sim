@@ -10,7 +10,9 @@ import { APP_LIMIT_BOUNDS, appSourceIdOf, isSubscriptionCadence } from './app-br
 import { DEFAULT_WORLD_DESIGN, safeDesignColor } from './world-design.js';
 import { estBadge, connectionProfiles } from './ui-budget.js';
 import { captureUiState, restoreUiState, getByPath, tip, advGroup, setAdvBadge } from './ui-helpers.js';
-import { confirmDialog, parseJump, redactForAuthor } from './ui-studio.js';
+import { sliceGraphemes } from './ai-propose.js';
+import { confirmDialog, parseJump, redactForAuthor, hiddenMysteryIds } from './ui-studio.js';
+import { openAiPropose, renderCardThemeInfoHtml, hasOverriddenApiMethod, safeText, hasTextSpoiler, readSettings, safeToast } from './ui-propose.js';
 import { createAppPreviewMount, buildErrorContext, previewOwners } from './ui-app-preview.js';
 import {
     appFld, appChk, toHex6, parseRunWith, runWithSelectHtml, codingBarHtml,
@@ -176,7 +178,7 @@ export function renderAppsTab(host, api, ui = {}) {
     let lastAppId = (ui.appSel && !String(ui.appSel).startsWith('__')) ? String(ui.appSel) : '';
 
     const EDIT_BTN_SEL = '[data-aa="aiedit"], [data-aa="edit-retry"], [data-aa="edit-rewrite"], [data-aa="draft-apply"], [data-apv="fix"], [data-apv="fix-latest"]';
-    const NEW_BTN_SEL = '[data-aa="blueprint"], [data-aa="create"], [data-aa="bp-build"], [data-aa="bp-discard"]';
+    const NEW_BTN_SEL = '[data-aa="blueprint"], [data-aa="bp-propose"], [data-aa="app-ideas"], [data-aa="create"], [data-aa="bp-build"], [data-aa="bp-discard"]';
     const setEditBusy = on => {
         editBusy = !!on;
         if (preview && typeof preview.setEditBusy === 'function') preview.setEditBusy(editBusy);
@@ -430,9 +432,14 @@ export function renderAppsTab(host, api, ui = {}) {
 
         if (ui.appSel === '__home') {
             const ha = api.homeApps();
+            const cInfo = typeof api.cardThemeInfo === 'function' ? api.cardThemeInfo() : null;
+            const cAvail = !!(cInfo && cInfo.available);
+            const cLbl = cInfo && cInfo.kind === 'group' ? 'This group' : 'This card';
+            const curTgt = (ui.homeThemeTarget === 'card' && cAvail) ? 'card' : 'chat';
             right = `<h3>🏠 Home screen: names &amp; icons</h3>
-            <small>Rename the built-in apps and change their icons and colours so they fit this story's world. Saved for this chat. Blank = the default.</small>
-            <div class="phx-row" style="margin:8px 0"><input class="text_pole" data-hnote placeholder="Optional: a direction for the AI (e.g. 'gritty cyberpunk brands', 'Victorian')" style="flex:1"><button type="button" class="menu_button" data-aa="hometheme">✨ Theme with AI</button><span data-hometheme-est>${estBadge(api, 'suggest')}</span><button type="button" class="menu_button" data-aa="homereset">↺ Reset all</button></div>
+            <small>Rename the built-in apps and change their icons and colours so they fit this story's world. Blank = the default.</small>
+            <div class="phx-row" style="margin:8px 0"><input class="text_pole" data-hnote data-no-assist="1" placeholder="Optional: a direction for the AI (e.g. 'gritty cyberpunk brands', 'Victorian')" style="flex:1"><select class="text_pole" data-htarget aria-label="Save AI theme to" style="max-width:170px"><option value="chat" ${curTgt === 'chat' ? 'selected' : ''}>This chat</option><option value="card" ${curTgt === 'card' ? 'selected' : ''} ${cAvail ? '' : 'disabled'}>${esc(cLbl)}${cAvail ? '' : ' (unavailable)'}</option></select><button type="button" class="menu_button" data-aa="hometheme">✨ Theme with AI</button><span data-hometheme-est>${estBadge(api, 'suggest')}</span><button type="button" class="menu_button" data-aa="homereset">↺ Reset all</button></div>
+            ${cInfo ? `<div class="phx-row" style="margin-bottom:6px">${renderCardThemeInfoHtml(cInfo, { m, settings: readSettings(api) })}</div>` : ''}
             <div class="phx-homeapps">${ha.map(a => `<div class="phx-row phx-homeapp" data-hid="${esc(a.id)}"><span class="phx-app-ic" style="background:${esc(safeColor(a.color, '#64748b'))}">${esc(a.icon)}</span>
               <input class="text_pole" data-hf="label" value="${esc(a.label)}" placeholder="${esc(a.base.label)}" style="flex:2">
               <input class="text_pole" data-hf="icon" value="${esc(a.icon)}" placeholder="${esc(a.base.icon)}" style="width:3.2em;text-align:center">
@@ -448,9 +455,23 @@ export function renderAppsTab(host, api, ui = {}) {
         } else if (ui.appSel === '__new') {
             const pfx = `phx-an${idSuffix}`;
             const pre = new Set(newState.installOn);
+            const savedIdeas = Array.isArray(m && m.appIdeas) ? m.appIdeas.filter(isPlain) : [];
+            const ideasHtml = savedIdeas.length
+                ? `<div class="phx-fld" data-app-ideas-list><div class="phx-fld-head"><span>Saved app ideas <small>(click to pre-fill)</small></span></div><div class="phx-chips">${savedIdeas.map((idObj, i) => {
+                    const about = hiddenMysteryIds(m, [idObj.ownerId]);
+                    const sp = { aboutIds: about, includeSecretNames: true };
+                    const lbl = safeText(m, idObj.label || idObj.summary || `Idea ${i + 1}`, sp);
+                    const sum = safeText(m, idObj.summary || idObj.request || '', sp);
+                    const rawIc = String(idObj.icon ?? '').trim();
+                    const ic = (rawIc && !hasTextSpoiler(m, rawIc, sp)) ? sliceGraphemes(rawIc, 1) : '';
+                    return `<button type="button" class="menu_button phx-mini" data-aa="use-idea" data-idea-i="${i}" title="${esc(sum)}">${esc((ic ? ic + ' ' : '') + lbl)}</button>`;
+                }).join('')}</div></div>`
+                : '';
             right = `<div class="phx-row"><h3 style="margin:0;flex:1">＋ Create an app</h3>
+              <button type="button" class="menu_button phx-mini" data-aa="app-ideas"${newBusy ? ' disabled' : ''}>✨ App ideas</button>
               <label class="menu_button phx-mini phx-upload">⬆ Import app (.json)<input type="file" accept=".json,application/json" data-aimport hidden></label>
             </div>
+            ${ideasHtml}
             <label>What is it? <textarea class="text_pole" rows="3" data-an="request" placeholder="e.g. The club's member forum with event threads; a planner whose bookings become story events; a ramen delivery app; a rhythm game the class is obsessed with">${esc(newState.request)}</textarea></label>
             <div class="phx-grid2">
               <label>Built as <select class="text_pole" data-an="kit"><option value="" ${!newState.kit ? 'selected' : ''}>✨ Custom app (the AI writes the HTML)</option>${KITS.map(([k, l, d]) => `<option value="${esc(k)}" ${newState.kit === k ? 'selected' : ''}>${esc(l)}: ${esc(d)}</option>`).join('')}</select></label>
@@ -464,6 +485,7 @@ export function renderAppsTab(host, api, ui = {}) {
             </div>
             <div class="phx-row">
               <button type="button" class="menu_button" data-aa="blueprint"${newBusy ? ' disabled' : ''}>📐 Draft blueprint</button>
+              <button type="button" class="menu_button phx-mini" data-aa="bp-propose"${newBusy ? ' disabled' : ''} title="Configure sources, preview token estimate, and review a typed blueprint proposal">✨ Blueprint</button>
               <span data-abp-est>${estBadge(api, 'app-blueprint', Object.assign({ fallbackCap: 900, preferFallback: true }, parseRunWith(newState.bpRunWith)))}</span>
               <button type="button" class="menu_button" data-aa="create"${newBusy ? ' disabled' : ''}>⚡ Build directly</button>
               <span data-an-est>${estBadge(api, 'apps', Object.assign({ showMulti: true, multiCallNote: 'up to 4 calls: 1 + up to 3 continuations' }, parseRunWith(newState.runWith)))}</span>
@@ -490,6 +512,7 @@ export function renderAppsTab(host, api, ui = {}) {
             if (hasCode) mountPreviewFor = sel;
 
             const editorHtml = `<div class="phx-row"><span class="phx-app-ic" style="background:${esc(safeColor(sel.color, '#64748b'))};font-size:22px;width:40px;height:40px">${esc(sel.icon)}</span><h3 style="margin:0;flex:1">${esc(sel.label)}</h3>
+              <button type="button" class="menu_button phx-mini" data-aa="app-activity" title="Propose story context, triggers, and recurring activity for this app">✨ Suggest activity</button>
               <button type="button" class="menu_button phx-mini" data-aa="openphone" ${canOpen ? '' : 'disabled'} title="${esc(openTitle)}">📱 Open</button>
               <label class="checkbox_label"><input type="checkbox" data-ap="disabled" ${sel.disabled ? 'checked' : ''}> Disabled</label></div>
             ${sel.disabled ? '<small>Disabled: the profile is kept, but the app is hidden on every phone, sends no context and gets no updates.</small>' : ''}
@@ -1004,12 +1027,168 @@ export function renderAppsTab(host, api, ui = {}) {
         if (a === 'hometheme') {
             if (b.disabled) return;
             const origSel = ui.appSel;
+            const note = (host.querySelector('[data-hnote]') || {}).value || '';
+            const tgtSel = host.querySelector('[data-htarget]');
+            const target = tgtSel && tgtSel.value === 'card' ? 'card' : 'chat';
+            ui.homeThemeTarget = target;
             b.disabled = true;
-            try { await api.themeAppsAI((host.querySelector('[data-hnote]') || {}).value || ''); }
-            finally { b.disabled = false; }
+            try {
+                if (hasOverriddenApiMethod(api, 'themeAppsAI') || !(api.propose && typeof api.propose.run === 'function')) {
+                    await api.themeAppsAI(note, { target });
+                } else {
+                    await openAiPropose(api, 'appTheme', {
+                        title: '✨ Theme home screen apps',
+                        subtitle: 'Rename built-in apps and pick icons and colours to match this story.',
+                        direction: note,
+                        target,
+                    });
+                }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api);
+                return;
+            } finally { b.disabled = false; }
             if (!alive()) return;
+            if (typeof ui.refreshBadges === 'function') ui.refreshBadges();
             if (ui.appSel === origSel) draw();
             else { if (ui.appSel === '__new') captureNewForm(); draw({ keepCode: true, keepData: true }); }
+            return;
+        }
+        if (a === 'app-ideas') {
+            if (newBusy || b.disabled) return;
+            const origSel = ui.appSel;
+            captureNewForm();
+            const about = hiddenMysteryIds(m, newState.installOn);
+            b.disabled = true;
+            try {
+                const res = await openAiPropose(api, 'appIdeas', {
+                    title: '✨ App ideas',
+                    subtitle: 'Tick ideas to save as clickable starters for Create app.',
+                    direction: newState.request.trim(),
+                    installOn: newState.installOn.slice(),
+                    aboutIds: about,
+                });
+                if (!alive()) return;
+                if (res && (res.applied || res.undone)) {
+                    if (typeof ui.refreshBadges === 'function') ui.refreshBadges();
+                    if (ui.appSel === origSel) draw();
+                }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+            } finally { b.disabled = !!newBusy; }
+            return;
+        }
+        if (a === 'use-idea') {
+            const idx = Number(b.dataset.ideaI);
+            const saved = Array.isArray(m && m.appIdeas) ? m.appIdeas.filter(isPlain) : [];
+            const idea = Number.isInteger(idx) ? saved[idx] : null;
+            if (!idea) return;
+            captureNewForm();
+            const about = hiddenMysteryIds(m, [idea.ownerId]);
+            const sp = { aboutIds: about, includeSecretNames: true };
+            let skipped = 0;
+            const pickClean = raw => {
+                const s = String(raw ?? '');
+                if (!s) return '';
+                if (hasTextSpoiler(m, s, sp)) { skipped++; return ''; }
+                return s;
+            };
+            newState.request = pickClean(idea.request || idea.summary || '');
+            if (idea.label) newState.label = pickClean(idea.label);
+            if (idea.vibe) newState.vibe = pickClean(idea.vibe);
+            newState.kit = KITS.some(([k]) => k === idea.kit) ? idea.kit : '';
+            if (idea.ownerId && previewOwners(m).some(o => o.id === idea.ownerId)) newState.installOn = [idea.ownerId];
+            if (skipped) safeToast('warning', `${skipped} spoiler-protected idea field${skipped === 1 ? ' was' : 's were'} left blank.`, api, { aboutIds: about });
+            draw();
+            return;
+        }
+        if (a === 'bp-propose') {
+            if (newBusy || b.disabled) return;
+            const origSel = ui.appSel;
+            const myNewSeq = ++newSeq;
+            captureNewForm();
+            const ov = parseRunWith(newState.bpRunWith);
+            const reqAbout = hiddenMysteryIds(m, newState.installOn);
+            setNewBusy(true);
+            let res = null;
+            try {
+                res = await openAiPropose(api, 'appBlueprint', {
+                    title: '✨ App blueprint',
+                    subtitle: 'Review and edit the proposed blueprint before loading it into Create app.',
+                    direction: newState.request.trim(),
+                    vibe: newState.vibe.trim(),
+                    installOn: newState.installOn.slice(),
+                    tierOverride: ov.tierOverride,
+                    profileIdOverride: ov.profileIdOverride,
+                    aboutIds: reqAbout,
+                });
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: reqAbout });
+                return;
+            } finally { if (myNewSeq === newSeq) setNewBusy(false); }
+            if (!alive()) return;
+            if (res && (res.applied || res.undone) && typeof ui.refreshBadges === 'function') ui.refreshBadges();
+            if (myNewSeq !== newSeq || !res || !res.applied) return;
+            const draft = isPlain(m.appBlueprintDraft) ? m.appBlueprintDraft : null;
+            const rawBp = (isPlain(res.result) && isPlain(res.result.blueprint))
+                ? res.result.blueprint
+                : (draft && isPlain(draft.blueprint) ? draft.blueprint : null);
+            if (rawBp) {
+                const about = hiddenMysteryIds(m, [
+                    ...(Array.isArray(newState.installOn) ? newState.installOn : []),
+                    ...(draft && Array.isArray(draft.installOn) ? draft.installOn : []),
+                    draft && draft.ownerId,
+                    rawBp.ownerId,
+                ]);
+                const sp = { aboutIds: about, includeSecretNames: true };
+                const bp = Object.assign({}, rawBp);
+                const rawIc = String(bp.icon ?? '').trim();
+                bp.icon = (rawIc && !hasTextSpoiler(m, rawIc, sp)) ? (sliceGraphemes(rawIc, 1) || '✨') : '✨';
+                let skipped = 0;
+                if (!newState.label && bp.label) {
+                    if (hasTextSpoiler(m, bp.label, sp)) skipped++;
+                    else newState.label = String(bp.label);
+                }
+                if (!newState.vibe && bp.vibe) {
+                    if (hasTextSpoiler(m, bp.vibe, sp)) skipped++;
+                    else newState.vibe = String(bp.vibe);
+                }
+                for (const k of ['label', 'vibe', 'summary', 'designNotes']) {
+                    if (bp[k] != null && hasTextSpoiler(m, bp[k], sp)) bp[k] = '';
+                }
+                for (const k of ['screens', 'features']) {
+                    if (bp[k] != null) {
+                        bp[k] = Array.isArray(bp[k]) ? bp[k].map(x => (hasTextSpoiler(m, x, sp) ? '' : String(x ?? ''))).filter(Boolean) : [];
+                    }
+                }
+                if (bp.stateShape != null) {
+                    let stStr = '';
+                    try { stStr = typeof bp.stateShape === 'string' ? bp.stateShape : JSON.stringify(bp.stateShape); } catch (_e) { stStr = ''; bp.stateShape = {}; }
+                    if (stStr && hasTextSpoiler(m, stStr, sp)) bp.stateShape = {};
+                }
+                newState.blueprint = bp;
+                if (skipped) safeToast('warning', `${skipped} spoiler-protected blueprint field${skipped === 1 ? ' was' : 's were'} left blank.`, api, { aboutIds: about });
+                if (ui.appSel === origSel) { markBlueprint(true); draw(); }
+                else toastr.info('App blueprint is ready in Create app.', 'Phone Sim', { escapeHtml: true });
+            }
+            return;
+        }
+        if (a === 'app-activity' && p) {
+            if (b.disabled) return;
+            const origSel = ui.appSel;
+            b.disabled = true;
+            try {
+                const res = await openAiPropose(api, 'appActivity', {
+                    title: `✨ Suggest activity: ${safeText(m, p.label || p.id, { includeSecretNames: true })}`,
+                    appId: p.id,
+                });
+                if (!alive()) return;
+                if (res && (res.applied || res.undone)) {
+                    if (typeof ui.refreshBadges === 'function') ui.refreshBadges();
+                    if (ui.appSel === origSel) draw({ keepCode: true, keepData: true });
+                }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api);
+            } finally { b.disabled = false; }
             return;
         }
         if (a === 'homereset') {

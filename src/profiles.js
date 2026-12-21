@@ -155,6 +155,8 @@ export const FILL_FIELDS = [
     ['look', 'Look (for pictures)'], ['emoji', 'Icon emoji'], ['rel', 'Relationships (what each person is to them)'], ['num', 'Has their number'], ['nick', 'Saved in their phone as'], ['networks', 'Networks'],
     ['activity', 'Activity levels'], ['outreach', 'Outreach (entities and NPCs)'], ['tags', 'BunnyMo tags'], ['bubbles', 'Bubble colours'],
     ['outer', '🧠 Outer persona'], ['inner', '🧠 Inner world'], ['secrets', '🧠 Secrets'], ['beliefs', '🧠 Beliefs'],
+    ['role', 'Role'], ['places', 'Hangs out at (places)'], ['area', 'Lives in / based in (area)'], ['work', 'Secure work portal'],
+    ['entity', '🏢 Entity details'], ['secret', '🔒 Secret real name(s)'], ['memories', '🧠 Character memories'], ['offLifeOff', '🌒 Exclude from off-screen life'],
 ];
 export const PSYCH_FIELDS = ['outer', 'inner', 'secrets', 'beliefs'];
 export const FILL_SOURCES = [['messages', 'Recent story messages (this chat)'], ['card', 'Character card'], ['lore', 'Lorebook entries about them'], ['world', 'World sheet'], ['phone', 'Phone history (their texts)'], ['tags', 'BunnyMo tags found in lore and chat']];

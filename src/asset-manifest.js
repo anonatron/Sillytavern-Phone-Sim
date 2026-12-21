@@ -8,14 +8,14 @@ import {
     isSafeChatId, isSafeAssetFileName, chatFolder, isLegacyFolder,
     tagOwner, keyOf, splitKey, safePath, indexFile, legacyIndexFile,
     legacyTarget, sha256, sha256Bytes, sha256Text, sha256TextAsync,
-    readJson, readJsonDetailed, writeJson, verifyImage, writeVerifiedImage, moveVerifiedImage,
+    readJson, readJsonDetailed, writeJson, deleteThemeFile, THEME_FILE_RE, verifyImage, writeVerifiedImage, moveVerifiedImage,
 } from './vault.js';
 import { hash32, slug as engineSlug } from './engine.js';
 import { secretOf, secretTokens, isSecretName, containsSecretName } from './names.js';
 import { detectSecretLeaks, wordMatch } from './epistemic.js';
 import { TRIGGER_TYPES, newTrigger, explainTriggers } from './events.js';
 
-export { sha256, sha256Bytes, sha256Text, sha256TextAsync, writeVerifiedImage, moveVerifiedImage, verifyImage, ST_FILE_RE, isSafeAssetFileName };
+export { sha256, sha256Bytes, sha256Text, sha256TextAsync, writeVerifiedImage, moveVerifiedImage, verifyImage, ST_FILE_RE, isSafeAssetFileName, deleteThemeFile, THEME_FILE_RE };
 
 export const MANIFEST_VERSION = 2;
 export const APPS_SCHEMA = 'phonesim-apps/v1';
@@ -3866,6 +3866,8 @@ export function buildAssetMetaView(it, m = null) {
     if (it.virtualPathCustom === false) merged.virtualPathCustom = false;
     const meta = normalizeAssetMeta(merged, { m, folder: it.folder || '', circuit: it.circuit || '' });
     return Object.assign(meta, {
+        rawRevealState: REVEAL_SET.has(it.revealState) ? it.revealState : '',
+        rawReleased: it.released === true,
         key: it.key || '',
         url: it.url || it.key || '',
         id: it.id || '',
@@ -3907,8 +3909,8 @@ export async function saveAssetMetaWith(host, idOrKey, rawPatch) {
     if (!key || !isSafeKey(key)) return null;
     const circuit = typeof lib.circuitOf === 'function' ? lib.circuitOf(key) : ((it && it.circuit) || '');
     if (circuit === 'other') return null;
-    let memDirty = false;
-    if (m && ensureCastUids(m).changed) memDirty = true;
+    const uidDirty = !!(m && ensureCastUids(m).changed);
+    let psDirty = false;
     const isLib = circuit === 'library' || circuit === 'inbox';
     const sharedBranch = isSharedBranchStore(lib.store, host.storeId || lib.chatId || '');
     const cur = (lib.store.items && hasOwn(lib.store.items, key) && isPlain(lib.store.items[key])) ? lib.store.items[key] : {};
@@ -3916,29 +3918,48 @@ export async function saveAssetMetaWith(host, idOrKey, rawPatch) {
     if (cur.virtualPath) base.virtualPathCustom = true;
 
     const hasChatPatch = ['revealState', 'released', 'holders', 'never', 'offeredToAi', 'triggerFired', 'triggerFiredAt'].some(k => hasOwn(patch, k));
-    if (hasChatPatch && m) {
-        const ps = ensurePhotoState(m, base);
-        if (ps) {
-            if (hasOwn(patch, 'revealState')) {
-                if (REVEAL_SET.has(patch.revealState)) ps.revealState = patch.revealState;
-                else if (!patch.revealState) delete ps.revealState;
-            } else if (hasOwn(patch, 'released')) {
-                ps.revealState = patch.released ? 'released' : 'held';
-            }
-            if (hasOwn(patch, 'holders') && Array.isArray(patch.holders)) ps.holders = normalizeHolders(patch.holders, m);
-            if (hasOwn(patch, 'never') && Array.isArray(patch.never)) ps.never = normalizeRefList(patch.never, 32);
-            if (hasOwn(patch, 'offeredToAi')) { if (patch.offeredToAi) ps.offeredToAi = true; else delete ps.offeredToAi; }
-            if (hasOwn(patch, 'triggerFired')) {
-                if (patch.triggerFired) ps.triggerFired = true;
-                else { delete ps.triggerFired; delete ps.triggerFiredAt; delete ps.triggerLastTurn; delete ps.triggerDelayedUntil; }
-            }
-            if (hasOwn(patch, 'triggerFiredAt')) {
-                if (patch.triggerFiredAt != null && patch.triggerFiredAt !== '' && Number.isFinite(Number(patch.triggerFiredAt))) ps.triggerFiredAt = Number(patch.triggerFiredAt);
-                else if (patch.triggerFiredAt == null || patch.triggerFiredAt === '') delete ps.triggerFiredAt;
-            }
-            memDirty = true;
+    const touchesAliases = hasOwn(patch, 'id') || hasOwn(patch, 'aliases');
+    const hadAliases = touchesAliases && isPlain(lib.store) && hasOwn(lib.store, 'aliases');
+    const prevAliases = hadAliases ? cloneSanitized(lib.store.aliases) : undefined;
+    const hadAliasScope = touchesAliases && isPlain(lib.store) && hasOwn(lib.store, '_aliasScope');
+    const prevAliasScope = hadAliasScope ? cloneSanitized(lib.store._aliasScope) : undefined;
+    const hadStoreItem = !!(lib.store.items && hasOwn(lib.store.items, key));
+    const prevStoreItem = hadStoreItem ? cloneSanitized(lib.store.items[key]) : undefined;
+    const rollbackStore = () => {
+        if (lib.store && isPlain(lib.store.items)) {
+            if (hadStoreItem) lib.store.items[key] = cloneSanitized(prevStoreItem);
+            else delete lib.store.items[key];
         }
-    }
+        if (touchesAliases && isPlain(lib.store)) {
+            if (hadAliases) lib.store.aliases = cloneSanitized(prevAliases);
+            else delete lib.store.aliases;
+            if (hadAliasScope) lib.store._aliasScope = cloneSanitized(prevAliasScope);
+            else delete lib.store._aliasScope;
+        }
+    };
+    const applyPhotoState = () => {
+        if (!hasChatPatch || !m) return;
+        const ps = ensurePhotoState(m, base);
+        if (!ps) return;
+        if (hasOwn(patch, 'revealState')) {
+            if (REVEAL_SET.has(patch.revealState)) ps.revealState = patch.revealState;
+            else if (!patch.revealState) delete ps.revealState;
+        } else if (hasOwn(patch, 'released')) {
+            ps.revealState = patch.released ? 'released' : 'held';
+        }
+        if (hasOwn(patch, 'holders') && Array.isArray(patch.holders)) ps.holders = normalizeHolders(patch.holders, m);
+        if (hasOwn(patch, 'never') && Array.isArray(patch.never)) ps.never = normalizeRefList(patch.never, 32);
+        if (hasOwn(patch, 'offeredToAi')) { if (patch.offeredToAi) ps.offeredToAi = true; else delete ps.offeredToAi; }
+        if (hasOwn(patch, 'triggerFired')) {
+            if (patch.triggerFired) ps.triggerFired = true;
+            else { delete ps.triggerFired; delete ps.triggerFiredAt; delete ps.triggerLastTurn; delete ps.triggerDelayedUntil; }
+        }
+        if (hasOwn(patch, 'triggerFiredAt')) {
+            if (patch.triggerFiredAt != null && patch.triggerFiredAt !== '' && Number.isFinite(Number(patch.triggerFiredAt))) ps.triggerFiredAt = Number(patch.triggerFiredAt);
+            else if (patch.triggerFiredAt == null || patch.triggerFiredAt === '') delete ps.triggerFiredAt;
+        }
+        psDirty = true;
+    };
 
     const next = Object.assign({}, cur);
     let storeDirty = false;
@@ -4007,12 +4028,19 @@ export async function saveAssetMetaWith(host, idOrKey, rawPatch) {
         storeDirty = true;
     }
 
-    if (memDirty && typeof host.saveMemory === 'function') host.saveMemory();
+    // Persist newly minted cast UIDs before writing manifest references, while deferring photoState until saveStore succeeds.
+    if (uidDirty && storeDirty && typeof host.saveMemory === 'function') host.saveMemory();
     if (storeDirty) {
         next.at = Date.now();
         lib.store.items[key] = next;
-        await lib.saveStore({ throwIfUnloaded: true });
+        try {
+            await lib.saveStore({ throwIfUnloaded: true });
+        } catch (err) {
+            rollbackStore();
+            throw err;
+        }
         if (!alive()) return null;
+        applyPhotoState();
         if (Array.isArray(lib.raw) && lib.raw.length) {
             lib.rebuild();
         } else if (it) {
@@ -4029,8 +4057,11 @@ export async function saveAssetMetaWith(host, idOrKey, rawPatch) {
                 delete it.offeredToAi;
             }
         }
+    } else {
+        applyPhotoState();
     }
-    if ((storeDirty || memDirty) && typeof host.onUpdated === 'function') host.onUpdated();
+    if ((psDirty || (uidDirty && !storeDirty)) && typeof host.saveMemory === 'function') host.saveMemory();
+    if ((storeDirty || uidDirty || psDirty) && typeof host.onUpdated === 'function') host.onUpdated();
     let updated = host.resolveAsset(key);
     if (!updated) {
         updated = Object.assign({}, base, next);

@@ -7,7 +7,8 @@ import {
     hasAnyTierPricing, formatTokens, formatCost,
 } from './budget.js';
 import { captureUiState, restoreUiState, getByPath, tip, advGroup } from './ui-helpers.js';
-import { confirmDialog, redactForAuthor, hiddenMysteryIds, arcHiddenMysteryIds, parseJump } from './ui-studio.js';
+import { confirmDialog, redactForAuthor, hiddenMysteryIds, arcHiddenMysteryIds, parseJump, hostAliveGuard } from './ui-studio.js';
+import { renderApiMixPanelHtml, bindApiMixPanel, makeAlive } from './ui-propose.js';
 
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const badNum = t => !!(t && t.validity && t.validity.badInput) || String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
@@ -749,7 +750,21 @@ function renderRouting(api, view = {}) {
           ${advGroup(`cc-tier-adv:${t}`, 'Context caps, pricing & 429 fallback', advBody, { changed: tierAdvChangedCount(cfg), open: false, openMap: view.openMap || null, simple: false })}
         </div>`;
     }).join('');
+    const amx = view.amx || { selected: 'hybrid', tierProfiles: {}, lastUndoId: '' };
+    let lastUndoId = amx.lastUndoId || '';
+    if (lastUndoId) {
+        let uList = null;
+        try {
+            if (api && typeof api.proposalUndoList === 'function') uList = api.proposalUndoList() || [];
+            else if (api && api.propose && typeof api.propose.undoList === 'function') uList = api.propose.undoList() || [];
+        } catch (_e) { uList = []; }
+        if (Array.isArray(uList) && !uList.some(e => e && String(e.id) === String(lastUndoId))) {
+            lastUndoId = '';
+            if (view.amx) view.amx.lastUndoId = '';
+        }
+    }
     return `
+      ${renderApiMixPanelHtml(api, { prefix: `phx-cc${sfx}-amx`, selected: amx.selected, tierProfiles: amx.tierProfiles, lastUndoId })}
       <h4>Per-tier model routing</h4>
       <small>Send cheap background checks and <code>app-ai</code> calls to <b>fast</b>, mystery/world planning to <b>strong</b>, and custom app builds/edits (<code>apps</code>, <code>app-edit</code>) to <b>coding</b>. Custom URLs and API keys stay in global settings and are stripped from chat overrides and memory exports. Assign individual call kinds to tiers in <b>Calls &amp; Caps</b>.</small>
       ${cards}
@@ -785,10 +800,7 @@ export function budgetHtml(api) {
 }
 
 export function renderCostCenterTab(host, api, ui = {}) {
-    const M = api && api.state && api.state.memory;
-    const m0 = M && M.mem;
-    const epoch = api && api.state ? api.state.chatEpoch : undefined;
-    const alive = () => (M && M.mem) === m0 && (api && api.state ? api.state.chatEpoch : undefined) === epoch;
+    const alive = makeAlive(api, hostAliveGuard(host, ui));
     const syncBadges = () => {
         if (api && typeof api.updateBadge === 'function') { try { api.updateBadge(); } catch (e) { /* */ } }
         if (ui && typeof ui.refreshBadges === 'function') { try { ui.refreshBadges(); } catch (e) { /* */ } }
@@ -812,6 +824,7 @@ export function renderCostCenterTab(host, api, ui = {}) {
         evPreview: null,
         openMap: ui.openMap || null,
         idSuffix: ui.idSuffix || '',
+        amx: ui.amxState || (ui.amxState = { selected: 'hybrid', tierProfiles: {}, lastUndoId: '' }),
     };
     const markOv = () => {
         if (ui && typeof ui.markOverrides === 'function') { try { ui.markOverrides(host); } catch (e) { /* */ } }
@@ -1013,6 +1026,14 @@ export function renderCostCenterTab(host, api, ui = {}) {
             finally { draw(); }
         }
     };
+    const unbindAmx = bindApiMixPanel(host, api, {
+        state: view.amx,
+        alive,
+        prefix: `phx-cc${view.idSuffix}-amx`,
+        onApplied: () => { syncBadges(); draw(); },
+        onUndo: () => { syncBadges(); draw(); },
+    });
+    if (ui && typeof ui.setCleanup === 'function') ui.setCleanup(unbindAmx);
     draw();
     if (wantLog) {
         ui.costSub = 'overview';

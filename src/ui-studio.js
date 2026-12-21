@@ -13,6 +13,17 @@ import { resolveAssetOwner, resolveAssetSubjects, resolveCharRef, getPhotoState 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 
+/** Guard for rendered Studio tab hosts: allows initial pre-mount render, then fails closed once closed or detached. */
+export function hostAliveGuard(host, ui = null) {
+    let wasConnected = !!(host && host.isConnected === true);
+    return () => {
+        if (ui && ui.isClosed) return false;
+        if (host && host.isConnected === true) wasConnected = true;
+        else if (wasConnected && host && host.isConnected === false) return false;
+        return true;
+    };
+}
+
 /** Scope pills rendered in the Studio header (extensible for per-card scope in 6A). */
 export const SCOPE_OPTIONS = [
     { id: 'global', label: 'All chats', needsChat: false },
@@ -636,6 +647,8 @@ export const SETTINGS_CATALOG = [
     cat('imgBase', 'Image base URL & fallback paths', 'apps', 'images', 'Custom base URL and fallback file paths under user/images/', '', { globalSub: 'api' }),
     cat('', 'Storage Health & Safe Migrate', 'apps', 'images', 'Audit duplicates, orphans, broken refs, legacy folders, manifest drift, rebuild index from disk, and rolling backup recovery', 'Dry-run preview before applying; SHA-256 write-verified before delete.', { picView: 'storage', selector: '[data-sh="audit"]' }),
     cat('', 'Export pictures as nested ZIP', 'apps', 'images', 'Download chat or library pictures organized by virtual folder tree with optional manifest.json', 'Zero-dependency store-only ZIP archive.', { selector: '[data-mi="exportzip"]' }),
+    cat('', '✨ Story Setup Wizard', 'overview', 'inbox', 'Non-blocking 5-step guided setup for start date, style, API-mix preset, world, cast, social, and apps', 'Zero AI calls until you click Propose.', { globalSub: 'weather', selector: '[data-storysetup]' }),
+    cat('', 'API-mix & Budget presets', 'settings', 'costs', 'Free / Low-Context, Hybrid, and Full Quality presets with optional per-tier Connection Manager profiles, preview, and undo', 'Zero AI tokens; preserves API keys and custom URLs.', { costSub: 'routing', selector: '[data-apimix-panel]' }),
 ];
 
 /* ------------------------------------------------------------------ Quick Search */

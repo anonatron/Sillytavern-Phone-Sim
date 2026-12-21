@@ -172,6 +172,30 @@ function sliceSafe(str, maxLen) {
     return str.slice(0, n);
 }
 
+let _graphemeSeg;
+function sliceGraphemes(str, max) {
+    const s = String(str == null ? '' : str);
+    const lim = Math.max(0, Math.floor(max));
+    if (!s || !lim) return '';
+    if (_graphemeSeg === undefined) {
+        try {
+            _graphemeSeg = (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function')
+                ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+                : null;
+        } catch (e) { _graphemeSeg = null; }
+    }
+    if (_graphemeSeg) {
+        let out = '';
+        let n = 0;
+        for (const part of _graphemeSeg.segment(s)) {
+            out += part.segment;
+            if (++n >= lim) break;
+        }
+        return out;
+    }
+    return Array.from(s).slice(0, lim).join('');
+}
+
 function cleanText(val, maxLen, fallback = '') {
     if (val === undefined || val === null) return fallback;
     if (typeof val !== 'string' && typeof val !== 'number') return fallback;
@@ -508,7 +532,7 @@ export function normalizeBlueprint(raw, { fallbackVibe = '', fallbackLabel = '',
         ? sanitizePlain(r.stateShape, 0)
         : (typeof r.stateShape === 'string' ? cleanText(r.stateShape, 500, '') : {});
     return {
-        label: cleanText(r.label || fallbackLabel || 'App', 18, 'App'),
+        label: sliceGraphemes(cleanText(r.label || fallbackLabel || 'App', 200, 'App'), 18).trim() || 'App',
         icon: cleanText(r.icon, 8, '✨') || '✨',
         color: safeDesignColor(r.color, safeDesignColor(defaultColor, DEFAULT_ACCENT)),
         vibe: cleanText(r.vibe || fallbackVibe, 160, ''),

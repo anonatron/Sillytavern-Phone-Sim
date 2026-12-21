@@ -5,8 +5,9 @@ import { parseLockedThread } from './epistemic.js';
 import { HINT_LEVELS, defaultMystery } from './profiles.js';
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { estBadge } from './ui-budget.js';
-import { arcHiddenMysteryIds } from './ui-studio.js';
+import { arcHiddenMysteryIds, hostAliveGuard } from './ui-studio.js';
 import { findMediaItem, isAssetOwnerHidden, hasHiddenSubject, photoAboutIds, hasStorageSpoiler } from './ui-images-meta.js';
+import { openAiPropose, hasOverriddenApiMethod, makeAlive, safeText, safeToast } from './ui-propose.js';
 import {
     SEED_KINDS, OBVIOUSNESS, ARC_STATUSES, BEAT_KINDS, STAGE_PHASES, ADVANCE_MODES,
     PLANNED_SEED_SURFACES, TIMELINE_LAYERS, listSeedSurfaces,
@@ -86,8 +87,8 @@ async function confirmDialog(html) {
 export function renderQuestsTab(host, api, ui = {}) {
     const M = api.state.memory;
     const m = M.mem;
-    const epoch = api.state.chatEpoch;
-    const alive = () => M.mem === m && api.state.chatEpoch === epoch;
+    const alive = makeAlive(api, hostAliveGuard(host, ui));
+    const idSuffix = (ui && ui.idSuffix) || '';
     const isAbort = err => !!(err && (err.chatChanged || err.aborted || err.name === 'AbortError'));
     if (!m) { host.innerHTML = '<small>Open a chat first.</small>'; return; }
     m.quests = Array.isArray(m.quests) ? m.quests : [];
@@ -201,6 +202,7 @@ export function renderQuestsTab(host, api, ui = {}) {
         const listHtml = `<div class="phx-cast-list">
           <div class="phx-row">
             <button type="button" class="menu_button" data-q="new">＋ New arc</button>
+            <button type="button" class="menu_button phx-mini" data-q="ideas" title="Propose new plot arc ideas (start dormant/OFF until enabled)">✨ Arc ideas</button>
             <select class="text_pole" data-arcfilter style="flex:1" title="Filter arcs by lifecycle">
               ${[['all', `All (${m.quests.length})`], ['live', 'Live'], ['dormant', 'Dormant'], ['resolved', 'Resolved']].map(([v, l]) => opt(v, filter, l)).join('')}
             </select>
@@ -343,6 +345,8 @@ export function renderQuestsTab(host, api, ui = {}) {
           <label class="checkbox_label"><input type="checkbox" data-qf="journalHidden" ${q.journalHidden ? 'checked' : ''}> Hide planted clues (no spoilers)</label>
           ${q.journalHidden ? '<small class="phx-dim">Hidden.</small>' : (journal.slice().reverse().map(j => `<div class="phx-evlog"><small>turn ${esc(j.turn ?? '–')}${j.day ? ` · Day ${esc(j.day)}` : ''} · beat ${esc((Number(j.stage) || 0) + 1)} · ${esc(j.where || j.surface || j.kind || '')}</small><br>${esc(j.text)}</div>`).join('') || '<small class="phx-dim">No clues planted yet.</small>')}`;
 
+        const llId = `phx-arc-ll${idSuffix}-${String(q.id || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+        const useProposeStages = !hasOverriddenApiMethod(api, 'draftQuestStages') && !!(api.propose && typeof api.propose.run === 'function');
         const editHtml = `<div class="phx-cast-edit">
           <div class="phx-row">
             <label style="flex:1">Name <input class="text_pole" data-qf="name" value="${esc(q.name)}"></label>
@@ -354,12 +358,14 @@ export function renderQuestsTab(host, api, ui = {}) {
           </div>
           <div class="phx-arc-meta"><span class="phx-arc-st phx-arc-st-${esc(stKey)}">${esc(STATUS_LABEL[stKey] || stKey)}</span><span>${esc(STATUS_DESC[stKey] || '')}</span><span>id: <code>${esc(q.id)}</code></span></div>
 
-          <label>Safe lock label <small>(non-spoiler, 3–8 words; sent to narrator, phone AI &amp; watcher when locked)</small>
+          <div class="phx-fld">
+            <div class="phx-fld-head"><label for="${esc(llId)}">Safe lock label <small>(non-spoiler, 3–8 words; sent to narrator, phone AI &amp; watcher when locked)</small></label></div>
             <div class="phx-row">
-              <input class="text_pole" data-qf="lockLabel" value="${esc(q.lockLabel || '')}" placeholder="e.g. the missing harbor ledger" style="flex:1">
-              <button type="button" class="menu_button phx-mini" data-q="compilelabel">✨ Compile safe label</button>${estBadge(api, 'secret-brief')}
+              <input class="text_pole" id="${esc(llId)}" data-qf="lockLabel" value="${esc(q.lockLabel || '')}" placeholder="e.g. the missing harbor ledger" style="flex:1">
+              <button type="button" class="menu_button phx-mini" data-q="compilelabel">✨ Compile safe label</button>
+              <button type="button" class="menu_button phx-mini" data-q="compilebrief" title="Compile a non-spoiler brief/label from this arc's premise with leak check &amp; diff review">✨ Compile brief</button>${estBadge(api, 'secret-brief')}
             </div>
-          </label>
+          </div>
           <small class="phx-warn" data-lock-warn ${q.locked && !String(q.lockLabel || '').trim() ? '' : 'hidden'}>⚠️ Locked without a safe lock label: the arc name is sent to prompts. Add or compile a vague label if the name hints at the twist.</small>
 
           ${stKey === 'climax' || q.revealUnlocked ? `<div class="phx-arc-subbox">
@@ -372,7 +378,12 @@ export function renderQuestsTab(host, api, ui = {}) {
           <label>Hidden premise <small>(never sent to the narrator, phone AI, or watcher; only used when you click Draft beats or Compile safe label)</small>
             <textarea class="text_pole" rows="3" data-qf="premise">${esc(q.premise || '')}</textarea>
           </label>
-          <div class="phx-row"><button type="button" class="menu_button" data-q="draft">✨ Draft beats from premise</button>${estBadge(api, 'quests')}</div>
+          <div class="phx-row">
+            ${useProposeStages
+                ? '<button type="button" class="menu_button" data-q="previewstages" title="Preserves your current stage position, completed stages, journal, and clues (untick the current stage or choose append to keep its text untouched)">✨ Preview stages</button>'
+                : '<button type="button" class="menu_button" data-q="draft" title="Draft beats from the hidden premise">✨ Draft beats from premise</button>'}${estBadge(api, 'quests')}
+          </div>
+          ${useProposeStages ? '<small class="phx-dim">🛡 <b>Preview stages</b> keeps your current stage position, completed stages, journal, and clues. In default <i>upcoming</i> mode the current stage’s text is editable and untickable; choose <i>append</i> to leave it untouched.</small>' : ''}
 
           <h4>Planned beats <small>(${q.stages.length}; only the current beat's brief is ever sent)</small></h4>
           ${beatsHtml}
@@ -521,7 +532,7 @@ export function renderQuestsTab(host, api, ui = {}) {
             <pre class="phx-inspect-pre" data-lock-pre>${esc(lockPreview || '(no active locks)')}</pre>
           </div>
 
-          <h4>Standalone locked plot lines <small>(${lts.length})</small></h4>
+          <div class="phx-row"><h4 style="margin:0;flex:1">Standalone locked plot lines <small>(${lts.length})</small></h4><button type="button" class="menu_button phx-mini" data-lt="extract">✨ Extract locked plot</button></div>
           ${lts.map(({ i, p }) => `<div class="phx-arc-card ${p.locked ? '' : 'is-closed'}">
             <div class="phx-row">
               <button type="button" class="menu_button phx-mini" data-lt="lock" data-i="${i}" title="${p.locked ? 'Click to unlock' : 'Click to lock'}">${p.locked ? '🔒' : '🔓'}</button>
@@ -575,8 +586,9 @@ export function renderQuestsTab(host, api, ui = {}) {
     /* ------------------------------------------------------------ sub-tab: Mysteries */
     const renderMysteries = () => {
         const list = Object.values(m.cast || {}).filter(c => c && c.kind === 'mystery');
-        if (!list.length) return '<small class="phx-dim">No mystery profiles yet. Create a character in <b>👤 Characters &amp; phones</b> and set its Kind to <b>Mystery</b>.</small>';
-        return `<small class="phx-dim">Spoiler-safe pacing overview. Profiles marked “Keep it a mystery to me too” never reveal their identity, truth, motive, or log here. Open a profile to edit hidden details.</small>
+        const newMyBtn = '<button type="button" class="menu_button phx-mini" data-myact="new">✨ New mystery</button>';
+        if (!list.length) return `<div class="phx-row"><small class="phx-dim" style="flex:1">No mystery profiles yet. Create a character in <b>👤 Characters &amp; phones</b> and set its Kind to <b>Mystery</b>, or generate one.</small>${newMyBtn}</div>`;
+        return `<div class="phx-row"><small class="phx-dim" style="flex:1">Spoiler-safe pacing overview. Profiles marked “Keep it a mystery to me too” never reveal their identity, truth, motive, or log here. Open a profile to edit hidden details.</small>${newMyBtn}</div>
           ${list.map(c => {
               const y = Object.assign(defaultMystery(), c.mystery || {});
               const linked = arcsForMystery(m, c.id);
@@ -679,6 +691,20 @@ export function renderQuestsTab(host, api, ui = {}) {
         const ltb = t.closest('[data-lt]');
         if (ltb) {
             const act = ltb.dataset.lt; const i = Number(ltb.dataset.i);
+            if (act === 'extract') {
+                if (ltb.disabled) return;
+                ltb.disabled = true;
+                try {
+                    const r = await openAiPropose(api, 'lockedPlot', {
+                        title: '✨ Extract locked plot lines',
+                        subtitle: 'Finds unresolved plot lines to lock with safe non-spoiler labels.',
+                    });
+                    if (alive() && r && (r.applied || r.undone)) { if (typeof ui.refreshBadges === 'function') ui.refreshBadges(); draw(); }
+                } catch (err) {
+                    if (alive()) safeToast('error', (err && err.message) || err, api);
+                } finally { ltb.disabled = false; }
+                return;
+            }
             if (act === 'lock') { setLockedThreadLock(m, i); save(true); draw(); return; }
             if (act === 'del') { if (i >= 0 && i < m.lockedThreads.length) { m.lockedThreads.splice(i, 1); save(true); draw(); } return; }
             if (act === 'promote') {
@@ -730,6 +756,17 @@ export function renderQuestsTab(host, api, ui = {}) {
         const myb = t.closest('[data-myact]');
         if (myb) {
             const id = myb.dataset.id;
+            if (myb.dataset.myact === 'new') {
+                if (myb.disabled) return;
+                myb.disabled = true;
+                try {
+                    const r = await openAiPropose(api, 'mystery', { title: '✨ Create mystery profile', hideFromMe: true });
+                    if (alive() && r && (r.applied || r.undone)) { if (typeof ui.refreshBadges === 'function') ui.refreshBadges(); draw(); }
+                } catch (err) {
+                    if (alive()) safeToast('error', (err && err.message) || err, api);
+                } finally { myb.disabled = false; }
+                return;
+            }
             if (myb.dataset.myact === 'open') { jumpToProfile(id); return; }
             if (myb.dataset.myact === 'develop') {
                 try { await api.developMystery(id, { manual: true }); if (alive()) draw(); }
@@ -744,6 +781,20 @@ export function renderQuestsTab(host, api, ui = {}) {
         const b = t.closest('[data-q]');
         if (!b) return;
         const a = b.dataset.q;
+        if (a === 'ideas') {
+            if (b.disabled) return;
+            b.disabled = true;
+            try {
+                const r = await openAiPropose(api, 'arcIdeas', {
+                    title: '✨ Plot arc ideas',
+                    subtitle: 'Proposed arcs start dormant (OFF) unless you enable ticked starters on apply.',
+                });
+                if (alive() && r && (r.applied || r.undone)) { if (typeof ui.refreshBadges === 'function') ui.refreshBadges(); draw(); }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api);
+            } finally { b.disabled = false; }
+            return;
+        }
         if (a === 'new') {
             const n = api.newQuest({ name: 'New plot arc', status: 'seeding', stageTurn: m.turn || 0, stages: [newStage({ name: 'Opening beat', advanceMode: 'ask' })] });
             m.quests.push(n); sel = ui.questSel = n.id;
@@ -773,6 +824,44 @@ export function renderQuestsTab(host, api, ui = {}) {
                 if (lab) { toastr.success(`Safe lock label: "${lab}"`, '🧩 Phone Sim', { escapeHtml: true }); draw(); }
             } catch (err) { if (alive() && !isAbort(err)) toastr.error(String(err.message || err), 'Phone Sim', { escapeHtml: true }); }
             finally { toastr.clear(toast); }
+            return;
+        }
+        if (a === 'compilebrief') {
+            if (b.disabled) return;
+            const about = arcHiddenMysteryIds(m, q);
+            const safeName = safeText(m, q.name || q.id, { aboutIds: about, includeSecretNames: true });
+            b.disabled = true;
+            try {
+                const r = await openAiPropose(api, 'secretBrief', {
+                    title: `✨ Compile brief: ${safeName}`,
+                    subtitle: 'Compiles a non-spoiler label/brief from this arc’s hidden premise with leak checks.',
+                    target: 'arc',
+                    arcId: q.id,
+                    aboutIds: about,
+                });
+                if (alive() && r && (r.applied || r.undone)) { if (typeof ui.refreshBadges === 'function') ui.refreshBadges(); draw(); }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+            } finally { b.disabled = false; }
+            return;
+        }
+        if (a === 'previewstages' || (a === 'draft' && !hasOverriddenApiMethod(api, 'draftQuestStages') && api.propose && typeof api.propose.run === 'function')) {
+            if (b.disabled) return;
+            if (a === 'draft' && !String(q.premise || '').trim()) { toastr.info('Write the hidden premise first.', 'Phone Sim', { escapeHtml: true }); return; }
+            const about = arcHiddenMysteryIds(m, q);
+            const safeName = safeText(m, q.name || q.id, { aboutIds: about, includeSecretNames: true });
+            b.disabled = true;
+            try {
+                const r = await openAiPropose(api, 'arcStages', {
+                    title: `✨ Preview stages: ${safeName}`,
+                    subtitle: 'Preserves your current stage position, completed stages, journal, and clues. In upcoming mode, untick the current stage or choose append to keep its text untouched.',
+                    arcId: q.id,
+                    aboutIds: about,
+                });
+                if (alive() && r && (r.applied || r.undone)) { if (typeof ui.refreshBadges === 'function') ui.refreshBadges(); draw(); }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+            } finally { b.disabled = false; }
             return;
         }
         if (a === 'draft') {

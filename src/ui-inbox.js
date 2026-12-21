@@ -4,8 +4,12 @@ import { describe, watchState } from './watcher.js';
 import { isArcLive } from './arcs.js';
 import { resolveCharRef } from './asset-manifest.js';
 import { captureUiState, restoreUiState } from './ui-helpers.js';
-import { isHiddenMystery, containsHiddenSpoiler, redactForAuthor, redactPathForAuthor, hiddenMysteryIds, arcHiddenMysteryIds, confirmDialog, recoveredBackupBannerHtml } from './ui-studio.js';
+import { isHiddenMystery, containsHiddenSpoiler, containsPathSpoiler, redactForAuthor, redactPathForAuthor, hiddenMysteryIds, arcHiddenMysteryIds, confirmDialog, recoveredBackupBannerHtml, hostAliveGuard } from './ui-studio.js';
 import { findMediaItem, isAssetOwnerHidden, hasHiddenSubject, photoAboutIds, hasStorageSpoiler } from './ui-images-meta.js';
+import { conflictRewriteHtml, readConflictRewrite } from './ui-canon.js';
+import { loreDraftLeversHtml, applyLoreDraftInput, restoreLoreDraftInput, approveLoreDraftFromCard } from './ui-lore.js';
+import { makeAlive, safeToast } from './ui-propose.js';
+import { setupBannerHtml, handleSetupBannerClick } from './ui-setup.js';
 
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const REDACTED = '[Hidden — spoiler-safe mystery]';
@@ -33,15 +37,19 @@ function loreView(m, it) {
     const en = (it && it.entry) || {};
     const title = String(en.comment || 'Entry').replace('[PhoneSim] ', '');
     const content = String(en.content || '');
+    const book = String((it && it.book) || '');
     const about = hiddenMysteryIds(m, [it && it.charId, ...(Array.isArray(it && it.knowers) ? it.knowers : [])]);
-    const titleHid = containsHiddenSpoiler(m, title, { aboutId: about });
-    const bodyHid = containsHiddenSpoiler(m, content, { aboutId: about });
-    const keysHid = containsHiddenSpoiler(m, (en.key || []).join(', '), { aboutId: about })
-        || containsHiddenSpoiler(m, (en.keysecondary || []).join(', '), { aboutId: about });
+    const sp = { aboutIds: about, includeSecretNames: true };
+    const titleHid = containsPathSpoiler(m, title, sp);
+    const bodyHid = containsPathSpoiler(m, content, sp);
+    const bookHid = containsPathSpoiler(m, book, sp);
+    const keysHid = containsPathSpoiler(m, (en.key || []).join(', '), sp)
+        || containsPathSpoiler(m, (en.keysecondary || []).join(', '), sp);
     return {
         title: titleHid ? REDACTED : title,
         content: bodyHid ? REDACTED : content,
-        redacted: titleHid || bodyHid || keysHid,
+        book: bookHid ? REDACTED : book,
+        redacted: titleHid || bodyHid || bookHid || keysHid,
     };
 }
 
@@ -107,7 +115,7 @@ function safeName(api, m, id) {
 }
 
 /** Pure HTML renderer for the Overview & Review Inbox hub (exported for tests). */
-export function overviewHtml(api) {
+export function overviewHtml(api, { idSuffix = '' } = {}) {
     const M = api.state && api.state.memory;
     const m = M && M.mem;
     if (!m) return '<div class="phx-note">Open a chat to view its Overview &amp; Review Inbox.</div>';
@@ -183,25 +191,28 @@ export function overviewHtml(api) {
 
     const canonSec = sec('canon', '⚖ Canon conflicts', conflicts.length,
         '<button type="button" class="menu_button phx-mini" data-jump="continuity:canon">Open</button>',
-        conflicts.map(x => {
+        conflicts.map((x, ci) => {
             const storyWins = x.winner === x.factSrc;
             const about = hiddenMysteryIds(m, [x.a, x.b]);
-            const src = x.src === 'lore' ? `lorebook “${x.book || ''}”` : x.src === 'card' ? 'character card' : 'DES tracker';
-            return `<div class="phx-witem phx-conflict"><div><b>${esc(redactForAuthor(m, x.fact || '', { aboutId: about }))}</b> <small class="phx-dim">vs ${esc(src)}</small></div>
-              ${x.excerpt ? `<div class="phx-wquote">“${esc(redactForAuthor(m, String(x.excerpt), { aboutId: about }).slice(0, 220))}”</div>` : ''}
-              <div class="phx-row">${storyWins && x.src === 'lore' ? `<button type="button" class="menu_button phx-mini" data-ix="cf-override" data-id="${esc(x.id)}">＋ Chat override</button>` : ''}${storyWins ? `<button type="button" class="menu_button phx-mini" data-ix="cf-copy" data-id="${esc(x.id)}">📋 Copy fix</button>` : ''}
+            const sp = { aboutIds: about, includeSecretNames: true };
+            const src = x.src === 'lore' ? `lorebook “${redactPathForAuthor(m, x.book || '', sp)}”` : x.src === 'card' ? 'character card' : 'DES tracker';
+            return `<div class="phx-witem phx-conflict" data-ix-cid="${esc(x.id)}"><div><b>${esc(redactPathForAuthor(m, x.fact || '', sp))}</b> <small class="phx-dim">vs ${esc(src)}</small></div>
+              ${x.excerpt ? `<div class="phx-wquote">“${esc(redactPathForAuthor(m, String(x.excerpt), sp).slice(0, 220))}”</div>` : ''}
+              ${storyWins ? conflictRewriteHtml(x, api, { dkeyPrefix: 'ix-canon-rw', idPrefix: `phx-ix-cf${idSuffix}-${ci}` }) : ''}
+              <div class="phx-row">${storyWins && x.src === 'lore' ? `<button type="button" class="menu_button phx-mini" data-ix="cf-override" data-id="${esc(x.id)}">＋ Chat override</button>${x.rewrite ? `<button type="button" class="menu_button phx-mini" data-ix="cf-edit" data-id="${esc(x.id)}">✎ Edit entry</button>` : ''}` : ''}${storyWins ? `<button type="button" class="menu_button phx-mini" data-ix="cf-copy" data-id="${esc(x.id)}">📋 Copy fix</button>` : ''}
                 <button type="button" class="menu_button phx-mini" data-ix="cf-keep" data-id="${esc(x.id)}">↩ Keep older</button>
                 <button type="button" class="menu_button phx-mini" data-ix="cf-dismiss" data-id="${esc(x.id)}">✕ Dismiss</button></div></div>`;
         }).join(''));
 
     const loreSec = sec('lore', '🗂 Lore inbox', loreInbox.length,
         `<span class="phx-row">${loreInbox.length > 1 ? '<button type="button" class="menu_button phx-mini" data-ix="lore-all">✓ Approve all</button>' : ''}<button type="button" class="menu_button phx-mini" data-jump="continuity:lore">Open</button></span>`,
-        loreInbox.map(it => {
+        loreInbox.map((it, li) => {
             const v = loreView(m, it);
-            return `<div class="phx-witem"><div class="phx-row"><span style="flex:1"><b>${esc(v.title)}</b> <small class="phx-dim">→ ${esc(it.book || '')}</small></span>
+            return `<div class="phx-witem" data-ix-li="${esc(it.id)}"><div class="phx-row"><span style="flex:1"><b>${esc(v.title)}</b> <small class="phx-dim">→ ${esc(v.book)}</small></span>
               <button type="button" class="menu_button phx-mini" data-ix="lore-ok" data-id="${esc(it.id)}">✓ Approve</button>
               <button type="button" class="menu_button phx-mini" data-ix="lore-drop" data-id="${esc(it.id)}">✕ Reject</button></div>
-              <small class="phx-dim">${esc(v.content.slice(0, 200))}</small></div>`;
+              <small class="phx-dim">${esc(v.content.slice(0, 200))}</small>
+              <details data-dkey="ix-lore-ed-${esc(it.id)}"><summary><small>Edit World Info levers</small></summary>${loreDraftLeversHtml(it, api, { dkeyPrefix: 'ix-lore-wi', idPrefix: `phx-ix-lw${idSuffix}-${li}` })}</details></div>`;
         }).join(''));
 
     const memSec = sec('memories', '🧠 Memory inbox', memInbox.length,
@@ -285,6 +296,7 @@ export function overviewHtml(api) {
     const hasSetup = typeof api.openStorySetup === 'function';
     return `
       ${recoveredBackupBannerHtml(api)}
+      ${setupBannerHtml(api)}
       <div class="phx-status-grid">
         <div><b>${esc(clockStr)}</b><small>Story clock · turn ${esc(m.turn || 0)}</small></div>
         <div><b>${esc(povLabel)}</b><small>Active POV</small></div>
@@ -294,7 +306,7 @@ export function overviewHtml(api) {
         <div><b>${esc(inboxCount)}</b><small>Pending review</small></div>
       </div>
       <div class="phx-row" style="margin:6px 0 10px">
-        <button type="button" class="menu_button" data-ix="setup" title="${hasSetup ? 'Run the Story Setup wizard' : 'Set this story’s start date now (full Story Setup wizard arrives in Phase 5)'}">✨ Story Setup</button>
+        <button type="button" class="menu_button" data-ix="setup" data-storysetup="1" title="${hasSetup ? 'Run the 5-step Story Setup wizard' : 'Set this story’s start date'}">✨ Story Setup</button>
         <button type="button" class="menu_button" data-ix="openphone">📱 Open phone</button>
         <button type="button" class="menu_button" data-ix="scan">🔍 Detect cast</button>
         ${unread.total ? '<button type="button" class="menu_button phx-mini" data-ix="markread">✓ Mark all read</button>' : ''}
@@ -307,18 +319,49 @@ export function overviewHtml(api) {
 export function renderOverviewTab(host, api, ui = {}) {
     const M = api.state.memory;
     const m = M.mem;
-    const epoch = api.state.chatEpoch;
-    const alive = () => M.mem === m && api.state.chatEpoch === epoch;
+    const alive = makeAlive(api, hostAliveGuard(host, ui));
+    const idSuffix = (ui && ui.idSuffix) || '';
     const draw = () => {
         if (!alive()) return;
         const snap = captureUiState(host);
-        host.innerHTML = overviewHtml(api);
+        host.innerHTML = overviewHtml(api, { idSuffix });
         restoreUiState(host, snap);
         if (typeof api.updateBadge === 'function') { try { api.updateBadge(); } catch (e) { /* */ } }
         if (typeof ui.refreshBadges === 'function') { try { ui.refreshBadges(); } catch (e) { /* */ } }
     };
+    if (host._phxIxFoCleanup) { try { host._phxIxFoCleanup(); } catch (_e) { /* */ } }
+    if (typeof host.addEventListener === 'function') {
+        const onFo = e => {
+            if (!alive()) return;
+            const t = e && e.target;
+            if (!t || !t.dataset || t.dataset.le === undefined || typeof t.closest !== 'function') return;
+            const card = t.closest('[data-ix-li]');
+            const it = card && (m.loreInbox || []).find(x => x && x.id === card.dataset.ixLi);
+            if (it) restoreLoreDraftInput(t, it, api);
+        };
+        host.addEventListener('focusout', onFo);
+        const cleanupFo = () => {
+            if (typeof host.removeEventListener === 'function') host.removeEventListener('focusout', onFo);
+            if (host._phxIxFoCleanup === cleanupFo) host._phxIxFoCleanup = null;
+        };
+        host._phxIxFoCleanup = cleanupFo;
+        if (ui && typeof ui.setCleanup === 'function') ui.setCleanup(cleanupFo);
+    }
+    host.onchange = e => {
+        if (!alive()) return;
+        const t = e && e.target;
+        const card = t && typeof t.closest === 'function' ? t.closest('[data-ix-li]') : null;
+        if (!card) return;
+        const it = (m.loreInbox || []).find(x => x.id === card.dataset.ixLi);
+        if (it) applyLoreDraftInput(card, t, it, api);
+    };
     host.onclick = async e => {
         if (!alive()) return;
+        if (e.target && typeof e.target.closest === 'function' && e.target.closest('[data-setup-act]')) {
+            e.preventDefault(); e.stopPropagation();
+            await handleSetupBannerClick(e.target, api, { alive, onChange: () => draw() });
+            return;
+        }
         const j = e.target.closest('[data-jump]');
         if (j) { e.preventDefault(); e.stopPropagation(); if (typeof ui.jump === 'function') ui.jump(j.dataset.jump); return; }
         const b = e.target.closest('[data-ix]');
@@ -330,7 +373,7 @@ export function renderOverviewTab(host, api, ui = {}) {
             const visible = items.filter(x => !isRed(x));
             const skipped = items.length - visible.length;
             if (!visible.length) {
-                if (skipped) toastr.info(`${skipped} spoiler-redacted ${skipped === 1 ? noun : plural} skipped — review individually.`, 'Phone Sim');
+                if (skipped) toastr.info(`${skipped} spoiler-redacted ${skipped === 1 ? noun : plural} skipped — review individually.`, 'Phone Sim', { escapeHtml: true });
                 return null;
             }
             const msg = `Approve ${visible.length} ${visible.length === 1 ? noun : plural}?${skipped ? ` (${skipped} spoiler-redacted item${skipped === 1 ? '' : 's'} will be skipped for individual review.)` : ''}`;
@@ -349,7 +392,7 @@ export function renderOverviewTab(host, api, ui = {}) {
                 if (typeof api.openStorySetup === 'function') await api.openStorySetup();
                 else if (typeof api.askStoryStart === 'function') {
                     await api.askStoryStart({ force: true });
-                    if (alive()) toastr.info('Start date check complete. Full card/lorebook Story Setup wizard expands in Phase 5.', 'Phone Sim');
+                    if (alive()) toastr.info('Start date check complete.', 'Phone Sim', { escapeHtml: true });
                 }
                 if (!alive()) return;
                 draw(); return;
@@ -439,14 +482,44 @@ export function renderOverviewTab(host, api, ui = {}) {
                 if (!(await confirmDialog(`Clear all ${n} watcher continuity flag${n === 1 ? '' : 's'}?`)) || !alive()) { b.disabled = false; return; }
                 api.watcherAction('clearflags'); draw(); return;
             }
-            if (a.startsWith('cf-')) { b.disabled = true; await api.conflictAction(id, a.slice(3)); if (!alive()) return; draw(); return; }
+            if (a.startsWith('cf-')) {
+                const act = a.slice(3);
+                const cf = (m.conflicts || []).find(x => x && x.id === id);
+                const about = cf ? hiddenMysteryIds(m, [cf.a, cf.b]) : [];
+                b.disabled = true;
+                let res;
+                try {
+                    if (act === 'edit') {
+                        const rw = readConflictRewrite(b.closest('[data-ix-cid]'));
+                        res = await (rw !== undefined ? api.conflictAction(id, 'edit', { rewrite: rw }) : api.conflictAction(id, 'edit'));
+                    } else {
+                        res = await api.conflictAction(id, act);
+                    }
+                } catch (err) {
+                    if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+                    return;
+                } finally { b.disabled = false; }
+                if (!alive()) return;
+                if (res === false || (res && res.ok === false)) {
+                    if (res && !res.aborted && !res.cancelled && res.error) {
+                        safeToast(res.reason === 'busy' ? 'info' : 'warning', res.error, api, { aboutIds: about, isError: true });
+                    }
+                    return;
+                }
+                draw(); return;
+            }
             if (a === 'lore-ok') {
                 const it = (m.loreInbox || []).find(x => x.id === id);
                 if (it) {
+                    const about = hiddenMysteryIds(m, [it.charId, ...(Array.isArray(it.knowers) ? it.knowers : [])]);
                     b.disabled = true;
-                    await api.writeLore(it);
-                    if (!alive()) return;
-                    toastr.success(`Written to ${it.book}.`, 'Phone Sim', { escapeHtml: true });
+                    let res = null;
+                    try { res = await approveLoreDraftFromCard(b.closest('[data-ix-li]'), it, api, { alive }); }
+                    catch (err) {
+                        if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+                        return;
+                    } finally { b.disabled = false; }
+                    if (!alive() || (res && res.ok === false)) return;
                 }
                 draw(); return;
             }
@@ -483,7 +556,7 @@ export function renderOverviewTab(host, api, ui = {}) {
                 const sg = (m.suggestions || []).find(x => x.id === id);
                 if (!sg) return;
                 const ev = (m.events || []).find(x => x.id === sg.eventId);
-                if (!ev) { toastr.warning('That event no longer exists. Dismiss the suggestion to remove it.', 'Phone Sim'); return; }
+                if (!ev) { toastr.warning('That event no longer exists. Dismiss the suggestion to remove it.', 'Phone Sim', { escapeHtml: true }); return; }
                 b.disabled = true;
                 const ok = await api.fireEvent(ev, { prompt: sg.prompt, manual: true });
                 if (!alive()) return;

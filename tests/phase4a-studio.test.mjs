@@ -643,6 +643,7 @@ test('Review Inbox renders all 8+ queues, escapes XSS, respects hideFromMe, and 
         memoryAction: async (id, a) => { calls.push(['mem', id, a]); m.memoryInbox = m.memoryInbox.filter(x => x.id !== id); },
         arcAdvanceAction: (id, a, o) => { calls.push(['arc', id, a, o]); const q = m.quests.find(x => x.id === id); if (q) delete q.pendingAdvance; },
         askStoryStart: async o => { calls.push(['askStoryStart', o]); },
+        openStorySetup: undefined,
     });
 
     const html = INBOX.overviewHtml(api);

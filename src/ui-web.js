@@ -4,6 +4,8 @@ import { FEELS, FEEL_BASE, feelOf, openThreads, webEdges, typeFamily } from './w
 import { pin } from './watcher.js';
 import { threadParties, normalizeThread } from './arcs.js';
 import { captureUiState, restoreUiState } from './ui-helpers.js';
+import { hiddenMysteryIds, hostAliveGuard } from './ui-studio.js';
+import { openAiPropose, makeAlive, safeText, safeToast } from './ui-propose.js';
 
 const ctx = () => SillyTavern.getContext();
 const FAMILY_COLOR = { love: '#e0679b', family: '#e0a030', conflict: '#d9534f', work: '#4a90d9', friend: '#4caf7a', other: '#9a8fd0', none: '#888' };
@@ -46,10 +48,12 @@ export function psychClick(t, c, root) {
 /* ---------------------------------------------------------------- the web view tab */
 export function renderWebTab(host, api, ui) {
     const M = api.state.memory; const st = ui.web || (ui.web = { show: 'all', pick: null });
+    const alive = makeAlive(api, hostAliveGuard(host, ui));
     const nm = id => { try { return api.E().charById(id).name || id; } catch (e) { return id; } };
     const ava = id => { try { return api.E().avatarUrl(api.E().charById(id)); } catch (e) { return ''; } };
     const save = () => { M.save(); api.rebuildEngine(); api.updateInjection(); };
     const draw = () => {
+        if (!alive()) return;
         const snap = captureUiState(host);
         const m = M.mem; const cast = m.cast || {};
         let edges = webEdges(m);
@@ -81,7 +85,7 @@ export function renderWebTab(host, api, ui) {
         }).join('');
         const nodes = ids.map(id => {
             const [x, y] = pos[id]; const r = isMain(id) ? 22 : 15; const on = pick && pick.node === id; const u = safeImgHref(ava(id));
-            return `<g class="phx-web-node ${on ? 'is-on' : ''} ${isMain(id) ? 'is-main' : ''}" data-node="${esc(id)}" transform="translate(${x.toFixed(1)},${y.toFixed(1)})"><clipPath id="phxwc-${esc(id)}"><circle r="${r}"/></clipPath><circle r="${r + 2}" class="ring"/><circle r="${r}" class="bg"/><text class="ini" text-anchor="middle" y="${r > 18 ? 6 : 4}">${esc((nm(id) || '?').slice(0, 1).toUpperCase())}</text>${u ? `<image href="${esc(u)}" x="${-r}" y="${-r}" width="${2 * r}" height="${2 * r}" clip-path="url(#phxwc-${esc(id)})" preserveAspectRatio="xMidYMid slice" onerror="this.remove()"/>` : ''}<text class="lbl" text-anchor="middle" y="${r + 14}">${esc(nm(id))}</text></g>`;
+            return `<g class="phx-web-node ${on ? 'is-on' : ''} ${isMain(id) ? 'is-main' : ''}" data-node="${esc(id)}" transform="translate(${x.toFixed(1)},${y.toFixed(1)})"><clipPath id="phxwc-${esc(id)}"><circle r="${r}"/></clipPath><circle r="${r + 2}" class="ring"/><circle r="${r}" class="bg"/><text class="ini" text-anchor="middle" y="${r > 18 ? 6 : 4}">${esc((nm(id) || '?').slice(0, 1).toUpperCase())}</text>${u ? `<image href="${esc(u)}" x="${-r}" y="${-r}" width="${2 * r}" height="${2 * r}" clip-path="url(#phxwc-${esc(id)})" preserveAspectRatio="xMidYMid slice" data-rm-err="1"/>` : ''}<text class="lbl" text-anchor="middle" y="${r + 14}">${esc(nm(id))}</text></g>`;
         }).join('');
         const P = Object.values(pos); const pad = outer.length ? 80 : 60;
         const vb = P.length ? (() => { const xs = P.map(q => q[0]), ys = P.map(q => q[1]); const x0 = Math.min(...xs) - pad, y0 = Math.min(...ys) - pad + 10, w = Math.max(460, Math.max(...xs) - Math.min(...xs) + 2 * pad), h = Math.max(320, Math.max(...ys) - Math.min(...ys) + 2 * pad); return `${x0.toFixed(0)} ${y0.toFixed(0)} ${w.toFixed(0)} ${h.toFixed(0)}`; })() : `0 0 ${W} ${H}`;
@@ -89,14 +93,55 @@ export function renderWebTab(host, api, ui) {
         host.innerHTML = `<div class="phx-web">
           <div class="phx-row"><small>Show</small>${[['all', 'Everyone'], ['main', 'Main characters'], ['scene', 'Present in the scene']].map(([k, l]) => `<button class="menu_button phx-mini ${st.show === k ? 'is-on' : ''}" data-wshow="${k}">${l}</button>`).join('')}
             <label class="checkbox_label" title="Send the present characters' links to the narrator each turn"><input type="checkbox" data-wsetting="hint" ${(api.S().web || {}).hint !== false ? 'checked' : ''}> Scene dynamics hint</label>
-            <label><small>max tokens</small> <input class="text_pole" type="number" min="40" max="1000" step="10" style="width:5.5em" data-wsetting="hintTokens" value="${esc((api.S().web || {}).hintTokens || 150)}"></label></div>
+            <label><small>max tokens</small> <input class="text_pole" type="number" min="40" max="1000" step="10" style="width:5.5em" data-wsetting="hintTokens" value="${esc((api.S().web || {}).hintTokens || 150)}"></label>
+            <button type="button" class="menu_button phx-mini" data-wseed="" title="Propose initial feelings, knowledge, and open threads">✨ Seed web</button></div>
           ${ids.length ? `<svg class="phx-web-svg" viewBox="${vb}" preserveAspectRatio="xMidYMid meet">${netArcs}${lines}${nodes}</svg><div class="phx-web-legend">${legend}</div>` : '<p><small>No links yet. Relationships, feelings and open threads appear here as you set them on profiles or the story watcher finds them.</small></p>'}
           <div class="phx-web-panel">${pick && pick.edge ? edgePanel(m, pick.edge.split('|'), nm) : pick && pick.node && cast[pick.node] ? nodePanel(m, pick.node, nm, edges) : '<small>Click a line to see both sides of a relationship, or a person to see their links.</small>'}</div>
         </div>`;
         restoreUiState(host, snap);
     };
-    host.addEventListener('click', e => {
+    if (host._phxWebErrCleanup) { try { host._phxWebErrCleanup(); } catch (_e) { /* */ } }
+    const onImgErr = e => {
+        const t = e && e.target;
+        if (!t) return;
+        const flagged = (typeof t.getAttribute === 'function' && t.getAttribute('data-rm-err') === '1') || (t.dataset && t.dataset.rmErr === '1');
+        if (flagged && typeof t.remove === 'function') t.remove();
+    };
+    host.addEventListener('error', onImgErr, true);
+    const cleanupErr = () => {
+        if (typeof host.removeEventListener === 'function') host.removeEventListener('error', onImgErr, true);
+        if (host._phxWebErrCleanup === cleanupErr) host._phxWebErrCleanup = null;
+    };
+    host._phxWebErrCleanup = cleanupErr;
+    if (ui && typeof ui.setCleanup === 'function') ui.setCleanup(cleanupErr);
+    host.addEventListener('click', async e => {
+        if (!alive()) return;
         const t = e.target; const m = M.mem;
+        const ws = t.closest('[data-wseed]');
+        if (ws) {
+            if (ws.disabled) return;
+            const raw = String(ws.dataset.wseed || '').trim();
+            const [wa, wb] = raw ? raw.split('|') : ['', ''];
+            const pairIds = [wa, wb].filter(Boolean);
+            const about = hiddenMysteryIds(m, pairIds);
+            const sn = id => safeText(m, nm(id), { aboutIds: about, includeSecretNames: true });
+            ws.disabled = true;
+            try {
+                const res = await openAiPropose(api, 'webSeed', {
+                    title: wa && wb ? `✨ Seed web: ${sn(wa)} ⇄ ${sn(wb)}` : (wa ? `✨ Seed web: ${sn(wa)}` : '✨ Seed relationship web'),
+                    a: wa || '',
+                    b: wb || '',
+                    aboutIds: pairIds,
+                });
+                if (alive() && res && (res.applied || res.undone)) {
+                    if (typeof ui.refreshBadges === 'function') ui.refreshBadges();
+                    draw();
+                }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+            } finally { ws.disabled = false; }
+            return;
+        }
         const sh = t.closest('[data-wshow]'); if (sh) { st.show = sh.dataset.wshow; draw(); return; }
         const ed = t.closest('[data-edge]'); if (ed) { st.pick = { edge: ed.dataset.edge.split('|').sort().join('|') }; draw(); return; }
         const nd = t.closest('[data-node]'); if (nd) { st.pick = { node: nd.dataset.node }; draw(); return; }
@@ -132,6 +177,7 @@ export function renderWebTab(host, api, ui) {
         if (t && t.dataset && t.dataset.wsetting && t.type === 'number' && badNum(t)) restoreWset(t);
     });
     host.addEventListener('change', e => {
+        if (!alive()) return;
         const t = e.target; const m = M.mem;
         if (t.dataset.wsetting) {
             if (t.type !== 'checkbox' && badNum(t)) { restoreWset(t); return; }
@@ -167,7 +213,7 @@ function edgePanel(m, [a, b], nm) {
         const txt = kn.includes('__none__') ? 'known to nobody' : kn.includes('public') ? 'public' : 'known to ' + kn.map(nm).join(', ');
         return ` <span class="phx-badge phx-badge-est">${esc(txt)}</span>`;
     };
-    return `<div class="phx-row"><b>${esc(nm(a))} ⇄ ${esc(nm(b))}</b><button class="menu_button phx-mini" data-wopen="${esc(a)}">Open ${esc(nm(a))}</button><button class="menu_button phx-mini" data-wopen="${esc(b)}">Open ${esc(nm(b))}</button></div>
+    return `<div class="phx-row"><b>${esc(nm(a))} ⇄ ${esc(nm(b))}</b><button class="menu_button phx-mini" data-wopen="${esc(a)}">Open ${esc(nm(a))}</button><button class="menu_button phx-mini" data-wopen="${esc(b)}">Open ${esc(nm(b))}</button><button type="button" class="menu_button phx-mini" data-wseed="${esc(a)}|${esc(b)}">✨ Seed pair</button></div>
       <div class="phx-grid2">${dirBlock(m, a, b, nm)}${dirBlock(m, b, a, nm)}</div>
       <h4>Open threads <small>(unresolved things between them; manage 3+ parties &amp; knowers in 🧩 Plot Arcs → Threads &amp; Locks)</small></h4>
       ${all.map(t => { const others = threadParties(t).filter(id => id !== a && id !== b).map(nm); return `<div class="phx-web-thread ${t.open ? '' : 'is-closed'}"><span>${t.locked ? '🔒 ' : ''}${esc(t.text)}${others.length ? ` <small>(also with ${esc(others.join(', '))})</small>` : ''}${fmtKn(t)} <small>${t.since ? 'since Day ' + esc(t.since) : ''}${!t.open && t.closed ? ', settled Day ' + esc(t.closed) : ''}</small></span><div class="phx-row"><button class="menu_button phx-mini" data-wthrlock="${esc(t.id)}" title="${t.locked ? 'Locked: click to unlock' : 'Lock to keep open (watcher asks before closing)'}">${t.locked ? '🔒' : '🔓'}</button><button class="menu_button phx-mini" data-wthr="${esc(t.id)}">${t.open ? '✓ Settled' : '↺ Reopen'}</button></div></div>`; }).join('') || '<small>None.</small>'}
@@ -175,7 +221,7 @@ function edgePanel(m, [a, b], nm) {
 }
 function nodePanel(m, id, nm, edges) {
     const c = m.cast[id]; const mine = edges.filter(e => e.a === id || e.b === id);
-    return `<div class="phx-row"><b>${esc(nm(id))}</b><small>${esc(kindOf(c))}</small><button class="menu_button phx-mini" data-wopen="${esc(id)}">Open profile</button></div>
+    return `<div class="phx-row"><b>${esc(nm(id))}</b><small>${esc(kindOf(c))}</small><button class="menu_button phx-mini" data-wopen="${esc(id)}">Open profile</button><button type="button" class="menu_button phx-mini" data-wseed="${esc(id)}">✨ Seed web</button></div>
       ${c.persona && (c.persona.outer || c.persona.inner) ? `<div><small>Outer: ${esc(c.persona.outer || '–')}<br>Inner: ${esc(c.persona.inner || '–')}</small></div>` : ''}
       <div class="phx-web-links">${mine.map(e => { const o = e.a === id ? e.b : e.a; const f = feelOf(c, o); return `<button class="menu_button phx-mini" data-wpair="${esc(id)}|${esc(o)}">${esc(nm(o))} <small>${esc((c.rel || {})[o] || '')}${f ? ` · ${f.trust}/${f.warmth}/${f.tension}` : ''}${openThreads(m, id, o).length ? ' · 🧵' : ''}</small></button>`; }).join('') || '<small>No links shown.</small>'}</div>`;
 }

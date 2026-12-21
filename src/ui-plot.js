@@ -8,8 +8,9 @@ import { newRule } from './rules.js';
 import { isSubscriptionCadence, appSourceIdOf, MIN_AUTOMATION_TOKENS, MAX_AUTOMATION_TOKENS, MIN_SUB_TURNS, MIN_SUB_DAYS } from './app-bridge.js';
 import { estBadge, estTitle } from './ui-budget.js';
 import { captureUiState, restoreUiState } from './ui-helpers.js';
-import { explainAutomation, explainAutomationHtml, confirmDialog, redactForAuthor, containsHiddenSpoiler, hiddenMysteryIds } from './ui-studio.js';
+import { explainAutomation, explainAutomationHtml, confirmDialog, redactForAuthor, containsHiddenSpoiler, hiddenMysteryIds, hostAliveGuard } from './ui-studio.js';
 import { safeOwnerRef } from './ui-app-preview.js';
+import { openAiPropose, makeAlive, safeToast } from './ui-propose.js';
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
@@ -29,8 +30,8 @@ const appBadgeHtml = (appId, isSub = false, maxTokens = 0, m = null, about = [])
 
 /* ------------------------------------------------------------------ World */
 export function renderWorldTab(host, api, ui) {
-    const M = api.state.memory; const m0 = M.mem; const epoch = api.state.chatEpoch;
-    const alive = () => M.mem === m0 && api.state.chatEpoch === epoch;
+    const M = api.state.memory;
+    const alive = makeAlive(api, hostAliveGuard(host, ui));
     const sheet = api.worldSheet(); const src = sheet.sources;
     let preview = ui.worldPreview || null;
     const books = (() => { try { return ctx().getWorldInfoNames() || []; } catch (e) { return []; } })();
@@ -89,8 +90,7 @@ export function renderWorldTab(host, api, ui) {
 /* ------------------------------------------------------------------ Events */
 export function renderEventsTab(host, api, ui) {
     const M = api.state.memory; const m = M.mem; const e = api.E(); const s = api.S();
-    const epoch = api.state.chatEpoch;
-    const alive = () => M.mem === m && api.state.chatEpoch === epoch;
+    const alive = makeAlive(api, hostAliveGuard(host, ui));
     let sel = ui.eventSel || (m.events[0] && m.events[0].id) || null;
     const chars = () => e.CHARACTERS.filter(c => !e.SYSTEM_IDS.has(c.id) && (m.cast[c.id] || api.scene().ranked.some(r => r.id === c.id)));
     // v4.31: people grouped (main characters with a phone, other characters, NPCs, entities), plus networks and group chats
@@ -144,6 +144,7 @@ export function renderEventsTab(host, api, ui) {
         ${group('event', '📣 Events', 'story moments with their own triggers')}
         ${group('rule', '⚡ Rules', 'small routine beats, photo shares, flags')}
         <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ev="newrule">＋ New rule</button><button type="button" class="menu_button phx-mini" data-ev="suggestrules" title="${esc(estTitle(api, 'suggest'))}">✨ Suggest rules</button></div>
+        <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ev="suggestfeeds">✨ Suggest shared feeds</button><button type="button" class="menu_button phx-mini" data-ev="suggestact">✨ Suggest app activity</button></div>
         <div class="phx-autogrp"><small class="phx-dim">🔁 App activity · keeps apps and group chats alive</small><div class="phx-cast-item ${sel === '__cadence' ? 'is-on' : ''}" data-evsel="__cadence"><span class="phx-gico">🔁</span><span>App activity<small>${cadOn} on${subCount ? ` · ${subCount} newsletter${subCount === 1 ? '' : 's'}` : ''} · networks / groups every N messages</small></span></div></div>
         ${group('outreach', '📤 Outreach', 'includes disabled · edit on profile')}
         ${recentPhotoSharesHtml(m)}
@@ -235,7 +236,7 @@ export function renderEventsTab(host, api, ui) {
           <div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-cf="enabled" ${on ? 'checked' : ''}> On</label><button class="menu_button phx-mini" data-ev="cadrun" data-id="${esc(c.id)}">▶ Run now</button><button type="button" class="menu_button phx-mini" data-ev="why" data-wk="cadence" data-wid="${esc(c.id)}">❓ Why?</button><button class="menu_button phx-mini phx-red" data-ev="caddel" data-id="${esc(c.id)}">✕ Remove</button></div>
           <div data-evwhy></div></div>`;
         }).join('')}
-        <button class="menu_button" data-ev="cadnew">＋ Add app activity</button>`;
+        <div class="phx-row"><button type="button" class="menu_button" data-ev="cadnew">＋ Add app activity</button><button type="button" class="menu_button phx-mini" data-ev="suggestact">✨ Suggest app activity</button><button type="button" class="menu_button phx-mini" data-ev="suggestfeeds">✨ Suggest shared feeds</button></div>`;
     };
     const evForm = (ev, env) => {
         const c = ev.conditions, t = ev.timing;
@@ -333,7 +334,51 @@ export function renderEventsTab(host, api, ui) {
         if (a === 'why') { const slot = (b.closest('.phx-cadrow, .phx-cast-edit') || host).querySelector('[data-evwhy]'); if (slot) slot.innerHTML = explainAutomationHtml(explainAutomation(api, b.dataset.wk, b.dataset.wid)); return; }
         if (a === 'outprof') { if (ui.openProfile) ui.openProfile(b.dataset.id, { charTab: 'autonomy' }); return; }
         if (a === 'outsend') { b.disabled = true; try { await api.sendOutreach(b.dataset.id, { manual: true }); } finally { b.disabled = false; } if (!alive()) return; draw(); return; }
-        if (a === 'suggestrules') { const added = await suggestRulesFlow(api, (host.querySelector('[data-ideadir]') || {}).value || ''); if (!alive()) return; if (added.length) { sel = ui.eventSel = 'rule:' + added[0].id; draw(); } return; }
+        if (a === 'suggestrules') {
+            if (b.disabled) return;
+            const beforeSig = (m.rules || []).map(x => (x && x.id) || '').join('\0');
+            let undone = false;
+            b.disabled = true;
+            try {
+                const added = await suggestRulesFlow(api, (host.querySelector('[data-ideadir]') || {}).value || '', {
+                    onDone: r0 => { if (r0 && r0.undone) undone = true; },
+                });
+                if (!alive()) return;
+                const afterSig = (m.rules || []).map(x => (x && x.id) || '').join('\0');
+                if (added.length && added[0] && (m.rules || []).some(x => x && x.id === added[0].id)) {
+                    sel = ui.eventSel = 'rule:' + added[0].id;
+                }
+                if (added.length || undone || afterSig !== beforeSig) draw();
+                if (typeof ui.refreshBadges === 'function') ui.refreshBadges();
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api);
+            } finally { b.disabled = false; }
+            return;
+        }
+        if (a === 'suggestfeeds' || a === 'suggestact') {
+            if (b.disabled) return;
+            b.disabled = true;
+            try {
+                const isFeeds = a === 'suggestfeeds';
+                const pOpts = {
+                    title: isFeeds ? '✨ Suggest shared feeds' : '✨ Suggest app activity',
+                    direction: (host.querySelector('[data-ideadir]') || {}).value || '',
+                };
+                if (isFeeds) {
+                    pOpts.subtitle = 'Proposes schedules and focus angles for shared feeds (OFF until enabled).';
+                    pOpts.forceOff = true;
+                }
+                const res = await openAiPropose(api, isFeeds ? 'sharedFeeds' : 'appActivity', pOpts);
+                if (alive() && res && (res.applied || res.undone)) {
+                    if (typeof ui.refreshBadges === 'function') ui.refreshBadges();
+                    if (typeof api.redrawBudget === 'function') { try { api.redrawBudget(); } catch (_e) { /* */ } }
+                    draw();
+                }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api);
+            } finally { b.disabled = false; }
+            return;
+        }
         if (a === 'cadnew') { api.newCadence(); draw(); return; }
         if (a === 'newrule') { const r = newRule({ state: { armedTurn: m.turn || 0 } }); m.rules = m.rules || []; m.rules.push(r); sel = ui.eventSel = 'rule:' + r.id; save(); draw(); return; }
         if (a === 'ideas') { const out = await api.automationIdeas((host.querySelector('[data-ideadir]') || {}).value || ''); if (!alive()) return; if (out.length) sel = ui.eventSel = out[0].id; draw(); return; }

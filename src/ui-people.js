@@ -3,6 +3,8 @@
 // boxes stay behind "Advanced: edit as text".
 import { esc, slug } from './engine.js';
 import { relTypes, peopleRows, setPeopleRows, hasNumber, REL_NO_NUMBER, REL_REVERSE, kindOf } from './profiles.js';
+import { hiddenMysteryIds } from './ui-studio.js';
+import { openAiPropose, safeToast } from './ui-propose.js';
 
 const ctx = () => SillyTavern.getContext();
 const blanks = Object.create(null); // unsaved empty rows per character
@@ -67,7 +69,7 @@ export function peopleSection(c, m, api) {
     return `<div class="phx-people" data-people="${esc(c.id)}">
       <b>People in ${esc(c.name || c.id)}'s life</b> <small>Each row reads “they are ${esc(c.name || c.id)}'s ___”: what that person is TO ${esc(c.name || c.id)}, from ${esc(c.name || c.id)}'s side. How they see ${esc(c.name || c.id)} goes on their own profile. Only people with “has number” are phone contacts. Pick a 🕸 network to add everyone in it at once; a row for one person overrides the network row for them.</small>
       <div class="phx-prows">${all.map(row).join('')}${grpRow}${all.length || grpRow ? '' : '<small>No one yet.</small>'}</div>
-      <div class="phx-row"><button class="menu_button phx-mini" data-pa="add">＋ Add person or network</button>${api.S().fillerMode === 'ai' && c.hasPhone !== false ? `<button class="menu_button phx-mini" data-pa="backlog" title="Rewrite the older chats on this phone from these people">↻ Rewrite older chats</button>` : ''}</div>
+      <div class="phx-row"><button class="menu_button phx-mini" data-pa="add">＋ Add person or network</button><button type="button" class="menu_button phx-mini" data-pa="suggest-nets">✨ Suggest networks &amp; groups</button>${api.S().fillerMode === 'ai' && c.hasPhone !== false ? `<button class="menu_button phx-mini" data-pa="backlog" title="Rewrite the older chats on this phone from these people">↻ Rewrite older chats</button>` : ''}</div>
       <details class="phx-padv" data-dkey="people-adv:${esc(c.id || '')}"><summary>Advanced: edit as text</summary>
         <div class="phx-grid2">
           <label>Relationships <small>(id = what they are to ${esc(c.name || c.id)})</small><textarea class="text_pole" rows="4" data-kv="rel">${esc(kvToText(c.rel))}</textarea></label>
@@ -153,11 +155,27 @@ export async function peopleChange(t, c, M, api) {
     return pp === 'number' || pp === 'id' ? 'redraw' : true;
 }
 
-/** click events inside the editor. Returns 'redraw', true or false. */
+/** click events inside the editor. Returns 'redraw', 'refresh', true or false. */
 export async function peopleClick(t, c, M, api) {
     const b = t.closest('button[data-pa]'); if (!b || !b.closest('[data-people]')) return false;
     const a = b.dataset.pa; const rowEl = b.closest('[data-prow]'); const box = b.closest('[data-people]');
     if (a === 'add') { blanks[c.id] = (blanks[c.id] || 0) + 1; return 'redraw'; }
+    if (a === 'suggest-nets') {
+        if (b.disabled) return false;
+        const alive = makeAlive(M, api);
+        const about = hiddenMysteryIds(M && M.mem, [c && c.id]);
+        b.disabled = true;
+        try {
+            const res = await openAiPropose(api, 'networksGroups', {
+                title: '✨ Suggest networks & group chats',
+                charId: c.id,
+            });
+            return alive() && res && (res.applied || res.undone) ? 'refresh' : false;
+        } catch (err) {
+            if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+            return false;
+        } finally { b.disabled = false; }
+    }
     if (a === 'expand' && rowEl) {
         const isGrp = !!rowEl.dataset.grp; const sel = rowEl.querySelector('[data-pp="id"]').value || (isGrp ? pendingGrp[c.id].id : '');
         const type = rowEl.querySelector('[data-pp="type"]').value; const number = rowEl.querySelector('[data-pp="number"]').checked;

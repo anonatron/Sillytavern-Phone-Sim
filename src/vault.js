@@ -282,6 +282,31 @@ export function writeJsonText(name, jsonStr) {
 export function writeJson(name, obj) {
     return writeJsonText(name, JSON.stringify(obj));
 }
+export const THEME_FILE_RE = /^phonesim__(card|group)_[A-Za-z0-9_-]+__theme\.json$/;
+/** Delete a card or group theme JSON file from user/files/ (strictly scoped to THEME_FILE_RE). */
+export function deleteThemeFile(name) {
+    if (!isSafeAssetFileName(name) || !THEME_FILE_RE.test(name)) {
+        return Promise.resolve({ ok: false, status: 0, unsupported: false, error: 'Refused: invalid theme file name.' });
+    }
+    return enqueueFileOp(name, async () => {
+        let r;
+        try {
+            r = await fetch('/api/files/delete', {
+                method: 'POST',
+                headers: ctx().getRequestHeaders(),
+                body: JSON.stringify({ path: `user/files/${name}` }),
+            });
+        } catch (e) {
+            return { ok: false, status: 0, unsupported: false, error: String((e && e.message) || e) };
+        }
+        if (!r) return { ok: false, status: 0, unsupported: false, error: 'No response' };
+        if (r.ok) return { ok: true, status: r.status || 200, deleted: true, error: '' };
+        if (r.status === 404 || r.status === 405 || r.status === 501) {
+            return { ok: false, status: r.status, unsupported: true, error: `HTTP ${r.status}` };
+        }
+        return { ok: false, status: r.status || 0, unsupported: false, error: `HTTP ${r.status}` };
+    });
+}
 
 function safeVerifyUrl(key) {
     const raw = String(key || '').split('?')[0].split('#')[0].trim();

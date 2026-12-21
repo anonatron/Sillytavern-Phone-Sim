@@ -11,6 +11,7 @@ import { TRIGGER_TYPES, SEASONS, PHONE_ACTS, REL_FIELDS, newTrigger, triggerText
 import { CONDS } from './weather.js';
 import { tip, advGroup } from './ui-helpers.js';
 import { isHiddenMystery, hiddenMysteryIds, arcHiddenMysteryIds, safeDecodeText, containsPathSpoiler } from './ui-studio.js';
+import { openAiPropose, safeToast } from './ui-propose.js';
 
 export const REDACTED = '[Hidden — spoiler-safe mystery]';
 export const HIDDEN_MYSTERY_LABEL = 'Hidden mystery';
@@ -827,12 +828,21 @@ export function photoMetaEditorHtml(it, api, ui = {}) {
           <small class="phx-dim phx-tsum">${esc(redactStorageText(m, sum, tAbout))}</small>
         </div>`;
     }).join('');
+    const mediaLoadErr = !!(api && api.state && api.state.media && api.state.media.loadError);
+    const isOtherCircuit = !!(it && it.circuit === 'other');
+    const sugDis = mediaLoadErr || isOtherCircuit;
+    const sugTitle = mediaLoadErr
+        ? 'Media index failed to load; repair or reload before suggesting triggers'
+        : isOtherCircuit
+            ? 'Pictures from another chat cannot have triggers suggested here'
+            : 'Propose narrative triggers, links, and onViewed hook for this photo';
     const trigBody = `
       <div class="phx-row">
         ${trigStatusBadge}
         ${isDelayed ? `<span class="phx-badge phx-badge-warn" data-pm-delayed>⏳ delayed until turn ${esc(delayedUntil)}</span>` : ''}
         <small class="phx-dim">Fired ${esc(trigCount)}×${meta.triggerFiredAt ? ` · last ${esc(fmtTime(meta.triggerFiredAt))}` : ''}</small>
         ${(isFired || isDelayed) ? '<button type="button" class="menu_button phx-mini" data-pma="rearm">↺ Re-arm</button>' : ''}
+        <button type="button" class="menu_button phx-mini" data-pma="suggest-triggers" ${sugDis ? 'disabled ' : ''}title="${esc(sugTitle)}">✨ Suggest triggers</button>
       </div>
       <div class="phx-grid2">
         ${fld(`${pfx}-tmatch`, 'Match mode', `<select class="text_pole" data-pm="triggerMatch">${opt('all', meta.triggerMatch || 'all', 'ALL conditions hold')}${opt('any', meta.triggerMatch, 'ANY condition holds')}</select>`)}
@@ -1332,6 +1342,53 @@ export async function handlePhotoMetaClick(ev, api, ui, { alive, after, draw }) 
             });
         } finally {
             btn.disabled = false;
+        }
+        return true;
+    }
+    if (act === 'suggest-triggers') {
+        if (api && api.state && api.state.media && api.state.media.loadError) {
+            if (typeof toastr !== 'undefined') toastr.warning('Media index has a load error; fix it before editing photo triggers.', 'Phone Sim', { escapeHtml: true });
+            return true;
+        }
+        const m = api.state && api.state.memory && api.state.memory.mem;
+        const it = findMediaItem(api, key);
+        if (it && it.circuit === 'other') {
+            if (typeof toastr !== 'undefined') toastr.warning('Pictures from another chat cannot have triggers suggested here.', 'Phone Sim', { escapeHtml: true });
+            return true;
+        }
+        const ref = saveRefFor(api, it, key);
+        if (!ref) {
+            if (typeof toastr !== 'undefined') toastr.warning('Could not uniquely resolve this picture.', 'Phone Sim', { escapeHtml: true });
+            return true;
+        }
+        const meta = readAssetMeta(api, m, it);
+        const about = photoAboutIds(m, it || {});
+        const sensitive = isAssetOwnerHidden(m, it || {})
+            || hasHiddenSubject(m, it || {})
+            || about.length > 0
+            || hasStorageSpoiler(m, it && it.file, about)
+            || hasStorageSpoiler(m, it && it.desc, about)
+            || hasStorageSpoiler(m, (meta && meta.narrativeNote) || (it && it.narrativeNote), about);
+        btn.disabled = true;
+        try {
+            const res = await openAiPropose(api, 'photoTriggers', {
+                title: '✨ Suggest photo triggers',
+                subtitle: 'Review proposed subjects, linked events, trigger conditions, and onViewed hooks.',
+                idOrKey: ref,
+                redactLog: sensitive,
+                aboutIds: about,
+            });
+            if (!alive()) return true;
+            if (res && (res.applied || res.undone)) {
+                refreshBadges(api, ui);
+                if (typeof after === 'function') after();
+                else if (typeof draw === 'function') draw();
+            }
+        } catch (e) {
+            if (alive()) safeToast('error', redactStorageText(m, (e && e.message) || e, about), api, { aboutIds: about });
+        } finally {
+            const curIt = findMediaItem(api, key) || it;
+            btn.disabled = !!(api && api.state && api.state.media && api.state.media.loadError) || !!(curIt && curIt.circuit === 'other');
         }
         return true;
     }

@@ -444,6 +444,14 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
         m.appSchedule.forEach(s => { if (!s) return; if (s.owner) s.owner = sw(s.owner); if (s.evId) s.evId = swEventId(s.evId); if (Array.isArray(s.with)) s.with = swArr(s.with); swSrcOwner(s); });
     }
     if (Array.isArray(m.appActivity)) rewriteAppActivityChar(m.appActivity, oldId, newId, { merge, swEventId, swTrig, keepHadRel: effKeepRel, keepHadFeel: effKeepFeel, droppedScopedIds: droppedEvIds });
+    if (Array.isArray(m.appIdeas)) m.appIdeas.forEach(x => { if (x && typeof x === 'object' && typeof x.ownerId === 'string' && x.ownerId) x.ownerId = sw(x.ownerId); });
+    if (m.appBlueprintDraft && typeof m.appBlueprintDraft === 'object') {
+        if (typeof m.appBlueprintDraft.ownerId === 'string' && m.appBlueprintDraft.ownerId) m.appBlueprintDraft.ownerId = sw(m.appBlueprintDraft.ownerId);
+        if (Array.isArray(m.appBlueprintDraft.installOn)) m.appBlueprintDraft.installOn = swArr(m.appBlueprintDraft.installOn);
+        if (m.appBlueprintDraft.blueprint && typeof m.appBlueprintDraft.blueprint === 'object' && typeof m.appBlueprintDraft.blueprint.ownerId === 'string' && m.appBlueprintDraft.blueprint.ownerId) {
+            m.appBlueprintDraft.blueprint.ownerId = sw(m.appBlueprintDraft.blueprint.ownerId);
+        }
+    }
     const swW = e => {
         if (!e || typeof e !== 'object') return;
         if (e.a) e.a = sw(e.a); if (e.b) e.b = sw(e.b);
@@ -1249,7 +1257,7 @@ export class PhoneMemory {
     }
     /** networks: add or update one; returns it */
     setNetwork(n) {
-        if (!this.mem || !n) return null; const id = slug(n.id || n.name); if (!id) return null;
+        if (!this.mem || !n) return null; const id = slug(n.id || n.name); if (!id || id === '__proto__' || id === 'constructor' || id === 'prototype') return null;
         const list = this.mem.networks || (this.mem.networks = []);
         let cur = list.find(x => x.id === id);
         if (!cur) { cur = { id, name: n.name || id, type: 'other', about: '', color: '#8b5cf6', groups: [] }; list.push(cur); }
@@ -1429,6 +1437,14 @@ export class PhoneMemory {
         for (const ph of Object.values(m.phones || {})) if (ph && ph.feeds) clrFeedSrc(ph.feeds);
         clrFeedSrc(m.publicFeeds);
         if (Array.isArray(m.appActivity)) pruneAppActivityChar(m.appActivity, id);
+        if (Array.isArray(m.appIdeas)) m.appIdeas.forEach(x => { if (x && typeof x === 'object' && x.ownerId === id) x.ownerId = ''; });
+        if (m.appBlueprintDraft && typeof m.appBlueprintDraft === 'object') {
+            if (m.appBlueprintDraft.ownerId === id) m.appBlueprintDraft.ownerId = '';
+            if (Array.isArray(m.appBlueprintDraft.installOn)) m.appBlueprintDraft.installOn = m.appBlueprintDraft.installOn.filter(x => x !== id);
+            if (m.appBlueprintDraft.blueprint && typeof m.appBlueprintDraft.blueprint === 'object' && m.appBlueprintDraft.blueprint.ownerId === id) {
+                m.appBlueprintDraft.blueprint.ownerId = '';
+            }
+        }
         if (m.watcher && Array.isArray(m.watcher.pending)) {
             m.watcher.pending = m.watcher.pending.filter(e => {
                 if (!e || e.kind !== 'thread') return true;

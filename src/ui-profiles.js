@@ -1,14 +1,19 @@
 // Phones manager, v4.9: profile kind, networks, activity, outreach, AI fill, the contact generator and the Networks tab.
-import { esc } from './engine.js';
-import { sanitizeJsonObject } from './memory.js';
+import { esc, safeColor } from './engine.js';
+import { isSafeKey, normalizeProposal } from './ai-propose.js';
+import { readProfileField } from './ai-generators.js';
 import { estBadge } from './ui-budget.js';
-import { HINT_LEVELS, defaultMystery, ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks, hexColor, bubblesOf } from './profiles.js';
+import { HINT_LEVELS, defaultMystery, ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks } from './profiles.js';
 import { effectiveMysteryHints, arcsForMystery, arcStatus } from './arcs.js';
 import { captureUiState, restoreUiState } from './ui-helpers.js';
+import { hiddenMysteryIds, hostAliveGuard } from './ui-studio.js';
+import { openAiPropose, hasOverriddenApiMethod, makeAlive, cloneClean, safeText, safeToast } from './ui-propose.js';
 
 const ctx = () => SillyTavern.getContext();
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const badNum = t => String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
+const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+const getCast = (m, id) => (m && m.cast && isSafeKey(id) && hasOwn(m.cast, id)) ? m.cast[id] : null;
+const badNum = t => !!(t && t.validity && t.validity.badInput) || String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
 const chip = (attr, val, on, label) => `<label><input type="checkbox" ${attr}="${esc(val)}" ${on ? 'checked' : ''}>${label}</label>`;
 
 /** Kind selector + AI fill button (shown in the Character editor header). */
@@ -16,6 +21,7 @@ export function profileKindBar(c) {
     const kind = kindOf(c);
     return `<div class="phx-row"><label>Kind <select class="text_pole" data-f="kind">${KINDS.map(([k, l]) => `<option value="${esc(k)}" ${kind === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
       <small style="flex:1">${esc((KINDS.find(k => k[0] === kind) || [])[2] || '')}</small>
+      <button type="button" class="menu_button phx-mini" data-act="newmystery" title="Create a new mystery profile (with optional spoiler-safe sealing)">✨ Create mystery</button>
       <button type="button" class="menu_button" data-act="aifill" title="Fill or update this profile from the story, card, lorebooks and more">✨ AI fill / update</button></div>`;
 }
 
@@ -31,7 +37,7 @@ export function profilePeopleBlocks(c, m, api, { showGroups = true } = {}) {
     return `${grpHtml}
       <details class="phx-sec" data-dkey="prof-nets:${esc(id)}" ${nets.length ? 'open' : ''}><summary><b>🕸 Networks</b> <small>${Object.keys(c.networks || {}).length} · shares a network with ${shared.length}</small></summary>
         <small>Tick the networks ${esc(c.name || id)} belongs to. Members are linked automatically and receive the network’s group texts, emails, and newsletters.</small>
-        <div class="phx-netlist">${nets.map(n => { const on = !!(c.networks || {})[n.id]; return `<div class="phx-netrow"><label class="checkbox_label"><input type="checkbox" data-net="${esc(n.id)}" ${on ? 'checked' : ''}><span class="phx-netdot" style="background:${esc(n.color)}"></span>${esc(n.name)} <small>${esc(n.type)}</small></label>${on ? `<input class="text_pole" data-netrole="${esc(n.id)}" placeholder="role (optional)" value="${esc((c.networks[n.id] || {}).role || '')}">` : ''}</div>`; }).join('') || '<small>No networks yet.</small>'}</div>
+        <div class="phx-netlist">${nets.map(n => { const on = !!(c.networks || {})[n.id]; return `<div class="phx-netrow"><label class="checkbox_label"><input type="checkbox" data-net="${esc(n.id)}" ${on ? 'checked' : ''}><span class="phx-netdot" style="background:${esc(safeColor(n.color, '#8b5cf6'))}"></span>${esc(n.name)} <small>${esc(n.type)}</small></label>${on ? `<input class="text_pole" data-netrole="${esc(n.id)}" placeholder="role (optional)" value="${esc((c.networks[n.id] || {}).role || '')}">` : ''}</div>`; }).join('') || '<small>No networks yet.</small>'}</div>
         <div class="phx-row"><input class="text_pole" data-newnet placeholder="New network (e.g. Riverside Book Club)"><select class="text_pole" data-newnettype>${NETWORK_TYPES.map(t => `<option>${esc(t)}</option>`).join('')}</select><button type="button" class="menu_button" data-act="addnet">＋ Add and join</button></div>
         ${shared.length ? `<small>Linked through networks: ${shared.map(x => `${esc((m.cast[x.id] || {}).name || x.id)} (${esc(x.nets.join(', '))})`).join(' · ')}</small>` : ''}
       </details>`;
@@ -142,7 +148,15 @@ export function profileChange(t, c, M, api) {
     if (t.dataset.ingroup !== undefined) { const g = ((api && api.buildStory().groups) || []).find(x => x.name === t.dataset.ingroup) || (M.mem.groups || []).find(x => x.name === t.dataset.ingroup); if (g) M.setInGroup(c.id, g, t.checked); return 'redraw'; }
     if (t.dataset.net !== undefined) { if (t.checked) M.join(c.id, t.dataset.net, ''); else M.leave(c.id, t.dataset.net); return 'redraw'; }
     if (t.dataset.netrole !== undefined) { M.join(c.id, t.dataset.netrole, t.value.trim()); return true; }
-    if (t.dataset.actlvl !== undefined) { c.activity = Object.assign(defaultActivity(), c.activity || {}, { [t.dataset.actlvl]: Number(t.value) }); const v = t.closest('label').querySelector('[data-actval]'); if (v) v.textContent = t.value + '%'; return true; }
+    if (t.dataset.actlvl !== undefined) {
+        const k = t.dataset.actlvl;
+        if (BAD_KEYS.has(k) || !isSafeKey(k)) return false;
+        c.activity = Object.assign(defaultActivity(), c.activity || {}, { [k]: Number(t.value) });
+        const lbl = typeof t.closest === 'function' ? t.closest('label') : null;
+        const v = lbl && lbl.querySelector('[data-actval]');
+        if (v) v.textContent = t.value + '%';
+        return true;
+    }
     const o = () => (c.outreach = Object.assign(defaultOutreach(), c.outreach || {}));
     if (t.dataset.o !== undefined) {
         const k = t.dataset.o;
@@ -172,7 +186,12 @@ export function profileChange(t, c, M, api) {
         if (k === 'linkedTo' && !t.value) y.revealed = false;
         return ['linkedTo', 'decide', 'hideFromMe', 'revealed', 'arcId', 'hints'].includes(k) ? 'redraw' : true;
     }
-    if (t.dataset.ent !== undefined) { c.entity = Object.assign({}, c.entity || {}, { [t.dataset.ent]: t.value }); return t.dataset.ent === 'type' ? 'redraw' : true; }
+    if (t.dataset.ent !== undefined) {
+        const k = t.dataset.ent;
+        if (BAD_KEYS.has(k) || !isSafeKey(k)) return false;
+        c.entity = Object.assign({}, c.entity || {}, { [k]: t.value });
+        return k === 'type' ? 'redraw' : true;
+    }
     if (t.hasAttribute && t.hasAttribute('data-offlife')) { c.offLifeOff = !t.checked; return true; }
     if (t.dataset.onet !== undefined) { const set = new Set(o().nets || []); t.checked ? set.add(t.dataset.onet) : set.delete(t.dataset.onet); c.outreach.nets = [...set]; return true; }
     if (t.dataset.opick !== undefined) { const set = new Set(o().picked || []); t.checked ? set.add(t.dataset.opick) : set.delete(t.dataset.opick); c.outreach.picked = [...set]; return true; }
@@ -181,67 +200,178 @@ export function profileChange(t, c, M, api) {
 }
 
 /** click actions for the blocks above. Returns true when handled. */
-export async function profileClick(a, root, sel, M, api, redraw) {
-    if (a === 'enttype') { const c = M.mem.cast[sel]; const et = c && ENTITY_TYPES.find(t => t[0] === (c.entity || {}).type); if (!et) return true; c.outreach = Object.assign(defaultOutreach(), c.outreach || {}, { channels: [...et[2]] }); M.save(); redraw(); return true; }
-    if (a === 'mydevelop' && sel) { await api.developMystery(sel, { manual: true }); redraw(); return true; }
-    if (a === 'mybrief' && sel) {
-        try { const b = await api.compileSecretBrief(sel, { target: 'mystery' }); if (b) { toastr.success('Safe surface brief compiled.', '🎭 Phone Sim'); redraw(); } }
-        catch (err) { toastr.error(String(err.message || err), 'Phone Sim', { escapeHtml: true }); }
+export async function profileClick(a, root, sel, M, api, redraw, btn = null) {
+    if (a === 'enttype') { const c = getCast(M && M.mem, sel); const et = c && ENTITY_TYPES.find(t => t[0] === (c.entity || {}).type); if (!et) return true; c.outreach = Object.assign(defaultOutreach(), c.outreach || {}, { channels: [...et[2]] }); M.save(); redraw(); return true; }
+    const alive = makeAlive(api);
+    const runGuarded = async (fn, aboutIds = null) => {
+        const b = btn || (root && typeof root.querySelector === 'function' && isSafeKey(a) ? root.querySelector(`[data-act="${a}"]`) : null);
+        if (b && b.disabled) return true;
+        if (b) b.disabled = true;
+        try { await fn(); }
+        catch (err) { if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds }); }
+        finally { if (b) b.disabled = false; }
         return true;
+    };
+    const selAbout = sel ? hiddenMysteryIds(M && M.mem, [sel]) : null;
+    if (a === 'mydevelop' && sel) {
+        return runGuarded(async () => { await api.developMystery(sel, { manual: true }); if (alive()) redraw(); }, selAbout);
+    }
+    if (a === 'mybrief' && sel) {
+        return runGuarded(async () => {
+            if (!hasOverriddenApiMethod(api, 'compileSecretBrief') && api.propose && typeof api.propose.run === 'function') {
+                const r = await openAiPropose(api, 'secretBrief', {
+                    title: '✨ Compile safe mystery brief',
+                    subtitle: 'Turns hidden mystery truth into a non-spoiler behavioural cue with leak checks.',
+                    target: 'mystery',
+                    charId: sel,
+                    aboutIds: [sel],
+                });
+                if (alive() && r && (r.applied || r.undone)) redraw();
+                return;
+            }
+            const brief = await api.compileSecretBrief(sel, { target: 'mystery' });
+            if (alive() && brief) { toastr.success('Safe surface brief compiled.', '🎭 Phone Sim', { escapeHtml: true }); redraw(); }
+        }, selAbout);
+    }
+    if (a === 'newmystery') {
+        return runGuarded(async () => {
+            const r = await openAiPropose(api, 'mystery', {
+                title: '✨ Create mystery profile',
+                subtitle: 'Draft an anonymous sender or hidden agent. Enable “Keep it a mystery to me too” to seal spoilers.',
+                hideFromMe: true,
+            });
+            if (alive() && r && (r.applied || r.undone)) redraw();
+        });
     }
     if (a === 'addnet') {
         const name = root.querySelector('[data-newnet]').value.trim(); if (!name) return true;
         const n = M.setNetwork({ name, type: root.querySelector('[data-newnettype]').value }); if (n && sel) M.join(sel, n.id, '');
         M.save(); api.rebuildEngine(); redraw(); return true;
     }
-    if (a === 'outnow' && sel) { await api.sendOutreach(sel, { manual: true }); redraw(); return true; }
-    if (a === 'aifill' && sel) { await openFillPopup(sel, api); redraw(); return true; }
-    if (a === 'gencontacts') { await openContactsPopup(api); redraw(); return true; }
+    if (a === 'outnow' && sel) { await api.sendOutreach(sel, { manual: true }); if (alive()) redraw(); return true; }
+    if (a === 'aifill' && sel) {
+        return runGuarded(async () => { await openFillPopup(sel, api); if (alive()) redraw(); }, selAbout);
+    }
+    if (a === 'gencontacts') { await openContactsPopup(api); if (alive()) redraw(); return true; }
     return false;
 }
 
 /* ------------------------------------------------------------------ AI fill popup */
-const show = v => (v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v));
+const FILL_FIELD_TYPE = Object.assign(Object.create(null), {
+    name: 'text', handle: 'text', emoji: 'text', role: 'text', places: 'text', area: 'text',
+    kind: 'select', bio: 'textarea', texting: 'textarea', look: 'textarea',
+    outer: 'textarea', inner: 'textarea', secrets: 'textarea',
+    aliases: 'aliases', tags: 'tags', bubbles: 'bubbles', networks: 'networks',
+    activity: 'activity', outreach: 'outreach', beliefs: 'beliefs', work: 'work',
+    entity: 'entity', secret: 'secret', memories: 'memories', offLifeOff: 'boolean',
+    rel: 'kv', num: 'kv', nick: 'kv',
+});
+const FILL_LABEL = new Map(FILL_FIELDS);
+
 export async function openFillPopup(id, api, opt = {}) {
-    const M = api.state.memory; const c = M.mem.cast[id]; if (!c) return;
-    const box = document.createElement('div'); box.className = 'phx-fill';
+    const M = api.state.memory; const m = M && M.mem; const c = getCast(m, id); if (!c) return null;
     const kind = kindOf(c);
-    box.innerHTML = `<h3>✨ AI fill / update: ${esc(c.name || id)}</h3>${estBadge(api, 'profiles')}
+    const about = hiddenMysteryIds(m, [id]);
+    const safeName = safeText(m, c.name || id, { aboutIds: about, includeSecretNames: true });
+    const defaultFields = Array.isArray(opt.fields)
+        ? opt.fields.slice()
+        : FILL_FIELDS.map(([k]) => k).filter(k => k !== 'name' && k !== 'secret' && !(k === 'outreach' && kind === 'character') && !(k === 'entity' && kind !== 'entity'));
+    const useLegacy = hasOverriddenApiMethod(api, 'fillProfile')
+        || hasOverriddenApiMethod(api, 'applyProfile')
+        || !(api.propose && typeof api.propose.run === 'function');
+    if (!useLegacy) {
+        return openAiPropose(api, 'profileFill', {
+            title: `✨ AI fill / update: ${safeName}`,
+            subtitle: 'Pick sources and fields, check the live token estimate, then review typed diffs before applying.',
+            id,
+            charId: id,
+            fields: defaultFields,
+            sources: Array.isArray(opt.sources) ? opt.sources : undefined,
+            direction: opt.direction || '',
+            aboutIds: [id],
+        });
+    }
+    const alive = makeAlive(api);
+    const box = document.createElement('div'); box.className = 'phx-fill';
+    box.innerHTML = `<h3>✨ AI fill / update: ${esc(safeName)}</h3>${estBadge(api, 'profiles')}
       <b>Read from</b><div class="phx-chips">${FILL_SOURCES.map(([k, l]) => chip('data-src', k, ['card', 'lore', 'world', 'tags'].includes(k), l)).join('')}</div><small class="phx-dim">By default the AI reads who they are in the world (card, their lorebook entries, world sheet), not this chat. Tick the story or phone history to include this chat.</small>
-      <b>Fields</b> <small>(only these are proposed; you choose what to keep next)</small><div class="phx-chips">${FILL_FIELDS.map(([k, l]) => chip('data-fld', k, opt.fields ? opt.fields.includes(k) : !(k === 'outreach' && kind === 'character') && !['name'].includes(k), l)).join('')}</div>
-      <label>Your direction (optional) <textarea class="text_pole" rows="2" data-fp placeholder="e.g. She's the café's cheerful manager; make her texts formal."></textarea></label>`;
+      <b>Fields</b> <small>(only these are proposed; you choose what to keep next)</small><div class="phx-chips">${FILL_FIELDS.map(([k, l]) => chip('data-fld', k, defaultFields.includes(k), l)).join('')}</div>
+      <label>Your direction (optional) <textarea class="text_pole" rows="2" data-fp data-no-assist="1" placeholder="e.g. She's the café's cheerful manager; make her texts formal."></textarea></label>`;
     const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Ask the AI', cancelButton: 'Cancel', wide: true, allowVerticalScrolling: true });
-    if (!ok) return;
+    if (!ok || !alive()) return null;
     const sources = Object.fromEntries([...box.querySelectorAll('[data-src]')].map(x => [x.dataset.src, x.checked]));
     const fields = [...box.querySelectorAll('[data-fld]:checked')].map(x => x.dataset.fld);
     const res = await api.fillProfile(id, { sources, fields, prompt: box.querySelector('[data-fp]').value.trim() });
-    if (!res) return;
-    await reviewFill(id, res, api);
+    if (!res || !alive()) return null;
+    return reviewFill(id, res, api);
 }
-async function reviewFill(id, res, api) {
-    const c = api.state.memory.mem.cast[id];
-    const keys = Object.keys(res.fields || {}).filter(k => res.fields[k] != null);
-    if (!keys.length) { toastr.info('The AI had nothing to add.', 'Phone Sim'); return; }
-    const box = document.createElement('div'); box.className = 'phx-fill';
-    box.innerHTML = `<h3>Keep which values?</h3>${res.why ? `<small>${esc(res.why)}</small>` : ''}
-      ${keys.map(k => { const v = res.fields[k]; const isObj = v !== null && typeof v === 'object'; const guess = (res.unsure || []).includes(k); const big = isObj || String(v ?? '').length > 60;
-        return `<div class="phx-fillrow"><label class="checkbox_label"><input type="checkbox" data-keep="${esc(k)}" ${guess ? '' : 'checked'}><b>${esc((FILL_FIELDS.find(f => f[0] === k) || [k, k])[1])}</b>${guess ? ' <small>(a guess)</small>' : ''}</label>
-          ${(() => { const now = k === 'bubbles' ? bubblesOf(c) : ['outer', 'inner', 'secrets'].includes(k) ? (c.persona || {})[k] : k === 'beliefs' ? (c.beliefs || []).map(b => b.text).join('; ') : c[k]; return now != null && now !== '' ? `<small>now: ${esc(show(now).slice(0, 140))}</small>` : ''; })()}
-          ${['rel', 'nick', 'num'].includes(k) && v && typeof v === 'object' ? `<div class="phx-kvrows" data-val="${esc(k)}">${Object.entries(v).map(([oid, x]) => { const id = api.state.memory.resolveId(oid); return id ? `<label class="phx-row"><span style="min-width:9em">${esc(api.E().charById(id).name)}</span>${k === 'num' ? `<input type="checkbox" data-kvid="${esc(id)}" ${x === true || /^(y|yes|true|1)$/i.test(String(x)) ? 'checked' : ''}> has their number` : `<input class="text_pole" data-kvid="${esc(id)}" value="${esc(String(x))}">`}</label>` : `<small>skipped “${esc(oid)}”: not in the cast</small>`; }).join('')}</div>` : k === 'bubbles' ? `<div class="phx-row" data-val="bubbles"><label>Own <input type="color" data-bub="own" value="${esc(hexColor(v && v.own) || '#3b82f6')}"></label><label>Theirs <input type="color" data-bub="theirs" value="${esc(hexColor(v && v.theirs) || '#64748b')}"></label>${v && v.why ? `<small>${esc(v.why)}</small>` : ''}</div>` : big ? `<textarea class="text_pole phx-mono" rows="3" data-val="${esc(k)}">${esc(isObj ? JSON.stringify(v, null, 1) : show(v))}</textarea>` : `<input class="text_pole" data-val="${esc(k)}" value="${esc(show(v))}">`}</div>`; }).join('')}`;
-    const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Apply ticked', cancelButton: 'Discard', wide: true, allowVerticalScrolling: true });
-    if (!ok) return;
-    const vals = {};
-    box.querySelectorAll('[data-keep]:checked').forEach(x => {
-        const k = x.dataset.keep; if (!k || BAD_KEYS.has(k)) return;
-        const row = x.closest('.phx-fillrow'); if (!row) return;
-        const kv = row.querySelector('.phx-kvrows');
-        if (['rel', 'nick', 'num'].includes(k) && kv) { vals[k] = Object.fromEntries([...kv.querySelectorAll('[data-kvid]')].map(i => [i.dataset.kvid, k === 'num' ? i.checked : i.value.trim()]).filter(([oid, val]) => oid && !BAD_KEYS.has(oid) && val !== '')); return; }
-        if (k === 'bubbles') { vals.bubbles = { own: row.querySelector('[data-bub="own"]').value, theirs: row.querySelector('[data-bub="theirs"]').value }; return; }
-        const el = row.querySelector('[data-val]'); if (!el) return;
-        const raw = el.value; const orig = res.fields[k];
-        try { vals[k] = (orig !== null && typeof orig === 'object') ? sanitizeJsonObject(JSON.parse(raw)) : raw; } catch (e) { toastr.warning(`${k}: not valid JSON, skipped.`, 'Phone Sim', { escapeHtml: true }); }
+
+/** Review a `fillProfile` result (or pre-built proposal) using typed `openAiPropose` controls (no raw JSON). */
+export async function reviewFill(id, res, api) {
+    const M = api.state.memory;
+    const m = M && M.mem;
+    const c = getCast(m, id);
+    if (!c || !res) return null;
+    const about = hiddenMysteryIds(m, [id]);
+    const safeName = safeText(m, c.name || id, { aboutIds: about, includeSecretNames: true });
+    if (res.proposal && Array.isArray(res.proposal.items) && !hasOverriddenApiMethod(api, 'applyProfile')) {
+        return openAiPropose(api, 'profileFill', {
+            title: `✨ Keep which values? — ${safeName}`,
+            proposal: res.proposal,
+            noRerun: true,
+            id,
+            charId: id,
+            aboutIds: [id],
+        });
+    }
+    const rawFields = (res.fields && typeof res.fields === 'object') ? res.fields : {};
+    const keys = Object.keys(rawFields).filter(k => isSafeKey(k) && rawFields[k] != null);
+    if (!keys.length) { toastr.info('The AI had nothing to add.', 'Phone Sim', { escapeHtml: true }); return null; }
+    const unsure = new Set(Array.isArray(res.unsure) ? res.unsure : []);
+    const items = keys.map(k => {
+        const type = FILL_FIELD_TYPE[k] || (typeof rawFields[k] === 'boolean' ? 'boolean' : (typeof rawFields[k] === 'number' ? 'number' : (Array.isArray(rawFields[k]) ? 'list' : (typeof rawFields[k] === 'object' ? 'record' : 'text'))));
+        const meta = { charId: id };
+        if (k === 'num') meta.valueType = 'boolean';
+        if (k === 'rel') meta.valueType = 'rel';
+        let nowVal = null;
+        try { nowVal = readProfileField(c, k); } catch (_e) { nowVal = null; }
+        const guess = unsure.has(k);
+        return {
+            id: k,
+            key: k,
+            label: FILL_LABEL.get(k) || k,
+            type,
+            now: cloneClean(nowVal),
+            proposed: cloneClean(rawFields[k]),
+            checked: !guess,
+            guess,
+            options: k === 'kind' ? KINDS.map(([v, l]) => [v, l]) : [],
+            meta,
+        };
     });
-    api.applyProfile(id, vals); toastr.success(`${Object.keys(vals).length} fields updated.`, 'Phone Sim');
+    const proposal = normalizeProposal({
+        kind: 'profileFill',
+        title: `Keep which values? — ${safeName}`,
+        why: res.why || '',
+        items,
+    });
+    return openAiPropose(api, 'profileFill', {
+        title: `Keep which values? — ${safeName}`,
+        proposal,
+        noRerun: true,
+        confirmOnOk: true,
+        aboutIds: [id],
+        apply: async ({ items: chosen }) => {
+            const vals = {};
+            for (const it of chosen) {
+                if (!it || !isSafeKey(it.key)) continue;
+                vals[it.key] = cloneClean(it.proposed);
+            }
+            const applied = await api.applyProfile(id, vals);
+            const appliedCount = (typeof applied === 'number' && Number.isFinite(applied)) ? applied : Object.keys(vals).length;
+            return { ok: true, appliedCount, undoId: '' };
+        },
+    });
 }
 
 /* ------------------------------------------------------------------ contact generator */
@@ -260,7 +390,7 @@ export async function openContactsPopup(api) {
     if (!ok) return [];
     const v = k => box.querySelector(`[data-gc="${k}"]`).value;
     const list = await api.generateContacts({ kind: v('kind'), count: Number(v('count')) || 5, network: v('network'), prompt: v('prompt').trim() });
-    if (!list.length) { toastr.info('No contacts came back.', 'Phone Sim'); return []; }
+    if (!list.length) { toastr.info('No contacts came back.', 'Phone Sim', { escapeHtml: true }); return []; }
     let keep = list;
     if (v('mode') === 'suggest') {
         const pick = document.createElement('div'); pick.className = 'phx-fill';
@@ -273,20 +403,22 @@ export async function openContactsPopup(api) {
         keep = list.filter((x, i) => pick.querySelector(`[data-gk="${i}"]`).checked).map(x => { const i = list.indexOf(x); x.outreach = Object.assign({}, x.outreach || {}, { enabled: pick.querySelector(`[data-gko="${i}"]`).checked }); return x; });
     } else keep = list.map(x => Object.assign(x, { outreach: Object.assign({}, x.outreach || {}, { enabled: false }) }));
     const ids = api.addContacts(keep);
-    toastr.success(`${ids.length} contacts added${v('mode') === 'generate' ? ' (outreach off until you switch it on)' : ''}.`, 'Phone Sim');
+    toastr.success(`${ids.length} contacts added${v('mode') === 'generate' ? ' (outreach off until you switch it on)' : ''}.`, 'Phone Sim', { escapeHtml: true });
     return ids;
 }
 
 /* ------------------------------------------------------------------ Networks tab */
 export function renderNetworksTab(host, api, ui) {
     const M = api.state.memory; const m = M.mem;
+    const alive = makeAlive(api, hostAliveGuard(host, ui));
     const draw = () => {
+        if (!alive()) return;
         const snap = captureUiState(host);
         const nets = m.networks || []; const people = Object.values(m.cast).sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
         host.innerHTML = `<small>Networks group people and entities that belong together: a family, a club, a company, a class, a fandom. Ticking someone here is the same as ticking the network on their profile. Members get the network's outreach (an entity's texts, emails, newsletters) and the phone AI knows who belongs together.</small>
-        <div class="phx-row"><input class="text_pole" data-nn placeholder="New network name"><select class="text_pole" data-nt>${NETWORK_TYPES.map(t => `<option>${t}</option>`).join('')}</select><button class="menu_button" data-na="new">＋ Add network</button><button class="menu_button" data-na="gen">🎲 Generate contacts</button></div>
+        <div class="phx-row"><input class="text_pole" data-nn placeholder="New network name"><select class="text_pole" data-nt>${NETWORK_TYPES.map(t => `<option>${t}</option>`).join('')}</select><button type="button" class="menu_button" data-na="new">＋ Add network</button><button type="button" class="menu_button" data-na="suggest">✨ Suggest networks &amp; groups</button><button type="button" class="menu_button" data-na="gen">🎲 Generate contacts</button></div>
         ${nets.map(n => { const mem = people.filter(c => c.networks && c.networks[n.id]);
-            return `<details class="phx-sec" data-dkey="net-${esc(n.id)}" ${ui.openNet === n.id ? 'open' : ''} data-nid="${esc(n.id)}"><summary><span class="phx-netdot" style="background:${esc(n.color)}"></span><b>${esc(n.name)}</b> <small>${esc(n.type)} · ${mem.length} members${M.netGroups(n).length ? ' · group chats: ' + esc(M.netGroups(n).join(', ')) : ''}</small></summary>
+            return `<details class="phx-sec" data-dkey="net-${esc(n.id)}" ${ui.openNet === n.id ? 'open' : ''} data-nid="${esc(n.id)}"><summary><span class="phx-netdot" style="background:${esc(safeColor(n.color, '#8b5cf6'))}"></span><b>${esc(n.name)}</b> <small>${esc(n.type)} · ${mem.length} members${M.netGroups(n).length ? ' · group chats: ' + esc(M.netGroups(n).join(', ')) : ''}</small></summary>
             <div class="phx-grid2"><label>Name <input class="text_pole" data-nf="name" value="${esc(n.name)}"></label><label>Type <select class="text_pole" data-nf="type">${NETWORK_TYPES.map(t => `<option ${n.type === t ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
               <label class="phx-span2">About (one line for the phone AI) <input class="text_pole" data-nf="about" value="${esc(n.about || '')}"></label><label>Colour <input type="color" data-nf="color" value="${esc(n.color || '#8b5cf6')}"></label></div>
             <b>Members</b><div class="phx-chips">${people.map(c => chip('data-nm', c.id, !!(c.networks || {})[n.id], `${kindIcon(c)} ${esc(c.name || c.id)}`)).join('') || '<small>No one in this chat yet.</small>'}</div>
@@ -298,14 +430,40 @@ export function renderNetworksTab(host, api, ui) {
     };
     const net = el => { const d = el.closest('[data-nid]'); return d && (m.networks || []).find(n => n.id === d.dataset.nid); };
     host.addEventListener('change', e => {
-        const t = e.target; const n = net(t); e.stopPropagation();
+        e.stopPropagation();
+        if (!alive()) return;
+        const t = e.target; const n = net(t);
         if (n && t.dataset.nlink) { M.linkGroup(n.id, t.dataset.nlink, t.checked); ui.openNet = n.id; M.save(); api.rebuildEngine(); draw(); return; }
-        if (n && t.dataset.nf) { n[t.dataset.nf] = t.value; ui.openNet = n.id; M.save(); api.rebuildEngine(); draw(); return; }
+        if (n && t.dataset.nf) {
+            const k = t.dataset.nf;
+            if (BAD_KEYS.has(k) || !isSafeKey(k)) return;
+            n[k] = t.value; ui.openNet = n.id; M.save(); api.rebuildEngine();
+            if (k !== 'about') draw();
+            return;
+        }
         if (n && t.dataset.nm) { if (t.checked) M.join(t.dataset.nm, n.id, ''); else M.leave(t.dataset.nm, n.id); ui.openNet = n.id; M.save(); api.rebuildEngine(); api.updateInjection(); draw(); }
     });
     host.addEventListener('click', async e => {
+        if (!alive()) return;
         const b = e.target.closest('[data-na]'); if (!b) return; e.stopPropagation(); const n = net(b);
         if (b.dataset.na === 'new') { const name = host.querySelector('[data-nn]').value.trim(); if (!name) return; const x = M.setNetwork({ name, type: host.querySelector('[data-nt]').value }); ui.openNet = x.id; M.save(); draw(); return; }
+        if (b.dataset.na === 'suggest') {
+            if (b.disabled) return;
+            b.disabled = true;
+            try {
+                const r = await openAiPropose(api, 'networksGroups', {
+                    title: '✨ Suggest networks & group chats',
+                    subtitle: 'Proposes networks, memberships, and linked group chats for this story.',
+                });
+                if (alive() && r && (r.applied || r.undone)) {
+                    if (ui && typeof ui.refreshBadges === 'function') ui.refreshBadges();
+                    draw();
+                }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api);
+            } finally { b.disabled = false; }
+            return;
+        }
         if (b.dataset.na === 'gen') { await openContactsPopup(api); draw(); return; }
         if (!n) return; ui.openNet = n.id;
         if (b.dataset.na === 'newgroup') { const inp = b.closest('[data-nid]').querySelector('[data-nglnew]'); const name = (inp.value || '').trim() || n.name; const members = M.netMembers(n.id); if (!M.mem.groups.some(g => String(g.name).toLowerCase() === name.toLowerCase())) M.setGroup({ name, members, vibe: 'open', desc: n.about || '', _fromNet: true }); M.linkGroup(n.id, name, true); M.save(); api.rebuildEngine(); toastr.success(`“${name}” linked to ${n.name}.`, 'Phone Sim', { escapeHtml: true }); draw(); return; }

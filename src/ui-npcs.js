@@ -1,5 +1,6 @@
 /** 👥 NPCs & scene (v4.29): scene privacy, who fits right now (and why), narrator presence, off-screen life, promote. */
 import { esc } from './engine.js';
+import { openAiPropose, makeAlive, safeToast } from './ui-propose.js';
 
 const RATING = { private: '🔒 Private', semi: '🚪 Semi-public', public: '🌆 Public', unknown: '❔ Unknown (treated as private)' };
 export function npcPanel(M, api, { open: forceOpen = false } = {}) {
@@ -16,6 +17,7 @@ export function npcPanel(M, api, { open: forceOpen = false } = {}) {
         <label>Narrator hints ${sel('narrator', ns.narrator, [['auto', 'follow the style dials'], ['on', 'on'], ['off', 'off']])}</label>
         <label>max <input class="text_pole" type="number" min="1" max="3" data-nset="narratorMax" value="${esc(ns.narratorMax)}" style="width:4em"> per reply</label>
         <label title="Writes 1 short line per story day for absent core characters (no phone screens). Separate from live off-screen phone activity in Plot &amp; Automations → Automations.">Daily off-screen summary (core cast) ${sel('offscreen', ns.offscreen, [['auto', 'with Immersive'], ['on', 'on'], ['off', 'off']])}</label>
+        <button type="button" class="menu_button phx-mini" data-nact="suggest-social">✨ Suggest starter NPCs &amp; networks</button>
       </div>
       <small>NPCs are people of kind “npc”: a role, places they hang out (in their profile) and networks. A quick score, with no AI call, picks the few that fit: same network, this place, in the news, mentioned lately, not used lately. They show up on phones freely. The narrator only hears “may be around” in public scenes at a place they frequent (semi-public: only people linked to those present), never in private ones. Narrator hints are ${st.narratorOn ? 'on' : 'off'} now; daily off-screen summary is ${st.offscreenOn ? 'on' : 'off'} (1 short line/day per absent core character, separate from live off-screen phone activity in Plot &amp; Automations → Automations).</small>
       <h4>Who fits right now</h4>${st.picks.length ? st.picks.map(x => `<div class="phx-witem"><b>${esc(x.name)}</b>${x.role ? ` <small>${esc(x.role)}</small>` : ''} <small>· score ${x.score} · ${esc(x.why.join(', '))}</small></div>`).join('') : '<div class="phx-note">No NPC fits this moment. Give NPCs places and networks in their profiles, or add some with the contact generator.</div>'}
@@ -25,8 +27,20 @@ export function npcPanel(M, api, { open: forceOpen = false } = {}) {
 }
 export function npcClick(t, api) {
     const b = t.closest('[data-nact]'); if (!b || !b.closest('.phx-npcs')) return false;
+    if (b.disabled) return false;
+    if (b.dataset.nact === 'suggest-social') {
+        const alive = makeAlive(api);
+        b.disabled = true;
+        return openAiPropose(api, 'setup:social', {
+            title: '✨ Suggest starter NPCs, networks & groups',
+            subtitle: 'Proposes networks, group chats, and starter NPCs or entities with roles, places, and areas.',
+        }).then(r => alive() && !!(r && (r.applied || r.undone))).catch(err => {
+            if (alive()) safeToast('error', (err && err.message) || err, api);
+            return false;
+        }).finally(() => { b.disabled = false; });
+    }
     const id = b.closest('[data-nid]')?.dataset.nid; if (!id) return false;
-    const ok = api.npcAction(b.dataset.nact, id); if (ok && b.dataset.nact === 'promote') toastr.success('Promoted to a main character.', 'Phone Sim', { timeOut: 2000 });
+    const ok = api.npcAction(b.dataset.nact, id); if (ok && b.dataset.nact === 'promote') toastr.success('Promoted to a main character.', 'Phone Sim', { timeOut: 2000, escapeHtml: true });
     return true;
 }
 export function npcChange(t, api) {

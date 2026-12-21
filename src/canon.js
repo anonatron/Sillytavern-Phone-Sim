@@ -144,3 +144,205 @@ export function canonBlock(m, ids, nameOf, cap = 250, w = null, describe = null,
     for (const l of lines) { const n = tok(l) + 1; if (used + n > cap) break; out.push('- ' + l); used += n; }
     return out.length ? head + '\n' + out.join('\n') + ']' : '';
 }
+
+const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+const _undoBusy = new WeakSet();
+
+function cloneSafe(val, seen = new WeakMap()) {
+    if (!val || typeof val !== 'object') return val;
+    if (seen.has(val)) return seen.get(val);
+    if (Array.isArray(val)) {
+        const out = [];
+        seen.set(val, out);
+        for (let i = 0; i < val.length; i++) out.push(cloneSafe(val[i], seen));
+        return out;
+    }
+    const out = {};
+    seen.set(val, out);
+    for (const k of Object.keys(val)) {
+        if (BAD_KEYS.has(k)) continue;
+        out[k] = cloneSafe(val[k], seen);
+    }
+    return out;
+}
+
+function parseOverrideRef(it) {
+    const lk = typeof it.loreKey === 'string' ? it.loreKey : '';
+    const sep = lk.lastIndexOf('::');
+    const book = String(it.overrideBook || (sep > 0 ? lk.slice(0, sep) : '')).trim();
+    const uid = it.overrideUid != null ? String(it.overrideUid) : (sep > 0 ? lk.slice(sep + 2) : '');
+    return { lk, book, uid, valid: !!(book && uid && !BAD_KEYS.has(uid)) };
+}
+
+function hasValidEditRef(it) {
+    const uid = it.uid != null ? String(it.uid) : '';
+    return it.before !== undefined && !!it.book && !!uid && !BAD_KEYS.has(uid);
+}
+
+function isAppliedStatus(status) {
+    return status === 'fixed' || status === 'edited' || status === 'override';
+}
+
+/** Splice a rewrite into the current lorebook entry text using the conflict's matched excerpt span. */
+export function spliceConflictRewrite(current, it, rewrite) {
+    const cur = String(current || '');
+    const ex = String((it && it.excerpt) || '');
+    const rw = String(rewrite == null ? '' : rewrite);
+    if (it && it.excerptFull && cur === ex) return { ok: true, text: rw };
+    if (ex && Number.isInteger(it.excerptStart) && Number.isInteger(it.excerptEnd)
+        && it.excerptStart >= 0 && it.excerptEnd >= it.excerptStart
+        && cur.slice(it.excerptStart, it.excerptEnd) === ex) {
+        return { ok: true, text: cur.slice(0, it.excerptStart) + rw + cur.slice(it.excerptEnd) };
+    }
+    if (ex && (Number.isInteger(it.excerptStart) || ex.length < 600 || cur === ex)) {
+        const idx = cur.indexOf(ex);
+        if (idx >= 0 && cur.indexOf(ex, idx + 1) === -1) {
+            return { ok: true, text: cur.slice(0, idx) + rw + cur.slice(idx + ex.length) };
+        }
+        return { ok: false, error: 'The entry changed or the matched passage is no longer unique, so it was not overwritten. Use the chat override or copy the rewrite instead.' };
+    }
+    return { ok: false, error: 'Missing matched passage for this entry, so it was not overwritten. Use the chat override instead.' };
+}
+
+/** Whether a handled conflict has enough recorded metadata to undo safely. */
+export function canUndoConflict(it) {
+    if (!it || typeof it !== 'object' || !isAppliedStatus(it.status)) return false;
+    if (it.fixMode === 'override') {
+        if (!parseOverrideRef(it).valid) return false;
+        return it.overrideCreated !== false || isObj(it.overrideBefore);
+    }
+    if (it.fixMode === 'edit') return hasValidEditRef(it);
+    if (it.fixMode) return false;
+    if ((it.overrideBook && it.overrideUid != null) || (it.loreKey && it.before === undefined)) {
+        return parseOverrideRef(it).valid && (it.overrideCreated !== false || isObj(it.overrideBefore));
+    }
+    if (it.src === 'lore' && hasValidEditRef(it)) return true;
+    return false;
+}
+
+/** Undo a previously applied `edit` or `override` canon conflict, guarding against concurrent edits and chat switches. */
+export async function undoConflictWith(host, it, opts = {}) {
+    const alive = () => !host || typeof host.isAlive !== 'function' || !!host.isAlive();
+    if (!it || typeof it !== 'object') return { ok: false, status: '', reason: 'not-found', error: 'Conflict not found.' };
+    if (!alive()) return { ok: false, status: it.status || '', reason: 'chat-changed', error: 'Chat changed.' };
+    if (!isAppliedStatus(it.status)) {
+        return { ok: false, status: it.status || '', reason: 'not-undoable', error: 'Only applied conflicts can be undone.' };
+    }
+    const ovRef = parseOverrideRef(it);
+    const isOverride = it.fixMode === 'override' || (!it.fixMode && ((it.overrideBook && it.overrideUid != null) || (it.loreKey && it.before === undefined)));
+    const isEdit = !isOverride && (it.fixMode === 'edit' || (!it.fixMode && it.before !== undefined && it.src === 'lore'));
+    if (!canUndoConflict(it)) {
+        if (isOverride) {
+            if (!ovRef.valid) return { ok: false, status: it.status || '', reason: 'no-override', error: 'No override entry reference was saved.' };
+            if (it.overrideCreated === false && !isObj(it.overrideBefore)) {
+                return { ok: false, status: it.status || '', reason: 'no-snapshot', error: 'No prior override entry snapshot is available to restore.' };
+            }
+        }
+        if (isEdit) return { ok: false, status: it.status || '', reason: 'no-snapshot', error: 'No saved entry text is available to restore.' };
+        return { ok: false, status: it.status || '', reason: 'not-undoable', error: 'This conflict cannot be undone.' };
+    }
+    if (_undoBusy.has(it)) {
+        return { ok: false, status: it.status || '', reason: 'busy', error: 'Undo is already in progress for this conflict.' };
+    }
+    const force = !!(opts && opts.force);
+    _undoBusy.add(it);
+    try {
+        if (isEdit) {
+            const book = String(it.book);
+            const uid = String(it.uid);
+            const prevBefore = it.before;
+            const prevAfter = it.after;
+            const data = await host.loadWorldInfo(book);
+            if (!alive()) return { ok: false, status: it.status || '', reason: 'chat-changed', error: 'Chat changed.' };
+            const entries = data && data.entries && typeof data.entries === 'object' ? data.entries : null;
+            const entry = entries && hasOwn(entries, uid) ? entries[uid] : null;
+            if (!entry) return { ok: false, status: it.status || '', reason: 'missing-entry', error: 'That lorebook entry no longer exists.' };
+            if (!force && (prevAfter === undefined || String(entry.content ?? '') !== String(prevAfter))) {
+                return {
+                    ok: false, status: it.status || '', reason: 'modified-since',
+                    error: prevAfter === undefined
+                        ? 'No post-edit snapshot was saved to verify whether this entry changed; pass force to restore anyway.'
+                        : 'The entry was modified after this edit; pass force to restore anyway.',
+                };
+            }
+            entry.content = prevBefore;
+            await host.saveWorldInfo(book, data, true);
+            if (!alive()) return { ok: false, status: it.status || '', reason: 'chat-changed', error: 'Chat changed.' };
+            const now = Date.now();
+            it.lastUndone = { mode: 'edit', book, uid: it.uid, before: prevBefore, after: prevAfter, at: now };
+            it.undoneAt = now;
+            it.status = 'open';
+            delete it.before; delete it.after; delete it.editedAt; delete it.fixedIn; delete it.fixMode;
+            if (typeof host.saveMemory === 'function') host.saveMemory();
+            if (typeof host.updateInjection === 'function') host.updateInjection();
+            return { ok: true, status: 'open', reason: 'restored' };
+        }
+
+        if (isOverride) {
+            const { lk, book, uid } = ovRef;
+            const wasExisting = it.overrideCreated === false;
+            const snapBefore = wasExisting && isObj(it.overrideBefore) ? cloneSafe(it.overrideBefore) : null;
+            const snapAfter = it.overrideAfter;
+            const snapPrevLm = wasExisting && isObj(it.overridePrevLoreMap) ? cloneSafe(it.overridePrevLoreMap) : null;
+            const data = await host.loadWorldInfo(book);
+            if (!alive()) return { ok: false, status: it.status || '', reason: 'chat-changed', error: 'Chat changed.' };
+            const entries = data && data.entries && typeof data.entries === 'object' ? data.entries : null;
+            if (!entries) return { ok: false, status: it.status || '', reason: 'missing-book', error: `Could not open lorebook "${book}".` };
+            let restoredEntry = false;
+            if (hasOwn(entries, uid) && entries[uid]) {
+                const cur = entries[uid];
+                if (!force && (snapAfter === undefined || String(cur.content ?? '') !== String(snapAfter))) {
+                    return {
+                        ok: false, status: it.status || '', reason: 'modified-since',
+                        error: snapAfter === undefined
+                            ? 'No post-override snapshot was saved to verify whether this entry changed; pass force to undo anyway.'
+                            : 'The override entry was modified after it was created; pass force to remove it anyway.',
+                    };
+                }
+                if (wasExisting) {
+                    if (!snapBefore) {
+                        return { ok: false, status: it.status || '', reason: 'no-snapshot', error: 'No prior override entry snapshot is available to restore.' };
+                    }
+                    snapBefore.uid = cur.uid;
+                    entries[uid] = snapBefore;
+                    restoredEntry = true;
+                } else {
+                    const W0 = typeof host.wiModule === 'function' ? await host.wiModule() : null;
+                    if (!alive()) return { ok: false, status: it.status || '', reason: 'chat-changed', error: 'Chat changed.' };
+                    if (W0 && typeof W0.deleteWorldInfoEntry === 'function') {
+                        try { await W0.deleteWorldInfoEntry(data, cur.uid, { silent: true }); } catch (e) { /* fall back to delete */ }
+                        if (!alive()) return { ok: false, status: it.status || '', reason: 'chat-changed', error: 'Chat changed.' };
+                    }
+                    if (hasOwn(entries, uid)) delete entries[uid];
+                }
+                await host.saveWorldInfo(book, data, true);
+                if (!alive()) return { ok: false, status: it.status || '', reason: 'chat-changed', error: 'Chat changed.' };
+            }
+            const m = typeof host.mem === 'function' ? host.mem() : host.mem;
+            const mapKey = lk || `${book}::${uid}`;
+            if (m && m.loreMap && typeof m.loreMap === 'object' && !BAD_KEYS.has(mapKey)) {
+                if (restoredEntry && wasExisting && snapPrevLm) {
+                    m.loreMap[mapKey] = snapPrevLm;
+                } else {
+                    delete m.loreMap[mapKey];
+                }
+            }
+            const now = Date.now();
+            it.lastUndone = { mode: 'override', book, uid: it.overrideUid != null ? it.overrideUid : uid, at: now };
+            it.undoneAt = now;
+            it.status = 'open';
+            delete it.overrideBook; delete it.overrideUid; delete it.overrideCreated;
+            delete it.overrideBefore; delete it.overrideAfter; delete it.overridePrevLoreMap;
+            delete it.loreKey; delete it.fixedIn; delete it.fixMode;
+            if (typeof host.saveMemory === 'function') host.saveMemory();
+            if (typeof host.updateInjection === 'function') host.updateInjection();
+            return { ok: true, status: 'open', reason: 'removed-override' };
+        }
+
+        return { ok: false, status: it.status || '', reason: 'not-undoable', error: 'This conflict cannot be undone.' };
+    } finally {
+        _undoBusy.delete(it);
+    }
+}

@@ -11,16 +11,16 @@ import { peopleSection, peopleChange, peopleClick, duplicatesNote, duplicatesCli
 import { kindIcon, kindOf, paletteFrom } from './profiles.js';
 import { renderAppsTab, installedChips } from './ui-apps.js';
 import { renderCopilotTab } from './ui-copilot.js';
-import { enhanceAssist } from './ui-assist.js';
+import { enhanceAssist, pruneAssistUndo } from './ui-assist.js';
 import { watcherPanel, watcherClick, watcherChange, relHistorySection } from './ui-watcher.js';
-import { canonPanel, canonClick, canonChange } from './ui-canon.js';
+import { canonPanel, canonClick, canonChange, canonFocusOut } from './ui-canon.js';
 import { npcPanel, npcClick, npcChange } from './ui-npcs.js';
 import { renderWebTab, psychSection, psychChange, psychClick } from './ui-web.js';
 import { pinDiff } from './watcher.js';
 import { scrubAliases } from './names.js';
 import { mountBudgetStrip, renderCostCenterTab, estBadge, estTitle } from './ui-budget.js';
 import { bindTooltips, captureUiState, restoreUiState, bindDetailsMemory, resetBtn } from './ui-helpers.js';
-import { STUDIO_HUBS, SCOPE_OPTIONS, hubById, resolveRoute, parseJump, searchStudio, revealSearchTarget, confirmDialog, isHiddenMystery, containsHiddenSpoiler, redactPathForAuthor } from './ui-studio.js';
+import { STUDIO_HUBS, SCOPE_OPTIONS, hubById, resolveRoute, parseJump, searchStudio, revealSearchTarget, confirmDialog, isHiddenMystery, containsHiddenSpoiler, redactPathForAuthor, hiddenMysteryIds } from './ui-studio.js';
 import { renderOverviewTab } from './ui-inbox.js';
 import { renderLedgerTab, renderMemoriesBody, namesOverviewHtml, renderStateTab } from './ui-state.js';
 import {
@@ -29,6 +29,8 @@ import {
     memoriesSettingsHtml, namesSecretsHtml, npcAdvHtml, appsSettingsHtml, picturesSettingsHtml,
     themeStudioSlotHtml, syncSettingsContainer, markOverridesIn, bindProfileDropdowns, bindSettingsEvents,
 } from './ui-settings.js';
+import { openAiPropose, renderUndoBarHtml, bindUndoBar, hasOverriddenApiMethod, safeText, safeToast } from './ui-propose.js';
+import { openStorySetup, setupBannerHtml, handleSetupBannerClick } from './ui-setup.js';
 
 const ctx = () => SillyTavern.getContext();
 let API = null;
@@ -49,6 +51,11 @@ const readUiMode = () => { try { return localStorage.getItem(UI_MODE_KEY) === 'a
 const writeUiMode = v => { try { localStorage.setItem(UI_MODE_KEY, v === 'advanced' ? 'advanced' : 'simple'); } catch (e) { /* */ } };
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const KV_KEYS = new Set(['rel', 'nick', 'num']);
+const PROFILE_ACTS = new Set(['enttype', 'mydevelop', 'mybrief', 'newmystery', 'addnet', 'outnow', 'aifill', 'gencontacts']);
+const clearProposalUndo = api => {
+    if (api && api.state && api.state.proposalUndo && typeof api.state.proposalUndo.clear === 'function') api.state.proposalUndo.clear();
+    else if (api && api.propose && typeof api.propose.clearUndo === 'function') api.propose.clearUndo();
+};
 const UP_NAMES = Object.assign(Object.create(null), { avatar: 'profile__avatar', bgDay: 'profile__wallpaper-day', bgNight: 'profile__wallpaper-night' });
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
@@ -107,6 +114,7 @@ export function syncSettingsUi() {
     for (const st of [...openStudios]) {
         if (st && typeof st.checkChat === 'function') { try { st.checkChat(); } catch (e) { /* */ } }
     }
+    pruneAssistUndo();
     const wrap = typeof document !== 'undefined' ? document.getElementById('phx-settings-root') : null;
     if (wrap) syncSettingsContainer(wrap, API);
     if (activeStudio && activeStudio.root) syncSettingsContainer(activeStudio.root, API);
@@ -114,6 +122,9 @@ export function syncSettingsUi() {
 
 export async function initSettingsUi(api) {
     API = api;
+    if (typeof api.registerStorySetupOpener === 'function') {
+        try { api.registerStorySetupOpener(openStorySetup); } catch (_e) { /* */ }
+    }
     const s = api.S();
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     if (!host) return;
@@ -129,6 +140,7 @@ export async function initSettingsUi(api) {
     API.redrawAutos = autosDraw;
     bindSettingsEvents(wrap, api, { onSync: syncSettingsUi, onOpenManager: openManager, onAutosDraw: autosDraw, onOverrideClear: refreshStudiosOnOverrideClear });
     bindTooltips(wrap);
+    enhanceAssist(wrap, api);
     const budgetDraw = mountBudgetStrip(wrap.querySelector('#phx-budget'), api, { onOpen: sub => openManager(null, { tab: 'costs', costSub: sub }) });
     API.redrawBudget = (opts = {}) => {
         try {
@@ -162,6 +174,7 @@ export function wipeChatMemory(api) {
         api.state.pendingAfterReply = false;
         if (api.state.scriptCache && typeof api.state.scriptCache.clear === 'function') api.state.scriptCache.clear();
         if (Array.isArray(api.state.undo)) api.state.undo = api.state.undo.filter(x => x && x.chatId && x.chatId !== chatId);
+        clearProposalUndo(api);
         if (api.state.pop) Object.assign(api.state.pop, { pov: '', ckey: null, key: null, screen: null, activeScreen: null });
     }
     for (const st of [...openStudios]) {
@@ -293,6 +306,9 @@ export async function openManager(focusId, opts = {}) {
     const api = API || (typeof window !== 'undefined' ? window.PhoneSim : null);
     if (!api) return;
     API = api;
+    if (typeof api.registerStorySetupOpener === 'function' && !(typeof api.getStorySetupOpener === 'function' && api.getStorySetupOpener())) {
+        try { api.registerStorySetupOpener(openStorySetup); } catch (_e) { /* */ }
+    }
     const M = api.state.memory;
     const hasChatNow = () => !!(M && M.mem);
     if (!hasChatNow()) api.state.settingsScope = 'global';
@@ -421,7 +437,14 @@ export async function openManager(focusId, opts = {}) {
         const ix = m && api.NOTIF && typeof api.NOTIF.pendingInboxCount === 'function' ? api.NOTIF.pendingInboxCount(m) : 0;
         root.querySelectorAll('[data-inbox-badge]').forEach(el => { el.textContent = ix ? String(ix) : ''; el.hidden = !ix; });
         const dw = typeof document !== 'undefined' ? document.getElementById('phx-settings-root') : null;
-        if (dw) dw.querySelectorAll('[data-inbox-badge]').forEach(el => { el.textContent = ix ? String(ix) : ''; el.hidden = !ix; });
+        if (dw) {
+            dw.querySelectorAll('[data-inbox-badge]').forEach(el => { el.textContent = ix ? String(ix) : ''; el.hidden = !ix; });
+            let suPend = false;
+            try { suPend = !!(typeof api.setupStatus === 'function' && api.setupStatus()?.pending); } catch (_e) { suPend = false; }
+            dw.querySelectorAll('[data-setup-btn]').forEach(el => { el.hidden = !suPend; });
+        }
+        const uSlot = root.querySelector('[data-st-aiundo]');
+        if (uSlot) uSlot.innerHTML = renderUndoBarHtml(api, { dkey: 'st-ai-undo', compact: true });
     };
 
     const plotUi = {
@@ -509,6 +532,8 @@ export async function openManager(focusId, opts = {}) {
         plotUi.trigResult = null;
         plotUi.ovPreview = null;
         plotUi.zipLast = null;
+        plotUi.amxState = null;
+        plotUi.homeThemeTarget = null;
         if (plotUi.shRecoverNotice && (plotUi.shRecoverNotice.mem !== curMem || plotUi.shRecoverNotice.epoch !== curEpoch)) {
             plotUi.shRecoverNotice = null;
         }
@@ -565,6 +590,7 @@ export async function openManager(focusId, opts = {}) {
               </div>
               <button type="button" class="menu_button phx-mini ${simple ? '' : 'is-on'}" data-st-mode aria-pressed="${simple ? 'false' : 'true'}" title="Toggle Simple (hides unchanged advanced groups) vs Advanced (shows all groups)">${simple ? 'Simple' : 'Advanced'}</button>
               <button type="button" class="menu_button phx-mini" data-st-undo ${uInfo.count ? '' : 'disabled'} title="${uInfo.count ? esc(`Undo: ${uInfo.label} (${uInfo.count})`) : 'Nothing to undo'}">↶ Undo${uInfo.count ? ` (${uInfo.count})` : ''}</button>
+              <span data-st-aiundo>${renderUndoBarHtml(api, { dkey: 'st-ai-undo', compact: true })}</span>
               ${hasChat ? `<div class="phx-st-pov" title="Active story POV (separate from the pop-out phone)">
                 <small>POV</small><select class="text_pole" data-ui="activePov" aria-label="Active POV"><option value="">(auto)</option></select>
                 <label class="checkbox_label" title="Lock active POV (ignore POV markers in new replies)"><input type="checkbox" data-ui="povLocked" aria-label="Lock active POV">🔒</label>
@@ -580,7 +606,7 @@ export async function openManager(focusId, opts = {}) {
             ${curHub.subs.length > 1 ? `<div class="phx-mtabs phx-subnav" role="tablist" aria-label="${esc(curHub.short)} sections">
               ${curHub.subs.map(sb => `<button type="button" role="tab" aria-selected="${sub === sb.id ? 'true' : 'false'}" class="menu_button phx-mini ${sub === sb.id ? 'is-on' : ''}" data-sub="${sb.id}" data-tab="${sb.id}">${sb.label}${sb.badge ? ` <span class="phx-badge phx-badge-est">${esc(sb.badge)}</span>` : ''}</button>`).join('')}
             </div>` : ''}
-            ${!hasChat ? '<div class="phx-note"><small>No chat is open — editing <b>All chats</b> global settings. Chat-only hubs unlock when you open a chat.</small></div>' : ''}
+            ${!hasChat ? '<div class="phx-note"><small>No chat is open — editing <b>All chats</b> global settings. Chat-only hubs unlock when you open a chat.</small></div>' : (sub !== 'inbox' ? setupBannerHtml(api, { compact: true }) : '')}
           </div>`;
 
         let body = '';
@@ -596,6 +622,9 @@ export async function openManager(focusId, opts = {}) {
                 <div class="phx-row"><input class="text_pole" data-new placeholder="Add character (name)"><button type="button" class="menu_button" data-act="add">＋</button></div>
                 ${libOnly.length ? `<select class="text_pole" data-addlib><option value="">＋ from library…</option>${libOnly.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select>` : ''}
                 <button type="button" class="menu_button" data-ui="scan" data-est-title="scan" title="${esc(estTitle(api, 'scan'))}">🔍 Detect from story</button>${estBadge(api, 'scan')}
+                <button type="button" class="menu_button phx-mini" data-act="castscan">✨ Scan cast (card &amp; lore)</button>
+                <button type="button" class="menu_button phx-mini" data-act="batchfill">✨ Batch fill</button>
+                <button type="button" class="menu_button phx-mini" data-act="newmystery">✨ New mystery</button>
                 <button type="button" class="menu_button" data-act="gencontacts" title="${esc(estTitle(api, 'profiles'))}">🎲 Generate contacts</button>
                 ${s.integrations.bunnymo.enabled ? '<button type="button" class="menu_button" data-act="bunny">🐰 Find BunnyMo tags</button>' : ''}
                 <div class="phx-chk" style="font-size:.85em;margin-top:4px"><label class="checkbox_label"><input type="checkbox" data-s="autoAcceptCast" ${s.autoAcceptCast ? 'checked' : ''}> Auto-accept new cast</label> ${resetBtn('autoAcceptCast')}</div>
@@ -616,6 +645,7 @@ export async function openManager(focusId, opts = {}) {
             body = `<div class="phx-cast">
               <div class="phx-cast-list">
                 <button type="button" class="menu_button" data-gnew>＋ New group chat</button>
+                <button type="button" class="menu_button phx-mini" data-act="suggestnets">✨ Suggest networks &amp; groups</button>
                 ${all.map(g => `<div class="phx-cast-item ${d && d._old === g.name ? 'is-on' : ''}" data-gsel="${esc(g.name)}"><span class="phx-gico">${esc(g.icon || '👥')}</span><span>${esc(g.name)}<small>${esc([(GROUP_VIBES.find(v => v[0] === g.vibe) || [, ''])[1], (g.members || []).length + ' members', own.has(String(g.name).toLowerCase()) ? '' : 'library'].filter(Boolean).join(' · '))}</small></span></div>`).join('') || '<small>No group chats yet.</small>'}
               </div>
               <div class="phx-cast-edit">${d ? `
@@ -643,7 +673,7 @@ export async function openManager(focusId, opts = {}) {
         } else if (sub === 'watcher' && hasChat) {
             body = watcherPanel(M, api, { open: true });
         } else if (sub === 'canon' && hasChat) {
-            body = canonPanel(M, api, { open: true });
+            body = canonPanel(M, api, { open: true, idSuffix });
         } else if (sub === 'names' && hasChat) {
             body = `${namesSecretsHtml(s)}${namesOverviewHtml(m, api)}`;
         } else if (sub === 'events' && hasChat) {
@@ -827,30 +857,83 @@ export async function openManager(focusId, opts = {}) {
 
         const si = t.closest('[data-sel]');
         if (si) { resetIfChatChanged(); sel = (M.mem.cast && hasOwn(M.mem.cast, si.dataset.sel)) ? si.dataset.sel : null; draw(); return; }
-        const wc = await watcherClick(t, M, api);
-        if (!alive()) return;
-        if (wc) { if (typeof api.updateBadge === 'function') api.updateBadge(); draw(); refreshBadges(); return; }
-        const cc = await canonClick(t, M, api);
-        if (!alive()) return;
-        if (cc) { if (typeof api.updateBadge === 'function') api.updateBadge(); draw(); refreshBadges(); return; }
-        if (npcClick(t, api)) { draw(); return; }
-        const dup = await duplicatesClick(t, M, api);
-        if (!alive()) return;
-        if (dup) { if (dup.sel) sel = dup.sel; save(); draw(); return; }
+        if (t.closest('[data-setup-act]')) {
+            await handleSetupBannerClick(t, api, { alive, onChange: () => { draw(); refreshBadges(); syncSettingsUi(); } });
+            return;
+        }
+        if (t.closest('[data-wact]')) {
+            const wc = await watcherClick(t, M, api);
+            if (!alive()) return;
+            if (wc) { if (typeof api.updateBadge === 'function') api.updateBadge(); draw(); refreshBadges(); }
+            return;
+        }
+        const cBtn = t.closest('[data-cact]');
+        if (cBtn && cBtn.closest('.phx-canon')) {
+            const cc = await canonClick(t, M, api);
+            if (!alive()) return;
+            if (cc) { if (typeof api.updateBadge === 'function') api.updateBadge(); draw(); refreshBadges(); }
+            return;
+        }
+        const nBtn = t.closest('[data-nact]');
+        if (nBtn && nBtn.closest('.phx-npcs')) {
+            const nc = await npcClick(t, api);
+            if (!alive()) return;
+            if (nc) { draw(); refreshBadges(); }
+            return;
+        }
+        if (t.closest('button[data-dup]')) {
+            const dup = await duplicatesClick(t, M, api);
+            if (!alive()) return;
+            if (dup) { if (dup.sel) sel = dup.sel; save(); draw(); }
+            return;
+        }
         const pb = t.closest('[data-psybrief]');
-        if (pb && sel && M.mem.cast[sel]) {
-            try { const b = await api.compileSecretBrief(sel, { target: 'persona' }); if (b && alive()) { toastr.success('Safe secret brief compiled.', 'Phone Sim'); draw(); } }
-            catch (err) { if (alive()) toastr.error(String(err.message || err), 'Phone Sim', { escapeHtml: true }); }
+        if (pb && sel && hasOwn(M.mem.cast, sel) && M.mem.cast[sel]) {
+            if (pb.disabled) return;
+            const about = hiddenMysteryIds(M.mem, [sel]);
+            const safeName = safeText(M.mem, M.mem.cast[sel].name || sel, { aboutIds: about, includeSecretNames: true });
+            pb.disabled = true;
+            try {
+                if (!hasOverriddenApiMethod(api, 'compileSecretBrief') && api.propose && typeof api.propose.run === 'function') {
+                    const r = await openAiPropose(api, 'secretBrief', {
+                        title: `✨ Compile safe brief: ${safeName}`,
+                        subtitle: 'Compiles a non-spoiler behavioural cue from persona secrets with leak checks.',
+                        target: 'persona',
+                        charId: sel,
+                        aboutIds: [sel],
+                    });
+                    if (alive() && r && (r.applied || r.undone)) { draw(); refreshBadges(); }
+                } else {
+                    const b = await api.compileSecretBrief(sel, { target: 'persona' });
+                    if (b && alive()) { toastr.success('Safe secret brief compiled.', 'Phone Sim', { escapeHtml: true }); draw(); }
+                }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+            } finally { pb.disabled = false; }
             return;
         }
         const pf = t.closest('[data-psyfill]');
-        if (pf && sel && M.mem.cast[sel]) { await openFillPopup(sel, api, { fields: pf.dataset.psyfill.split(',') }); if (alive()) draw(); return; }
-        if (sel && M.mem.cast[sel]) { const pz = psychClick(t, M.mem.cast[sel], root); if (pz) { M.mem.cast[sel].locked = true; save(); draw(); return; } }
-        if (sel && M.mem.cast[sel]) {
+        if (pf && sel && hasOwn(M.mem.cast, sel) && M.mem.cast[sel]) {
+            if (pf.disabled) return;
+            const about = hiddenMysteryIds(M.mem, [sel]);
+            pf.disabled = true;
+            try {
+                await openFillPopup(sel, api, { fields: pf.dataset.psyfill.split(',') });
+                if (alive()) { draw(); refreshBadges(); }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+            } finally { pf.disabled = false; }
+            return;
+        }
+        if (sel && hasOwn(M.mem.cast, sel) && M.mem.cast[sel]) { const pz = psychClick(t, M.mem.cast[sel], root); if (pz) { M.mem.cast[sel].locked = true; save(); draw(); return; } }
+        const paBtn = t.closest('button[data-pa]');
+        if (paBtn && paBtn.closest('[data-people]') && sel && hasOwn(M.mem.cast, sel) && M.mem.cast[sel]) {
             const pc0 = M.mem.cast[sel]; const snap0 = JSON.parse(JSON.stringify(pc0));
             const pk = await peopleClick(t, pc0, M, api);
             if (!alive()) return;
-            if (pk) { pc0.locked = true; pinDiff(pc0, snap0); save(); if (pk === 'redraw') draw(); return; }
+            if (pk === 'refresh') { draw(); refreshBadges(); }
+            else if (pk) { pc0.locked = true; pinDiff(pc0, snap0); save(); if (pk === 'redraw') draw(); }
+            return;
         }
         const up = t.closest('[data-up]');
         if (up && sel) {
@@ -933,8 +1016,30 @@ export async function openManager(focusId, opts = {}) {
             return;
         }
         if (!a) return;
-        const handledProf = await profileClick(a, root, sel, M, api, () => { if (alive()) { save(); draw(); } });
-        if (handledProf || !alive()) return;
+        if (a === 'castscan' || a === 'batchfill' || a === 'suggestnets' || (a === 'secbrief' && sel && hasOwn(M.mem.cast, sel) && M.mem.cast[sel])) {
+            const btn = t.closest('[data-act]');
+            if (btn && btn.disabled) return;
+            const about = a === 'secbrief' ? hiddenMysteryIds(M.mem, [sel]) : null;
+            if (btn) btn.disabled = true;
+            try {
+                let r = null;
+                if (a === 'castscan') r = await openAiPropose(api, 'castScan', { title: '✨ Scan cast (card, persona, lore & chat)' });
+                else if (a === 'batchfill') r = await openAiPropose(api, 'batchProfiles', { title: '✨ Batch fill character profiles' });
+                else if (a === 'suggestnets') r = await openAiPropose(api, 'networksGroups', { title: '✨ Suggest networks & group chats' });
+                else {
+                    const safeName = safeText(M.mem, M.mem.cast[sel].name || sel, { aboutIds: about, includeSecretNames: true });
+                    r = await openAiPropose(api, 'secretBrief', { title: `✨ Compile secret brief: ${safeName}`, target: 'secret', charId: sel, aboutIds: [sel] });
+                }
+                if (alive() && r && (r.applied || r.undone)) { draw(); refreshBadges(); }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+            } finally { if (btn) btn.disabled = false; }
+            return;
+        }
+        if (PROFILE_ACTS.has(a)) {
+            const handledProf = await profileClick(a, root, sel, M, api, () => { if (alive()) { save(); draw(); refreshBadges(); } }, act);
+            if (handledProf || !alive()) return;
+        }
         if ((a === 'delete' || a === 'remove') && sel) {
             const block = !!root.querySelector('[data-blockrejoin]')?.checked; const nm = api.E().charById(sel).name;
             if ((await confirmDialog(`Delete ${esc(nm)} and their phone from this chat? ${block ? 'They will not be added back automatically.' : 'They can join again if the story brings them back.'}`)) && alive()) {
@@ -1190,10 +1295,11 @@ export async function openManager(focusId, opts = {}) {
                     if (prevId && prevId !== id) M.mem.ancestorChatIds = [...new Set([...(Array.isArray(M.mem.ancestorChatIds) ? M.mem.ancestorChatIds : []), prevId])];
                     api.state.sceneCache = null;
                 }
+                clearProposalUndo(api);
                 openMap.clear(); clearChatDirty();
                 save(); syncSettingsUi(); api.updateInjection({ skipBadge: true }); if (api.updateBadge) api.updateBadge();
                 draw(); restoreLibDraft(libDraft); refreshBadges();
-                toastr.success(hasAppPerms ? 'Memory imported. Custom-app permissions were reset to safe defaults (Ask / Off).' : 'Memory imported.', 'Phone Sim');
+                toastr.success(hasAppPerms ? 'Memory imported. Custom-app permissions were reset to safe defaults (Ask / Off).' : 'Memory imported.', 'Phone Sim', { escapeHtml: true });
             } catch (err) { if (alive()) toastr.error(String(err.message || err), 'Phone Sim', { escapeHtml: true }); }
             return;
         }
@@ -1205,7 +1311,7 @@ export async function openManager(focusId, opts = {}) {
         if (t.dataset.g !== undefined) { setDirty('group', true); const d = root.querySelector('[data-grp-dirty]'); if (d) d.hidden = false; return; }
         if (t.dataset.kindfilter !== undefined) { kindFilter = t.value; draw(); return; }
         if (watcherChange(t, api)) { draw(); return; }
-        if (canonChange(t, api)) { draw(); return; }
+        if (t.dataset.cset || t.dataset.cbset) { if (canonChange(t, api)) draw(); return; }
         if (npcChange(t, api)) { draw(); return; }
         if (t.dataset.inst !== undefined && sel) { api.setAppInstalled(t.dataset.inst, sel, t.checked); draw(); return; }
 
@@ -1214,9 +1320,12 @@ export async function openManager(focusId, opts = {}) {
         const snap = JSON.parse(JSON.stringify(c)); const pinNow = () => pinDiff(c, snap);
         const pz = psychChange(t, c); if (pz) { c.locked = true; save(); api.updateInjection(); if (pz === 'redraw') draw(); return; }
         const pc = profileChange(t, c, M, api); if (pc) { c.locked = true; pinNow(); save(); api.updateInjection(); if (pc === 'redraw') draw(); return; }
-        const pe = await peopleChange(t, c, M, api);
-        if (!alive()) return;
-        if (pe) { c.locked = true; pinNow(); save(); if (pe === 'redraw') draw(); return; }
+        if (t.closest && t.closest('[data-people]') && (t.dataset.kv || t.dataset.pp)) {
+            const pe = await peopleChange(t, c, M, api);
+            if (!alive()) return;
+            if (pe) { c.locked = true; pinNow(); save(); if (pe === 'redraw') draw(); }
+            return;
+        }
         if (t.dataset.sec) {
             const sc = c.secret = Object.assign({ names: [], knownBy: [] }, c.secret || {}); const k = t.dataset.sec;
             if (!Array.isArray(sc.names)) sc.names = String(sc.names || '').split(',').map(x => x.trim()).filter(Boolean);
@@ -1238,14 +1347,23 @@ export async function openManager(focusId, opts = {}) {
         else if (t.dataset.fx) { c.overlays = [...root.querySelectorAll('[data-fx]:checked')].map(x => x.dataset.fx); changed = true; }
         if (!changed) return; // never fall through and save on unrelated inputs
         c.locked = true; pinNow(); save();
-        if (['name', 'avatar', 'hasPhone', 'handle'].includes(t.dataset.f)) draw();
+        if (t.dataset.f === 'handle' && t.dataset.aiApplying === '1') {
+            const item = [...root.querySelectorAll('.phx-cast-item[data-sel]')].find(x => x.dataset.sel === sel);
+            const sm = item && item.querySelector('small');
+            if (sm) {
+                const x = api.E().charById(sel);
+                sm.textContent = `${kindIcon(c)} ${c.hasPhone === false ? 'no phone' : x.handle}${c.outreach && c.outreach.enabled ? ' · 📤' : ''}`;
+            }
+        } else if (['name', 'avatar', 'hasPhone', 'handle'].includes(t.dataset.f)) draw();
     });
 
     root.addEventListener('focusout', e => {
         const t = e && e.target;
-        if (!t || !t.dataset || t.type !== 'number' || sub !== 'cast' || !hasChatNow()) return;
+        if (!t || !t.dataset || t.type !== 'number' || !hasChatNow()) return;
+        if (t.dataset.cset === 'tokens') { canonFocusOut(t, api); return; }
+        if (sub !== 'cast') return;
         if (t.dataset.o === undefined && t.dataset.mem === undefined && t.dataset.my === undefined) return;
-        if (String(t.value ?? '').trim() !== '' && Number.isFinite(Number(t.value))) return;
+        if (!(t.validity && t.validity.badInput) && String(t.value ?? '').trim() !== '' && Number.isFinite(Number(t.value))) return;
         const c = sel && hasOwn(M.mem.cast, sel) ? M.mem.cast[sel] : null;
         if (c) profileChange(t, c, M, api);
     });
@@ -1266,6 +1384,11 @@ export async function openManager(focusId, opts = {}) {
             if ((M && M.mem) !== lastChatMem || api.state.chatEpoch !== lastChatEpoch) {
                 runHostCleanup();
                 clearChatDirty();
+                plotUi.amxState = null;
+                plotUi.homeThemeTarget = null;
+                pruneAssistUndo(root);
+                const uSlot = root.querySelector('[data-st-aiundo]');
+                if (uSlot) uSlot.innerHTML = renderUndoBarHtml(api, { dkey: 'st-ai-undo', compact: true });
             }
         },
         onOverrideClear: () => {
@@ -1273,6 +1396,11 @@ export async function openManager(focusId, opts = {}) {
             else if (sub === 'apps' && typeof plotUi.refreshAppsRouting === 'function') plotUi.refreshAppsRouting();
         },
     };
+    const unbindAiUndo = bindUndoBar(root, api, {
+        alive: () => !closed,
+        beforeUndo: () => confirmLeave(),
+        onUndo: () => { if (!closed) { draw(); refreshBadges(); syncSettingsUi(); } },
+    });
     openStudios.add(studioEntry);
     activeStudio = studioEntry;
     try {
@@ -1289,6 +1417,8 @@ export async function openManager(focusId, opts = {}) {
         clearTimeout(mountTimer);
         clearTimeout(revealTimer);
         if (mo) mo.disconnect();
+        pruneAssistUndo(root, { force: true });
+        unbindAiUndo();
         tipsCtrl.destroy();
         detailsCtrl.destroy();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('beforeunload', onBeforeUnload);
@@ -1355,7 +1485,8 @@ function secretSection(c, m) {
       ${names ? `<div class="phx-dim">Who knows it in the story:</div>
       <div class="phx-row" style="flex-wrap:wrap">${others.map(o => `<label class="checkbox_label"><input type="checkbox" data-sec="knownBy" value="${esc(o.id)}" ${kb.has(o.id) ? 'checked' : ''}> ${esc(o.name || o.id)}</label>`).join('') || '<small>No one else in the cast yet.</small>'}</div>
       <label class="checkbox_label"><input type="checkbox" data-sec="knowersMayUse" ${sc.knowersMayUse ? 'checked' : ''}> People who know may use it, only when alone with ${esc(c.name || c.id)}</label>
-      <label class="checkbox_label"><input type="checkbox" data-sec="revealed" ${sc.revealed ? 'checked' : ''}> Revealed: the secret is out, treat these as normal other names</label>` : ''}
+      <label class="checkbox_label"><input type="checkbox" data-sec="revealed" ${sc.revealed ? 'checked' : ''}> Revealed: the secret is out, treat these as normal other names</label>
+      <div class="phx-row"><button type="button" class="menu_button phx-mini" data-act="secbrief">✨ Compile brief</button></div>` : ''}
     </details>`;
 }
 

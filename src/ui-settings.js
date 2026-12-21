@@ -10,6 +10,13 @@ import { DEFAULT_APP_LIMITS, APP_LIMIT_BOUNDS, normalizeAllowedFlags, appSourceI
 import { estBadge, estTitle } from './ui-budget.js';
 import { tip, advGroup, setAdvBadge, resetBtn, getByPath, setByPath, countChanged, valuesEqual } from './ui-helpers.js';
 import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump, redactForAuthor, redactPathForAuthor, hiddenMysteryIds, recoveredBackupBannerHtml } from './ui-studio.js';
+import { openAiPropose, makeAlive, safeToast } from './ui-propose.js';
+import { openStorySetup } from './ui-setup.js';
+
+const setupPendingOf = api => {
+    try { return !!(api && typeof api.setupStatus === 'function' && api.setupStatus()?.pending); }
+    catch (_e) { return false; }
+};
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur ?? '') === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
@@ -74,6 +81,7 @@ function apiEndpointFields(s, profileId, pfx = 'phx-s') {
 /* ------------------------------------------------------------------ Thin Drawer */
 export function drawerHtml(s, api) {
     const n = inboxCountOf(api);
+    const suPending = setupPendingOf(api);
     return `
 <div class="phx-settings inline-drawer">
   <div class="inline-drawer-toggle inline-drawer-header"><b>📱 Phone Sim</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
@@ -91,6 +99,7 @@ export function drawerHtml(s, api) {
     <div class="phx-row phx-drawer-launch">
       <button type="button" class="menu_button" data-ui="open">📱 Open Phone</button>
       <button type="button" class="menu_button" data-ui="manage">⚙ Open Studio</button>
+      <button type="button" class="menu_button phx-mini" data-ui="storysetup" data-setup-btn ${suPending ? '' : 'hidden'} title="Open the non-blocking 5-step Story Setup Wizard">✨ Story Setup</button>
     </div>
     <div class="phx-row phx-drawer-jumps">
       <button type="button" class="menu_button phx-mini" data-jump="overview:inbox">📥 Inbox<span class="phx-hub-badge" data-inbox-badge ${n ? '' : 'hidden'}>${esc(n || '')}</span></button>
@@ -123,6 +132,7 @@ export function apiSettingsHtml(s, api, { simple = false, openMap = null, hasCha
         ${apiEndpointFields(s, 'phx_studio_profile' + idSuffix, pfx)}
         <div class="phx-row" style="margin-top:6px">
           <button type="button" class="menu_button phx-mini" data-jump="settings:costs:routing">🔀 Per-tier model routing</button>
+          <button type="button" class="menu_button phx-mini" data-jump="settings:costs:routing">🎛 API-mix &amp; Budget presets</button>
           <button type="button" class="menu_button phx-mini" data-jump="settings:costs:caps">🎚 Calls &amp; Caps</button>
         </div>
       </div>
@@ -153,7 +163,7 @@ export function styleNarratorHtml(s, api, { simple = false, openMap = null, hasC
     const narAdv = ['narrator.tiered', 'narrator.depth', 'narrator.worldDepth', 'narrator.staticDepth', 'narrator.legacyTags', 'narrator.groupBeatEvery', 'narrator.groupBeatLines'];
     const storyAdv = ['story.countMinor', 'story.holdOffScene', 'story.desStrict', 'story.sceneWindow', 'story.sceneTopK', 'story.recapScope'];
     return `<div data-settings-pane="style">
-      <h4>🎭 Narrative style</h4>
+      <div class="phx-row"><h4 style="margin:0;flex:1">🎭 Narrative style</h4><button type="button" class="menu_button phx-mini" data-ui="detectstyle" ${hasChat ? 'title="Propose narrative style dials from this story"' : 'disabled title="Open a chat first"'}>✨ Detect style</button></div>
       <small>Shapes the compact style guide sent to the narrator and aligns recommended defaults with Cost Center presets.</small>
       <div class="phx-grid2 phx-style">${Object.entries(STYLE_DIALS).map(([k, d]) => fld(pfx, 'style.' + k, esc(d.label), `<select class="text_pole" data-s="style.${esc(k)}">${d.options.map(([v, l]) => opt(v, st[k], l)).join('')}</select>`, rst('style.' + k), { after: `<small class="phx-dim" data-stdesc="${esc(k)}"></small>` })).join('')}</div>
       <div class="phx-note" data-styletier></div>
@@ -169,6 +179,7 @@ export function styleNarratorHtml(s, api, { simple = false, openMap = null, hasC
       `, { changed: countChanged(s, D, styleAdv), openMap, simple })}
       <div class="phx-row" style="margin:6px 0">
         ${hasChat ? `<button type="button" class="menu_button phx-mini" data-jump="plot:quests:threads">🔒 Locked plot lines (Plot Arcs → Threads &amp; Locks)</button>
+        <button type="button" class="menu_button phx-mini" data-ui="extractlocked">✨ Extract locked plot</button>
         <button type="button" class="menu_button phx-mini" data-jump="continuity:names">🕶 Secret names &amp; raw-secret policy</button>` : '<small class="phx-dim">Locked plot lines are per-chat and live in Plot Arcs → Threads &amp; Locks.</small>'}
       </div>
 
@@ -226,7 +237,10 @@ export function weatherSettingsHtml(s, api, { simple = false, openMap = null, ha
     return `<div data-settings-pane="weather">
       <div class="phx-dash-top">
         <div><b>📅 Story start date</b><br><small class="phx-dim">${hasChat ? `Current clock: ${esc(cur)}` : 'Open a chat to set its start date.'}</small></div>
-        <button type="button" class="menu_button" data-ui="setstart" ${hasChat ? '' : 'disabled'}>📅 Story start date</button>
+        <div class="phx-row">
+          <button type="button" class="menu_button" data-ui="setstart" ${hasChat ? '' : 'disabled'}>📅 Story start date</button>
+          <button type="button" class="menu_button phx-mini" data-ui="storysetup" data-storysetup="1" title="Open the 5-step Story Setup Wizard">✨ Story Setup Wizard</button>
+        </div>
       </div>
       <small>No AI call: today follows the DES tracker when it has weather, and the forecast shifts gradually with the season.</small>
       <div class="phx-grid2" style="margin-top:6px">
@@ -431,7 +445,7 @@ export function automationsSettingsHtml(s, api, { simple = false, openMap = null
       </div>
       ${hasChat ? advGroup('auto-overview', '📋 All automations & quick toggles', `<div id="phx-autos">${autosHtml(api)}</div>`, { openMap, simple: false }) : ''}
       ${advGroup('auto-feeds', '📰 Shared feeds', `
-        <small>Apps every phone shares. Each runs on its own schedule and token limit with everyday world-building (never reveals plot unless an event made it public).</small>
+        <div class="phx-row"><small style="flex:1">Apps every phone shares. Each runs on its own schedule and token limit with everyday world-building (never reveals plot unless an event made it public).</small><button type="button" class="menu_button phx-mini" data-ui="suggestfeeds" ${hasChat ? '' : 'disabled title="Open a chat first"'}>✨ Suggest shared feeds</button></div>
         ${feedKeys.map(([k, l]) => { const ek = k === 'news' || k === 'forum' ? k : 'feed:' + k; const fc = sched[k] || {}; return `<div class="phx-cadrow phx-feedrow"><div class="phx-row"><b style="flex:1">${l}</b>${estBadge(api, ek, { liveKey: ek })}<button type="button" class="menu_button phx-mini" data-feedrun="${k}" data-est-title="${ek}" ${hasChat ? `title="${esc(estTitle(api, ek) || 'Run now')}"` : 'disabled title="Open a chat first"'}>▶ Run now</button></div>
           <div class="phx-grid2">
             ${fld(pfx, `feeds.schedule.${k}.mode`, 'When', `<select class="text_pole" data-s="feeds.schedule.${k}.mode">${opt('off', fc.mode, 'Off')}${opt('day', fc.mode, 'Once per story day')}${opt('every', fc.mode, 'Every N messages')}</select>`, rst(`feeds.schedule.${k}.mode`))}
@@ -574,7 +588,7 @@ export function appsSettingsHtml(s, api, { simple = false, openMap = null, hasCh
     return `<div data-settings-pane="apps" style="margin-bottom:6px">${buildBox}${limitsBox}</div>`;
 }
 
-export function picturesSettingsHtml(s, api, { simple = false, openMap = null, idSuffix = '' } = {}) {
+export function picturesSettingsHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '' } = {}) {
     const D = defsOf(api); const pfx = 'phx-s' + idSuffix; const im = s.images || {}; const uses = im.uses || {}; const vi = s.vision || {}; const ph = s.photos || {};
     const imgPaths = ['images.enabled', 'images.backend', 'images.approval', 'images.customUrl', 'images.customModel', 'images.customKey', 'images.size', 'images.perTurn', 'images.perDay', 'images.promptMode', 'images.style', 'images.negative', 'images.queue', ...IMAGE_USES.map(([v]) => `images.uses.${v}`)];
     const visPaths = ['vision.enabled', 'vision.source', 'vision.profileId', 'vision.customUrl', 'vision.customModel', 'vision.customKey'];
@@ -594,7 +608,7 @@ export function picturesSettingsHtml(s, api, { simple = false, openMap = null, i
           ${fld(pfx, 'images.perDay', 'Pictures per story day (0 = no cap)', `<input class="text_pole" type="number" min="0" max="50" data-s="images.perDay" value="${esc(im.perDay ?? 0)}">`, rst('images.perDay'))}
           ${fld(pfx, 'images.promptMode', 'Prompts written by', `<select class="text_pole" data-s="images.promptMode">${opt('ai', im.promptMode, 'The phone AI (uses looks + story)')}${opt('template', im.promptMode, 'A template (style + photo id + look)')}</select>`, rst('images.promptMode'))}
         </div>
-        ${fld(pfx, 'images.style', 'Style (added to every prompt)', `<input class="text_pole" data-s="images.style" value="${esc(im.style || '')}">`, rst('images.style'))}
+        ${fld(pfx, 'images.style', 'Style (added to every prompt)', `<input class="text_pole" data-s="images.style" value="${esc(im.style || '')}">`, `<button type="button" class="menu_button phx-mini" data-ui="imgstyle" ${hasChat ? '' : 'disabled title="Open a chat first"'}>✨ Suggest image style</button> ${rst('images.style')}`)}
         ${fld(pfx, 'images.negative', 'Negative prompt', `<input class="text_pole" data-s="images.negative" value="${esc(im.negative || '')}">`, rst('images.negative'))}
         <span class="phx-chips">${IMAGE_USES.map(([v, l]) => `<label class="checkbox_label"><input type="checkbox" data-s="images.uses.${esc(v)}" ${uses[v] ? 'checked' : ''}>${esc(l)}</label>`).join('')}</span>
         ${chk(`<input type="checkbox" data-s="images.queue" ${im.queue ? 'checked' : ''}>`, 'Also add each new photo to the Story Queue', rst('images.queue'))}
@@ -841,6 +855,8 @@ export function syncSettingsContainer(wrap, api) {
     });
     const ix = inboxCountOf(api);
     wrap.querySelectorAll('[data-inbox-badge]').forEach(el => { el.textContent = ix ? String(ix) : ''; el.hidden = !ix; });
+    const suPend = setupPendingOf(api);
+    wrap.querySelectorAll('[data-setup-btn]').forEach(el => { el.hidden = !suPend; });
     refreshAdvBadgesIn(wrap, api, s);
     showSrcIn(wrap, api);
     markOverridesIn(wrap, api);
@@ -1264,6 +1280,39 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             const epoch = api.state.chatEpoch;
             await api.askStoryStart({ force: true });
             if (api.state.chatEpoch === epoch && onRedraw) onRedraw();
+            return;
+        }
+        if (u === 'storysetup') {
+            if (b.disabled) return;
+            const alive = makeAlive(api);
+            b.disabled = true;
+            try {
+                if (typeof api.openStorySetup === 'function') await api.openStorySetup();
+                else await openStorySetup(api);
+                if (alive()) { onSync(); if (onRedraw) onRedraw(); }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api);
+            } finally { b.disabled = false; }
+            return;
+        }
+        if (u === 'detectstyle' || u === 'extractlocked' || u === 'suggestfeeds' || u === 'imgstyle') {
+            if (b.disabled || !(api.state && api.state.memory && api.state.memory.mem)) return;
+            const map = {
+                detectstyle: ['style', '✨ Detect narrative style', 'Proposes narrative style dials matching this story.'],
+                extractlocked: ['lockedPlot', '✨ Extract locked plot lines', 'Finds unresolved plot lines to lock with safe non-spoiler labels.'],
+                suggestfeeds: ['sharedFeeds', '✨ Suggest shared feeds', 'Proposes schedules and focus angles for shared feeds (OFF until enabled).'],
+                imgstyle: ['imageStyle', '✨ Suggest image style', 'Proposes a shared visual style prompt for generated pictures.'],
+            };
+            const [kind, title, subtitle] = map[u];
+            const alive = makeAlive(api);
+            b.disabled = true;
+            try {
+                const pOpts = kind === 'sharedFeeds' ? { title, subtitle, forceOff: true } : { title, subtitle };
+                const res = await openAiPropose(api, kind, pOpts);
+                if (alive() && res && (res.applied || res.undone)) { onSync(); if (onRedraw) onRedraw(); }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api);
+            } finally { b.disabled = false; }
             return;
         }
         if (u === 'homereset') {

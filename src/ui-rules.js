@@ -5,7 +5,8 @@ import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { estBadge, estTitle } from './ui-budget.js';
 import { captureUiState, restoreUiState, getByPath } from './ui-helpers.js';
 import { appSourceIdOf } from './app-bridge.js';
-import { explainAutomation, explainAutomationHtml, isHiddenMystery, containsHiddenSpoiler, hiddenMysteryIds, redactForAuthor } from './ui-studio.js';
+import { explainAutomation, explainAutomationHtml, isHiddenMystery, containsHiddenSpoiler, hiddenMysteryIds, redactForAuthor, hostAliveGuard } from './ui-studio.js';
+import { openAiPropose, hasOverriddenApiMethod, makeAlive, safeText, safeToast } from './ui-propose.js';
 
 const ctx = () => SillyTavern.getContext();
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -23,10 +24,24 @@ export function recentPhotoSharesHtml(m) {
 }
 
 /** Shared AI rule-suggestion popup flow (reused by Rules and Automations). */
-export async function suggestRulesFlow(api, direction = '') {
+export async function suggestRulesFlow(api, direction = '', opts = {}) {
     const M = api.state.memory; const m = M.mem; if (!m) return [];
     const epoch = api.state.chatEpoch;
-    const list = await api.suggestRules(String(direction || '').trim());
+    const dir = String(direction || '').trim();
+    if (!hasOverriddenApiMethod(api, 'suggestRules') && api.propose && typeof api.propose.run === 'function') {
+        const beforeIds = new Set((m.rules || []).filter(Boolean).map(r => r.id));
+        const res = await openAiPropose(api, 'rules', {
+            title: '✨ Suggest rules',
+            subtitle: 'Review, edit, and tick rules to add. Starters begin OFF unless you enable them on apply.',
+            direction: dir,
+        });
+        if (api.state.chatEpoch !== epoch || M.mem !== m) return [];
+        if (opts && typeof opts.onDone === 'function') opts.onDone(res);
+        if (!res || !res.applied) return [];
+        if (res.result && Array.isArray(res.result.rules)) return res.result.rules;
+        return (m.rules || []).filter(r => r && r.id && !beforeIds.has(r.id));
+    }
+    const list = await api.suggestRules(dir);
     if (!list || !list.length || api.state.chatEpoch !== epoch || M.mem !== m) return [];
     const nm = Object.fromEntries([...Object.values(m.cast || {}).map(c => [c.id, c.name || c.id]), ...(m.networks || []).map(n => [n.id, n.name])]);
     const box = document.createElement('div'); box.className = 'phx-fill';
@@ -36,12 +51,13 @@ export async function suggestRulesFlow(api, direction = '') {
     const keep = list.filter((x, i) => box.querySelector(`[data-k="${i}"]`)?.checked);
     keep.forEach(x => { delete x.why; x.state = Object.assign({}, x.state || {}, { armedTurn: m.turn || 0 }); });
     m.rules = m.rules || []; m.rules.push(...keep); M.save();
-    toastr.success(`${keep.length} rule${keep.length === 1 ? '' : 's'} added.`, 'Phone Sim');
+    toastr.success(`${keep.length} rule${keep.length === 1 ? '' : 's'} added.`, 'Phone Sim', { escapeHtml: true });
     return keep;
 }
 
 export function renderRulesTab(host, api, ui) {
     const M = api.state.memory; const m = M.mem; m.rules = m.rules || [];
+    const alive = makeAlive(api, hostAliveGuard(host, ui));
     if (ui.ruleScope) { const r = newRule({ name: 'New rule', scope: ui.ruleScope, state: { armedTurn: m.turn || 0 } }); m.rules.push(r); ui.openRule = r.id; ui.ruleScope = null; M.save(); }
     const names = () => Object.fromEntries([...Object.values(m.cast).map(c => [c.id, c.name || c.id]), ...(m.networks || []).map(n => [n.id, n.name])]);
     const sel = (attr, opts, cur) => `<select class="text_pole" ${attr}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
@@ -55,7 +71,7 @@ export function renderRulesTab(host, api, ui) {
         const nameHid = isApp && containsHiddenSpoiler(m, r.name || '', { aboutId: about, includeSecretNames: true });
         const safeName = nameHid ? REDACTED_TEXT : (r.name || '');
         const textHid = isApp && containsHiddenSpoiler(m, t.text || '', { aboutId: about, includeSecretNames: true });
-        const safeText = textHid ? REDACTED_TEXT : (t.text || '');
+        const safeThenText = textHid ? REDACTED_TEXT : (t.text || '');
         const promptHid = isApp && containsHiddenSpoiler(m, t.prompt || '', { aboutId: about, includeSecretNames: true });
         const safePrompt = promptHid ? REDACTED_TEXT : (t.prompt || '');
         const scopeTargets = r.scope.kind === 'profile' ? people().map(c => [c.id, c.name || c.id]) : r.scope.kind === 'network' ? (m.networks || []).map(n => [n.id, n.name]) : r.scope.kind === 'app' ? apps() : [];
@@ -102,17 +118,18 @@ export function renderRulesTab(host, api, ui) {
           })() : ''}
           ${t.action === 'event' ? `<label>Event ${sel('data-r="then.eventId"', [['', '(pick)'], ...(m.events || []).map(e => [e.id, e.name])], t.eventId)}</label>` : ''}
           ${t.action === 'flag' ? `<label>Flag <input class="text_pole" data-r="then.flag" value="${esc(t.flag)}"></label><label class="checkbox_label"><input type="checkbox" data-r="then.unset" ${t.unset ? 'checked' : ''}> clear it instead</label>` : ''}
-          ${t.action === 'notify' ? `<label>App name <input class="text_pole" data-r="then.app" value="${esc(t.app)}"></label><label>Text <input class="text_pole" data-r="then.text"${textHid ? ' data-r-redacted="1"' : ''} value="${esc(safeText)}"></label>` : ''}
+          ${t.action === 'notify' ? `<label>App name <input class="text_pole" data-r="then.app" value="${esc(t.app)}"></label><label>Text <input class="text_pole" data-r="then.text"${textHid ? ' data-r-redacted="1"' : ''} value="${esc(safeThenText)}"></label>` : ''}
           ${!['flag', 'notify'].includes(t.action) ? `<label class="phx-span2">${t.action === 'photo' ? 'Caption / mood <small>(optional; blank = the phone AI writes it in the sender\'s voice)</small>' : 'What happens <small>(optional direction)</small>'}<textarea class="text_pole" rows="2" data-r="then.prompt"${promptHid ? ' data-r-redacted="1"' : ''}>${esc(safePrompt)}</textarea></label>` : ''}
         </div>
         <h4>HOW OFTEN</h4>
         <div class="phx-grid2"><label>${sel('data-r="often.mode"', OFTEN_MODES, o.mode)}</label>${['everyN', 'perDay'].includes(o.mode) ? `<label>N <input class="text_pole" type="number" min="1" max="100" data-r="often.n" value="${esc(o.n)}"></label>` : ''}
           <label>Ask first? ${sel('data-r="mode"', [['', 'Use the global setting'], ['surprise', 'No'], ['approve', 'Yes']], r.mode)}</label></div>
-        <div class="phx-row"><button class="menu_button" data-ra="test">▶ Run now</button>${ruleUsesAi(r) ? estBadge(api, t.action === 'event' ? 'events' : t.action === 'outreach' ? 'outreach' : 'rules') : '<span class="phx-est">no AI call</span>'}<button type="button" class="menu_button phx-mini" data-ra="why" title="Zero-cost trigger check (0 tokens)">❓ Why didn’t this fire?</button><button type="button" class="menu_button phx-mini" data-ra="cap">💰 Cap</button><button type="button" class="menu_button phx-mini" data-ra="log">📜 Call log</button><button class="menu_button" data-ra="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ra="del">Delete</button><small>Ran ${r.state.runs || 0}× · ${esc(api.ruleStatus(r))}</small></div>
+        <div class="phx-row"><button class="menu_button" data-ra="test">▶ Run now</button>${ruleUsesAi(r) ? estBadge(api, t.action === 'event' ? 'events' : t.action === 'outreach' ? 'outreach' : 'rules') : '<span class="phx-est">no AI call</span>'}<button type="button" class="menu_button phx-mini" data-ra="fill" title="Propose conditions, triggers, and action details for this rule">✨ Fill rule</button><button type="button" class="menu_button phx-mini" data-ra="why" title="Zero-cost trigger check (0 tokens)">❓ Why didn’t this fire?</button><button type="button" class="menu_button phx-mini" data-ra="cap">💰 Cap</button><button type="button" class="menu_button phx-mini" data-ra="log">📜 Call log</button><button class="menu_button" data-ra="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ra="del">Delete</button><small>Ran ${r.state.runs || 0}× · ${esc(api.ruleStatus(r))}</small></div>
         <div data-rwhy></div>
       </div>`;
     };
     const draw = () => {
+        if (!alive()) return;
         const snap = captureUiState(host);
         const nm = names();
         const rRed = (r, txt) => appSourceIdOf(r) ? redactForAuthor(m, txt, { aboutId: ruleAbout(r), includeSecretNames: true }) : String(txt ?? '');
@@ -147,9 +164,9 @@ export function renderRulesTab(host, api, ui) {
         o[ks[0]] = v;
         return true;
     };
-    host.addEventListener('toggle', e => { const d = e.target; if (!d.matches || !d.matches('details[data-rid]')) return; if (d.open && ui.openRule !== d.dataset.rid) { ui.openRule = d.dataset.rid; draw(); } }, true);
+    host.addEventListener('toggle', e => { if (!alive()) return; const d = e.target; if (!d.matches || !d.matches('details[data-rid]')) return; if (d.open && ui.openRule !== d.dataset.rid) { ui.openRule = d.dataset.rid; draw(); } }, true);
     host.addEventListener('change', e => {
-        e.stopPropagation(); const t = e.target; const r = rule(t); if (!r) return;
+        e.stopPropagation(); if (!alive()) return; const t = e.target; const r = rule(t); if (!r) return;
         let touched = false;
         if (t.dataset.ron) { r.enabled = t.checked; touched = true; }
         else if (t.dataset.r) {
@@ -175,25 +192,61 @@ export function renderRulesTab(host, api, ui) {
         if (t.tagName === 'SELECT' || t.type === 'checkbox') { const y = host.scrollTop; draw(); host.scrollTop = y; }
     });
     host.addEventListener('focusout', e => {
+        if (!alive()) return;
         const t = e && e.target;
         if (!t || !t.dataset || !t.dataset.r || t.type !== 'number' || !badNum(t)) return;
         const r = rule(t);
         if (r) t.value = getByPath(r, t.dataset.r) ?? '';
     });
     host.addEventListener('click', async e => {
+        if (!alive()) return;
         const jp = e.target.closest('[data-jump]'); if (jp && ui && typeof ui.jump === 'function') { e.stopPropagation(); e.preventDefault(); ui.jump(jp.dataset.jump); return; }
         const b = e.target.closest('[data-ra]'); if (!b) return; e.stopPropagation(); e.preventDefault(); const r = rule(b);
         const a = b.dataset.ra;
         if (a === 'undoac') { await api.undoActivity(b.dataset.ac); draw(); return; }
         if (a === 'new') { const x = newRule({ state: { armedTurn: m.turn || 0 } }); m.rules.push(x); ui.openRule = x.id; M.save(); draw(); return; }
         if (a === 'suggest') {
-            const added = await suggestRulesFlow(api, (host.querySelector('[data-rsp]') || {}).value || '');
-            if (added.length) draw();
+            if (b.disabled) return;
+            const beforeSig = (m.rules || []).map(x => (x && x.id) || '').join('\0');
+            let undone = false;
+            b.disabled = true;
+            try {
+                const added = await suggestRulesFlow(api, (host.querySelector('[data-rsp]') || {}).value || '', {
+                    onDone: r0 => { if (r0 && r0.undone) undone = true; },
+                });
+                if (!alive()) return;
+                const afterSig = (m.rules || []).map(x => (x && x.id) || '').join('\0');
+                if (ui && typeof ui.refreshBadges === 'function') ui.refreshBadges();
+                if (added.length || undone || afterSig !== beforeSig) draw();
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api);
+            } finally { b.disabled = false; }
             return;
         }
         if (a === 'cap') { if (ui && ui.openTab) ui.openTab('costs', 'caps'); return; }
         if (a === 'log') { if (ui && ui.openTab) ui.openTab('costs', 'log'); return; }
         if (!r) return;
+        if (a === 'fill') {
+            if (b.disabled) return;
+            const about = ruleAbout(r);
+            const safeTitle = safeText(m, r.name || r.id, { aboutIds: about, includeSecretNames: true });
+            b.disabled = true;
+            try {
+                const res = await openAiPropose(api, 'fillRule', {
+                    title: `✨ Fill rule: ${safeTitle}`,
+                    ruleId: r.id,
+                    aboutIds: about,
+                });
+                if (alive() && res && (res.applied || res.undone)) {
+                    if (ui && typeof ui.refreshBadges === 'function') ui.refreshBadges();
+                    if (ui.onlyRule && ui.afterRule) { ui.afterRule('rule:' + r.id); return; }
+                    draw();
+                }
+            } catch (err) {
+                if (alive()) safeToast('error', (err && err.message) || err, api, { aboutIds: about });
+            } finally { b.disabled = false; }
+            return;
+        }
         if (a === 'why') { const slot = (b.closest('.phx-rule-ed') || host).querySelector('[data-rwhy]'); if (slot) slot.innerHTML = explainAutomationHtml(explainAutomation(api, 'rule', r.id)); return; }
         if (a === 'test') { await api.runRule(r, { force: true, manual: true }); draw(); }
         if (a === 'dup') { const x = newRule(Object.assign(JSON.parse(JSON.stringify(r)), { id: undefined, name: r.name + ' (copy)', state: { armedTurn: m.turn || 0 } })); x.id = 'ru' + Date.now().toString(36); m.rules.push(x); ui.openRule = x.id; M.save(); if (ui.onlyRule && ui.afterRule) { ui.afterRule('rule:' + x.id); return; } draw(); }

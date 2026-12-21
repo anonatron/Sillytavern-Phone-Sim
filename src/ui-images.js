@@ -11,6 +11,7 @@ import {
 } from './asset-manifest.js';
 import { bindTooltips, bindDetailsMemory, captureUiState, restoreUiState } from './ui-helpers.js';
 import { confirmDialog, hiddenMysteryIds, recoveredBackupBannerHtml } from './ui-studio.js';
+import { openAiPropose, safeToast } from './ui-propose.js';
 import {
     REDACTED, HIDDEN_MYSTERY_LABEL, HIDDEN_KEEP, BAD_KEYS, hasOwn,
     imgSrc, safeDecode, safeDomKey, tokenizeValue, resolveToken, clearPhotoMetaTokens,
@@ -702,6 +703,7 @@ export function renderImagesTab(host, api, ui = {}) {
           <div class="phx-row">
             <button type="button" class="menu_button" data-mi="rescan" ${bDis}>🔄 Rescan</button>
             <button type="button" class="menu_button" data-mi="create" title="Describe a picture; the phone AI writes the prompt and name, then it is generated and installed">＋ Create with AI</button>
+            <button type="button" class="menu_button phx-mini" data-mi="imgstyle" ${bDis} title="Propose an image generation style prompt matching this story's world">✨ Suggest image style</button>
             ${unnamed ? `<button type="button" class="menu_button" data-mi="ainameall" ${bDis} title="The phone AI describes each picture and renames it to the naming schema (copies; originals stay until you remove them)">✨ Name ${unnamed} with AI</button>` : ''}
             <label title="Where new camera-roll pictures (uploads, generated, created) are saved">New camera-roll pictures: <select class="text_pole" data-mi="scope">${opt('chat', s.photos.scope, 'this chat only')}${opt('story', s.photos.scope, 'the library (every chat)')}</select></label>
             <button type="button" class="menu_button" data-mi="tidy" ${tidyable && !busy ? '' : 'disabled'} title="Copy matched pictures from your own folders into this chat's folder with phone names">🧹 Move into this chat (${tidyable})</button>
@@ -1408,6 +1410,23 @@ export function renderImagesTab(host, api, ui = {}) {
                 return;
             }
             if (a === 'create') { ui.picCreate = true; return draw(); }
+            if (a === 'imgstyle') {
+                if (busy || mi.disabled) return;
+                mi.disabled = true;
+                try {
+                    const r = await openAiPropose(api, 'imageStyle', {
+                        title: '✨ Suggest image style',
+                        subtitle: 'Proposes a shared visual style prompt for generated pictures.',
+                    });
+                    if (alive() && r && (r.applied || r.undone)) {
+                        if (typeof ui.refreshBadges === 'function') ui.refreshBadges();
+                        draw();
+                    }
+                } catch (err) {
+                    if (alive()) safeToast('error', (err && err.message) || err, api);
+                } finally { mi.disabled = !!busy; }
+                return;
+            }
             if (a === 'createX') { ui.picCreate = false; return draw(); }
             if (a === 'createGo') {
                 if (busy) return;
