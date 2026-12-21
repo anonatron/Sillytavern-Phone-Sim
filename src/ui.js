@@ -27,8 +27,12 @@ import {
     drawerHtml, apiSettingsHtml, styleNarratorHtml, weatherSettingsHtml, displaySettingsHtml,
     integrationsSettingsHtml, libraryDataHtml, automationsSettingsHtml, autosHtml,
     memoriesSettingsHtml, namesSecretsHtml, npcAdvHtml, appsSettingsHtml, picturesSettingsHtml,
-    themeStudioSlotHtml, syncSettingsContainer, markOverridesIn, bindProfileDropdowns, bindSettingsEvents,
+    syncSettingsContainer, markOverridesIn, bindProfileDropdowns, bindSettingsEvents,
 } from './ui-settings.js';
+import {
+    renderThemeStudio, phoneLookSectionHtml,
+    handlePhoneLookChange, handlePhoneLookClick, handlePhoneLookFocusOut,
+} from './ui-theme.js';
 import { openAiPropose, renderUndoBarHtml, bindUndoBar, hasOverriddenApiMethod, safeText, safeToast } from './ui-propose.js';
 import { openStorySetup, setupBannerHtml, handleSetupBannerClick } from './ui-setup.js';
 
@@ -37,6 +41,7 @@ let API = null;
 let activeStudio = null;
 const openStudios = new Set();
 let _studioSeq = 0;
+let _syncSeq = 0;
 
 const FX = ['RAIN', 'SNOW', 'TEARS', 'BROKEN', 'HACK', 'GLITCH', 'EMO', 'FIGHT', 'LOWBATT', 'NOSIGNAL'];
 export const CHAR_TABS = [
@@ -108,9 +113,16 @@ function refreshStudiosOnOverrideClear(key = '') {
     }
 }
 
+function refreshStudiosThemePreview() {
+    for (const st of [...openStudios]) {
+        if (st && typeof st.refreshThemePreview === 'function') { try { st.refreshThemePreview(); } catch (e) { /* */ } }
+    }
+}
+
 /** Re-read every drawer and open-Studio settings control from `api.S()`. */
 export function syncSettingsUi() {
     if (!API) return;
+    _syncSeq++;
     for (const st of [...openStudios]) {
         if (st && typeof st.checkChat === 'function') { try { st.checkChat(); } catch (e) { /* */ } }
     }
@@ -118,6 +130,9 @@ export function syncSettingsUi() {
     const wrap = typeof document !== 'undefined' ? document.getElementById('phx-settings-root') : null;
     if (wrap) syncSettingsContainer(wrap, API);
     if (activeStudio && activeStudio.root) syncSettingsContainer(activeStudio.root, API);
+    for (const st of [...openStudios]) {
+        if (st && typeof st.syncPhoneLook === 'function') { try { st.syncPhoneLook(); } catch (e) { /* */ } }
+    }
 }
 
 export async function initSettingsUi(api) {
@@ -138,7 +153,7 @@ export async function initSettingsUi(api) {
         if (target) target.innerHTML = autosHtml(api);
     };
     API.redrawAutos = autosDraw;
-    bindSettingsEvents(wrap, api, { onSync: syncSettingsUi, onOpenManager: openManager, onAutosDraw: autosDraw, onOverrideClear: refreshStudiosOnOverrideClear });
+    bindSettingsEvents(wrap, api, { onSync: syncSettingsUi, syncToken: () => _syncSeq, onOpenManager: openManager, onAutosDraw: autosDraw, onOverrideClear: refreshStudiosOnOverrideClear, onPhoneLookChange: refreshStudiosThemePreview });
     bindTooltips(wrap);
     enhanceAssist(wrap, api);
     const budgetDraw = mountBudgetStrip(wrap.querySelector('#phx-budget'), api, { onOpen: sub => openManager(null, { tab: 'costs', costSub: sub }) });
@@ -192,7 +207,7 @@ export function wipeChatMemory(api) {
 }
 
 /* ------------------------------------------------------------------ 5-tab Character editor */
-export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix = '' } = {}) {
+export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix = '', openMap = null } = {}) {
     const M = api.state.memory; const m = M.mem; const e = api.E(); const s = api.S();
     const c = sel && hasOwn(m.cast, sel) ? m.cast[sel] : null;
     if (!c) return '<small>Pick a character on the left, or add one.</small>';
@@ -251,6 +266,7 @@ export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix =
               <label>Texts/calls from this phone count as story <select class="text_pole" data-f="countTexts">${['', 'yes', 'no'].map(v => `<option value="${v}" ${(c.countTexts || '') === v ? 'selected' : ''}>${v === '' ? 'Use the global setting' : v === 'yes' ? 'Yes' : 'No'}</option>`).join('')}</select></label>
             </div>
             <label>Always-on screen effects <span class="phx-chips">${[...FX, ...Object.keys(lib.overlayFiles || {})].filter((v, i, a) => a.indexOf(v) === i).map(f => `<label><input type="checkbox" data-fx="${esc(f)}" ${(c.overlays || []).includes(f) ? 'checked' : ''}>${esc(f)}</label>`).join('')}</span></label>
+            ${phoneLookSectionHtml(sel, api, { idSuffix, openMap })}
             <div class="phx-row" style="margin-top:8px"><h4 style="margin:0;flex:1">Apps on ${esc(full.name)}’s phone</h4><button type="button" class="menu_button phx-mini" data-jump="apps:apps">📲 Open Apps Studio</button></div>
             ${installedChips(api, sel)}
             <div class="phx-apps">${(ph.apps || []).map((a, i) => `<div class="phx-app-row"><span class="phx-app-ic" style="background:${esc(safeColor(a.color, '#64748b'))}">${esc(a.icon)}</span><b>${esc(a.label)}</b><small>${esc(a.about || (a.html ? 'AI app' : a.type || ''))}</small>
@@ -302,6 +318,21 @@ export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix =
 }
 
 /* ------------------------------------------------------------------ Studio popup */
+/** Build a `navigate()` route request from `plotUi.openTab(tab, extra, more)` before chat-availability redirection. */
+export function buildOpenTabRequest(t, extra, more = null) {
+    const req = Object.assign({}, more && typeof more === 'object' ? more : {}, { tab: t });
+    if (extra !== undefined && extra !== null) {
+        const r = resolveRoute(req, { hasChat: true });
+        if (r.sub === 'costs') req.costSub = extra;
+        else if (r.sub === 'events') req.event = extra;
+        else if (r.sub === 'quests') req.arcSub = extra;
+        else if (r.sub === 'apps') req.app = extra;
+        else if (r.sub === 'images') req.picView = extra;
+        else req.sub = extra;
+    }
+    return req;
+}
+
 export async function openManager(focusId, opts = {}) {
     const api = API || (typeof window !== 'undefined' ? window.PhoneSim : null);
     if (!api) return;
@@ -340,14 +371,27 @@ export async function openManager(focusId, opts = {}) {
     const dirty = new Set();
     let closed = false;
     let hostCleanup = null;
+    let themeCtrl = null;
+    let lastPreviewLook = '';
+    const snapPhoneLook = () => {
+        try { const cur = api.S(); return JSON.stringify((cur && cur.phoneLook) || null); } catch (_e) { return ''; }
+    };
     const runHostCleanup = () => {
         const fn = hostCleanup;
         hostCleanup = null;
+        themeCtrl = null;
+        lastPreviewLook = '';
         if (typeof fn === 'function') { try { fn(); } catch (e) { /* */ } }
     };
 
     const setDirty = (k, on) => { if (on) dirty.add(k); else dirty.delete(k); };
-    const clearChatDirty = () => { dirty.delete('group'); dirty.delete('app-code'); dirty.delete('app-data'); dirty.delete('app-draft'); dirty.delete('app-blueprint'); gdraft = null; };
+    const clearChatDirty = () => {
+        dirty.delete('group'); dirty.delete('app-code'); dirty.delete('app-data'); dirty.delete('app-draft'); dirty.delete('app-blueprint');
+        for (const k of [...dirty]) {
+            if (k === 'theme-css' || k.startsWith('theme-css-')) dirty.delete(k);
+        }
+        gdraft = null;
+    };
     const captureLibDraft = () => {
         if (!dirty.has('library JSON')) return null;
         const ta = root.querySelector('[data-libjson]');
@@ -390,12 +434,17 @@ export async function openManager(focusId, opts = {}) {
         if (closed) return false;
         const next = resolveRoute(target, { hasChat: hasChatNow(), focusId: target && target.charId });
         const nextPicView = (target && target.picView !== undefined) ? target.picView : next.picView;
+        const nextApp = next.redirected ? next.app : ((target && target.app !== undefined) ? target.app : next.app);
+        const nextThemeScope = next.themeScope;
+        const nextThemeOwner = next.themeOwner;
         const changing = next.hub !== hub || next.sub !== sub;
         const subChanging = !!(
             (next.costSub && next.costSub !== plotUi.costSub)
             || (next.arcSub && next.arcSub !== plotUi.arcSub)
             || (target && target.event !== undefined)
-            || (target && target.app !== undefined && target.app !== plotUi.appSel)
+            || (nextApp !== undefined && nextApp !== plotUi.appSel)
+            || (nextThemeScope !== undefined && nextThemeScope !== plotUi.themeScope)
+            || (nextThemeOwner !== undefined && nextThemeOwner !== plotUi.themeOwner)
             || (target && target.photo !== undefined)
             || (nextPicView !== undefined && nextPicView !== plotUi.picView)
             || (target && target.questId !== undefined && target.questId !== plotUi.questSel)
@@ -418,7 +467,9 @@ export async function openManager(focusId, opts = {}) {
         if (next.costSub) plotUi.costSub = next.costSub;
         if (next.arcSub) plotUi.arcSub = next.arcSub;
         if (target && target.event !== undefined) plotUi.focusEvent = target.event;
-        if (target && target.app !== undefined) plotUi.appSel = target.app;
+        if (nextApp !== undefined) plotUi.appSel = nextApp;
+        if (nextThemeScope !== undefined) plotUi.themeScope = nextThemeScope;
+        if (nextThemeOwner !== undefined) plotUi.themeOwner = nextThemeOwner;
         if (target && target.photo !== undefined) plotUi.focusPhoto = target.photo;
         if (nextPicView !== undefined) plotUi.picView = nextPicView;
         if (target && target.questId !== undefined) plotUi.questSel = target.questId;
@@ -449,7 +500,10 @@ export async function openManager(focusId, opts = {}) {
 
     const plotUi = {
         focusEvent: opts.event, costSub: initRoute.costSub, arcSub: initRoute.arcSub,
-        appSel: opts.app, focusPhoto: opts.photo, picView: opts.picView !== undefined ? opts.picView : initRoute.picView, questSel: opts.questId,
+        appSel: opts.app !== undefined ? opts.app : initRoute.app,
+        themeScope: initRoute.themeScope,
+        themeOwner: initRoute.themeOwner || (hasChatNow() ? (focusId || '') : ''),
+        focusPhoto: opts.photo, picView: opts.picView !== undefined ? opts.picView : initRoute.picView, questSel: opts.questId,
         hideCombineBox: true, openMap, idSuffix, get simple() { return uiMode === 'simple'; },
         get isClosed() { return closed; },
         setDirty, confirmLeave, refreshBadges,
@@ -469,19 +523,7 @@ export async function openManager(focusId, opts = {}) {
         },
         bindProfiles: el => { if (root.isConnected) bindProfileDropdowns(el || root, api, { onSync: syncSettingsUi }); },
         openProfile: (id, extra = {}) => { navigate(Object.assign({ hub: 'cast', sub: 'cast', charId: id }, extra)); },
-        openTab: (t, extra, more = null) => {
-            const req = Object.assign({}, more && typeof more === 'object' ? more : {}, { tab: t });
-            if (extra !== undefined && extra !== null) {
-                const r = resolveRoute(req, { hasChat: hasChatNow() });
-                if (r.sub === 'costs') req.costSub = extra;
-                else if (r.sub === 'events') req.event = extra;
-                else if (r.sub === 'quests') req.arcSub = extra;
-                else if (r.sub === 'apps') req.app = extra;
-                else if (r.sub === 'images') req.picView = extra;
-                else req.sub = extra;
-            }
-            return navigate(req);
-        },
+        openTab: (t, extra, more = null) => navigate(buildOpenTabRequest(t, extra, more)),
         jump: spec => navigate(parseJump(spec)),
     };
 
@@ -509,6 +551,7 @@ export async function openManager(focusId, opts = {}) {
         state: renderStateTab,
         apps: renderAppsTab,
         images: renderImagesTab,
+        themes: renderThemeStudio,
         costs: renderCostCenterTab,
     });
 
@@ -534,6 +577,8 @@ export async function openManager(focusId, opts = {}) {
         plotUi.zipLast = null;
         plotUi.amxState = null;
         plotUi.homeThemeTarget = null;
+        plotUi.themeOwner = null;
+        if (plotUi.themeScope === 'phone' || (!curMem && plotUi.themeScope === 'chat')) plotUi.themeScope = null;
         if (plotUi.shRecoverNotice && (plotUi.shRecoverNotice.mem !== curMem || plotUi.shRecoverNotice.epoch !== curEpoch)) {
             plotUi.shRecoverNotice = null;
         }
@@ -548,7 +593,15 @@ export async function openManager(focusId, opts = {}) {
         const hasChat = hasChatNow();
         const chatChanged = resetIfChatChanged();
         searchHits = [];
-        if (!hasChat && hub !== 'settings') { hub = 'settings'; sub = 'costs'; }
+        if (!hasChat && hub !== 'settings') {
+            const fb = resolveRoute({ hub, sub, app: plotUi.appSel, themeScope: plotUi.themeScope }, { hasChat: false });
+            hub = fb.hub;
+            sub = fb.sub;
+            lastSubByHub[hub] = sub;
+            if (fb.dkey && !pendingReveal) pendingReveal = { dkey: fb.dkey };
+            plotUi.themeScope = fb.themeScope || null;
+            plotUi.themeOwner = '';
+        }
         if (hasChat && sub === 'groups' && gdraft && root.querySelector('[data-g]')) readDraft();
         const subKey = sub === 'cast' ? `${sel}:${charTab}`
             : sub === 'groups' ? String(gsel ?? '')
@@ -629,7 +682,7 @@ export async function openManager(focusId, opts = {}) {
                 ${s.integrations.bunnymo.enabled ? '<button type="button" class="menu_button" data-act="bunny">🐰 Find BunnyMo tags</button>' : ''}
                 <div class="phx-chk" style="font-size:.85em;margin-top:4px"><label class="checkbox_label"><input type="checkbox" data-s="autoAcceptCast" ${s.autoAcceptCast ? 'checked' : ''}> Auto-accept new cast</label> ${resetBtn('autoAcceptCast')}</div>
               </div>
-              <div class="phx-cast-edit" data-scroll-key="cast-edit">${characterEditorHtml(sel, api, charTab, { idSuffix })}</div>
+              <div class="phx-cast-edit" data-scroll-key="cast-edit">${characterEditorHtml(sel, api, charTab, { idSuffix, openMap })}</div>
             </div>`;
         } else if (sub === 'groups' && hasChat) {
             const all = api.buildStory().groups || [];
@@ -685,7 +738,7 @@ export async function openManager(focusId, opts = {}) {
         } else if (sub === 'images' && hasChat) {
             body = `${picturesSettingsHtml(s, api, sOpts)}<div data-plot-host></div>`;
         } else if (sub === 'themes') {
-            body = themeStudioSlotHtml();
+            body = '<div data-plot-host></div>';
         } else if (sub === 'api') {
             body = apiSettingsHtml(s, api, sOpts);
         } else if (sub === 'style') {
@@ -707,7 +760,21 @@ export async function openManager(focusId, opts = {}) {
         const ph = root.querySelector('[data-plot-host]');
         if (ph && HOST_RENDERERS[sub]) {
             const ret = HOST_RENDERERS[sub](ph, api, plotUi);
+            if (sub === 'themes' && ret && typeof ret.refreshPreview === 'function') {
+                themeCtrl = ret;
+                lastPreviewLook = snapPhoneLook();
+            }
             if (!hostCleanup && ret && typeof ret.destroy === 'function') hostCleanup = () => ret.destroy();
+        } else if (sub === 'display' && !hasChat) {
+            const th = root.querySelector('[data-theme-studio-host]');
+            if (th) {
+                const ret = renderThemeStudio(th, api, plotUi, { idTag: 'thd' });
+                if (ret && typeof ret.refreshPreview === 'function') {
+                    themeCtrl = ret;
+                    lastPreviewLook = snapPhoneLook();
+                }
+                if (!hostCleanup && ret && typeof ret.destroy === 'function') hostCleanup = () => ret.destroy();
+            }
         }
         bindDetailsMemory(root, openMap, { apply: true });
         syncSettingsContainer(root, api);
@@ -762,12 +829,14 @@ export async function openManager(focusId, opts = {}) {
 
     bindSettingsEvents(root, api, {
         onSync: syncSettingsUi,
+        syncToken: () => _syncSeq,
         onOpenManager: (fid, o = {}) => navigate(Object.assign({}, o, fid ? { charId: fid } : {})),
         onJump: spec => navigate(parseJump(spec)),
         onRedraw: draw,
         onAutosDraw: () => { const el = root.querySelector('#phx-autos'); if (el) el.innerHTML = autosHtml(api); },
         onEventsRedraw: () => { if (sub === 'events' && typeof plotUi.redrawEvents === 'function') plotUi.redrawEvents(); },
         onOverrideClear: refreshStudiosOnOverrideClear,
+        onPhoneLookChange: refreshStudiosThemePreview,
     });
 
     root.addEventListener('input', e => {
@@ -933,6 +1002,21 @@ export async function openManager(focusId, opts = {}) {
             if (!alive()) return;
             if (pk === 'refresh') { draw(); refreshBadges(); }
             else if (pk) { pc0.locked = true; pinDiff(pc0, snap0); save(); if (pk === 'redraw') draw(); }
+            return;
+        }
+        const plClick = t.closest('[data-phonelook]');
+        if (plClick && t.closest('[data-pl-treset],[data-pl-unblock],[data-pl-act]')) {
+            const origSel = sel;
+            if (sub !== 'cast' || !origSel || !hasOwn(M.mem.cast, origSel) || !M.mem.cast[origSel] || plClick.dataset.phonelook !== origSel) return;
+            const plAlive = () => alive() && hasOwn(M.mem.cast, origSel) && !!M.mem.cast[origSel];
+            const changed = await handlePhoneLookClick(t, origSel, api, {
+                alive: plAlive,
+                onOpenThemeStudio: oid => navigate({ hub: 'apps', sub: 'themes', themeScope: 'phone', themeOwner: oid }),
+            });
+            if (plAlive() && changed) {
+                if (sub === 'cast' && sel === origSel && charTab === 'phone') draw();
+                refreshBadges();
+            }
             return;
         }
         const up = t.closest('[data-up]');
@@ -1314,6 +1398,18 @@ export async function openManager(focusId, opts = {}) {
         if (t.dataset.cset || t.dataset.cbset) { if (canonChange(t, api)) draw(); return; }
         if (npcChange(t, api)) { draw(); return; }
         if (t.dataset.inst !== undefined && sel) { api.setAppInstalled(t.dataset.inst, sel, t.checked); draw(); return; }
+        const plChange = t.closest ? t.closest('[data-phonelook]') : null;
+        if (plChange) {
+            const origSel = sel;
+            if (sub !== 'cast' || !origSel || !hasOwn(M.mem.cast, origSel) || !M.mem.cast[origSel] || plChange.dataset.phonelook !== origSel) return;
+            const plAlive = () => alive() && hasOwn(M.mem.cast, origSel) && !!M.mem.cast[origSel];
+            const res = await handlePhoneLookChange(t, origSel, api, { alive: plAlive });
+            if (plAlive() && res) {
+                if ((res === true || res.redraw) && sub === 'cast' && sel === origSel && charTab === 'phone') draw();
+                refreshBadges();
+            }
+            return;
+        }
 
         const c = sub === 'cast' && sel && hasOwn(M.mem.cast, sel) ? M.mem.cast[sel] : null;
         if (!c) return;
@@ -1362,6 +1458,11 @@ export async function openManager(focusId, opts = {}) {
         if (!t || !t.dataset || t.type !== 'number' || !hasChatNow()) return;
         if (t.dataset.cset === 'tokens') { canonFocusOut(t, api); return; }
         if (sub !== 'cast') return;
+        if (t.dataset.plDev && sel && hasOwn(M.mem.cast, sel) && M.mem.cast[sel]) {
+            const pl = t.closest ? t.closest('[data-phonelook]') : null;
+            if (!pl || pl.dataset.phonelook === sel) handlePhoneLookFocusOut(t, sel, api);
+            return;
+        }
         if (t.dataset.o === undefined && t.dataset.mem === undefined && t.dataset.my === undefined) return;
         if (!(t.validity && t.validity.badInput) && String(t.value ?? '').trim() !== '' && Number.isFinite(Number(t.value))) return;
         const c = sel && hasOwn(M.mem.cast, sel) ? M.mem.cast[sel] : null;
@@ -1381,19 +1482,41 @@ export async function openManager(focusId, opts = {}) {
         root, navigate, draw,
         cleanupHost: () => { runHostCleanup(); clearChatDirty(); },
         checkChat: () => {
-            if ((M && M.mem) !== lastChatMem || api.state.chatEpoch !== lastChatEpoch) {
+            const curMem = M && M.mem;
+            if (curMem !== lastChatMem || api.state.chatEpoch !== lastChatEpoch) {
+                const hadChat = !!lastChatMem;
+                const hasChat = !!curMem;
                 runHostCleanup();
                 clearChatDirty();
                 plotUi.amxState = null;
                 plotUi.homeThemeTarget = null;
+                plotUi.themeOwner = null;
+                if (plotUi.themeScope === 'phone' || (!curMem && plotUi.themeScope === 'chat')) plotUi.themeScope = null;
                 pruneAssistUndo(root);
                 const uSlot = root.querySelector('[data-st-aiundo]');
                 if (uSlot) uSlot.innerHTML = renderUndoBarHtml(api, { dkey: 'st-ai-undo', compact: true });
+                if (!closed && hub === 'settings' && sub === 'display' && hadChat !== hasChat) draw();
             }
+        },
+        refreshThemePreview: () => {
+            if (closed || !themeCtrl || typeof themeCtrl.refreshPreview !== 'function') return;
+            lastPreviewLook = snapPhoneLook();
+            themeCtrl.refreshPreview();
+        },
+        syncPhoneLook: () => {
+            if (closed || !themeCtrl || typeof themeCtrl.refreshPreview !== 'function') return;
+            const cur = snapPhoneLook();
+            if (cur === lastPreviewLook) return;
+            lastPreviewLook = cur;
+            themeCtrl.refreshPreview();
         },
         onOverrideClear: () => {
             if (sub === 'costs' && typeof plotUi.redrawCosts === 'function') plotUi.redrawCosts();
             else if (sub === 'apps' && typeof plotUi.refreshAppsRouting === 'function') plotUi.refreshAppsRouting();
+            else if (sub === 'themes') {
+                const hSlot = root.querySelector('[data-hometheme-est]');
+                if (hSlot) hSlot.innerHTML = estBadge(api, 'suggest');
+            }
         },
     };
     const unbindAiUndo = bindUndoBar(root, api, {

@@ -7,6 +7,8 @@ import { STYLE_DIALS } from './style.js';
 import { NPC_DEFAULTS } from './npcs.js';
 import { AI_TIERS, defaultTierConfig, resolveAiRoute } from './budget.js';
 import { DEFAULT_APP_LIMITS, APP_LIMIT_BOUNDS, normalizeAllowedFlags, appSourceIdOf, isSubscriptionCadence } from './app-bridge.js';
+import { DEFAULT_PHONE_LOOK } from './phone-theme.js';
+import { POP_MODES, parseShortcut } from './phone-shell.js';
 import { estBadge, estTitle } from './ui-budget.js';
 import { tip, advGroup, setAdvBadge, resetBtn, getByPath, setByPath, countChanged, valuesEqual } from './ui-helpers.js';
 import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump, redactForAuthor, redactPathForAuthor, hiddenMysteryIds, recoveredBackupBannerHtml } from './ui-studio.js';
@@ -33,6 +35,47 @@ const APP_LIMIT_PATHS = [
     'apps.allowedFlags',
 ];
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+const POP_MODE_LABELS = Object.freeze({
+    float: 'Floating window',
+    compact: 'Compact (minimal chrome)',
+    docked: 'Docked (side panel)',
+});
+function shortcutStatus(raw, api) {
+    const s = String(raw ?? '').trim();
+    if (!s) return { state: 'empty', text: 'Off (no shortcut)', parsed: null };
+    const fn = (api && typeof api.parseShortcut === 'function') ? api.parseShortcut : parseShortcut;
+    let parsed = null;
+    try { parsed = fn(s); } catch (_e) { parsed = null; }
+    if (parsed && parsed.label) return { state: 'valid', text: `✓ Active: ${parsed.label}`, parsed };
+    return { state: 'invalid', text: '⚠ Use Ctrl/Alt/Meta + key or F1–F24 (e.g. Alt+P).', parsed: null };
+}
+function syncShortcutHints(wrap, api, { pendingEl = null } = {}) {
+    if (!wrap || typeof wrap.querySelectorAll !== 'function') return;
+    let saved = '';
+    if (api && typeof api.S === 'function') {
+        try { saved = String(getByPath(api.S(), 'phoneLook.shortcut') ?? '').trim(); } catch (_e) { saved = ''; }
+    }
+    wrap.querySelectorAll('input[data-s="phoneLook.shortcut"]').forEach(inp => {
+        const st = shortcutStatus(inp.value, api);
+        if (typeof inp.setAttribute === 'function') inp.setAttribute('aria-invalid', st.state === 'invalid' ? 'true' : 'false');
+        const fldEl = typeof inp.closest === 'function' ? inp.closest('.phx-fld') : null;
+        const hint = fldEl && typeof fldEl.querySelector === 'function' ? fldEl.querySelector('[data-shortcut-hint]') : null;
+        if (hint) {
+            let text = st.text;
+            if (st.state === 'invalid' && saved) {
+                text = `${st.text} (Still active: ${saved}.)`;
+            } else if (st.state === 'valid' && pendingEl === inp) {
+                const lbl = String(st.parsed.label || '').trim();
+                const cand = (lbl && shortcutStatus(lbl, api).state === 'valid') ? lbl : String(inp.value ?? '').trim();
+                if (cand !== saved) text = `✓ Valid: ${cand} (saves on blur/Enter)`;
+            }
+            hint.textContent = text;
+            if (typeof hint.setAttribute === 'function') hint.setAttribute('data-shortcut-state', st.state);
+            else if (hint.dataset) hint.dataset.shortcutState = st.state;
+            hint.className = st.state === 'invalid' ? 'phx-warn' : (st.state === 'valid' ? 'phx-ok' : 'phx-dim');
+        }
+    });
+}
 function profilePathOf(kind) {
     const k = String(kind || '').trim();
     if (k === 'ai') return 'ai.profileId';
@@ -262,6 +305,12 @@ export function weatherSettingsHtml(s, api, { simple = false, openMap = null, ha
 
 export function displaySettingsHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '' } = {}) {
     const D = defsOf(api); const pfx = 'phx-s' + idSuffix; const pl = s.phoneLook || {}; const nf = s.notifications || {}; const sa = nf.sharedApps || {};
+    const popMode = POP_MODES.includes(pl.popMode) ? pl.popMode : (DEFAULT_PHONE_LOOK.popMode || 'float');
+    const scVal = String(pl.shortcut ?? '');
+    const scSt = shortcutStatus(scVal, api);
+    const scId = fldId(pfx, 'phoneLook.shortcut');
+    const scHintId = `${scId}-hint`;
+    const scCls = scSt.state === 'invalid' ? 'phx-warn' : (scSt.state === 'valid' ? 'phx-ok' : 'phx-dim');
     const notifPaths = SHARED_READ_KEYS;
     const advPaths = ['autoWeather', 'autoHackFx', 'inlineLast', 'phoneLinesVisible', 'flavorChats', 'readReceipts', 'historyLines'];
     return `<div data-settings-pane="display">
@@ -272,13 +321,18 @@ export function displaySettingsHtml(s, api, { simple = false, openMap = null, ha
         ${chk(`<input type="checkbox" data-s="autoPopout" ${s.autoPopout ? 'checked' : ''}>`, 'Pop the phone out on new phone events', rst('autoPopout'))}
         ${chk(`<input type="checkbox" data-s="liveReveal" ${s.liveReveal ? 'checked' : ''}>`, 'Live delivery (texts arrive one by one)', rst('liveReveal'))}
         ${chk(`<input type="checkbox" data-s="fx" ${s.fx ? 'checked' : ''}>`, 'Screen effects (rain, cracks, glitch, buzz)', rst('fx'))}
+        ${chk(`<input type="checkbox" data-s="phoneLook.sounds" ${pl.sounds ? 'checked' : ''}>`, 'Phone UI sounds', `${tip('Plays subtle synthesized Web Audio tones for phone alerts and taps (off by default, no external audio files).')} ${rst('phoneLook.sounds')}`)}
+        ${chk(`<input type="checkbox" data-s="phoneLook.externalFonts" ${pl.externalFonts ? 'checked' : ''}>`, 'Allow external web fonts in themes', `${tip('Off by default for privacy and offline use. When off, themes use local and system font stacks only.')} ${rst('phoneLook.externalFonts')}`)}
         ${fld(pfx, 'dateStamps', 'Date stamps between messages', `<select class="text_pole" data-s="dateStamps">${opt('both', s.dateStamps, 'Story day and date (Day 3 · Fri, Mar 6)')}${opt('day', s.dateStamps, 'Story day only (Day 3)')}${opt('date', s.dateStamps, 'Date only (when given)')}${opt('off', s.dateStamps, 'Off')}</select>`, rst('dateStamps'))}
         ${fld(pfx, 'defaultPov', 'Default phone (POV)', `<input class="text_pole" data-s="defaultPov" placeholder="auto" value="${esc(s.defaultPov || '')}">`, rst('defaultPov'))}
         ${fld(pfx, 'phoneLook.textSize', 'Phone text size <small>(1 = original)</small>', `<input class="text_pole" type="number" min="0.8" max="1.8" step="0.05" data-s="phoneLook.textSize" value="${esc(pl.textSize ?? 1.15)}">`, rst('phoneLook.textSize'))}
         ${fld(pfx, 'phoneLook.frost', 'Bubble frost <small>(0 clear – 0.9 solid)</small>', `<input class="text_pole" type="number" min="0" max="0.9" step="0.05" data-s="phoneLook.frost" value="${esc(pl.frost ?? 0.55)}">`, rst('phoneLook.frost'))}
+        ${fld(pfx, 'phoneLook.popMode', 'Pop-out layout mode', `<select class="text_pole" data-s="phoneLook.popMode">${POP_MODES.map(pm => opt(pm, popMode, POP_MODE_LABELS[pm] || pm)).join('')}</select>`, rst('phoneLook.popMode'))}
+        <div class="phx-fld"><div class="phx-fld-head"><label for="${esc(scId)}">Pop-out keyboard shortcut</label> ${tip('Toggle the pop-out phone with Ctrl/Alt/Meta + key or F1–F24 (e.g. Alt+P). Ignored while typing in inputs.')} ${rst('phoneLook.shortcut')}</div><div class="phx-row"><input class="text_pole" type="text" id="${esc(scId)}" name="shortcut" data-s="phoneLook.shortcut" data-no-assist="1" maxlength="40" autocomplete="off" placeholder="e.g. Alt+P (blank = off)" value="${esc(scVal)}" aria-invalid="${scSt.state === 'invalid' ? 'true' : 'false'}" aria-describedby="${esc(scHintId)}"><button type="button" class="menu_button phx-mini" data-ui="clearshortcut">Clear</button></div><small id="${esc(scHintId)}" class="${scCls}" data-shortcut-hint data-shortcut-state="${esc(scSt.state)}" aria-live="polite">${esc(scSt.text)}</small></div>
         ${fld(pfx, 'fillerMode', 'Older chats on each phone', `<select class="text_pole" data-s="fillerMode">${opt('ai', s.fillerMode || 'ai', '✨ Written per character by the phone AI (one call per phone)')}${opt('canned', s.fillerMode || 'ai', 'Quick generic lines (no AI)')}${opt('off', s.fillerMode || 'ai', 'None')}</select>`, `${tip('Generates ambient prior chat history for a phone.', { cost: 'AI mode: 1 call per phone; Canned/None: 0 tokens' })} ${rst('fillerMode')}`, { cls: 'phx-span2' })}
       </div>
       <div class="phx-row" style="margin:6px 0">
+        ${hasChat ? '<button type="button" class="menu_button phx-mini" data-jump="apps:themes">🖌 Open Theme Studio</button>' : ''}
         <button type="button" class="menu_button phx-mini" data-ui="homereset" ${hasChat ? '' : 'disabled title="Open a chat first"'}>🏠 Reset home screen folders</button>
       </div>
       ${advGroup('display-notif', '🔔 Notifications & shared read-state', `
@@ -303,6 +357,7 @@ export function displaySettingsHtml(s, api, { simple = false, openMap = null, ha
         <small>Buttons under the pop-out phone. One per line: <code>label | what should happen</code>. <code>{{pov}}</code> = whose phone is open.</small>
         <textarea class="text_pole" rows="6" data-ui="actions">${esc((s.actions || []).map(a => a.label + ' | ' + a.prompt).join('\n'))}</textarea>
       `, { changed: countChanged(s, D, ['actions']), openMap, simple })}
+      ${!hasChat ? `<h4>🖌 Global &amp; Card Theme Studio</h4><details class="phx-sec" data-dkey="display-theme-studio" open><summary><b>Theme Studio</b> <small>Global &amp; active card/group themes</small></summary><div data-plot-host data-theme-studio-host></div></details>` : ''}
     </div>`;
 }
 
@@ -642,19 +697,6 @@ export function picturesSettingsHtml(s, api, { simple = false, openMap = null, h
     </div>`;
 }
 
-export function themeStudioSlotHtml() {
-    return `<div class="phx-sec">
-      <h3>🖌 Theme Studio &amp; Base App Customizer <span class="phx-badge phx-badge-est">Planned · Phase 6A</span></h3>
-      <p><small>Full phone OS themes, per-card theme scope (<code>All chats</code> / <code>This card</code> / <code>This chat</code>), and base-app layout customization are scheduled for Phase 6A. Today you can customize app names, icons, colors, text size, bubble frost, and per-phone wallpapers/bubbles below:</small></p>
-      <div class="phx-row">
-        <button type="button" class="menu_button" data-jump="apps:apps:__design">🎨 World Design Brief</button>
-        <button type="button" class="menu_button" data-jump="apps:apps:__home">🏠 Home screen: names &amp; icons</button>
-        <button type="button" class="menu_button" data-jump="settings:display">📱 Text size, frost &amp; FX</button>
-        <button type="button" class="menu_button" data-jump="cast:cast">👤 Per-phone wallpapers &amp; bubbles</button>
-      </div>
-    </div>`;
-}
-
 /* ------------------------------------------------------------------ sync & binding */
 export function showSrcIn(wrap, api) {
     if (!wrap || !api || typeof wrap.querySelectorAll !== 'function') return;
@@ -802,7 +844,11 @@ export function syncSettingsContainer(wrap, api) {
     wrap.querySelectorAll('[data-s]').forEach(el => {
         const v = getByPath(s, el.dataset.s);
         if (el.type === 'checkbox') el.checked = !!v;
-        else if (ae !== el) el.value = (el.dataset.sList === 'flags' && Array.isArray(v)) ? v.join(', ') : (v ?? '');
+        else if (ae !== el) {
+            if (el.dataset.sList === 'flags' && Array.isArray(v)) el.value = v.join(', ');
+            else if (el.dataset.s === 'phoneLook.popMode') el.value = POP_MODES.includes(v) ? v : (DEFAULT_PHONE_LOOK.popMode || 'float');
+            else el.value = v ?? '';
+        }
     });
     wrap.querySelectorAll('[data-path]').forEach(el => {
         if (ae !== el) el.value = (s.paths && Object.prototype.hasOwnProperty.call(s.paths, el.dataset.path) ? s.paths[el.dataset.path] : '') ?? '';
@@ -857,6 +903,7 @@ export function syncSettingsContainer(wrap, api) {
     wrap.querySelectorAll('[data-inbox-badge]').forEach(el => { el.textContent = ix ? String(ix) : ''; el.hidden = !ix; });
     const suPend = setupPendingOf(api);
     wrap.querySelectorAll('[data-setup-btn]').forEach(el => { el.hidden = !suPend; });
+    syncShortcutHints(wrap, api);
     refreshAdvBadgesIn(wrap, api, s);
     showSrcIn(wrap, api);
     markOverridesIn(wrap, api);
@@ -913,7 +960,7 @@ export function bindProfileDropdowns(wrap, api, { onSync = null } = {}) {
     wrap.querySelectorAll('[data-profile-sel]').forEach(el => bindOne(el, el.dataset && el.dataset.profileSel));
 }
 
-export function applySettingSideEffects(key, api, wrap) {
+export function applySettingSideEffects(key, api, wrap, { onPhoneLookChange = null } = {}) {
     const s = api.S();
     if (key === 'ai.source' || /^vision\./.test(key)) showSrcIn(wrap, api);
     if (/^style\./.test(key)) styleNoteIn(wrap, api);
@@ -955,7 +1002,12 @@ export function applySettingSideEffects(key, api, wrap) {
         }
         api.runWeather(true); api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout();
     }
-    if (/^phoneLook\./.test(key)) { api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); }
+    if (key === 'phoneLook.shortcut') { syncShortcutHints(wrap, api); }
+    else if (key === 'phoneLook.popMode') { api.refreshPopout(); api.placePopout?.(); }
+    else if (/^phoneLook\./.test(key)) {
+        api.rebuildEngine(); api.decorateAll(); api.refreshPopout();
+        if (typeof onPhoneLookChange === 'function') onPhoneLookChange(key);
+    }
     if (/^(phoneLinesVisible|historyLines|readReceipts|dateStamps|liveReveal|autoWeather|autoHackFx|flavorChats|fillerMode|imgBase|inline|showChip|inlineLast|enabled|narrator\.legacyTags|photos\.rollLibrary)$/.test(key)) {
         api.rebuildEngine(); api.decorateAll(); api.refreshPopout();
     }
@@ -968,8 +1020,14 @@ export function applySettingSideEffects(key, api, wrap) {
  * Bind single-fire settings, scope, reset (`data-sreset`), and automation-runner
  * handlers on either the Thin Drawer or the Studio root.
  */
-export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager = () => {}, onJump = null, onRedraw = null, onAutosDraw = null, onEventsRedraw = null, onOverrideClear = null } = {}) {
+export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = null, onOpenManager = () => {}, onJump = null, onRedraw = null, onAutosDraw = null, onEventsRedraw = null, onOverrideClear = null, onPhoneLookChange = null } = {}) {
     if (!wrap || typeof wrap.addEventListener !== 'function') return;
+    const fxOpts = { onPhoneLookChange };
+    const runSetPopMode = mode => {
+        const before = typeof syncToken === 'function' ? syncToken() : null;
+        api.setPopMode(mode);
+        if (before === null || syncToken() === before) onSync();
+    };
     const jump = spec => {
         if (typeof onJump === 'function') onJump(spec);
         else onOpenManager(null, parseJump(spec));
@@ -1000,13 +1058,54 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             const key = t.dataset.s;
             const cur = getByPath(s, key);
             const def = getByPath(defsOf(api), key);
+            if (key === 'phoneLook.shortcut') {
+                if (!fromChange) {
+                    syncShortcutHints(wrap, api, { pendingEl: t });
+                    return true;
+                }
+                const st = shortcutStatus(t.value, api);
+                if (st.state === 'invalid') {
+                    syncShortcutHints(wrap, api);
+                    return true;
+                }
+                let next = '';
+                if (st.state === 'valid') {
+                    const lbl = String(st.parsed.label || '').trim();
+                    next = (lbl && shortcutStatus(lbl, api).state === 'valid') ? lbl : String(t.value ?? '').trim();
+                }
+                t.value = next;
+                syncShortcutHints(wrap, api);
+                if (String(cur ?? '') === next) return true;
+                if (!setByPath(s, key, next)) return true;
+                api.saveSettings();
+                applySettingSideEffects(key, api, wrap, fxOpts);
+                onSync();
+                return true;
+            }
+            if (key === 'phoneLook.popMode') {
+                const next = String(t.value || '').trim().toLowerCase();
+                if (!POP_MODES.includes(next)) {
+                    if (fromChange) t.value = POP_MODES.includes(cur) ? cur : (DEFAULT_PHONE_LOOK.popMode || 'float');
+                    return true;
+                }
+                if (Object.is(cur, next)) return true;
+                if (typeof api.setPopMode === 'function') {
+                    runSetPopMode(next);
+                    return true;
+                }
+                if (!setByPath(s, key, next)) return true;
+                api.saveSettings();
+                applySettingSideEffects(key, api, wrap, fxOpts);
+                onSync();
+                return true;
+            }
             if (t.dataset.sList === 'flags') {
                 const v = normalizeAllowedFlags(String(t.value || '').split(',').map(x => x.trim()).filter(Boolean));
                 if (fromChange) t.value = v.join(', ');
                 if (valuesEqual(Array.isArray(cur) ? cur : [], v)) return true;
                 if (!setByPath(s, key, v)) return true;
                 api.saveSettings();
-                applySettingSideEffects(key, api, wrap);
+                applySettingSideEffects(key, api, wrap, fxOpts);
                 onSync();
                 return true;
             }
@@ -1036,7 +1135,7 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             if (Object.is(cur, v)) return true; // skip duplicate commit (e.g. change after input)
             if (!setByPath(s, key, v)) return true;
             api.saveSettings();
-            applySettingSideEffects(key, api, wrap);
+            applySettingSideEffects(key, api, wrap, fxOpts);
             onSync();
             return true;
         }
@@ -1124,6 +1223,8 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             onSync();
             if (typeof onOverrideClear === 'function') onOverrideClear(key);
             api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
+            if (key === 'phoneLook.popMode' || key === 'phoneLook') api.placePopout?.();
+            if (/^phoneLook(\.|$)/.test(key) && key !== 'phoneLook.shortcut' && key !== 'phoneLook.popMode' && typeof onPhoneLookChange === 'function') onPhoneLookChange(key);
             if (api.redrawBudget) api.redrawBudget();
             return;
         }
@@ -1135,12 +1236,14 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             if (def === undefined && k.startsWith('npcs.')) def = getByPath(NPC_DEFAULTS, k.slice(5));
             if (def === undefined && k.startsWith('apps.limits.')) def = getByPath(DEFAULT_APP_LIMITS, k.slice(12));
             if (def === undefined && k === 'apps.allowedFlags') def = [];
+            if (def === undefined && k.startsWith('phoneLook.')) def = getByPath(DEFAULT_PHONE_LOOK, k.slice(10));
             if (def === undefined) return;
             const copy = def && typeof def === 'object' ? JSON.parse(JSON.stringify(def)) : def;
             const hasChat = !!(api.state && api.state.memory && api.state.memory.mem);
             const inChatScope = hasChat && api.state.settingsScope === 'chat' && typeof api.ovClear === 'function';
             const raw = inChatScope && typeof api.rawSettings === 'function' ? api.rawSettings() : null;
             const gVal = raw ? getByPath(raw, k) : undefined;
+            let usedSetPopMode = false;
             if (inChatScope && (gVal === undefined || valuesEqual(gVal, def))) {
                 api.ovClear(k.split('.'));
                 if (k === 'feeds.schedule.news.mode' || k === 'feeds.schedule.forum.mode') {
@@ -1148,12 +1251,20 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
                     const gLegacy = raw ? getByPath(raw, `feeds.${legacyKey}`) : undefined;
                     if (gLegacy === undefined || gLegacy === (def === 'day')) api.ovClear(['feeds', legacyKey]);
                 }
+            } else if (k === 'phoneLook.popMode' && typeof api.setPopMode === 'function') {
+                runSetPopMode(copy);
+                usedSetPopMode = true;
             } else {
                 setByPath(api.S(), k, copy);
                 api.saveSettings();
             }
-            applySettingSideEffects(k, api, wrap);
-            onSync();
+            if (k === 'phoneLook.shortcut') {
+                wrap.querySelectorAll('input[data-s="phoneLook.shortcut"]').forEach(el => { el.value = String(copy ?? ''); });
+            }
+            if (!usedSetPopMode) {
+                applySettingSideEffects(k, api, wrap, fxOpts);
+                onSync();
+            }
             toastr.info('Restored the default.', 'Phone Sim');
             return;
         }
@@ -1220,6 +1331,10 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             if (!(await confirmDialog(`Clear all ${n} chat-only setting override${n === 1 ? '' : 's'} and return to the all-chats values?`))) return;
             if (api.state.chatEpoch !== epoch || M.mem !== m0) return;
             const beforeShared = SHARED_READ_KEYS.map(k => [k, !!getByPath(api.S(), k)]);
+            const prevPopMode = getByPath(api.S(), 'phoneLook.popMode');
+            const ovPl = m0.settingsOverride && m0.settingsOverride.phoneLook;
+            const hadPopModeOv = !!(ovPl && hasOwn(ovPl, 'popMode'));
+            const hadPhoneLookOv = !!(ovPl && typeof ovPl === 'object');
             api.ovClear([]);
             if (typeof api.syncSharedReadToggle === 'function') {
                 for (const [k, prev] of beforeShared) {
@@ -1233,8 +1348,31 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager
             onSync();
             if (typeof onOverrideClear === 'function') onOverrideClear('');
             api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
+            if (hadPopModeOv || prevPopMode !== getByPath(api.S(), 'phoneLook.popMode')) api.placePopout?.();
+            if (hadPhoneLookOv && typeof onPhoneLookChange === 'function') onPhoneLookChange('');
             if (api.redrawBudget) api.redrawBudget();
             toastr.info('This chat uses the all-chats settings again.', 'Phone Sim');
+            return;
+        }
+        if (u === 'clearshortcut') {
+            const hasChat = !!(api.state && api.state.memory && api.state.memory.mem);
+            const inChatScope = hasChat && api.state.settingsScope === 'chat' && typeof api.ovClear === 'function';
+            const raw = inChatScope && typeof api.rawSettings === 'function' ? api.rawSettings() : null;
+            const gVal = raw ? getByPath(raw, 'phoneLook.shortcut') : undefined;
+            const curVal = String(getByPath(api.S(), 'phoneLook.shortcut') ?? '');
+            let changed = false;
+            if (inChatScope && (gVal === undefined || String(gVal || '') === '')) {
+                const ovObj = api.state.memory.mem.settingsOverride;
+                const hasOv = !!(ovObj && ovObj.phoneLook && hasOwn(ovObj.phoneLook, 'shortcut'));
+                if (hasOv || curVal !== '') { api.ovClear(['phoneLook', 'shortcut']); changed = true; }
+            } else if (curVal !== '') {
+                setByPath(api.S(), 'phoneLook.shortcut', '');
+                api.saveSettings();
+                changed = true;
+            }
+            wrap.querySelectorAll('input[data-s="phoneLook.shortcut"]').forEach(el => { el.value = ''; });
+            syncShortcutHints(wrap, api);
+            if (changed) onSync();
             return;
         }
         if (u === 'stylerec') {

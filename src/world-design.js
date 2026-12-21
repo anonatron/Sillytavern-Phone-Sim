@@ -173,7 +173,7 @@ function sliceSafe(str, maxLen) {
 }
 
 let _graphemeSeg;
-function sliceGraphemes(str, max) {
+export function sliceGraphemes(str, max) {
     const s = String(str == null ? '' : str);
     const lim = Math.max(0, Math.floor(max));
     if (!s || !lim) return '';

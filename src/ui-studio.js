@@ -74,7 +74,7 @@ export const STUDIO_HUBS = [
         subs: [
             { id: 'apps', label: '📲 Apps' },
             { id: 'images', label: '🎨 Pictures' },
-            { id: 'themes', label: '🖌 Theme Studio', badge: 'soon' },
+            { id: 'themes', label: '🖌 Theme Studio' },
         ],
     },
     {
@@ -199,12 +199,19 @@ export function resolveRoute(opts = {}, { hasChat = true, focusId = null } = {})
     if (o.arcSub) out.arcSub = o.arcSub;
     if (o.picView) out.picView = o.picView;
     if (o.dkey) out.dkey = o.dkey;
+    if (typeof o.app === 'string' && o.app) out.app = o.app;
+    if (typeof o.themeScope === 'string' && o.themeScope) out.themeScope = o.themeScope;
+    if (typeof o.themeOwner === 'string' && o.themeOwner) out.themeOwner = o.themeOwner;
 
     if (!hasChat) {
         const h = HUB_BY_ID[out.hub];
         if (!h || h.chatOnly) {
             let fallbackSub = 'costs';
-            if ((out.hub === 'apps' && (out.sub === 'images' || out.sub === 'apps'))
+            let fallbackDkey = out.dkey;
+            if (out.hub === 'apps' && (out.sub === 'themes' || (out.sub === 'apps' && out.app === '__home'))) {
+                fallbackSub = 'display';
+                if (!fallbackDkey) fallbackDkey = 'display-theme-studio';
+            } else if ((out.hub === 'apps' && (out.sub === 'images' || out.sub === 'apps'))
                 || (out.hub === 'plot' && out.sub === 'events')
                 || (out.hub === 'continuity' && out.sub === 'memories')) {
                 fallbackSub = 'api';
@@ -213,9 +220,12 @@ export function resolveRoute(opts = {}, { hasChat = true, focusId = null } = {})
                 fallbackSub = 'style';
             }
             const next = { hub: 'settings', sub: fallbackSub, costSub: out.costSub, redirected: true };
-            if (out.dkey) next.dkey = out.dkey;
+            if (fallbackDkey) next.dkey = fallbackDkey;
+            if (out.themeScope === 'global' || out.themeScope === 'card') next.themeScope = out.themeScope;
             out = next;
         }
+        delete out.themeOwner;
+        if (out.themeScope !== 'global' && out.themeScope !== 'card') delete out.themeScope;
     }
     return out;
 }
@@ -538,6 +548,11 @@ export const SETTINGS_CATALOG = [
     cat('dateStamps', 'Date stamps between messages', 'settings', 'display', 'Story day and date, day only, date only, or off'),
     cat('phoneLook.textSize', 'Phone text size', 'settings', 'display', 'Scale factor for phone text (0.8 to 1.8; 1 = original)'),
     cat('phoneLook.frost', 'Bubble frost', 'settings', 'display', 'Opacity of frosted message bubbles (0 = clear glass, 0.9 = nearly solid)'),
+    cat('phoneLook.externalFonts', 'Allow external web fonts', 'settings', 'display', 'Opt in to loading external web fonts for phone themes (off by default for privacy and offline safety)', 'When off, themes use local/system font stacks only.', { globalSub: 'display' }),
+    cat('phoneLook.sounds', 'Phone UI sounds', 'settings', 'display', 'Play subtle synthesized Web Audio notification and tap tones (off by default)', 'Zero network requests or audio files; respects Do Not Disturb.', { globalSub: 'display' }),
+    cat('phoneLook.popMode', 'Pop-out phone layout mode', 'settings', 'display', 'Floating window, compact minimal chrome, or docked side panel', '', { globalSub: 'display' }),
+    cat('phoneLook.shortcut', 'Pop-out keyboard shortcut', 'settings', 'display', 'Global hotkey to toggle the pop-out phone (e.g. Alt+P or F9; blank = off)', 'Requires Ctrl, Alt, or Meta plus a key, or F1–F24.', { globalSub: 'display' }),
+    cat('', 'Theme Studio', 'apps', 'themes', '4-tier phone themes (Global, card/group, chat, phone), era/genre packs, app skins, palette, fonts, terms, custom CSS, and live preview', 'Zero AI tokens for packs, manual edits, and live preview.', { globalSub: 'display', selector: '[data-theme-studio], [data-theme-studio-host]' }),
     cat('fx', 'Screen effects', 'settings', 'display', 'Rain, cracks, glitch, overlays, and buzz'),
     cat('inline', 'Inline phones in chat', 'settings', 'display', 'Show phones inside chat messages'),
     cat('showChip', 'Show card above each phone', 'settings', 'display', 'Display the compact 📱 summary chip above inline phones'),
@@ -708,7 +723,7 @@ export function searchStudio(query, api, { hasChat = null, limit = 24 } = {}) {
                 kind: 'setting', icon: '⚙', label: it.label,
                 meta: `${sb ? sb.label : sub}${it.path ? ' · ' + it.path : ''}`,
                 hub, sub, path: it.path || '', selector: it.selector || (it.path ? `[data-s="${it.path}"]` : ''),
-            }, it.costSub ? { costSub: it.costSub } : {}, it.picView ? { picView: it.picView } : {}));
+            }, it.costSub ? { costSub: it.costSub } : {}, it.picView ? { picView: it.picView } : {}, it.app ? { app: it.app } : {}));
         }
     }
 
@@ -811,8 +826,8 @@ export function searchStudio(query, api, { hasChat = null, limit = 24 } = {}) {
         }
 
         // 6. Apps
-        push(scoreMatch(tokens, 'Home screen: names & icons', 'app skins rename theme'), {
-            kind: 'app', icon: '🏠', label: 'Home screen: names & icons', meta: 'Apps', hub: 'apps', sub: 'apps', app: '__home',
+        push(scoreMatch(tokens, 'Home & Look', 'home screen names & icons app skins rename theme theme studio'), {
+            kind: 'app', icon: '🏠', label: 'Home & Look', meta: 'Apps', hub: 'apps', sub: 'apps', app: '__home',
         });
         push(scoreMatch(tokens, 'World Design Brief', 'palette motif fonts tokens aesthetic texture theme apps'), {
             kind: 'app', icon: '🎨', label: 'World Design Brief', meta: 'Apps', hub: 'apps', sub: 'apps', app: '__design',

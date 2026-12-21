@@ -18,6 +18,66 @@ export function iframeMain() {
   const post = (action, data) => { try { parent.postMessage(Object.assign({ phx: action, frameId: PHX.id, owner: ownerKey, ckey: frame.dataset.ckey }, data || {}), '*'); } catch (e) {} };
   const toast = t => { let el = $('.qt-toast'); if (!el) { el = document.createElement('div'); el.className = 'qt-toast'; $('.qt-phone-shell').appendChild(el); } el.textContent = t; el.classList.add('is-on'); clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove('is-on'), 1800); };
   const escH = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const hash32 = str => { const s = String(str || ''); let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0; } return ('00000000' + h.toString(16)).slice(-8); };
+  // Hide broken custom icon / widget images so the emoji fallback shows (no inline onerror).
+  const hideBrokenImg = t => {
+    if (!t || !t.dataset) return;
+    if (t.dataset.iconImg || t.dataset.fallbackHide) {
+      if (t.style) t.style.display = 'none';
+      t.hidden = true;
+      if (typeof t.setAttribute === 'function') t.setAttribute('hidden', '');
+    }
+  };
+  document.addEventListener('error', ev => hideBrokenImg(ev && ev.target), true);
+  $$('img[data-icon-img],img[data-fallback-hide]').forEach(im => {
+    if (im && im.complete === true && im.naturalWidth === 0) hideBrokenImg(im);
+  });
+  // Optional zero-asset Web Audio micro-sounds (default OFF; gated on sounds === true, !dnd, user gesture, AudioContext).
+  let soundsOn = PHX.sounds === true || frame.dataset.sounds === '1';
+  let hadGesture = false;
+  let audioCtx = null;
+  const markGesture = ev => { if (!ev || ev.isTrusted === false) return; hadGesture = true; };
+  ['pointerdown', 'keydown', 'click'].forEach(tp => document.addEventListener(tp, markGesture, true));
+  const TONES = {
+    tap: [[520, 0.028, 'triangle', 0.025]],
+    send: [[440, 0.05, 'sine', 0.035], [660, 0.07, 'sine', 0.03]],
+    receive: [[620, 0.06, 'sine', 0.035], [480, 0.08, 'sine', 0.03]],
+    lock: [[320, 0.05, 'triangle', 0.03], [220, 0.06, 'triangle', 0.025]],
+    notify: [[587, 0.07, 'sine', 0.035], [880, 0.09, 'sine', 0.03]],
+  };
+  const playSound = kind => {
+    if (soundsOn !== true || frame.dataset.dnd === '1' || !hadGesture) return;
+    try {
+      const AC = (typeof window !== 'undefined') && (window.AudioContext || window.webkitAudioContext);
+      if (typeof AC !== 'function') return;
+      if (!audioCtx || audioCtx.state === 'closed') audioCtx = new AC();
+      if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') Promise.resolve(audioCtx.resume()).catch(() => {});
+      const seq = TONES[kind] || TONES.tap;
+      let at = audioCtx.currentTime || 0;
+      seq.forEach(([freq, dur, type, vol]) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, at);
+        gain.gain.setValueAtTime(vol, at);
+        gain.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(at);
+        osc.stop(at + dur + 0.01);
+        at += dur;
+      });
+    } catch (e) { /* audio blocked or unsupported */ }
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', () => {
+      const ctxToClose = audioCtx;
+      audioCtx = null;
+      if (ctxToClose && ctxToClose.state !== 'closed' && typeof ctxToClose.close === 'function') {
+        try { Promise.resolve(ctxToClose.close()).catch(() => {}); } catch (e) { /* ignore */ }
+      }
+    }, { once: true });
+  }
 
   // ---- badge sync + navigation
   let syncFolderBadges = () => {};
@@ -45,7 +105,7 @@ export function iframeMain() {
     });
   };
   const appOfScreen = name => {
-    if (!name || name === 'apps' || name === 'lock') return '';
+    if (!name || name === 'apps' || name === 'lock' || name === 'phxsearch') return '';
     if (name === 'chat' || name === 'chats' || /^convo-\d+$/.test(name)) return 'chats';
     if (name === 'contacts' || /^contact-\d+$/.test(name)) return 'contacts';
     const scr = $$('.qt-screen').find(s => s.dataset.screen === name);
@@ -129,6 +189,8 @@ export function iframeMain() {
     const t = e.target.closest('[data-go]'); if (!t || t.disabled) return;
     const inner = e.target.closest('[data-act]'); if (inner && inner !== t && t.contains(inner)) return; // a button inside a tappable row
     const g = t.dataset.go; if (!g) return;
+    if (g !== 'lock' && $('.qt-screen.is-active[data-screen="lock"]')) return;
+    playSound('tap');
     if (g === 'back') { if (stack.length > 1) stack.pop(); show(stack[stack.length - 1] === 'lock' ? 'chat' : stack[stack.length - 1], false); return; }
     show(g);
   });
@@ -164,37 +226,211 @@ export function iframeMain() {
     ['pointerup', 'pointerleave', 'pointercancel', 'scroll'].forEach(t => document.addEventListener(t, () => clearTimeout(pressT), true));
   }
 
-  // ---- in-phone Settings app
-  document.addEventListener('change', e => {
-    const t = e.target.closest('[data-set]'); if (!t) return;
-    post('setting', { key: t.dataset.set, value: t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value });
+  // ---- in-phone Settings app & Control Center sliders
+  const applyLookVar = (k, v) => {
+    const n = Number(v); if (!isFinite(n)) return;
+    const setVar = (name, val) => {
+      if (frame.style && frame.style.setProperty) frame.style.setProperty(name, val);
+      if (document.documentElement && document.documentElement.style && document.documentElement.style.setProperty) document.documentElement.style.setProperty(name, val);
+    };
+    if (k === 'textSize') setVar('--phx-fs', String(Math.min(1.8, Math.max(0.8, n))));
+    if (k === 'frost') { const fr = Math.min(0.9, Math.max(0, n)); setVar('--phx-frost', String(fr)); setVar('--phx-blur', Math.round(8 + fr * 14) + 'px'); }
+  };
+  const isLockActive = () => !!$('.qt-screen.is-active[data-screen="lock"]');
+  document.addEventListener('input', e => {
+    const r = e.target && e.target.closest && e.target.closest('[data-cc-range]');
+    if (r && !isLockActive()) applyLookVar(r.dataset.ccRange, r.value);
   });
+  document.addEventListener('change', e => {
+    const r = e.target && e.target.closest && e.target.closest('[data-cc-range]');
+    if (r) { if (isLockActive()) { toast('Unlock phone first'); return; } const v = Number(r.value); applyLookVar(r.dataset.ccRange, v); post('setting', { key: 'phoneLook.' + r.dataset.ccRange, value: v }); return; }
+    const t = e.target.closest('[data-set]'); if (!t || isLockActive()) return;
+    const val = t.type === 'checkbox' ? t.checked : (t.type === 'number' || t.type === 'range') ? Number(t.value) : t.value;
+    if (t.dataset.set === 'phoneLook.sounds') {
+      soundsOn = !!val;
+      frame.dataset.sounds = soundsOn ? '1' : '0';
+      $$('[data-act="cc-toggle"][data-k="sounds"]').forEach(b => b.classList.toggle('is-on', soundsOn));
+    }
+    if (t.dataset.set === 'phoneLook.textSize') applyLookVar('textSize', val);
+    if (t.dataset.set === 'phoneLook.frost') applyLookVar('frost', val);
+    post('setting', { key: t.dataset.set, value: val });
+  });
+  const ncHiddenWhileLocked = () => {
+    const ls = $('.qt-screen.is-active[data-screen="lock"]');
+    return !!(ls && (ls.dataset.hasPasscode === '1' || frame.dataset.dnd === '1'));
+  };
+  const setNcTab = (nc, tab) => {
+    if (!nc) return;
+    if (tab === 'nc' && ncHiddenWhileLocked()) { toast('Unlock to view notifications'); return; }
+    nc.dataset.ncView = tab;
+    $$('[data-nc-tab]', nc).forEach(b => b.classList.toggle('is-on', b.dataset.ncTab === tab));
+    $$('[data-nc-pane]', nc).forEach(p => p.classList.toggle('is-on', p.dataset.ncPane === tab));
+    const markBtn = $('[data-act="nc-markall"]', nc);
+    if (markBtn) markBtn.hidden = (tab !== 'nc') || isLockActive();
+  };
+  const syncNcEmpty = nc => {
+    if (!nc) return;
+    let total = 0;
+    $$('[data-nc-section]', nc).forEach(sec => {
+      const n = $$('.qt-nc-row', sec).length;
+      sec.hidden = n === 0;
+      total += n;
+    });
+    const emp = $('.qt-nc-empty', nc);
+    if (emp) emp.hidden = total > 0;
+  };
+  const finishUnlock = (code, notifyHost, needRefresh) => {
+    playSound('lock');
+    if (interactive && notifyHost) post('devicestate', { patch: { locked: false }, code: code || '', refresh: !!needRefresh });
+    const want = frame.dataset.start || '';
+    const dst = (want && want !== 'lock' && $$('.qt-screen').some(s => s.dataset.screen === want)) ? want : 'chat';
+    stack.length = 0;
+    if (interactive && needRefresh) {
+      $$('.qt-folder-pop').forEach(p => p.remove());
+      $$('.qt-screen').forEach(s => s.classList.toggle('is-active', s.dataset.screen === dst));
+      stack.push(dst);
+      return;
+    }
+    show(dst);
+    const nc = $('.qt-nc');
+    if (nc) {
+      $$('[data-act="cc-toggle"],[data-act="cc-launcher"],[data-cc-range]', nc).forEach(el => { el.disabled = false; if (el.removeAttribute) el.removeAttribute('disabled'); });
+      const markBtn = $('[data-act="nc-markall"]', nc);
+      if (markBtn) markBtn.hidden = (nc.dataset.ncView || 'nc') !== 'nc';
+    }
+  };
+  const tryUnlock = () => {
+    const ls = $('.qt-screen[data-screen="lock"]');
+    if (ls && ls.dataset.hasPasscode === '1') {
+      const inp = $('[data-lock-input]', ls);
+      const err = $('[data-lock-err]', ls);
+      const code = inp ? String(inp.value || '').trim() : '';
+      if (hash32('phx-pin:' + code) !== ls.dataset.passHash) {
+        if (err) err.textContent = 'Wrong passcode';
+        if (inp) inp.value = '';
+        buzz();
+        return;
+      }
+      if (err) err.textContent = '';
+      if (inp) inp.value = '';
+      finishUnlock(code, true, true);
+      return;
+    }
+    finishUnlock('', true, frame.dataset.dnd === '1');
+  };
 
   // ---- actions
+  const LOCK_ALLOWED_ACTS = new Set(['unlock', 'nc', 'cc', 'cc-lock', 'answer', 'decline', 'hangup']);
   document.addEventListener('click', e => {
     const a = e.target.closest('[data-act]'); if (!a) return; const act = a.dataset.act;
-    if (act === 'setaction') { post('setaction', { a: a.dataset.a }); return; }
-    if (act === 'plot') {
-      const d = { a: a.dataset.a, id: a.dataset.id, i: a.dataset.i };
-      if (d.a === 'direct') { const tx = $('[data-plot="text"]'); d.text = tx ? tx.value.trim() : ''; if (!d.text) { toast('Describe what happens'); return; } d.pov = ($('[data-plot="pov"]') || {}).value; d.target = ($('[data-plot="target"]') || {}).value; tx.value = ''; toast('Directing…'); }
-      if (d.a === 'fire') toast('Firing…');
-      post('plot', d); return;
+    if (isLockActive() && !LOCK_ALLOWED_ACTS.has(act)) {
+      if (act === 'cc-toggle' || act === 'cc-launcher' || act === 'nc-markall' || act === 'nc-dismiss') toast('Unlock phone first');
+      return;
     }
+    if (act === 'setaction') { post('setaction', { a: a.dataset.a }); return; }
     if (act === 'editgroup') { post('editgroup', { title: a.dataset.title || '' }); return; }
     if (act === 'older') { $$('.qt-oldwrap').forEach(w => w.classList.add('is-shown')); a.remove(); if (scroller) scroller.scrollTop = 0; }
-    if (act === 'unlock') { stack.length = 0; show('chat'); }
+    if (act === 'unlock') { tryUnlock(); return; }
     if (act === 'signin') { a.textContent = 'Verifying…'; setTimeout(() => a.closest('.qt-work').classList.add('is-in'), 1100); }
     if (act === 'like') { const on = a.classList.toggle('is-on'); const n = +a.dataset.n + (on ? 1 : 0);
-      if (a.closest('.qs-acts')) { a.textContent = on ? '♥' : '♡'; const l = $('[data-likes]', a.closest('.qs-post')); if (l) l.textContent = n.toLocaleString() + ' likes'; }
+      if (a.closest('.qs-acts')) { a.textContent = on ? '♥' : '♡'; const l = $('[data-likes]', a.closest('.qs-post')); if (l) l.textContent = n.toLocaleString() + ' ' + (l.dataset.likesLabel || 'likes'); }
       else a.textContent = (on ? '♥ ' : '♡ ') + n.toLocaleString();
       if (on && interactive) { const pp = a.closest('.qs-post,.qa-item,.qa-detail'); const who = pp && $('.qs-head > b', pp); let what = pp && $('.qs-cap,.qs-media,.qa-title', pp); if (what) { what = what.cloneNode(true); what.querySelectorAll('.qs-heart,b').forEach(x => x.remove()); what = what.textContent.trim(); } post('action', { minor: true, text: 'liked ' + (who ? who.textContent + "'s post" : 'a post') + (what ? ' ("' + what.slice(0, 60) + '")' : '') }); } }
     if (act === 'dbl') { const p = a.closest('.qs-post'), h = $('.qs-heart', a), lk = p && $('[data-act="like"]', p); if (h) { h.classList.remove('is-on'); void h.offsetWidth; h.classList.add('is-on'); } if (lk && !lk.classList.contains('is-on')) lk.click(); }
     if (act === 'comments') { const c = $('.qs-comments', a.closest('.qs-post')); if (c) c.classList.toggle('is-on'); else toast('No comments yet'); }
-    if (act === 'share') { toast('Link copied'); if (interactive) post('action', { minor: true, text: 'shared "' + (a.dataset.text || '').slice(0, 80) + '"' }); }
+    if (act === 'share') { const sl = a.dataset.shareLabel || ''; toast(sl ? 'Copied from ' + sl : 'Link copied'); if (interactive) post('action', { minor: true, app: a.dataset.shareApp || '', appLabel: sl, text: 'shared "' + (a.dataset.text || '').slice(0, 80) + '"' + (sl ? ' from ' + sl : '') }); }
     if (act === 'accept') { if (a.classList.contains('is-done')) return; a.classList.add('is-done'); a.textContent = '✔ Accepted'; toast('Posting accepted');
       const box = $('[data-accepted]'); if (box) { if (!box.dataset.has) { box.innerHTML = ''; box.dataset.has = 1; } const d = document.createElement('div'); d.className = 'qa-item'; d.innerHTML = '<div class="qa-main"><div class="qa-title">✔ ' + escH(a.dataset.text || '') + '</div><div class="qa-sub">Accepted just now</div></div>'; box.appendChild(d); }
       if (interactive) post('action', { minor: true, text: 'accepted the posting "' + (a.dataset.text || '') + '"' }); }
-    if (act === 'nc') { const nc = $('.qt-nc'); if (nc) nc.classList.toggle('is-on'); return; }
+    if (act === 'nc' || act === 'cc') {
+      const nc = $('.qt-nc'); if (!nc) return;
+      const want = act === 'cc' ? 'cc' : 'nc';
+      if (nc.classList.contains('is-on') && (a.closest('.qt-nc-head') || nc.dataset.ncView === want)) nc.classList.remove('is-on');
+      else {
+        if (want === 'nc' && ncHiddenWhileLocked()) { toast('Unlock to view notifications'); return; }
+        setNcTab(nc, want); nc.classList.add('is-on');
+      }
+      playSound('tap');
+      return;
+    }
+    if (act === 'nc-open') {
+      const nc = $('.qt-nc'); if (nc) nc.classList.remove('is-on');
+      if ($('.qt-screen.is-active[data-screen="lock"]')) return;
+      if (a.dataset.ckey && interactive && !a.dataset.goScreen) post('openchat', { target: a.dataset.ckey });
+      else if (a.dataset.goScreen) show(a.dataset.goScreen);
+      return;
+    }
+    if (act === 'nc-dismiss') {
+      const nc = $('.qt-nc');
+      const row = a.closest('.qt-nc-row'); if (row) row.remove();
+      syncNcEmpty(nc);
+      if (interactive && a.dataset.nid) post('devicestate', { dismissNotif: a.dataset.nid });
+      return;
+    }
+    if (act === 'nc-markall') {
+      const nc = $('.qt-nc');
+      const dismissIds = [];
+      if (nc) {
+        $$('.qt-nc-row', nc).forEach(r => {
+          const nid = r.dataset && r.dataset.nid;
+          if (nid && /^(?:msg|call|alert):/.test(nid)) dismissIds.push(nid);
+          r.remove();
+        });
+        syncNcEmpty(nc);
+      }
+      if (interactive) post('markallread', { includeShared: true, dismissIds });
+      toast('All marked read');
+      return;
+    }
+    if (act === 'cc-toggle') {
+      const k = a.dataset.k;
+      const on = a.classList.toggle('is-on');
+      if (k === 'sounds') { soundsOn = on; frame.dataset.sounds = on ? '1' : '0'; $$('[data-set="phoneLook.sounds"]').forEach(el => { el.checked = on; }); if (on) playSound('tap'); post('setting', { key: 'phoneLook.sounds', value: on }); return; }
+      if (k === 'dnd' || k === 'airplane') { frame.dataset[k] = on ? '1' : '0'; playSound('tap'); post('devicestate', { patch: { [k]: on }, refresh: true }); }
+      return;
+    }
+    if (act === 'cc-lock') {
+      const nc = $('.qt-nc'); if (nc) nc.classList.remove('is-on');
+      playSound('lock');
+      if ($$('.qt-screen').some(s => s.dataset.screen === 'lock')) show('lock', false);
+      if (interactive) post('devicestate', { patch: { locked: true }, refresh: true });
+      return;
+    }
+    if (act === 'cc-launcher' || act === 'home-launcher') {
+      const v = a.dataset.v;
+      if (v !== 'grid' && v !== 'folders' && v !== 'list') return;
+      frame.dataset.launcher = v;
+      if (interactive) post('homelayout', { patch: { launcher: v }, refresh: true });
+      return;
+    }
+    if (act === 'home-edit') {
+      const hs = a.closest('.qt-screen') || $('.qt-screen[data-screen="apps"]');
+      const panel = hs && $('[data-edit-panel]', hs);
+      if (hs && panel) { const on = !hs.classList.contains('is-editing'); hs.classList.toggle('is-editing', on); panel.hidden = !on; }
+      return;
+    }
+    if (act === 'home-widget') {
+      const panel = a.closest('[data-edit-panel]'); if (!panel || !a.dataset.w) return;
+      let list = []; try { list = JSON.parse(panel.dataset.widgets || '[]'); } catch (e2) { list = []; }
+      const set = new Set(Array.isArray(list) ? list : []);
+      if (set.has(a.dataset.w)) set.delete(a.dataset.w); else set.add(a.dataset.w);
+      const next = Array.from(set); panel.dataset.widgets = JSON.stringify(next); a.classList.toggle('is-on', set.has(a.dataset.w));
+      if (interactive) post('homelayout', { patch: { widgets: next }, refresh: true });
+      return;
+    }
+    if (act === 'home-dock') {
+      const panel = a.closest('[data-edit-panel]'); if (!panel || !a.dataset.app) return;
+      let list = []; try { list = JSON.parse(panel.dataset.dock || '[]'); } catch (e2) { list = []; }
+      const arr = Array.isArray(list) ? list.slice() : [];
+      const idx = arr.indexOf(a.dataset.app);
+      if (idx >= 0) arr.splice(idx, 1);
+      else if (arr.length < 5) arr.push(a.dataset.app);
+      else { toast('Dock holds up to 5 apps'); return; }
+      panel.dataset.dock = JSON.stringify(arr); a.classList.toggle('is-on', arr.includes(a.dataset.app));
+      if (interactive) post('homelayout', { patch: { dock: arr }, refresh: true });
+      return;
+    }
+    if (act === 'home-reset') { if (interactive) post('setaction', { a: 'homereset' }); return; }
     if (act === 'album') { const pane = a.closest('.qa-tabpane') || document; const al = $('.qg-albums', pane); if (al) al.style.display = 'none'; $$('.qg-albsec', pane).forEach(x => x.classList.toggle('is-on', x.dataset.albsec === a.dataset.album)); return; }
     if (act === 'albback') { const pane = a.closest('.qa-tabpane') || document; const al = $('.qg-albums', pane); if (al) al.style.display = ''; $$('.qg-albsec', pane).forEach(x => x.classList.remove('is-on')); return; }
     if (act === 'view') { const scope = a.closest('.qg-albsec, .qa-tabpane') || a.closest('.qa') || document; viewer().open($$('[data-act="view"]', scope), a); }
@@ -210,20 +446,20 @@ export function iframeMain() {
     if (act === 'openchat') post('openchat', { target: a.dataset.ckey });
     if (act === 'newchat') post('newchat', { cid: a.dataset.cid });
     if (act === 'send') sendText();
-    if (act === 'block') { const on = a.classList.toggle('is-on'); a.innerHTML = on ? '✅<small>Unblock</small>' : '🚫<small>Block</small>'; $$('.qt-li[data-cid="' + a.dataset.cid + '"]').forEach(li => li.classList.toggle('is-blocked', on)); }
+    if (act === 'block') { const on = a.classList.toggle('is-on'); a.innerHTML = on ? '✅<small>Unblock</small>' : '🚫<small>Block</small>'; $$('.qt-li[data-cid]').forEach(li => { if (li.dataset.cid === a.dataset.cid) li.classList.toggle('is-blocked', on); }); if (interactive && a.dataset.cid) post('devicestate', { block: { cid: a.dataset.cid, on } }); }
     if (act === 'dial') { call.open(a.dataset.name, a.dataset.ava, '', 'dial'); if (interactive && a.dataset.cid) post('call', { cid: a.dataset.cid }); }
     if (act === 'opencall') { const c = a.closest('.qt-call'); call.open(c.dataset.name, c.dataset.ava, c.dataset.transcript, 'ring', c); }
     if (act === 'answer') call.answer(); if (act === 'decline') call.end('Call declined'); if (act === 'hangup') call.end();
   });
   $$('.qt-unsent').forEach(u => u.addEventListener('click', () => { if (!u.dataset.ghost || $('.qt-ghost', u)) return; const g = document.createElement('span'); g.className = 'qt-ghost'; g.textContent = u.dataset.ghost; u.appendChild(g); }));
 
-  // ---- home screen folders (v4.27): tap a folder to open it; drag apps to reorder, hold one over another for 5 s to make a folder
+  // ---- home screen folders: tap a folder to open it; drag apps to reorder, hold one over another for 750 ms to make a folder
   const grid = $('.qt-grid[data-home]');
   if (grid) {
     const homeScr = grid.closest('.qt-screen');
     const tiles = Object.create(null); $$('.qt-tiles .qt-app[data-hid]').forEach(t => { tiles[t.dataset.hid.slice(2)] = t; });
     let model = []; try { model = JSON.parse(grid.dataset.home || '[]'); } catch (e) { model = []; }
-    const HOLD = 5000;
+    const HOLD = 750;
     const save = () => { if (interactive) post('homelayout', { layout: model }); };
     const folderCounts = f => {
       let n = 0, p = 0, sh = 0;
@@ -247,14 +483,44 @@ export function iframeMain() {
     const folderTile = (f, i) => {
       const d = document.createElement('div'); d.className = 'qt-app qt-folder'; d.dataset.folder = i; d.dataset.hid = 'f:' + i;
       const ic = document.createElement('div'); ic.className = 'qt-app-ic qt-folder-ic';
-      f.apps.slice(0, 9).forEach(id => { const t = tiles[id]; if (!t) return; const src = $('.qt-app-ic', t); const m = document.createElement('i'); m.style.background = src.style.background; m.textContent = src.textContent; ic.appendChild(m); });
+      f.apps.slice(0, 9).forEach(id => { const t = tiles[id]; if (!t) return; const src = $('.qt-app-ic', t); const m = document.createElement('i'); m.style.background = src.style.background; const im = $('img', src); if (im && im.cloneNode) m.appendChild(im.cloneNode(true)); const fb = document.createElement('span'); fb.className = 'qt-app-ic-fb'; fb.textContent = src.textContent; m.appendChild(fb); ic.appendChild(m); });
       const lb = document.createElement('div'); lb.className = 'qt-app-lb'; lb.textContent = f.name; d.append(ic, lb);
       const fc = folderCounts(f); paintBadge(d, fc.n, fc.sharedOnly);
       return d;
     };
-    const render = () => { grid.innerHTML = ''; model.forEach((x, i) => { if (typeof x === 'string') { if (tiles[x]) grid.appendChild(tiles[x].cloneNode(true)); } else grid.appendChild(folderTile(x, i)); }); };
+    const isFoldersMode = () => (grid.dataset.launcher || frame.dataset.launcher || 'folders') === 'folders';
+    const syncEditFolders = () => {
+      if (!homeScr) return;
+      const box = $('.qt-edit-folders', homeScr);
+      const wrap = $('[data-edit-folders-wrap]', homeScr);
+      if (!box) return;
+      box.innerHTML = '';
+      let count = 0;
+      model.forEach((x, i) => {
+        if (!x || typeof x === 'string' || !Array.isArray(x.apps)) return;
+        count++;
+        const row = document.createElement('div'); row.className = 'qt-edit-frow';
+        const sp = document.createElement('span'); sp.textContent = (x.name || 'Folder') + ' (' + x.apps.length + ')';
+        const rb = document.createElement('button'); rb.type = 'button'; rb.className = 'qt-echip'; rb.dataset.act = 'home-rename'; rb.dataset.i = String(i); rb.textContent = 'Rename';
+        const db = document.createElement('button'); db.type = 'button'; db.className = 'qt-echip'; db.dataset.act = 'home-dissolve'; db.dataset.i = String(i); db.textContent = 'Dissolve';
+        row.append(sp, rb, db);
+        box.appendChild(row);
+      });
+      if (wrap) wrap.hidden = count === 0;
+    };
+    const render = () => {
+      grid.innerHTML = '';
+      if (isFoldersMode()) {
+        model.forEach((x, i) => { if (typeof x === 'string') { if (tiles[x]) grid.appendChild(tiles[x].cloneNode(true)); } else grid.appendChild(folderTile(x, i)); });
+      } else {
+        const addFlat = id => { if (!tiles[id]) return; const cp = tiles[id].cloneNode(true); if (typeof cp.removeAttribute === 'function') cp.removeAttribute('data-hid'); grid.appendChild(cp); };
+        model.forEach(x => { if (typeof x === 'string') addFlat(x); else if (x && Array.isArray(x.apps)) x.apps.forEach(addFlat); });
+      }
+      syncEditFolders();
+    };
     const closeFolder = () => $$('.qt-folder-pop').forEach(p => p.remove());
     const openFolder = (i, rename) => {
+      if (isLockActive()) return;
       closeFolder(); const f = model[i]; if (!f || typeof f === 'string') return;
       const p = document.createElement('div'); p.className = 'qt-folder-pop'; p.dataset.fpop = i;
       p.innerHTML = '<div class="qt-folder-box"><input class="qt-folder-name" maxlength="24" aria-label="Folder name"><div class="qt-grid qt-folder-grid"></div>' + (interactive ? '<small class="qt-folder-tip">Drag an app out to remove it</small>' : '') + '</div>';
@@ -266,7 +532,24 @@ export function iframeMain() {
       homeScr.appendChild(p); if (rename && interactive) setTimeout(() => { inp.focus(); inp.select(); }, 30);
     };
     let justDragged = false;
-    document.addEventListener('click', e => { if (justDragged) { e.stopPropagation(); e.preventDefault(); justDragged = false; return; } const f = e.target.closest('[data-folder]'); if (f && grid.contains(f)) openFolder(+f.dataset.folder); }, true);
+    document.addEventListener('click', e => {
+      if (justDragged) { e.stopPropagation(); e.preventDefault(); justDragged = false; return; }
+      const rn = e.target.closest('[data-act="home-rename"]');
+      if (rn && interactive) { e.stopPropagation(); if (!isLockActive()) openFolder(+rn.dataset.i, true); return; }
+      const ds = e.target.closest('[data-act="home-dissolve"]');
+      if (ds && interactive) {
+        e.stopPropagation();
+        if (isLockActive()) return;
+        const idx = +ds.dataset.i; const fl = model[idx];
+        if (fl && typeof fl !== 'string' && Array.isArray(fl.apps)) {
+          model.splice(idx, 1, ...fl.apps);
+          render();
+          post('homelayout', { layout: model, refresh: true });
+        }
+        return;
+      }
+      const f = e.target.closest('[data-folder]'); if (f && grid.contains(f) && !isLockActive()) openFolder(+f.dataset.folder);
+    }, true);
     if (interactive) {
       homeScr.classList.add('is-editable');
       let pend = null, drag = null, pressT = null;
@@ -307,6 +590,7 @@ export function iframeMain() {
         render(); save(); if (reopen && model.includes(reopen)) openFolder(model.indexOf(reopen), rename);
       };
       document.addEventListener('pointerdown', e => {
+        if (isLockActive()) return;
         const t = e.target.closest('.qt-app[data-hid]'); if (!t || !homeScr.contains(t) || e.button > 0) return;
         pend = { x: e.clientX, y: e.clientY, t, type: e.pointerType };
         if (e.pointerType !== 'mouse') { clearTimeout(pressT); pressT = setTimeout(() => { if (pend) begin(pend, e); }, 380); }
@@ -318,12 +602,49 @@ export function iframeMain() {
       }, { passive: false });
       document.addEventListener('pointerup', () => { clearTimeout(pressT); pend = null; if (drag) finish(true); });
       document.addEventListener('pointercancel', () => { clearTimeout(pressT); pend = null; if (drag) finish(false); });
+      window.addEventListener('blur', () => { clearTimeout(pressT); pend = null; if (drag) finish(false); });
     }
   }
 
-  // ---- app tabs
-  document.addEventListener('click', e => { const t = e.target.closest('[data-tab]'); if (!t) return; const bar = t.parentNode; $$('[data-tab]', bar).forEach(x => x.classList.toggle('is-on', x === t));
-    const scr = t.closest('.qt-screen'); $$('[data-pane]', scr).forEach(p => p.classList.toggle('is-on', p.dataset.pane === t.dataset.tab)); });
+  // ---- app tabs & NC tabs
+  document.addEventListener('click', e => {
+    const nt = e.target.closest('[data-nc-tab]'); if (nt) { setNcTab(nt.closest('.qt-nc'), nt.dataset.ncTab); return; }
+    const t = e.target.closest('[data-tab]'); if (!t) return; const bar = t.parentNode; $$('[data-tab]', bar).forEach(x => x.classList.toggle('is-on', x === t));
+    const scr = t.closest('.qt-screen') || t.closest('.qt-nc'); if (scr) $$('[data-pane]', scr).forEach(p => p.classList.toggle('is-on', p.dataset.pane === t.dataset.tab));
+  });
+  // ---- POV-scoped in-phone global search (0-token, pre-filtered index)
+  let gsIndex = null, gsKind = '';
+  const runGlobalSearch = scr => {
+    if (!scr) return;
+    if (gsIndex === null) { try { gsIndex = JSON.parse(scr.dataset.searchIndex || '[]'); } catch (e) { gsIndex = []; } }
+    const inp = $('[data-gsearch]', scr), out = $('[data-gsearch-out]', scr);
+    if (!out) return;
+    const q = inp ? String(inp.value || '').trim().toLowerCase() : '';
+    out.innerHTML = '';
+    if (!q) { const h = document.createElement('div'); h.className = 'qt-hint'; h.textContent = 'Type to search this phone.'; out.appendChild(h); return; }
+    const hits = [];
+    for (let i = 0; i < gsIndex.length && hits.length < 40; i++) {
+      const it = gsIndex[i];
+      if (!it || (gsKind && it.kind !== gsKind)) continue;
+      if (((it.title || '') + ' ' + (it.snippet || '') + ' ' + (it.app || '')).toLowerCase().includes(q)) hits.push(it);
+    }
+    if (!hits.length) { const h = document.createElement('div'); h.className = 'qt-hint'; h.textContent = 'No matches on this phone.'; out.appendChild(h); return; }
+    hits.forEach(it => {
+      const row = document.createElement('div'); row.className = 'qt-gs-row';
+      if (it.ckey && interactive && !it.go) { row.dataset.act = 'openchat'; row.dataset.ckey = it.ckey; }
+      else if (it.go) row.dataset.go = it.go;
+      const ic = document.createElement('span'); ic.className = 'qt-gs-ic'; ic.textContent = it.icon || '•';
+      const main = document.createElement('div'); main.className = 'qt-gs-main';
+      const sm = document.createElement('small'); sm.textContent = it.app || '';
+      const b = document.createElement('b'); b.textContent = it.title || '';
+      const dv = document.createElement('div'); dv.textContent = it.snippet || '';
+      main.appendChild(sm); main.appendChild(b); if (it.snippet) main.appendChild(dv);
+      row.appendChild(ic); row.appendChild(main);
+      out.appendChild(row);
+    });
+  };
+  document.addEventListener('input', e => { const g = e.target && e.target.closest && e.target.closest('[data-gsearch]'); if (g) runGlobalSearch(g.closest('.qt-screen')); });
+  document.addEventListener('click', e => { const c = e.target.closest('[data-gs-kind]'); if (!c) return; gsKind = c.dataset.gsKind || ''; $$('[data-gs-kind]', c.parentNode).forEach(x => x.classList.toggle('is-on', x === c)); runGlobalSearch(c.closest('.qt-screen')); });
   // ---- filters: a [data-filter] box hides non-matching [data-fitem] rows on its screen; [data-ftag] chips filter by data-tag
   document.addEventListener('input', e => { const f = e.target.closest && e.target.closest('[data-filter]'); if (!f) return; const scr = f.closest('.qt-screen') || document; const q = f.value.trim().toLowerCase();
     $$('[data-fitem]', scr).forEach(r => { r.style.display = !q || r.textContent.toLowerCase().includes(q) ? '' : 'none'; });
@@ -351,16 +672,19 @@ export function iframeMain() {
     const s = e.target.closest && e.target.closest('[data-search]');
     if (s && e.key === 'Enter') { const q = s.value.trim(); if (!q) return; const out = $('[data-results="' + s.dataset.search + '"]');
       if (out) out.innerHTML = '<div class="qt-hint">Searching…</div>';
-      if (interactive) post('search', { app: s.dataset.search, q }); else if (out) setTimeout(() => { out.innerHTML = '<div class="qb-result"><small>www.search.jp</small><b>' + escH(q) + '</b><div>About 1,240,000 results. Nothing useful on the first page.</div></div>'; }, 700); }
+      const tld = String(PHX.tld || frame.dataset.tld || '.com');
+      if (interactive) post('search', { app: s.dataset.search, q }); else if (out) setTimeout(() => { out.innerHTML = '<div class="qb-result"><small>www.search' + escH(tld) + '</small><b>' + escH(q) + '</b><div>About 1,240,000 results. Nothing useful on the first page.</div></div>'; }, 700); }
+    const li = e.target.closest && e.target.closest('[data-lock-input]'); if (li && e.key === 'Enter') { e.preventDefault(); tryUnlock(); }
     const c = e.target.closest && e.target.closest('[data-compose]'); if (c && e.key === 'Enter') { const b = c.parentNode.querySelector('[data-act="post"]'); if (b) b.click(); }
     if (e.target.classList && e.target.classList.contains('qt-input-real') && e.key === 'Enter') sendText();
   });
   document.addEventListener('focusout', e => { const n = e.target.closest && e.target.closest('[data-note]'); if (n) post('note', { app: n.dataset.note, key: n.dataset.key, title: n.dataset.title, body: n.innerText }); });
   function sendText() {
+    if (!scroller || isLockActive()) return;
     const inp = $('.qt-input-real'); const t = inp && inp.value.trim(); if (!t) return; inp.value = '';
     const row = document.createElement('div'); row.className = 'qt-row qt-row--right qt-sending'; row.innerHTML = '<div class="qt-bubble"><div class="qt-text">' + escH(t) + '</div></div>';
     const meta = document.createElement('div'); meta.className = 'qt-row-meta qt-row-meta--right'; meta.textContent = 'Sending…';
-    scroller.appendChild(row); scroller.appendChild(meta); toBottom(); post('send', { text: t });
+    scroller.appendChild(row); scroller.appendChild(meta); toBottom(); playSound('send'); post('send', { text: t });
   }
   // custom apps run in a sandbox that SillyTavern's image headers block: pictures from SillyTavern are fetched here and handed over as data
   const IMG_CACHE = new Map();
@@ -611,10 +935,11 @@ export function iframeMain() {
       return;
     }
     if (d.phxBadges) { applyBadgePayload(d.phxBadges); return; }
-    if (d.phxSearch) { const out = $$('[data-results]').find(x => x.dataset.results === String(d.app || '')); if (out) out.innerHTML = (d.answer ? '<div class="qb-result" style="background:rgba(232,240,254,.95)"><div>' + escH(d.answer) + '</div></div>' : '') + (d.results || []).map(r => '<div class="qb-result"><small>' + escH(r.url || '') + '</small><b>' + escH(r.title || '') + '</b><div>' + escH(r.snippet || '') + '</div></div>').join(''); }
+    if (d.phxUnlock) { finishUnlock('', false); return; }
+    if (d.phxSearch) { const out = $$('[data-results]').find(x => x.dataset.results === String(d.app || '')); if (out) out.innerHTML = (d.answer ? '<div class="qb-result is-answer"><div>' + escH(d.answer) + '</div></div>' : '') + (d.results || []).map(r => '<div class="qb-result"><small>' + escH(r.url || '') + '</small><b>' + escH(r.title || '') + '</b><div>' + escH(r.snippet || '') + '</div></div>').join(''); }
     if (d.phxCall) { if (cs.dataset.state === 'dial') { cs.dataset.transcript = d.transcript || ''; if (d.answered === false) { st0('No answer'); setTimeout(() => call.end('No answer'), 1200); } else call.answer(); } }
     if (d.phxStatus) { $$('.qt-sending').forEach(r => r.classList.remove('qt-sending')); const m = $$('.qt-row-meta--right').pop(); if (m) m.textContent = d.phxStatus; }
-    if (d.phxTyping) { let t = $('.qt-remote-typing'); if (!t) { t = document.createElement('div'); t.className = 'qt-row qt-row--left qt-remote-typing'; t.innerHTML = '<div class="qt-dots"><i></i><i></i><i></i></div>'; scroller.appendChild(t); } toBottom(); }
+    if (d.phxTyping && scroller) { let t = $('.qt-remote-typing'); if (!t) { t = document.createElement('div'); t.className = 'qt-row qt-row--left qt-remote-typing'; t.innerHTML = '<div class="qt-dots"><i></i><i></i><i></i></div>'; scroller.appendChild(t); } toBottom(); }
   });
   const st0 = t => { const el = $('.qt-cs-status'); if (el) el.textContent = t; };
 
@@ -648,7 +973,7 @@ export function iframeMain() {
 
   // ---- alert banners
   $$('.qt-banner').forEach((b, i) => {
-    setTimeout(() => { b.classList.add('is-on'); buzz(); setTimeout(() => b.classList.remove('is-on'), 5200); }, 900 + i * 6000);
+    setTimeout(() => { if (frame.dataset.dnd === '1' || ncHiddenWhileLocked()) return; b.classList.add('is-on'); buzz(); playSound('notify'); setTimeout(() => b.classList.remove('is-on'), 5200); }, 900 + i * 6000);
     b.addEventListener('click', () => b.classList.remove('is-on'));
   });
 
@@ -713,7 +1038,7 @@ export function iframeMain() {
         const side = l.dataset.side; let dots = null;
         if (side !== 'center') { dots = document.createElement('div'); dots.className = 'qt-row qt-row--' + side; dots.innerHTML = '<div class="qt-dots"><i></i><i></i><i></i></div>'; l.parentNode.insertBefore(dots, l); toBottom(); }
         await wait(side === 'right' ? R(700, 1200) : R(1200, 2200));
-        if (dots) dots.remove(); l.classList.remove('is-hidden'); toBottom(); if (l.dataset.buzz === '1') buzz();
+        if (dots) dots.remove(); l.classList.remove('is-hidden'); toBottom(); if (l.dataset.buzz === '1') { buzz(); playSound('receive'); }
         await wait(350);
       }
     }

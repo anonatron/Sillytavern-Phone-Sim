@@ -51,6 +51,10 @@ export function emptyMemory(chatId) {
         turn: 0,            // user turns seen (events use it for cooldowns and timing)
         worldSheet: null,   // World tab (see world.js)
         worldDesign: null,  // World Design Brief token contract (see world-design.js)
+        phoneTheme: null,   // chat-level theme overrides (see phone-theme.js)
+        phoneThemes: {},    // charId -> per-phone theme overrides (see phone-theme.js)
+        homeLayouts: {},    // charId -> per-phone { items, dock, widgets, launcher } (see phone-shell.js)
+        deviceState: {},    // charId -> persistent device state incl. per-phone blocked contacts (see phone-shell.js)
         events: [],         // Events tab (see events.js)
         eventLog: [],       // [{ id, eventId, name, at, turn, summary, recordKeys, publicIds, queueId, knowers }]
         flags: [],          // story flags set by events ("fired:<id>", custom)
@@ -548,6 +552,62 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
     if (Array.isArray(m.lastOffscreenShown)) m.lastOffscreenShown.forEach(x => { if (x && x.id) x.id = sw(x.id); });
     if (Array.isArray(m.notDupes)) m.notDupes = [...new Set(m.notDupes.map(swPair))].filter(k => k.includes('+'));
     if (Array.isArray(m.blocked)) m.blocked = swArr(m.blocked);
+    const isPlainObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+    if (isPlainObj(m.phoneThemes)) {
+        swMap(m.phoneThemes, sw, (keep, drop) => {
+            if (!isPlainObj(keep)) return drop;
+            if (!isPlainObj(drop)) return keep;
+            const out = Object.assign({}, drop, keep);
+            for (const sub of ['palette', 'fonts', 'variants']) {
+                if (isPlainObj(drop[sub]) || isPlainObj(keep[sub])) out[sub] = Object.assign({}, isPlainObj(drop[sub]) ? drop[sub] : {}, isPlainObj(keep[sub]) ? keep[sub] : {});
+            }
+            for (const sub of ['appSkins', 'terms']) {
+                if (!isPlainObj(drop[sub]) && !isPlainObj(keep[sub])) continue;
+                const merged = Object.assign({}, isPlainObj(drop[sub]) ? drop[sub] : {});
+                for (const [k, v] of Object.entries(isPlainObj(keep[sub]) ? keep[sub] : {})) {
+                    merged[k] = (Object.prototype.hasOwnProperty.call(merged, k) && isPlainObj(merged[k]) && isPlainObj(v)) ? Object.assign({}, merged[k], v) : v;
+                }
+                out[sub] = merged;
+            }
+            return out;
+        });
+    }
+    if (isPlainObj(m.homeLayouts)) swMap(m.homeLayouts);
+    if (isPlainObj(m.deviceState)) {
+        swMap(m.deviceState, sw, (keep, drop) => {
+            if (!isPlainObj(keep)) return drop;
+            if (!isPlainObj(drop)) return keep;
+            const out = Object.assign({}, drop, keep);
+            if (Array.isArray(drop.blocked) || Array.isArray(keep.blocked)) {
+                out.blocked = [...new Set([...(Array.isArray(keep.blocked) ? keep.blocked : []), ...(Array.isArray(drop.blocked) ? drop.blocked : [])])];
+            }
+            if (Array.isArray(drop.dismissed) || Array.isArray(keep.dismissed)) {
+                const keepList = Array.isArray(keep.dismissed) ? keep.dismissed : [];
+                const dropList = Array.isArray(drop.dismissed) ? drop.dismissed : [];
+                const keepSet = new Set(keepList);
+                out.dismissed = [...new Set(dropList.filter(x => !keepSet.has(x))), ...keepSet];
+            }
+            return out;
+        });
+        for (const [oid, ds] of Object.entries(m.deviceState)) {
+            if (!isPlainObj(ds)) continue;
+            if (Array.isArray(ds.blocked)) ds.blocked = swArr(ds.blocked).filter(x => x && x !== oid).slice(0, 200);
+            if (Array.isArray(ds.dismissed)) {
+                const mapped = ds.dismissed.map(x => {
+                    if (typeof x !== 'string' || !x.startsWith('chat:')) return x;
+                    const rest = x.slice(5);
+                    const mm = /^([DG]:[^:]+)(:.*)$/.exec(rest);
+                    return mm ? 'chat:' + swCkey(mm[1]) + mm[2] : 'chat:' + swCkey(rest);
+                });
+                const seen = new Set();
+                const rev = [];
+                for (let i = mapped.length - 1; i >= 0; i--) {
+                    if (!seen.has(mapped[i])) { seen.add(mapped[i]); rev.push(mapped[i]); }
+                }
+                ds.dismissed = rev.reverse().slice(-200);
+            }
+        }
+    }
     if (m.groupBeat) { if (m.groupBeat.lastKey) m.groupBeat.lastKey = swCkey(m.groupBeat.lastKey); swMap(m.groupBeat.seen, swCkey); }
     rewritePhotoStateChar(m, oldId, newId);
 }
@@ -1316,9 +1376,26 @@ export class PhoneMemory {
                     if (ph.lastScreen.screen === 'chat') ph.lastScreen.screen = 'chats';
                 }
             }
+            const ds = this.mem.deviceState && Object.prototype.hasOwnProperty.call(this.mem.deviceState, id) ? this.mem.deviceState[id] : null;
+            if (ds && typeof ds === 'object' && Array.isArray(ds.dismissed)) {
+                ds.dismissed = ds.dismissed.filter(x => typeof x === 'string'
+                    && !/^(?:msg|call|alert):/.test(x)
+                    && !x.startsWith('app:phone:')
+                    && !(x.startsWith('chat:') && (() => {
+                        const rest = x.slice(5);
+                        const ck = /^[DG]:/.test(rest) ? rest.replace(/^([DG]:[^:]+):.*$/, '$1') : rest.replace(/:[^:]*$/, '');
+                        return shouldDrop(ck);
+                    })()));
+            }
         }
         if (mode === 'apps' || mode === 'all') { this.mem.phones[id] = { apps: [], feeds: {}, appState: {} }; pruneOrphanAppHistory(this.mem, slug); }
-        if (mode === 'all') { delete this.mem.minds[id]; this.mem.queue = this.mem.queue.filter(q => !(q.status === 'new' && q.by === id)); }
+        if (mode === 'all') {
+            delete this.mem.minds[id];
+            this.mem.queue = this.mem.queue.filter(q => !(q.status === 'new' && q.by === id));
+            for (const f of ['deviceState', 'homeLayouts']) {
+                if (this.mem[f] && typeof this.mem[f] === 'object' && Object.prototype.hasOwnProperty.call(this.mem[f], id)) delete this.mem[f][id];
+            }
+        }
         if (typeof this.onResetChar === 'function') { try { this.onResetChar(id, mode); } catch (e) { /* ignore */ } }
     }
     deleteChar(id, block) {
@@ -1340,6 +1417,16 @@ export class PhoneMemory {
         if (typeof this.onDeleteChar === 'function') { try { this.onDeleteChar(id); } catch (e) { /* ignore */ } }
         if (m.hiddenChats) delete m.hiddenChats[id];
         if (m.inventory) delete m.inventory[id];
+        for (const f of ['phoneThemes', 'homeLayouts', 'deviceState']) {
+            if (m[f] && typeof m[f] === 'object' && Object.prototype.hasOwnProperty.call(m[f], id)) delete m[f][id];
+        }
+        if (m.deviceState && typeof m.deviceState === 'object') {
+            for (const ds of Object.values(m.deviceState)) {
+                if (!ds || typeof ds !== 'object') continue;
+                if (Array.isArray(ds.blocked)) ds.blocked = ds.blocked.filter(x => x !== id);
+                if (Array.isArray(ds.dismissed)) ds.dismissed = ds.dismissed.filter(x => !(typeof x === 'string' && x.startsWith('chat:D:') && x.slice(7).split(':', 1)[0].split('+').includes(id)));
+            }
+        }
         if (m.backlog) {
             if (id !== 'pairs' && id !== 'groups') delete m.backlog[id];
             if (m.backlog.pairs && typeof m.backlog.pairs === 'object') for (const k of Object.keys(m.backlog.pairs)) if (k.split('+').includes(id)) delete m.backlog.pairs[k];

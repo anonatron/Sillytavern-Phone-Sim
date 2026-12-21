@@ -11,8 +11,9 @@ import { DEFAULT_WORLD_DESIGN, safeDesignColor } from './world-design.js';
 import { estBadge, connectionProfiles } from './ui-budget.js';
 import { captureUiState, restoreUiState, getByPath, tip, advGroup, setAdvBadge } from './ui-helpers.js';
 import { sliceGraphemes } from './ai-propose.js';
-import { confirmDialog, parseJump, redactForAuthor, hiddenMysteryIds } from './ui-studio.js';
-import { openAiPropose, renderCardThemeInfoHtml, hasOverriddenApiMethod, safeText, hasTextSpoiler, readSettings, safeToast } from './ui-propose.js';
+import { confirmDialog, parseJump, redactForAuthor, hiddenMysteryIds, isHiddenMystery } from './ui-studio.js';
+import { openAiPropose, hasOverriddenApiMethod, safeText, hasTextSpoiler, safeToast } from './ui-propose.js';
+import { renderThemeStudio } from './ui-theme.js';
 import { createAppPreviewMount, buildErrorContext, previewOwners } from './ui-app-preview.js';
 import {
     appFld, appChk, toHex6, parseRunWith, runWithSelectHtml, codingBarHtml,
@@ -28,7 +29,6 @@ const ll = k => (hasOwn(LEVER_LABELS, k) ? LEVER_LABELS[k] : k);
 const kindOfP = c => (c && c.kind) || 'character';
 const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 const badNum = t => !!(t && t.validity && t.validity.badInput) || String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
-const HF_FIELDS = new Set(['label', 'icon', 'color']);
 const AP_FIELDS = new Set(['disabled', 'label', 'icon', 'color', 'feedsStory', 'about', 'vibe', 'context', 'triggers', 'conditions']);
 const WD_TOP = new Set(['era', 'techLevel', 'motif', 'surfaceMode', 'avoid']);
 const WD_GROUPS = Object.assign(Object.create(null), {
@@ -135,17 +135,26 @@ export function renderAppsTab(host, api, ui = {}) {
     const prevCleanup = _hostCleanups.get(host);
     if (typeof prevCleanup === 'function') prevCleanup();
 
-    const M = api.state.memory; const m = M.mem;
+    const M = api.state.memory; const m = M ? M.mem : null;
     const epoch = api.state.chatEpoch;
     const idSuffix = String(ui.idSuffix || '');
     const openMap = ui.openMap || null;
     const isSimple = () => !!ui.simple;
     let disposed = false;
     let preview = null;
+    let themeCtrl = null;
+    const destroyTheme = () => {
+        if (!themeCtrl) return;
+        const c = themeCtrl;
+        themeCtrl = null;
+        try { c.destroy(); } catch (_e) { /* */ }
+    };
 
     const alive = () => {
-        if (!disposed && M.mem === m && api.state.chatEpoch === epoch) return true;
+        const curMem = api.state.memory ? api.state.memory.mem : null;
+        if (!disposed && curMem === m && api.state.chatEpoch === epoch) return true;
         if (preview) preview.destroy();
+        destroyTheme();
         return false;
     };
 
@@ -156,7 +165,17 @@ export function renderAppsTab(host, api, ui = {}) {
     const markDraft = on => { draftDirty = !!on; setDirty('app-draft', draftDirty); };
     const markBlueprint = on => { bpDirty = !!on; setDirty('app-blueprint', bpDirty); };
     const clearAllDirty = () => { markCode(false); markData(false); markDraft(false); markBlueprint(false); };
-    const canLeave = async () => (typeof ui.confirmLeave === 'function') ? ui.confirmLeave() : true;
+    const canLeave = async () => {
+        if (typeof ui.confirmLeave === 'function') {
+            const ok = await ui.confirmLeave();
+            if (!ok) return false;
+            if (typeof ui.setDirty === 'function') return true;
+        }
+        if (themeCtrl && typeof themeCtrl.isDirty === 'function' && themeCtrl.isDirty()) {
+            return confirmDialog('You have unsaved changes (theme-css). Discard them and leave?', { okButton: 'Discard', cancelButton: 'Stay' });
+        }
+        return true;
+    };
     const confirmWithBtn = async (btn, html, opts) => {
         if (btn) {
             if (btn.disabled) return false;
@@ -294,17 +313,101 @@ export function renderAppsTab(host, api, ui = {}) {
 
     const refreshRouting = () => {
         if (!alive()) return;
-        const slot = host.querySelector('[data-coding-bar-slot]');
-        if (slot) slot.innerHTML = codingBarHtml(api, connectionProfiles(), { idSuffix });
-        const p = api.appProfiles().find(x => x.id === ui.appSel);
-        refreshEditEst(p);
-        refreshNewEsts();
-        refreshWdEst();
-        const fSlot = host.querySelector('[data-afill-est]');
-        if (fSlot) fSlot.innerHTML = estBadge(api, 'appfill');
+        if (m) {
+            const slot = host.querySelector('[data-coding-bar-slot]');
+            if (slot) slot.innerHTML = codingBarHtml(api, connectionProfiles(), { idSuffix });
+            const p = api.appProfiles().find(x => x.id === ui.appSel);
+            refreshEditEst(p);
+            refreshNewEsts();
+            refreshWdEst();
+            const fSlot = host.querySelector('[data-afill-est]');
+            if (fSlot) fSlot.innerHTML = estBadge(api, 'appfill');
+        }
         const hSlot = host.querySelector('[data-hometheme-est]');
         if (hSlot) hSlot.innerHTML = estBadge(api, 'suggest');
         syncHostHooks();
+    };
+
+    const visibleOwners = () => phoneOwners(m).filter(c => c && c.id && !BAD_KEYS.has(c.id) && c.hideFromMe !== true && !isHiddenMystery(c));
+    const appRowInnerHtml = (p, visOwners) => {
+        const sp = { includeSecretNames: true };
+        const rawIc = String(p.icon ?? '');
+        const ic = rawIc ? (hasTextSpoiler(m, rawIc, sp) ? '📱' : safeText(m, rawIc, sp)) : '';
+        const lbl = safeText(m, p.label ?? '', sp);
+        const instCount = new Set(installedOwners(p, visOwners)).size;
+        const bg = safeDesignColor(p.color, '') || safeColor(p.color, '#64748b');
+        const meta = p.kit ? 'kit: ' + p.kit : p.source === 'custom' ? 'custom' : p.kind || '';
+        return `<span class="phx-app-ic" style="background:${esc(bg)}">${esc(ic)}</span><span>${esc(lbl)}<small>${p.disabled ? '⏸ disabled' : `${instCount}/${visOwners.length} phones`} · ${esc(meta)}</small></span>`;
+    };
+
+    const syncLeftAppLabels = () => {
+        if (!alive() || !m || typeof api.appProfiles !== 'function') return;
+        const byId = new Map((api.appProfiles() || []).map(p => [p.id, p]));
+        const visOwners = visibleOwners();
+        for (const row of host.querySelectorAll('.phx-cast-item[data-asel]')) {
+            const id = row.dataset && row.dataset.asel;
+            if (id === '__design') {
+                const wdSub = typeof row.querySelector === 'function' ? row.querySelector('small') : null;
+                if (wdSub) wdSub.textContent = isPlain(m.worldDesign) ? (m.worldDesign.source || 'custom') : 'default tokens';
+                continue;
+            }
+            if (!id || !byId.has(id)) continue;
+            row.innerHTML = appRowInnerHtml(byId.get(id), visOwners);
+        }
+    };
+
+    const runHomeAiTheme = async ({ note = '', target = 'chat', btn = null } = {}) => {
+        const origSel = ui.appSel;
+        const origCtrl = themeCtrl;
+        const origScope = ui.themeScope;
+        const origOwner = ui.themeOwner;
+        const readCardFile = () => {
+            try { return String(api.cardThemeInfo?.()?.file || ''); } catch (_e) { return ''; }
+        };
+        const trackCard = target === 'card' || origScope === 'card';
+        const origCardFile = trackCard ? readCardFile() : '';
+        const isInHost = node => {
+            if (!node) return true;
+            if (typeof host.contains === 'function') return host.contains(node);
+            let cur = node;
+            while (cur) { if (cur === host) return true; cur = cur.parentNode || cur.parentElement; }
+            return false;
+        };
+        ui.homeThemeTarget = target;
+        let res;
+        let changed = false;
+        try {
+            if (hasOverriddenApiMethod(api, 'themeAppsAI') || !(api.propose && typeof api.propose.run === 'function')) {
+                const raw = await api.themeAppsAI(note, { target });
+                changed = !(raw && (raw.cancelled || raw.aborted || raw.ok === false));
+                res = (raw && typeof raw === 'object') ? Object.assign({}, raw, { changed }) : { changed };
+            } else {
+                res = await openAiPropose(api, 'appTheme', {
+                    title: '✨ AI Theme',
+                    subtitle: 'Propose a Theme Pack, app brand names, icons, colors, and optional Styled/Deep tokens.',
+                    direction: note,
+                    target,
+                });
+                changed = !!(res && (res.applied || res.undone || res.changed));
+            }
+        } catch (err) {
+            if (alive()) safeToast('error', (err && err.message) || err, api);
+            return { changed: false };
+        }
+        if (!alive()) return { changed: false, aborted: true };
+        if (changed) {
+            if (typeof ui.refreshBadges === 'function') ui.refreshBadges();
+            syncLeftAppLabels();
+            const cardChanged = trackCard && readCardFile() !== origCardFile;
+            const staleCtrl = themeCtrl !== origCtrl || ui.appSel !== origSel
+                || ui.themeScope !== origScope || ui.themeOwner !== origOwner
+                || !isInHost(btn) || cardChanged;
+            if (staleCtrl) {
+                if (ui.appSel === '__new') captureNewForm();
+                draw({ keepCode: true, keepData: true });
+            }
+        }
+        return res || { changed };
     };
 
     const captureNewForm = () => {
@@ -408,21 +511,32 @@ export function renderAppsTab(host, api, ui = {}) {
         const savedData = savedDataEl ? savedDataEl.value : null;
         const snap = captureUiState(host);
 
-        // Detach/destroy any active preview session before replacing host DOM.
+        // Detach/destroy any active preview or Theme Studio session before replacing host DOM.
         preview.destroy();
+        destroyTheme();
+
+        if (!m) {
+            host.innerHTML = '<div data-theme-studio-host></div>';
+            const slot = host.querySelector('[data-theme-studio-host]');
+            if (slot) themeCtrl = renderThemeStudio(slot, api, ui, { embeddedInApps: true, idTag: 'thh' });
+            syncHostHooks();
+            restoreUiState(host, snap);
+            return;
+        }
 
         const profiles = connectionProfiles();
         const list = api.appProfiles();
         const sel = list.find(p => p.id === ui.appSel) || null;
         if (sel) lastAppId = sel.id;
         const owners = phoneOwners(m);
+        const visOwners = visibleOwners();
         const safeOwners = previewOwners(m);
         const hasWd = !!(m && isPlain(m.worldDesign));
 
         const left = `<div class="phx-cast-list" data-scroll-key="apps-list">
-          <div class="phx-cast-item ${ui.appSel === '__home' ? 'is-on' : ''}" data-asel="__home"><span class="phx-app-ic" style="background:#334155">🏠</span><span>Home screen: names &amp; icons</span></div>
+          <div class="phx-cast-item ${ui.appSel === '__home' ? 'is-on' : ''}" data-asel="__home"><span class="phx-app-ic" style="background:#334155">🏠</span><span>Home &amp; Look<small>Theme Studio · names &amp; icons</small></span></div>
           <div class="phx-cast-item ${ui.appSel === '__design' ? 'is-on' : ''}" data-asel="__design"><span class="phx-app-ic" style="background:#475569">🎨</span><span>World Design Brief<small>${hasWd ? esc(m.worldDesign.source || 'custom') : 'default tokens'}</small></span></div>
-          ${list.map(p => `<div class="phx-cast-item ${sel && sel.id === p.id ? 'is-on' : ''}" data-asel="${esc(p.id)}"><span class="phx-app-ic" style="background:${esc(safeColor(p.color, '#64748b'))}">${esc(p.icon)}</span><span>${esc(p.label)}<small>${p.disabled ? '⏸ disabled' : `${installedFor(p, m).length}/${owners.length} phones`} · ${esc(p.kit ? 'kit: ' + p.kit : p.source === 'custom' ? 'custom' : p.kind || '')}</small></span></div>`).join('')}
+          ${list.map(p => `<div class="phx-cast-item ${sel && sel.id === p.id ? 'is-on' : ''}" data-asel="${esc(p.id)}">${appRowInnerHtml(p, visOwners)}</div>`).join('')}
           <button type="button" class="menu_button" data-aa="newform">＋ Create app</button>
         </div>`;
 
@@ -431,20 +545,7 @@ export function renderAppsTab(host, api, ui = {}) {
         const { draft: activeDraft, label: draftLabel } = currentDraft();
 
         if (ui.appSel === '__home') {
-            const ha = api.homeApps();
-            const cInfo = typeof api.cardThemeInfo === 'function' ? api.cardThemeInfo() : null;
-            const cAvail = !!(cInfo && cInfo.available);
-            const cLbl = cInfo && cInfo.kind === 'group' ? 'This group' : 'This card';
-            const curTgt = (ui.homeThemeTarget === 'card' && cAvail) ? 'card' : 'chat';
-            right = `<h3>🏠 Home screen: names &amp; icons</h3>
-            <small>Rename the built-in apps and change their icons and colours so they fit this story's world. Blank = the default.</small>
-            <div class="phx-row" style="margin:8px 0"><input class="text_pole" data-hnote data-no-assist="1" placeholder="Optional: a direction for the AI (e.g. 'gritty cyberpunk brands', 'Victorian')" style="flex:1"><select class="text_pole" data-htarget aria-label="Save AI theme to" style="max-width:170px"><option value="chat" ${curTgt === 'chat' ? 'selected' : ''}>This chat</option><option value="card" ${curTgt === 'card' ? 'selected' : ''} ${cAvail ? '' : 'disabled'}>${esc(cLbl)}${cAvail ? '' : ' (unavailable)'}</option></select><button type="button" class="menu_button" data-aa="hometheme">✨ Theme with AI</button><span data-hometheme-est>${estBadge(api, 'suggest')}</span><button type="button" class="menu_button" data-aa="homereset">↺ Reset all</button></div>
-            ${cInfo ? `<div class="phx-row" style="margin-bottom:6px">${renderCardThemeInfoHtml(cInfo, { m, settings: readSettings(api) })}</div>` : ''}
-            <div class="phx-homeapps">${ha.map(a => `<div class="phx-row phx-homeapp" data-hid="${esc(a.id)}"><span class="phx-app-ic" style="background:${esc(safeColor(a.color, '#64748b'))}">${esc(a.icon)}</span>
-              <input class="text_pole" data-hf="label" value="${esc(a.label)}" placeholder="${esc(a.base.label)}" style="flex:2">
-              <input class="text_pole" data-hf="icon" value="${esc(a.icon)}" placeholder="${esc(a.base.icon)}" style="width:3.2em;text-align:center">
-              <input type="color" data-hf="color" value="${esc(/^#[0-9a-f]{6}$/i.test(a.color || '') ? a.color : '#64748b')}">
-              <small style="flex:1;opacity:.7">${esc(a.base.label)}</small></div>`).join('')}</div>`;
+            right = '<div data-theme-studio-host></div>';
         } else if (ui.appSel === '__design') {
             right = worldDesignHtml(api, m, {
                 simple: isSimple(), openMap, profiles,
@@ -580,6 +681,17 @@ export function renderAppsTab(host, api, ui = {}) {
             if (el) el.value = savedData;
             const d = host.querySelector('[data-adata-dirty]'); if (d) d.hidden = false;
         }
+        if (ui.appSel === '__home') {
+            const slot = host.querySelector('[data-theme-studio-host]');
+            if (slot) {
+                themeCtrl = renderThemeStudio(slot, api, ui, {
+                    embeddedInApps: true,
+                    idTag: 'thh',
+                    onThemeChange: syncLeftAppLabels,
+                    onAiTheme: runHomeAiTheme,
+                });
+            }
+        }
         if (mountPreviewFor && !preview.isCollapsed()) {
             preview.mount(host, { app: mountPreviewFor, draft: activeDraft });
         }
@@ -587,7 +699,7 @@ export function renderAppsTab(host, api, ui = {}) {
         restoreUiState(host, snap);
     };
 
-    const cur = () => api.appProfiles().find(p => p.id === ui.appSel);
+    const cur = () => (m ? api.appProfiles().find(p => p.id === ui.appSel) : null);
     const restoreLever = t => {
         const k = t.dataset.alv;
         if (!k || BAD_KEYS.has(k)) return;
@@ -798,6 +910,7 @@ export function renderAppsTab(host, api, ui = {}) {
 
     const onInput = e => {
         const t = e && e.target; if (!t || !t.dataset || !alive()) return;
+        if (t.closest && t.closest('[data-theme-studio-host]')) return;
         if (t.dataset.acode !== undefined) { markCode(true); const d = host.querySelector('[data-acode-dirty]'); if (d) d.hidden = false; }
         if (t.dataset.adata !== undefined) { markData(true); const d = host.querySelector('[data-adata-dirty]'); if (d) d.hidden = false; }
         if (t.dataset.aedit !== undefined) { editState.request = t.value; refreshEditEst(cur()); }
@@ -817,6 +930,7 @@ export function renderAppsTab(host, api, ui = {}) {
         e.stopPropagation();
         if (!alive()) return;
         const t = e.target; if (!t || !t.dataset) return;
+        if (t.closest && t.closest('[data-theme-studio-host]')) return;
         if (t.dataset.codingSrc !== undefined) {
             api.setDashboard('ai.tiers.coding.source', t.value);
             refreshRouting();
@@ -864,15 +978,6 @@ export function renderAppsTab(host, api, ui = {}) {
             preview.reload();
             syncWorldDesignInPlace(t);
             return;
-        }
-        if (t.dataset.hf) {
-            const hf = t.dataset.hf;
-            if (!HF_FIELDS.has(hf)) return;
-            const row = t.closest('[data-hid]'); if (!row) return;
-            const id = row.dataset.hid; if (!id || BAD_KEYS.has(id)) return;
-            const a = api.homeApps().find(x => x.id === id); const v = t.value.trim();
-            const baseVal = (a && a.base && hasOwn(a.base, hf)) ? a.base[hf] : '';
-            api.setAppSkin(id, { [hf]: v && v !== baseVal ? v : '' }); draw(); return;
         }
         if (t.dataset.apvOwner !== undefined) {
             preview.setOwner(t.value);
@@ -949,13 +1054,16 @@ export function renderAppsTab(host, api, ui = {}) {
 
     const onClick = async e => {
         if (!alive()) return;
-        const jp = e.target.closest('[data-jump]');
+        const t = e && e.target;
+        if (!t || typeof t.closest !== 'function') return;
+        const jp = t.closest('[data-jump]');
         if (jp) {
             e.preventDefault(); e.stopPropagation();
             if (typeof ui.jump === 'function') ui.jump(jp.dataset.jump);
             else if (typeof api.openManager === 'function') api.openManager(null, parseJump(jp.dataset.jump));
             return;
         }
+        if (t.closest('[data-theme-studio-host]')) return;
         const s1 = e.target.closest('[data-asel]');
         if (s1) {
             e.stopPropagation();
@@ -1022,35 +1130,6 @@ export function renderAppsTab(host, api, ui = {}) {
             if (newState.blueprint) markBlueprint(true);
             ui.appSel = '__new';
             draw();
-            return;
-        }
-        if (a === 'hometheme') {
-            if (b.disabled) return;
-            const origSel = ui.appSel;
-            const note = (host.querySelector('[data-hnote]') || {}).value || '';
-            const tgtSel = host.querySelector('[data-htarget]');
-            const target = tgtSel && tgtSel.value === 'card' ? 'card' : 'chat';
-            ui.homeThemeTarget = target;
-            b.disabled = true;
-            try {
-                if (hasOverriddenApiMethod(api, 'themeAppsAI') || !(api.propose && typeof api.propose.run === 'function')) {
-                    await api.themeAppsAI(note, { target });
-                } else {
-                    await openAiPropose(api, 'appTheme', {
-                        title: '✨ Theme home screen apps',
-                        subtitle: 'Rename built-in apps and pick icons and colours to match this story.',
-                        direction: note,
-                        target,
-                    });
-                }
-            } catch (err) {
-                if (alive()) safeToast('error', (err && err.message) || err, api);
-                return;
-            } finally { b.disabled = false; }
-            if (!alive()) return;
-            if (typeof ui.refreshBadges === 'function') ui.refreshBadges();
-            if (ui.appSel === origSel) draw();
-            else { if (ui.appSel === '__new') captureNewForm(); draw({ keepCode: true, keepData: true }); }
             return;
         }
         if (a === 'app-ideas') {
@@ -1189,13 +1268,6 @@ export function renderAppsTab(host, api, ui = {}) {
             } catch (err) {
                 if (alive()) safeToast('error', (err && err.message) || err, api);
             } finally { b.disabled = false; }
-            return;
-        }
-        if (a === 'homereset') {
-            if (!(await confirmWithBtn(b, 'Reset all built-in app names, icons, and colours to defaults? Custom apps (x-*) are kept.')) || !alive()) return;
-            api.resetAppSkins();
-            if (ui.appSel === '__new') captureNewForm();
-            draw({ keepCode: true, keepData: true });
             return;
         }
         if (a === 'wd-gen') {
@@ -1563,11 +1635,12 @@ export function renderAppsTab(host, api, ui = {}) {
     host.addEventListener('click', onClick);
 
     const cleanup = () => {
-        if (disposed) { preview.destroy(); return; }
+        if (disposed) { preview.destroy(); destroyTheme(); return; }
         disposed = true;
         editSeq++;
         newSeq++;
         preview.destroy();
+        destroyTheme();
         clearAllDirty();
         if (ui.refreshAppsRouting === refreshRouting) ui.refreshAppsRouting = null;
         if (typeof host.removeEventListener === 'function') {

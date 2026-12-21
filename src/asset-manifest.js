@@ -329,7 +329,7 @@ export const SCHEMA_TYPES = Object.assign(Object.create(null), {
     social: 'photo', photo: 'photo', pic: 'photo', selfie: 'selfie', post: 'post',
     meme: 'meme', gif: 'reaction', emoji: 'reaction', sticker: 'reaction', reaction: 'reaction',
     scene: 'scene', place: 'scene', news: 'news', profile: 'profile', avatar: 'profile',
-    pfp: 'profile', wallpaper: 'wallpaper', overlay: 'overlay',
+    pfp: 'profile', wallpaper: 'wallpaper', overlay: 'overlay', icon: 'icon', map: 'map',
 });
 const EXTRA_DROPIN_KINDS = Object.assign(Object.create(null), {
     icon: 'icon', map: 'map', expression: 'expression',
@@ -1211,7 +1211,7 @@ export function mergeMemoryApps(mem, appsDoc) {
 export function isMeaningfulMemory(mem) {
     if (!isPlain(mem)) return false;
     if ((Number(mem.turn) || 0) > 0) return true;
-    for (const k of ['cast', 'blocks', 'appProfiles', 'appHistory', 'images', 'photoState', 'minds', 'appFlags', 'loreMap']) {
+    for (const k of ['cast', 'blocks', 'appProfiles', 'appHistory', 'images', 'photoState', 'minds', 'appFlags', 'loreMap', 'phoneTheme', 'phoneThemes']) {
         if (isPlain(mem[k]) && Object.keys(mem[k]).length > 0) return true;
     }
     for (const k of ['events', 'eventLog', 'rules', 'quests', 'notes', 'queue', 'threads', 'groups', 'networks', 'flags', 'photoSuggestions', 'appActivity']) {

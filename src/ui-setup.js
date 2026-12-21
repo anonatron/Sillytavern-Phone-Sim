@@ -3,7 +3,9 @@ import { esc } from './engine.js';
 import { isSafeKey, isProposalAbort } from './ai-propose.js';
 import { SETUP_STEPS, normalizeSetupStep } from './ai-generators.js';
 import { FILL_FIELDS } from './profiles.js';
+import { THEME_PACK_LIST, THEME_PACKS } from './phone-theme.js';
 import { bindTooltips, bindDetailsMemory } from './ui-helpers.js';
+import { renderThemePackCardsHtml, runThemeOp } from './ui-theme.js';
 import { createFieldContext, resetFieldContextTokens, tokValue, untokValue, isPlain, hasOwn } from './ui-propose-fields.js';
 import {
     readMem, readSettings, makeAlive, safeToast, safeText, safeErrorText, safeProseText,
@@ -156,6 +158,7 @@ export async function openStorySetup(api, opts = {}) {
     let castSub = 'detect'; // 'detect' | 'profiles' | 'web'
     let status = readSetupStatus(api);
     const localDone = new Set();
+    const manualDone = new Set();
     const skipped = new Set();
     const stepUndoIds = new Map();
     const undoToStep = new Map();
@@ -171,8 +174,26 @@ export async function openStorySetup(api, opts = {}) {
         undoToStep.set(uid, stepId);
     };
 
+    const readCardInfo = () => {
+        if (api && typeof api.cardThemeInfo === 'function') {
+            try { return api.cardThemeInfo() || null; } catch (_e) { return null; }
+        }
+        if (api && typeof api.getThemeModel === 'function') {
+            try { return api.getThemeModel('')?.cardInfo || null; } catch (_e) { return null; }
+        }
+        return null;
+    };
+    const readLayerPack = target => {
+        let model = null;
+        if (api && typeof api.getThemeModel === 'function') {
+            try { model = api.getThemeModel(''); } catch (_e) { model = null; }
+        }
+        const layers = (model && isPlain(model.layers)) ? model.layers : {};
+        const layer = target === 'card' ? layers.card : layers.chat;
+        return typeof layer?.pack === 'string' ? layer.pack : '';
+    };
     const amxState = { selected: 'hybrid', tierProfiles: {}, lastUndoId: '' };
-    const cardInfo0 = (api && typeof api.cardThemeInfo === 'function') ? api.cardThemeInfo() : null;
+    const cardInfo0 = readCardInfo();
     const cfg = {
         includeWeb: true,
         batchIds: visibleCastList(api).map(([id]) => id),
@@ -187,6 +208,7 @@ export async function openStorySetup(api, opts = {}) {
         enableTicked: false,
         optAppsDraft: Object.create(null),
         optAppsBusy: false,
+        packBusy: false,
     };
     const syncOptAppsDraft = () => {
         for (const a of readOptInApps(api)) {
@@ -329,7 +351,7 @@ export async function openStorySetup(api, opts = {}) {
         } else if (res && typeof res.kind === 'string' && res.kind.startsWith('setup:')) {
             stId = normalizeSetupStep(res.kind.slice(6)) || '';
         }
-        if (stId && !stepUndoIds.has(stId) && !isStepDone(status, stId, null)) {
+        if (stId && !manualDone.has(stId) && !stepUndoIds.has(stId) && !isStepDone(status, stId, null)) {
             localDone.delete(stId);
             const oi = outcome.appliedSteps.indexOf(stId);
             if (oi >= 0) outcome.appliedSteps.splice(oi, 1);
@@ -498,6 +520,50 @@ export async function openStorySetup(api, opts = {}) {
         return `<div class="phx-row phx-setup-subtabs">${tabs}</div><div class="phx-prop-stack">${body}</div>`;
     };
 
+    const themePackPickerInnerHtml = cardInfoArg => {
+        const cardInfo = cardInfoArg ?? readCardInfo();
+        const cAvail = !!(cardInfo && cardInfo.available);
+        const effTarget = (cfg.themeTarget === 'card' && cAvail) ? 'card' : 'chat';
+        const targetLbl = effTarget === 'card'
+            ? (cardInfo && cardInfo.kind === 'group' ? 'This group' : 'This card')
+            : 'This chat';
+        let model = null;
+        if (api && typeof api.getThemeModel === 'function') {
+            try { model = api.getThemeModel(''); } catch (_e) { model = null; }
+        }
+        const layers = (model && isPlain(model.layers)) ? model.layers : {};
+        const gPack = typeof layers.global?.pack === 'string' ? layers.global.pack : '';
+        const cPack = typeof layers.card?.pack === 'string' ? layers.card.pack : '';
+        const chPack = typeof layers.chat?.pack === 'string' ? layers.chat.pack : '';
+        const layerPack = effTarget === 'card' ? cPack : chPack;
+        const parentPack = effTarget === 'card' ? gPack : (cPack || gPack);
+        const activePack = layerPack || parentPack;
+        const packs = (model && Array.isArray(model.packs) && model.packs.length) ? model.packs : THEME_PACK_LIST;
+        const canSave = !cfg.packBusy && (effTarget === 'card' ? cAvail : hasChat) && !!(api && typeof api.setThemeField === 'function');
+        return `<div class="phx-row"><b style="flex:1">🎨 Quick Theme Pack</b><small class="phx-dim" data-su-pack-target="${esc(effTarget)}">Saves to: <b>${esc(targetLbl)}</b></small><span class="phx-badge phx-badge-act">0 AI tokens</span></div>
+          <small class="phx-dim">Pick an instant era/genre look, or customize further with AI below. Change the target scope in the AI theme card below.</small>
+          ${renderThemePackCardsHtml({ packs, activePack, layerPack, parentPack, attr: 'data-su-pack', compact: true, disabled: !canSave })}`;
+    };
+
+    const themePackPickerHtml = cardInfo => `<div class="phx-sec phx-setup-packs" data-su-packs>${themePackPickerInnerHtml(cardInfo)}</div>`;
+
+    const refreshThemePacksDom = ({ focusPack = null } = {}) => {
+        const slot = box.querySelector('[data-su-packs]');
+        if (!slot) return;
+        slot.innerHTML = themePackPickerInnerHtml();
+        if (focusPack !== null && typeof slot.querySelectorAll === 'function') {
+            const btn = [...slot.querySelectorAll('[data-su-pack]')].find(el => String(el.dataset?.suPack ?? '') === focusPack);
+            if (btn && !btn.disabled && typeof btn.focus === 'function') btn.focus();
+        }
+    };
+    const refreshCardThemeInfoDom = (info = readCardInfo()) => {
+        const tSlot = box.querySelector('[data-su-target-slot]');
+        if (tSlot) {
+            tSlot.innerHTML = renderThemeTargetHtml(info, cfg.themeTarget, { id: `${prefix}-tgt`, attr: 'data-su-target', m, settings: readSettings(api) });
+        }
+        if (revCtrl && typeof revCtrl.redraw === 'function') revCtrl.redraw();
+    };
+
     const optInAppsHtml = () => {
         const list = readOptInApps(api);
         if (!list.length) return '';
@@ -522,7 +588,7 @@ export async function openStorySetup(api, opts = {}) {
         const meta = SETUP_STEP_META[idx];
         const key = slotKey();
         const sl = getSlot(key);
-        const cardInfo = (step === 'apps' && api && typeof api.cardThemeInfo === 'function') ? api.cardThemeInfo() : null;
+        const cardInfo = step === 'apps' ? readCardInfo() : null;
         const done = isStepDone(status, step, localDone);
 
         const s = readSettings(api);
@@ -539,8 +605,8 @@ export async function openStorySetup(api, opts = {}) {
         } else if (step === 'cast') {
             stepScope = castScopeHtml();
         } else if (step === 'apps') {
-            extraTop = optInAppsHtml();
-            stepScope = `${renderThemeTargetHtml(cardInfo, cfg.themeTarget, { id: `${prefix}-tgt`, attr: 'data-su-target', m, settings: s })}
+            extraTop = themePackPickerHtml(cardInfo) + optInAppsHtml();
+            stepScope = `<div data-su-target-slot>${renderThemeTargetHtml(cardInfo, cfg.themeTarget, { id: `${prefix}-tgt`, attr: 'data-su-target', m, settings: s })}</div>
               ${renderThemeProviderNoteHtml(api, cfg.providerOpts, { prefix: `${prefix}-tp` })}
               <div class="phx-note"><small>🔕 <b>Starters default OFF:</b> proposed starter automations, shared feeds, and plot arcs start unchecked and disabled until you tick them. Turn on the option below only if you want ticked starters enabled immediately on apply.</small></div>
               <label class="checkbox_label" for="${prefix}-en"><input type="checkbox" id="${prefix}-en" data-su-opt="enableTicked" ${cfg.enableTicked ? 'checked' : ''}> Enable ticked starters on apply</label>`;
@@ -674,6 +740,7 @@ export async function openStorySetup(api, opts = {}) {
                     cfg.themeTarget = v;
                     const el = box.querySelector('[data-su-target]');
                     if (el) el.value = v;
+                    if (isApps) refreshThemePacksDom();
                     if (slotKey() === boundKey) scheduleEstimate();
                 },
                 onRerun: () => (slotKey() === boundKey ? runStep() : undefined),
@@ -685,7 +752,7 @@ export async function openStorySetup(api, opts = {}) {
                     if (boundStep === 'cast' && boundSub === 'detect' && !cfg.batchIdsTouched) {
                         cfg.batchIds = visibleCastList(api).map(([id]) => id);
                     }
-                    if (isApps) refreshOptAppsDom();
+                    if (isApps) { refreshOptAppsDom(); refreshThemePacksDom(); }
                     refreshStatus();
                     const us = box.querySelector('[data-su-undo]');
                     if (us) us.innerHTML = renderUndoBarHtml(api, { dkey: `${prefix}-undo`, compact: true });
@@ -697,7 +764,7 @@ export async function openStorySetup(api, opts = {}) {
                     if (boundStep === 'cast' && boundSub === 'detect' && !cfg.batchIdsTouched) {
                         cfg.batchIds = visibleCastList(api).map(([id]) => id);
                     }
-                    if (isApps) refreshOptAppsDom();
+                    if (isApps) { refreshOptAppsDom(); refreshThemePacksDom(); }
                     const us = box.querySelector('[data-su-undo]');
                     if (us) us.innerHTML = renderUndoBarHtml(api, { dkey: `${prefix}-undo`, compact: true });
                     refreshStepDoneDom(pruned || boundStep);
@@ -768,6 +835,7 @@ export async function openStorySetup(api, opts = {}) {
             if (revCtrl) revCtrl.state.target = cfg.themeTarget;
             const rEl = box.querySelector('[data-su-review] [data-prop-rev-target]');
             if (rEl) rEl.value = cfg.themeTarget;
+            refreshThemePacksDom();
             scheduleEstimate();
         } else if (t.dataset.propTp !== undefined && t.closest('[data-su-scope]')) {
             const pk = t.dataset.propTp;
@@ -812,6 +880,78 @@ export async function openStorySetup(api, opts = {}) {
             const sc = box.querySelector('[data-su-scope]');
             if (sc) sc.innerHTML = castScopeHtml();
             scheduleEstimate();
+            return;
+        }
+        const pkBtn = t.closest('[data-su-pack]');
+        if (pkBtn) {
+            if (pkBtn.disabled || cfg.packBusy || !alive() || !api || typeof api.setThemeField !== 'function') return;
+            const pid = String(pkBtn.dataset.suPack || '').trim();
+            if (pid && !hasOwn(THEME_PACKS, pid)) return;
+            const renderedTarget = box.querySelector('[data-su-pack-target]')?.dataset?.suPackTarget || '';
+            const cInfo = readCardInfo();
+            const cAvail = !!(cInfo && cInfo.available);
+            if (renderedTarget === 'card' && !cAvail) {
+                safeToast('warning', 'The active card/group theme is no longer available. Target updated — please try again.', api);
+                refreshThemePacksDom();
+                refreshCardThemeInfoDom(cInfo);
+                return;
+            }
+            const target = (cfg.themeTarget === 'card' && cAvail) ? 'card' : 'chat';
+            if (target === 'chat' && !hasChat) return;
+            const curLayerPack = readLayerPack(target);
+            if (!pid && !curLayerPack) return;
+            const cardFile = target === 'card' ? String(cInfo?.file || '') : '';
+            const kindWord = cInfo && cInfo.kind === 'group' ? 'group' : 'card';
+            const targetLbl = target === 'card' ? `This ${kindWord}` : 'This chat';
+            const packAlive = () => alive() && (target !== 'card' || !cardFile || String(readCardInfo()?.file || '') === cardFile);
+            cfg.packBusy = true;
+            refreshThemePacksDom();
+            try {
+                const res = await runThemeOp(api, extra => {
+                    const callOpts = {};
+                    if (target === 'card' && cardFile) callOpts.expectedFile = cardFile;
+                    if (extra.force) callOpts.force = true;
+                    if (!pid && typeof api.resetThemeField === 'function') return api.resetThemeField(target, 'pack', callOpts);
+                    return api.setThemeField(target, 'pack', pid || null, callOpts);
+                }, {
+                    alive: packAlive,
+                    kindLabel: kindWord,
+                    fallbackError: 'Could not save theme pack.',
+                    successMsg: pid ? `Applied ${THEME_PACKS[pid].label} to ${targetLbl}.` : `Cleared theme pack on ${targetLbl}.`,
+                });
+                if (!packAlive()) return;
+                if (res && res.ok) {
+                    manualDone.add('apps');
+                    localDone.add('apps');
+                    skipped.delete('apps');
+                    if (!outcome.appliedSteps.includes('apps')) outcome.appliedSteps.push('apps');
+                    if (allowedThemeProviderFields(api).has('packHint')) {
+                        cfg.providerOpts.packHint = pid;
+                        const phEl = box.querySelector('[data-su-scope] [data-prop-tp="packHint"]');
+                        if (phEl) phEl.value = pid;
+                    }
+                    let revUpdated = false;
+                    const rs = slots.apps && slots.apps.rState;
+                    if (rs && (rs.target || 'chat') === target && Array.isArray(rs.drafts)) {
+                        const isPackItem = it => it && (it.key === 'theme:pack' || (isPlain(it.meta) && it.meta.themePath === 'pack'));
+                        for (const d of rs.drafts) { if (isPackItem(d)) { d.now = pid; revUpdated = true; } }
+                        if (Array.isArray(rs.origItems)) { for (const oi of rs.origItems) { if (isPackItem(oi)) oi.now = pid; } }
+                    }
+                    if (target === 'card') refreshCardThemeInfoDom();
+                    else if (revUpdated && revCtrl && typeof revCtrl.redraw === 'function') revCtrl.redraw();
+                    refreshStatus();
+                    refreshStepDoneDom('apps');
+                    if (typeof o.onChange === 'function') o.onChange();
+                }
+            } finally {
+                cfg.packBusy = false;
+                if (alive()) {
+                    const ae = doc && doc.activeElement;
+                    const slot = box.querySelector('[data-su-packs]');
+                    const shouldRefocus = !ae || ae === doc.body || ae === pkBtn || ae.parentNode === null || !!(slot && typeof slot.contains === 'function' && slot.contains(ae));
+                    refreshThemePacksDom({ focusPack: shouldRefocus ? pid : null });
+                }
+            }
             return;
         }
         const actBtn = t.closest('[data-su-act]');

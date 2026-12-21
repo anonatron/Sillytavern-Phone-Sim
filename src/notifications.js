@@ -1467,7 +1467,7 @@ export function sanitizeCkey(raw) {
 /** Resolve a screen id (including detail screens like news-0, forum-t-2) to its base app id. */
 export function baseAppOfScreen(screen, knownAppIds = null) {
     const s = sanitizeScreen(screen);
-    if (!s || s === 'apps' || s === 'lock') return '';
+    if (!s || s === 'apps' || s === 'lock' || s === 'phxsearch') return '';
     if (s === 'chat' || s === 'chats' || /^convo-\d+$/.test(s)) return 'chats';
     if (s === 'contacts' || /^contact-\d+$/.test(s)) return 'contacts';
     const known = knownAppIds instanceof Set ? knownAppIds : (Array.isArray(knownAppIds) ? new Set(knownAppIds) : null);

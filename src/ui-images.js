@@ -28,14 +28,22 @@ import {
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(v) === String(cur ?? '') ? 'selected' : ''}>${esc(label)}</option>`;
-const EXTRA_KINDS = [['icon', 'Icon'], ['map', 'Map']];
-const UI_MEDIA_KINDS = (() => {
-    const seen = new Set(MEDIA_KINDS.map(([k]) => k));
-    const add = EXTRA_KINDS.filter(([k]) => !seen.has(k));
-    const ignIdx = MEDIA_KINDS.findIndex(([k]) => k === 'ignore');
-    if (ignIdx < 0) return [...MEDIA_KINDS, ...add];
-    return [...MEDIA_KINDS.slice(0, ignIdx), ...add, ...MEDIA_KINDS.slice(ignIdx)];
-})();
+export const UI_MEDIA_KINDS = Object.freeze((() => {
+    const seen = new Set();
+    const main = [];
+    let ignoreEntry = null;
+    for (const pair of MEDIA_KINDS) {
+        if (!Array.isArray(pair) || !pair[0]) continue;
+        const k = String(pair[0]);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        const entry = Object.freeze([k, String(pair[1] || k)]);
+        if (k === 'ignore') ignoreEntry = entry;
+        else main.push(entry);
+    }
+    if (ignoreEntry) main.push(ignoreEntry);
+    return main;
+})());
 const kindOptionsFor = (cur, { allowIgnore = true } = {}) => {
     const base = allowIgnore ? UI_MEDIA_KINDS : UI_MEDIA_KINDS.filter(([k]) => k !== 'ignore');
     if (cur && !base.some(([k]) => k === cur)) return [...base, [cur, cur]];

@@ -25,14 +25,14 @@ const EXT_RE = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
 export const MEDIA_FILE = 'phonesim-media.json';
 export const MEDIA_KINDS = [
     ['profile', 'Profile photo'], ['wallpaper', 'Wallpaper'], ['photo', 'Photo'], ['selfie', 'Selfie'], ['post', 'Social post'],
-    ['news', 'News / event picture'], ['meme', 'Meme'], ['reaction', 'Reaction GIF / emoji / sticker'], ['scene', 'Scene / place'], ['overlay', 'Screen overlay'], ['expression', 'Expression sprite'], ['ignore', 'Not for the phone'],
+    ['news', 'News / event picture'], ['meme', 'Meme'], ['reaction', 'Reaction GIF / emoji / sticker'], ['scene', 'Scene / place'], ['overlay', 'Screen overlay'], ['expression', 'Expression sprite'], ['icon', 'Icon'], ['map', 'Map'], ['ignore', 'Not for the phone'],
 ];
 export const SHARE_LEVELS = [['private', 'Private (camera roll only)'], ['friends', 'Friends (DMs, close group chats)'], ['public', 'Public (posts, anyone)']];
 // kinds the phone AI may put into texts / posts / news
 export const SHAREABLE = new Set(['photo', 'selfie', 'post', 'news', 'meme', 'reaction', 'scene']);
 // Naming schema: TYPE__[event-][situation-]character-short_description.ext   e.g. SOCIAL__night-rooftop-alex-happy_dance.gif
 // (any order of event / situation words before the character works; the character is found by name, nickname or id)
-export const KIND_TYPE = { photo: 'SOCIAL', selfie: 'SELFIE', post: 'POST', meme: 'MEME', reaction: 'GIF', scene: 'SCENE', news: 'NEWS', profile: 'PROFILE', wallpaper: 'WALLPAPER', overlay: 'OVERLAY', expression: 'GIF' };
+export const KIND_TYPE = { photo: 'SOCIAL', selfie: 'SELFIE', post: 'POST', meme: 'MEME', reaction: 'GIF', scene: 'SCENE', news: 'NEWS', profile: 'PROFILE', wallpaper: 'WALLPAPER', overlay: 'OVERLAY', expression: 'GIF', icon: 'ICON', map: 'MAP' };
 const wordsOf = v => (Array.isArray(v) ? v.join(' ') : String(v || '')).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 /** The legacy schema file name (no extension) for a picture's fields (kept for UI compatibility). */
 export function schemaName({ kind = 'photo', eventId = '', situation = [], owner = '', desc = '' } = {}) {
@@ -53,7 +53,7 @@ const ROLES = [
     ['photo', /^(photos?|pics?|gallery|camera|roll|snaps?)$/],
 ];
 const PRIVATE_RE = /^(private|nsfw|secret|lewd|spicy|nude|hidden|personal)$/;
-const KIND_WORD = { reaction: 'reaction', scene: 'scene', profile: 'profile photo', wallpaper: 'wallpaper', selfie: 'selfie', post: 'social post', news: 'news picture', meme: 'meme', overlay: 'overlay', expression: 'expression' };
+const KIND_WORD = { reaction: 'reaction', scene: 'scene', profile: 'profile photo', wallpaper: 'wallpaper', selfie: 'selfie', post: 'social post', news: 'news picture', meme: 'meme', overlay: 'overlay', expression: 'expression', icon: 'icon', map: 'map' };
 const SRC_ORDER = { phonesim: 0, folder: 1, card: 2, persona: 3, des: 4, sprite: 5 };
 
 function roleOf(toks) { for (const [k, re] of ROLES) if (toks.some(t => re.test(t))) return k; return ''; }
@@ -367,7 +367,7 @@ export class MediaLibrary {
                 if (r.folder !== LIB_FOLDER && r.folder !== chatFolder(this.chatId)) return null;
                 const sc = r.folder === LIB_FOLDER ? 'story' : 'chat';
                 const canon = parseCanonicalFileName(r.file);
-                if (canon) return { owner: (canon.bucket === 'shared' || canon.bucket === 'world') ? 'shared' : '', ui: false, rest: r.file, scope: sc, role: 'saved', canon };
+                if (canon) return { owner: (canon.bucket === 'shared' || canon.bucket === 'world' || (canon.bucket === 'ui' && ['icon', 'map', 'wallpaper', 'overlay', 'ui'].includes(canon.kind))) ? 'shared' : '', ui: false, rest: r.file, scope: sc, role: 'saved', canon };
                 const lv = String(r.file).split('__');
                 return { owner: tagOwner(lv[0].toLowerCase()), ui: lv[0].toLowerCase() === '_ui', rest: lv.slice(1).join('__') || r.file, scope: sc, role: 'saved' };
             })() : undefined;
@@ -396,7 +396,7 @@ export class MediaLibrary {
                 const pf = r.src === 'phonesim' ? (nf || phoneSimFolder(r.folder, this.legacyKey || this.chatKey, castIds)) : null;
                 kind = sch.kind; owner = (pf && pf.owner && pf.owner !== 'shared' ? pf.owner : '') || sch.owner || (pf && pf.owner) || (matchName(tokens(r.folder), index) || {}).id || '';
                 if (pf) { scope = pf.scope; role = pf.role; }
-                if (!owner && ['meme', 'reaction', 'scene', 'news', 'overlay', 'wallpaper'].includes(kind)) owner = 'shared';
+                if (!owner && ['meme', 'reaction', 'scene', 'news', 'overlay', 'wallpaper', 'icon', 'map'].includes(kind)) owner = 'shared';
                 situation = sch.situation; tags = [...sch.situation, ...sch.desc]; eventId = sch.eventId; id = sch.id; why = 'file name (schema)';
                 it.schema = true; it.descWords = sch.desc;
             } else if (r.src === 'phonesim') {

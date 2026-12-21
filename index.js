@@ -46,6 +46,8 @@ import * as AB from './src/app-bridge.js';
 import * as AM from './src/asset-manifest.js';
 import * as AIP from './src/ai-propose.js';
 import * as AIG from './src/ai-generators.js';
+import * as PT from './src/phone-theme.js';
+import * as PSH from './src/phone-shell.js';
 import { containsHiddenSpoiler, redactForAuthor, hiddenMysteryIds, arcHiddenMysteryIds } from './src/ui-studio.js';
 export const { BACKGROUND_KINDS, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META } = BUD;
 export const APP_BRIDGE = AB;
@@ -156,7 +158,8 @@ const DEFAULTS = {
     feeds: { newsDaily: true, forumDaily: false, // v4.27 (kept in step with schedule.news / schedule.forum)
         // v4.35 shared feeds on a schedule: mode off | day (once per story day) | every (every N of your messages)
         schedule: { news: { mode: 'day', every: 10, tokens: 1800, focus: '' }, forum: { mode: 'off', every: 12, tokens: 2600, focus: '' }, social: { mode: 'off', every: 6, tokens: 1200, focus: '' }, calendar: { mode: 'off', every: 20, tokens: 900, focus: '' }, jobs: { mode: 'off', every: 15, tokens: 1000, focus: '' } } },
-    phoneLook: { textSize: 1.15, frost: 0.55 }, // phone text size (×) and how frosted/dark message bubbles are (0-0.9)
+    phoneLook: { textSize: 1.15, frost: 0.55, externalFonts: false, sounds: false, popMode: 'float', shortcut: '' }, // phone display, audio, pop-out mode & shortcut
+    phoneTheme: {},    // global theme layer overrides (4-tier cascade)
     apps: AB.defaultAppSettings(), // custom-app PHX v2 bridge default limits & allowedFlags
     fx: true,          // screen effects master switch (per-phone override in Phones & cast)
     actAs: false,      // 🎭 record significant phone actions as the phone owner's
@@ -178,12 +181,13 @@ function combineSignals(a, b) {
 
 export const state = {
     memory: new PhoneMemory(), store: new ImageStore(), media: new MediaLibrary(), engine: null, generating: new Set(), attempted: new Set(), scriptCache: new Map(),
-    pop: { pov: null, ckey: null, key: null, screen: null, activeScreen: null, fresh: null }, popScreens: Object.create(null), swQuery: '', swSummary: null, popFrame: null, popRenderSeq: 0, settingsScope: 'global',
+    pop: { pov: null, ckey: null, key: null, screen: null, activeScreen: null, fresh: null, bypassLock: false, extLocked: false }, popScreens: Object.create(null), swQuery: '', swSummary: null, popFrame: null, popRenderSeq: 0, settingsScope: 'global',
     handoff: { ids: [], text: '' }, inflight: null, woven: { sig: '', text: '' }, sceneCache: null, trayOpen: false,
     chatEpoch: 0, chatAbort: null, askStartTimer: null, decorateTimer: null, mediaReady: false,
     promptLog: [], injectionBlocks: [], pendingAfterReply: false, afterReplyBusy: false, drainingDeferred: false,
     appBridge: AB.createBridgeRuntime(),
     setupPending: false, setupSessionDismissed: false, cardTheme: null, cardThemeMeta: null,
+    directorOpen: false, directorTab: 'dir', themeRev: 0,
     proposalUndo: AIP.createProposalUndoStack({ max: 25 }),
 };
 const isPopoutOpen = () => !!(typeof document !== 'undefined' && document.getElementById && document.getElementById('phx-popout')?.classList.contains('is-open'));
@@ -207,6 +211,7 @@ state.memory.onDeleteChar = id => {
             state.pop.screen = null;
             state.pop.activeScreen = null;
             state.pop.fresh = null;
+            state.pop.bypassLock = false; state.pop.extLocked = false;
         } else if (isDmWith(state.pop.ckey, id)) {
             state.pop.ckey = null;
             state.pop.fresh = null;
@@ -234,6 +239,7 @@ state.memory.onResetChar = (id, mode) => {
             state.pop.ckey = null;
             state.pop.key = null;
             state.pop.fresh = null;
+            state.pop.bypassLock = false; state.pop.extLocked = false;
             if (mode === 'history') {
                 const open = isPopoutOpen();
                 if (state.pop.screen === 'chat' || /^convo-\d+$/.test(String(state.pop.screen || ''))) state.pop.screen = open ? 'chats' : null;
@@ -251,7 +257,7 @@ state.memory.onResetChar = (id, mode) => {
 };
 
 /* ------------------------------------------------------------------ phone AI calls: usage meter + undo snapshots */
-const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'appSchedule', 'appIdeas', 'appBlueprintDraft', 'networks', 'worldSheet', 'worldDesign', 'quests', 'clock', 'weather', 'loreInbox', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'lockedThreads', 'conflicts', 'watcher', 'photoState', 'photoSuggestions'];
+const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'phoneTheme', 'phoneThemes', 'homeLayout', 'homeLayouts', 'deviceState', 'appSchedule', 'appIdeas', 'appBlueprintDraft', 'networks', 'worldSheet', 'worldDesign', 'quests', 'clock', 'weather', 'loreInbox', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'lockedThreads', 'conflicts', 'watcher', 'photoState', 'photoSuggestions'];
 const UNDO_JSON_FIELDS = UNDO_FIELDS.filter(k => k !== 'appHistory');
 function shallowCopyAppHistory(hist) {
     if (hist === null) return null;
@@ -295,6 +301,7 @@ export function undoLast() {
     state.scriptCache.clear();
     state.popScreens = Object.create(null);
     state.swSummary = null;
+    state.themeRev = (state.themeRev || 0) + 1;
     state.memory.save(); rebuildEngine();
     updateInjection({ skipBadge: true });
     if (!isPopoutOpen()) refreshQueueUi({ skipBadge: true });
@@ -788,7 +795,8 @@ export function buildStory() {
     const own = (mem && mem.groups) || []; const ownKeys = new Set(own.map(g => String(g.name).toLowerCase()));
     const groups = [...(lib.groups || []).filter(g => !ownKeys.has(String(g.name).toLowerCase())), ...own];
     const apps = withBuiltinApps(lib.apps);
-    return Object.assign({}, lib, { weather: weatherModel(), renamedIds: (mem && mem.renamedIds) || {}, mergedIds: (mem && mem.mergedIds) || {}, networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, appSkins: appSkinsNow(), worldDesign: mem && isPlain(mem.worldDesign) ? WDES.normalizeWorldDesign(mem.worldDesign) : null, look: Object.assign({ textSize: 1.15, frost: 0.55 }, S().phoneLook || {}), clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
+    const resolvedTheme = PT.resolveThemeWith(themeHost(), '', { baseApps: apps });
+    return Object.assign({}, lib, { weather: weatherModel(), renamedIds: (mem && mem.renamedIds) || {}, mergedIds: (mem && mem.mergedIds) || {}, networks: (mem && mem.networks) || [], forumBoards: (mem && mem.forumBoards) || [], homeLayout: (mem && mem.homeLayout) || null, homeLayouts: (mem && mem.homeLayouts) || {}, deviceState: (mem && mem.deviceState) || {}, phoneTheme: (mem && mem.phoneTheme) || null, phoneThemes: (mem && mem.phoneThemes) || {}, globalTheme: (rawSettings() && rawSettings().phoneTheme) || null, cardTheme: AIG.activeCardThemeWith({ state, ctx }), appSkins: mem ? resolvedTheme.appSkins : {}, worldDesign: mem && isPlain(mem.worldDesign) ? WDES.normalizeWorldDesign(mem.worldDesign) : null, look: Object.assign({}, PT.DEFAULT_PHONE_LOOK, S().phoneLook || {}), theme: resolvedTheme, clock: (mem && mem.clock) || {}, appSchedule: (mem && mem.appSchedule) || [], photoNever: photoNeverMap(), apps, characters: [...byId.values()], groups, world: Object.assign({}, lib.world || {}, (mem && mem.world) || {}) });
 }
 /** Library apps plus the built-ins every phone has (Mail, and from v4.27 the Forum). */
 function withBuiltinApps(apps) {
@@ -803,44 +811,44 @@ function withBuiltinApps(apps) {
 /** (Social and Jobs keep each phone's own items too; their shared items are added on top.) */
 function sharedFeedIds() { return withBuiltinApps(library().apps).filter(a => a.type === 'news' || a.type === 'forum' || a.type === 'calendar').map(a => slug(a.id)); }
 /* ------------------------------------------------------------------ v4.24 home screen: app names, icons and colours per story */
-const SYSTEM_HOME_APPS = [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }, { id: 'phxplot', label: 'Plot', icon: '🎬', color: '#b45309', type: 'plot' }, { id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#6b7280', type: 'settings' }];
-const SKIN_KEYS = ['label', 'icon', 'color'];
-const pickSkin = o => { const r = {}; if (o && typeof o === 'object') for (const k of SKIN_KEYS) if (o[k]) r[k] = o[k]; return r; };
-function appSkinsNow() {
-    const m = mem(); if (!m) return {}; const out = {};
-    const ct = AIG.activeCardThemeSkinsWith({ state, ctx });
-    if (ct) for (const [k, v] of Object.entries(ct)) if (!BAD_KEYS.has(k) && !k.startsWith('x-') && isPlain(v)) { const sk = pickSkin(v); if (Object.keys(sk).length) out[k] = sk; }
-    for (const [k, p] of Object.entries(m.appProfiles || {})) if (p && !BAD_KEYS.has(k) && !k.startsWith('x-') && (p.label || p.icon || p.color)) out[k] = Object.assign(out[k] || {}, pickSkin(p));
-    for (const [k, v] of Object.entries(m.appSkins || {})) if (!BAD_KEYS.has(k)) out[k] = Object.assign(out[k] || {}, pickSkin(v));
-    return out;
+const SYSTEM_HOME_APPS = [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }, { id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#6b7280', type: 'settings' }];
+const SKIN_KEYS = PT.SKIN_KEYS;
+const themeOrigin = () => (typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '');
+const pickSkin = o => PT.sanitizeAppSkin(o, { origin: themeOrigin() });
+function baseThemeApps() {
+    const apps0 = withBuiltinApps(library().apps);
+    return [...apps0, ...SYSTEM_HOME_APPS.filter(x => !apps0.some(a => a.id === x.id || (x.type && a.type === x.type)))];
 }
+function appSkinsNow(ownerId = '') { return PT.appSkinsNowWith(themeHost(), ownerId); }
 /** Built-in apps as they show on the home screen: [{ id, type, label, icon, color, base:{label,icon,color} }]. */
-export function homeApps() {
-    const lib = library(); const apps0 = withBuiltinApps(lib.apps);
-    const sk = appSkinsNow();
-    return [...apps0, ...SYSTEM_HOME_APPS.filter(x => !apps0.some(a => a.id === x.id || (x.type && a.type === x.type)))].map(a => Object.assign({ id: a.id, type: a.type, base: { label: a.label, icon: a.icon, color: a.color } }, { label: a.label, icon: a.icon, color: a.color }, sk[a.id] || {}));
+export function homeApps(ownerId = '') {
+    const sk = appSkinsNow(ownerId);
+    return baseThemeApps().map(a => Object.assign({ id: a.id, type: a.type, base: { label: a.label, icon: a.icon, color: a.color } }, { label: a.label, icon: a.icon, color: a.color }, hasOwnKey(sk, a.id) ? sk[a.id] : {}));
 }
-export function setAppSkin(id, patch) {
-    const m = mem(); if (!m || !id || BAD_KEYS.has(String(id))) return;
-    m.appSkins = m.appSkins || {}; const cur = pickSkin(m.appSkins[id]);
-    const p = patch && typeof patch === 'object' ? patch : {};
-    for (const k of SKIN_KEYS) if (Object.prototype.hasOwnProperty.call(p, k)) { if (p[k]) cur[k] = p[k]; else delete cur[k]; }
-    if (Object.keys(cur).length) m.appSkins[id] = cur; else delete m.appSkins[id];
-    if (!String(id).startsWith('x-') && m.appProfiles && m.appProfiles[id]) for (const k of SKIN_KEYS) if (Object.prototype.hasOwnProperty.call(p, k)) delete m.appProfiles[id][k]; // the home screen editor is the one place for names/icons
-    state.memory.save(); rebuildEngine(); refreshPopout();
+export function setAppSkin(id, patch, opts = {}) {
+    const key = String(id || ''); const scope = (opts && opts.scope) || 'chat';
+    if (!key || BAD_KEYS.has(key) || (scope !== 'global' && scope !== 'card' && !mem())) return;
+    return PT.patchThemeLayerWith(themeHost(), scope, { appSkins: { [key]: patch } }, Object.assign({ snapshot: false }, opts));
 }
-export function resetAppSkins() {
+export function resetAppSkins(opts = {}) {
     const m = mem(); if (!m) return;
-    const kept = {};
-    for (const [k, v] of Object.entries(m.appSkins || {})) {
-        if (!BAD_KEYS.has(k) && k.startsWith('x-') && v && typeof v === 'object') {
-            const sk = pickSkin(v);
-            if (Object.keys(sk).length) kept[k] = sk;
+    const includeCustom = !!(opts && opts.includeCustom === true);
+    const keepCustom = src => {
+        const kept = {};
+        if (!includeCustom && isPlain(src)) for (const [k, v] of Object.entries(src)) {
+            if (!BAD_KEYS.has(k) && k.startsWith('x-') && v && typeof v === 'object') { const sk = pickSkin(v); if (Object.keys(sk).length) kept[k] = sk; }
         }
+        return kept;
+    };
+    m.appSkins = keepCustom(m.appSkins);
+    if (isPlain(m.phoneTheme) && isPlain(m.phoneTheme.appSkins)) {
+        const keptPt = keepCustom(m.phoneTheme.appSkins);
+        if (Object.keys(keptPt).length) m.phoneTheme.appSkins = keptPt; else delete m.phoneTheme.appSkins;
+        if (!Object.keys(m.phoneTheme).length) m.phoneTheme = null;
     }
-    m.appSkins = kept;
-    for (const [k, p] of Object.entries(m.appProfiles || {})) if (p && !BAD_KEYS.has(k) && !k.startsWith('x-') && p.source !== 'custom') { delete p.label; delete p.icon; delete p.color; }
-    state.memory.save(); rebuildEngine(); refreshPopout();
+    for (const [k, p] of Object.entries(m.appProfiles || {})) if (p && !BAD_KEYS.has(k) && !k.startsWith('x-') && p.source !== 'custom') for (const fk of SKIN_KEYS) delete p[fk];
+    state.themeRev = (state.themeRev || 0) + 1;
+    state.memory.save(); rebuildEngine(); refreshPopout(); decorateAll();
 }
 /** The phone AI renames and re-icons the built-in apps to fit the story's world (supports `proposeOnly`, `estimateOnly`, `target: 'chat'|'card'`). */
 export function themeAppsAI(note = '', opts = {}) { return AIG.themeAppsAIWith(proposeHost(), note, opts); }
@@ -982,6 +990,9 @@ export function rebuildEngine() {
         stAvatar: c => stAvatarFor(c, base, s), stBackground: stChatBackground(),
         find: (owner, need, tokens, viewer) => { const k = state.store.find(owner, need, [...tokens, ...storyTokens()]) || state.media.find(owner, need); if (!k) return ''; return pictureVisible(k, viewer) ? k : IMG_BLOCKED; },
         canSee: (keyOrUrl, viewer) => pictureVisible(keyOrUrl, viewer),
+        resolveTheme: ownerId => PT.resolveThemeWith(themeHost(), ownerId),
+        resolveIcon: (ref, viewer) => PT.resolveIconImageWith(themeHost(), ref, viewer),
+        hasSpoiler: text => PT.hasThemeSpoilerWith(themeHost(), text),
         redirect: p => {
             const st = state.media.store || {};
             const red = st.redirects || {};
@@ -1188,7 +1199,7 @@ function relevantCastSheet(extraText, opt = {}) {
     const list = [...ids].slice(0, 50);
     const sheet = e.castSheet(list, all ? {} : { linksTo: list }) || '(empty – detect characters from the story)';
     const nets = m && (m.networks || []).length ? networksSheet(m.networks, m.cast, all ? null : list) : '';
-    const appsTxt = m ? appsSheet() : ''; const sheet2 = appsTxt ? `${sheet}\nAPPS IN THIS STORY (only these have story context; disabled apps are left out):\n${appsTxt}` : sheet;
+    const appsTxt = m ? appsSheet() : ''; const sheet2 = appsTxt ? `${sheet}\nAPPS IN THIS STORY (renamed brands and apps with story context; disabled and hidden apps are left out):\n${appsTxt}` : sheet;
     return nets ? `${sheet2}\nNETWORKS (who belongs together; members get that network's group texts, emails and newsletters):\n${nets}` : sheet2;
 }
 function groupsSheet(ids, { includeSecret = true } = {}) {
@@ -1306,13 +1317,18 @@ export async function generateForMessage(mesId, { force = false, quiet = false }
 function saveRecord(msg, b, script, extra = {}) {
     const th = parseCached(script, msg.mes, { allowEmpty: true });
     const key = mesKey(msg, b.idx);
-    if (th) state.memory.tick({ day: th.day || null, time: th.headerTime || null });
+    if (th) {
+        state.memory.tick({ day: th.day || null, time: th.headerTime || null });
+        if (isNewestMsg(msg)) PSH.syncRecordDeviceFxWith(shellHost(), th);
+    }
     const prev = mem().blocks[key];
     mem().blocks[key] = Object.assign({ key, sendDate: msg.send_date, idx: b.idx, srcHash: b.srcHash, kind: b.kind, script, pov: th ? th.owner.id : null, ckey: th ? th.ckey : null, at: Date.now() }, clockStamp(prev), extra);
     if (!extra.fallback) delete mem().blocks[key].fallback;
     return mem().blocks[key];
 }
 const isNewestAssistant = mesId => { const chat = ctx().chat; for (let i = chat.length - 1; i >= 0; i--) { if (!chat[i].is_user && !chat[i].is_system) return i === mesId; } return false; };
+const isNewestMsg = msg => { const chat = ctx().chat || []; for (let i = chat.length - 1; i >= 0; i--) { if (chat[i] && !chat[i].is_system) return chat[i] === msg; } return false; };
+const activeHiddenChats = (pov, sums, extraCkey = '') => { const live = new Set((sums || []).filter(su => su && su.lines && su.lines.length).map(su => su.ckey)); if (extraCkey) live.add(extraCkey); return Object.keys(hiddenFor(pov)).filter(k => !live.has(k)); };
 
 /** Records for v3 code blocks + plain fallbacks for tags we never generated (so history is complete). */
 function syncRecords() {
@@ -1367,7 +1383,7 @@ export function decorateMessage(mesId) {
         slot.className = 'phx-slot';
         const key = mesKey(msg, b.idx); const busy = state.generating.has(mesKey(msg, 'all')) && b.kind === 'tag';
         const r = mem() && mem().blocks[key];
-        if (b.kind === 'internal') { renderInlineFrame(slot, 'INTERNAL', E().expandInternal(b.body), key); return; }
+        if (b.kind === 'internal') { const im = /\[\[\s*INTERNAL\s*:\s*([^:\]]+)/i.exec(b.body || ''); const ownerId = im ? E().getChar(im[1].trim()).id : ''; renderInlineFrame(slot, 'INTERNAL', E().expandInternal(b.body), key, false, { ownerId }); return; }
         const script = b.kind === 'phone' ? b.body : (r && r.srcHash === b.srcHash ? r.script : tagToScript(b));
         const th = parseCached(script, msg.mes);
         if (!th) { slot.innerHTML = chipHtml('Phone', 'could not read this phone block', false); return; }
@@ -1376,7 +1392,8 @@ export function decorateMessage(mesId) {
         const hidAt = hiddenFor(th.owner.id)[th.ckey]; const gone = hidAt != null && recordOrder(mesId, b.idx) <= hidAt; // deleted on this phone
         const sub = busy ? 'phone AI is filling in the screen…' : `${n} text${n === 1 ? '' : 's'}${th.headerTime ? ' · ' + th.headerTime : ''}${r && r.fallback ? ' · plain version' : ''}${gone ? ' · deleted from this phone' : ''}`;
         const want = !gone && S().inline && (INLINE_OPEN.has(key) || (recent && !INLINE_OPEN.has('x' + key)));
-        const sig = hash32([script, busy, want, n, S().phoneLinesVisible, effFx(th.owner.id), S().dateStamps, r && r.day, r && r.date, JSON.stringify(hiddenFor(th.owner.id))].join('|'));
+        const lk = S().phoneLook || {};
+        const sig = hash32([script, busy, want, n, S().phoneLinesVisible, effFx(th.owner.id), S().dateStamps, r && r.day, r && r.date, state.themeRev || 0, lk.textSize, lk.frost, !!lk.externalFonts, JSON.stringify(hiddenFor(th.owner.id))].join('|'));
         if (slot.dataset.sig === sig) return;
         slot.dataset.sig = sig; slot.dataset.key = key; slot.dataset.mesid = mesId;
         slot.innerHTML = S().showChip || !want || busy ? chipHtml(label, sub, busy) : '';
@@ -1387,7 +1404,7 @@ export function decorateMessage(mesId) {
             const live = isNewestAssistant(mesId) && !state.attempted.has('live' + key) && (Date.now() - ((r && r.at) || 0) < 60000);
             if (live) state.attempted.add('live' + key);
             const ph = phoneOf(th.owner.id);
-            renderInlineFrame(slot, 'PHONE', E().renderPhone(th, { prior, history, live, extraFeeds: ph.feeds, ...appsFor(th.owner.id), appState: ph.appState, allowedAppImgs: appId => allowedAppImageUrlsFor(th.owner.id, appId), allowAppAvatars: allowAppAvatarsFor, registeredNamespaces: AB.listCapabilityNamespaces(), noFx: !effFx(th.owner.id), stamp, backlog: backlogView(th.owner.id), photoRoll: photoRoll(th.owner.id), hiddenChats: Object.keys(hiddenFor(th.owner.id)) }), key, true);
+            renderInlineFrame(slot, 'PHONE', E().renderPhone(th, { prior, history, live, deviceState: null, extraFeeds: ph.feeds, ...appsFor(th.owner.id), appState: ph.appState, allowedAppImgs: appId => allowedAppImageUrlsFor(th.owner.id, appId), allowAppAvatars: allowAppAvatarsFor, registeredNamespaces: AB.listCapabilityNamespaces(), noFx: !effFx(th.owner.id), stamp, backlog: backlogView(th.owner.id), photoRoll: photoRoll(th.owner.id), hiddenChats: activeHiddenChats(th.owner.id, history, th.ckey) }), key, true, { ownerId: th.owner.id });
         }
     });
 }
@@ -1484,7 +1501,7 @@ async function askStoryStart(force = false) {
     m.startAsked = true; state.setupPending = false; state.memory.save();
     const box = document.createElement('div');
     const wd = WX.WEEKDAYS.map(d => `<option value="${d}">${d}</option>`).join('');
-    box.innerHTML = `<h3>📅 When does this story start?</h3><p>Phone Sim uses this for the phone clock, date and day-of-week triggers, and the weather forecast. You can change it later in Studio → Budget &amp; Settings → Weather &amp; Start Date, or in the phone's Settings app.</p>
+    box.innerHTML = `<h3>📅 When does this story start?</h3><p>Phone Sim uses this for the phone clock, date and day-of-week triggers, and the weather forecast. You can change it later in Studio → Budget &amp; Settings → Weather &amp; Start Date.</p>
       <div class="phx-grid2"><label>Date (MM-DD) <input class="text_pole" data-sd="mmdd" placeholder="03-14"></label><label>Time (24 h, HH:MM) <input class="text_pole" data-sd="time" placeholder="08:30"></label>
       <label>Day of the week <select class="text_pole" data-sd="weekday">${wd}</select></label><label>Year <small>(optional)</small><input class="text_pole" data-sd="year" placeholder="picked to match the weekday"></label></div>`;
     const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Set start', cancelButton: 'Not now', allowVerticalScrolling: true });
@@ -1807,6 +1824,7 @@ export function migrateImportedMemory(imported, target = mem(), opts = {}) {
         }
     }
     target.worldDesign = isPlain(target.worldDesign) ? WDES.normalizeWorldDesign(target.worldDesign) : null;
+    PT.normalizeImportedPhoneState(target, imported, { origin: themeOrigin(), normalizeHomeLayout: PSH.normalizeHomeLayout, normalizeDeviceState: PSH.normalizeDeviceState });
     state.appBridge = AB.resetBridgeRuntime(state.appBridge);
     if (prevId && prevId !== chatId) {
         target.ancestorChatIds = [...new Set([...(Array.isArray(target.ancestorChatIds) ? target.ancestorChatIds : []), prevId])];
@@ -1826,6 +1844,8 @@ export function migrateImportedMemory(imported, target = mem(), opts = {}) {
     state.popScreens = Object.create(null);
     state.swSummary = null;
     state.sceneCache = null;
+    state.themeRev = (state.themeRev || 0) + 1;
+    if (state.pop) { state.pop.bypassLock = false; state.pop.extLocked = false; }
     return true;
 }
 /** Mark one phone, shared-only (`'shared'` / `{ sharedOnly: true }`), or all phones + shared (`null`) read. */
@@ -1890,16 +1910,18 @@ function getRememberedScreen(pov) {
     if (!NOTIF.isSafeKey(id)) return null;
     const cached = state.popScreens && state.popScreens[id];
     if (cached && cached.screen) {
-        const scr = NOTIF.sanitizeScreen(cached.screen);
-        if (scr && scr !== 'lock') return { screen: scr, app: cached.app || NOTIF.baseAppOfScreen(scr, knownAppIds(id)), ckey: NOTIF.sanitizeCkey(cached.ckey || '') };
+        const raw = NOTIF.sanitizeScreen(cached.screen);
+        const scr = raw === 'phxplot' ? 'apps' : raw;
+        if (scr && scr !== 'lock') return { screen: scr, app: scr === 'apps' ? '' : (cached.app || NOTIF.baseAppOfScreen(scr, knownAppIds(id))), ckey: NOTIF.sanitizeCkey(cached.ckey || '') };
     }
     const m = mem();
     const ph = m && m.phones && Object.prototype.hasOwnProperty.call(m.phones, id) ? m.phones[id] : null;
     if (ph && ph.lastScreen && typeof ph.lastScreen === 'object') {
-        const scr = NOTIF.sanitizeScreen(ph.lastScreen.screen);
+        const raw = NOTIF.sanitizeScreen(ph.lastScreen.screen);
+        const scr = raw === 'phxplot' ? 'apps' : raw;
         if (scr && scr !== 'lock') {
             const ck = NOTIF.sanitizeCkey(ph.lastScreen.ckey || '');
-            return { screen: scr, app: NOTIF.baseAppOfScreen(scr, knownAppIds(id)), ckey: ck };
+            return { screen: scr, app: scr === 'apps' ? '' : NOTIF.baseAppOfScreen(scr, knownAppIds(id)), ckey: ck };
         }
     }
     return null;
@@ -1940,12 +1962,12 @@ function syncPopBadges({ clearPhone = false, uInfo = null, batch = null } = {}) 
     const u = uInfo || phoneUnreadDetail(pov, { persist: false, batch });
     try { f.contentWindow.postMessage({ phxBadges: { apps: u.apps, chats: u.chats, clearPhone: !!clearPhone } }, '*'); } catch (e) { /* ignore */ }
 }
-function renderInlineFrame(slot, type, html, key, append) {
+function renderInlineFrame(slot, type, html, key, append, docOpts) {
     if (!html) return;
     const f = document.createElement('iframe');
     f.className = 'phx-inline-frame'; f.dataset.phxFrame = key; f.setAttribute('allowtransparency', 'true');
     f.style.height = type === 'INTERNAL' ? '420px' : '690px';
-    f.srcdoc = E().buildSrcdoc(type, html, key);
+    f.srcdoc = E().buildSrcdoc(type, html, key, docOpts);
     if (!append) slot.innerHTML = '';
     slot.appendChild(f);
     f.addEventListener('load', () => { try { const d = f.contentDocument; const el = d.querySelector('.qt-phone-frame') || d.querySelector('.ms-frame') || d.body; const h = el.offsetHeight || d.body.scrollHeight; if (h > 50) f.style.height = (Math.ceil(h) + 30) + 'px'; } catch (e) { /* ignore */ } });
@@ -2569,8 +2591,12 @@ function switchPopPov(id, { returnFocus = false } = {}) {
     if (!NOTIF.isSafeKey(next)) return;
     setSwitcherOpen(false, { returnFocus });
     if (state.pop && state.pop.pov === next) return;
-    state.pop = { pov: next, ckey: null, key: null, screen: null, activeScreen: null, fresh: null };
+    state.pop = { pov: next, ckey: null, key: null, screen: null, activeScreen: null, fresh: null, bypassLock: false, extLocked: false };
     renderPopout();
+}
+function syncAndPlacePopout(host, pov, isLocked) {
+    const r = PSH.syncPopoutChrome(host, shellHost(), { pov, isLocked });
+    if (host.classList?.contains('is-open') && r && (r.modeChanged || (r.mode !== 'docked' && !host.classList?.contains('is-sheet') && (!host.style?.left || !host.style?.top)))) placePopout(host);
 }
 export function renderPopout(opts = {}) {
     const host = document.getElementById('phx-popout'); if (!host) return;
@@ -2583,8 +2609,9 @@ export function renderPopout(opts = {}) {
         }
         state.popFrame = null;
         state.popRenderSeq = (state.popRenderSeq || 0) + 1;
-        if (state.pop) { state.pop.activeScreen = null; state.pop.screen = null; }
+        if (state.pop) { state.pop.activeScreen = null; state.pop.screen = null; state.pop.extLocked = false; }
         refreshSwitcher();
+        syncAndPlacePopout(host, '', false);
         return;
     }
     if (!host.classList.contains('is-open')) return;
@@ -2593,6 +2620,7 @@ export function renderPopout(opts = {}) {
     let pov = defaultPov(batch);
     const hasExplicitKey = !!state.pop.key;
     if (state.pop.key) { const r = mem().blocks[state.pop.key]; if (r) { pov = r.pov || pov; const th = parseCached(r.script); if (th) state.pop.ckey = th.ckey; } }
+    if (state.pop.pov && state.pop.pov !== pov) { state.pop.bypassLock = false; state.pop.extLocked = false; }
     state.pop.pov = pov;
     const remembered = getRememberedScreen(pov);
     const ids = [...new Set([...povList(), pov])];
@@ -2618,7 +2646,11 @@ export function renderPopout(opts = {}) {
     else start = (sums.length || state.pop.fresh) ? 'chat' : 'chats';
     const povApps = appsFor(pov);
     const hiddenSet = new Set(povApps.hiddenApps || []);
-    const isLocked = !!((th.moods && th.moods.some(x => String(x).toUpperCase() === 'LOCK')) || (th.owner && Array.isArray(th.owner.overlays) && th.owner.overlays.some(x => String(x).toUpperCase() === 'LOCK')));
+    const dev = getDeviceState(pov);
+    const bypassLock = !!state.pop.bypassLock;
+    const extLocked = PSH.hasLockTag(th.moods) || PSH.hasLockTag(th.owner && th.owner.overlays);
+    state.pop.extLocked = extLocked; state.pop.extLockedPov = extLocked ? slug(pov) : '';
+    const isLocked = !bypassLock && (extLocked || PSH.deviceFxTokens(dev).includes('LOCK'));
     const appList = notifApps();
     const povKey = slug(pov);
     let summary = unreadSummary({ ids, batch, apps: appList, persist: false, mutate: true });
@@ -2655,7 +2687,10 @@ export function renderPopout(opts = {}) {
     const ph = phoneOf(pov);
     if (s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !state.memory.noPhoneContent(pov) && !ph.backlogAt && !(state.backlogBusy || {})[pov] && bgAllowed(s)) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
     const roll = photoRoll(pov, { baseUses: batchUses(batch), neverMap: batchNever(batch) });
-    const html = e.renderPhone(th, { plotModel: plotModel(pov), settingsModel: settingsModel(pov), noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, seen: uInfo.seenCompat, badges: uInfo.apps, chatUnread: uInfo.chats, extraFeeds: ph.feeds, photoRoll: roll, backlog: backlogView(pov), hiddenChats: Object.keys(hiddenFor(pov)), ...povApps, appState: ph.appState, allowedAppImgs: appId => allowedAppImageUrlsFor(pov, appId, { neverMap: batchNever(batch) }), allowAppAvatars: allowAppAvatarsFor, registeredNamespaces: AB.listCapabilityNamespaces(), openPhoto: state.pop.openPhoto || '', picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: start });
+    const povTheme = PT.resolveThemeWith(themeHost(), pov);
+    const povLayout = getHomeLayout(pov);
+    const passLocked = isLocked && !!dev.passcode;
+    const html = e.renderPhone(th, { settingsModel: passLocked ? null : settingsModel(pov, sums), theme: povTheme, deviceState: dev, bypassLock, homeLayout: povLayout, sharedUpdates: summary.sharedUpdates, noFx: !effFx(pov), actAs: !!s.actAs, noAutoRing: !state.pop.lockOnce && !state.pop.event, history, interactive: true, seen: uInfo.seenCompat, badges: uInfo.apps, chatUnread: uInfo.chats, extraFeeds: ph.feeds, photoRoll: roll, backlog: backlogView(pov), hiddenChats: activeHiddenChats(pov, sums, th.messages && th.messages.length ? th.ckey : ''), ...povApps, appState: ph.appState, allowedAppImgs: appId => allowedAppImageUrlsFor(pov, appId, { neverMap: batchNever(batch) }), allowAppAvatars: allowAppAvatarsFor, registeredNamespaces: AB.listCapabilityNamespaces(), openPhoto: state.pop.openPhoto || '', picturesOn: !!(s.images && s.images.enabled && s.images.backend !== 'off'), live: false, seed: hash32(pov + th.ckey), startScreen: start });
     state.pop.screen = null; state.pop.openPhoto = null; state.pop.lockOnce = false; state.pop.event = false; state.pop.key = null;
     const emp = body && body.querySelector('.phx-empty'); if (emp) emp.remove();
     let f = host.querySelector('iframe.phx-pop-frame');
@@ -2663,12 +2698,13 @@ export function renderPopout(opts = {}) {
     if (!f) return;
     f.hidden = false; state.popFrame = f;
     state.popRenderSeq = (state.popRenderSeq || 0) + 1;
-    f.srcdoc = e.buildSrcdoc('PHONE', html, 'popout');
+    f.srcdoc = e.buildSrcdoc('PHONE', html, 'popout', { theme: povTheme, ownerId: pov });
     const actions = host.querySelector('.phx-pop-actions');
     if (actions) actions.innerHTML = (s.actions || []).map((a, i) => `<button class="phx-act" data-i="${i}" title="${esc(a.prompt)}">${esc(a.label)}</button>`).join('');
     const fxBtn = host.querySelector('[data-pop="fx"]'); if (fxBtn) fxBtn.classList.toggle('is-on', effFx(pov));
     const actBtn = host.querySelector('[data-pop="actas"]'); if (actBtn) actBtn.classList.toggle('is-on', !!s.actAs);
     host.classList.toggle('is-actas', !!s.actAs);
+    syncAndPlacePopout(host, pov, isLocked);
     refreshQueueUi({ summary, batch });
 }
 export function refreshPopout(opts = {}) {
@@ -2678,18 +2714,25 @@ export function refreshPopout(opts = {}) {
 export function openPopout(opt = {}) {
     let host = document.getElementById('phx-popout');
     if (!host) host = buildPopout();
-    const nextScreen = opt.screen ? NOTIF.sanitizeScreen(opt.screen) : ((opt.key || opt.ckey) ? 'chat' : (opt.pov ? null : state.pop.screen));
-    Object.assign(state.pop, { key: opt.key || null, fresh: null, lockOnce: !!opt.lock, event: !!opt.lock, screen: nextScreen || null }, opt.pov ? { pov: opt.pov, ckey: opt.ckey || null } : {}, opt.ckey ? { ckey: opt.ckey } : {});
+    const wantPlot = opt.screen === 'phxplot';
+    if (wantPlot) state.directorOpen = true;
+    else if (opt.director != null) state.directorOpen = !!opt.director;
+    const rawScreen = wantPlot ? 'apps' : opt.screen;
+    const nextScreen = rawScreen ? NOTIF.sanitizeScreen(rawScreen) : ((opt.key || opt.ckey) ? 'chat' : (opt.pov ? null : state.pop.screen));
+    const povChanged = !!(opt.pov && opt.pov !== state.pop.pov);
+    Object.assign(state.pop, { key: opt.key || null, fresh: null, lockOnce: !!opt.lock, event: !!opt.lock, screen: nextScreen || null }, opt.pov ? { pov: opt.pov, ckey: opt.ckey || null } : {}, opt.ckey ? { ckey: opt.ckey } : {}, (povChanged || opt.lock) ? { bypassLock: false } : {}, povChanged ? { extLocked: false } : {});
     host.classList.add('is-open'); S().popout.open = true; saveSettings();
-    placePopout(host);
     renderPopout();
+    placePopout(host);
 }
 export function closePopout() { setSwitcherOpen(false); state.popRenderSeq = (state.popRenderSeq || 0) + 1; const h = document.getElementById('phx-popout'); if (h) h.classList.remove('is-open'); if (state.pop) { state.pop.activeScreen = null; state.pop.screen = null; } S().popout.open = false; saveSettings(); }
 function placePopout(host) {
+    if (!host || !host.style || typeof innerWidth === 'undefined' || typeof host.getBoundingClientRect !== 'function') return;
     const s = S();
     // phones / narrow windows: full-screen sheet, phone scaled to the screen width
     if (innerWidth < 700) { host.classList.add('is-sheet'); host.style.setProperty('--phx-scale', String(Math.max(.6, Math.min(1.3, (innerWidth - 16) / 351)))); host.style.left = '0px'; host.style.top = '0px'; return; }
     if (host.classList.contains('is-sheet')) { host.classList.remove('is-sheet'); host.style.setProperty('--phx-scale', String(s.popoutScale || 1)); }
+    if (PSH.normalizePopMode(s.phoneLook && s.phoneLook.popMode) === 'docked') { host.style.left = ''; host.style.top = ''; return; }
     const r = host.getBoundingClientRect();
     const x = s.popout.x ?? (innerWidth - r.width - 20), y = s.popout.y ?? 50;
     host.style.left = Math.max(0, Math.min(innerWidth - r.width, x)) + 'px'; host.style.top = Math.max(0, Math.min(innerHeight - Math.min(r.height, innerHeight), y)) + 'px';
@@ -2702,14 +2745,42 @@ document.addEventListener('pointerdown', ev => {
     if (t && typeof t.closest === 'function' && t.closest('.phx-sw-pop,[data-sw-toggle]')) return;
     setSwitcherOpen(false);
 });
-document.addEventListener('keydown', ev => {
-    if (!ev || ev.key !== 'Escape') return;
-    const host = document.getElementById('phx-popout'); if (!host) return;
-    const pop = host.querySelector('.phx-sw-pop'); if (!pop || pop.hidden) return;
-    if (typeof ev.preventDefault === 'function') ev.preventDefault();
-    if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
-    setSwitcherOpen(false, { returnFocus: true });
-});
+export function setPopMode(mode) {
+    const next = PSH.normalizePopMode(mode);
+    const s = S(); if (!s.phoneLook || typeof s.phoneLook !== 'object') s.phoneLook = Object.assign({}, PT.DEFAULT_PHONE_LOOK);
+    s.phoneLook.popMode = next; saveSettings(); syncSettingsUi();
+    const host = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null;
+    if (host) {
+        PSH.syncPopoutChrome(host, shellHost(), { pov: state.pop?.pov || '', isLocked: !!(host.getAttribute && host.getAttribute('data-pop-locked') === '1') });
+        if (host.classList.contains('is-open')) placePopout(host);
+    }
+    return next;
+}
+export function togglePopout(opt = {}) { if (isPopoutOpen()) { closePopout(); return false; } openPopout(opt); return true; }
+export function toggleDirectorDrawer(open, opts = {}) {
+    state.directorOpen = typeof open === 'boolean' ? open : !state.directorOpen;
+    if (opts && ['dir', 'ev', 'sg', 'cal', 'log'].includes(opts.tab)) state.directorTab = opts.tab;
+    const host = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null;
+    if (host) PSH.syncPopoutChrome(host, shellHost(), { pov: state.pop?.pov || '', isLocked: !!(host.getAttribute && host.getAttribute('data-pop-locked') === '1') });
+    return state.directorOpen;
+}
+if (window.__phxKeydown && typeof document.removeEventListener === 'function') document.removeEventListener('keydown', window.__phxKeydown);
+window.__phxKeydown = ev => {
+    if (!ev) return;
+    if (ev.key === 'Escape' && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey) {
+        if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || PSH.hasOpenModal(document)) return;
+        const host = document.getElementById('phx-popout'); if (!host) return;
+        const pop = host.querySelector('.phx-sw-pop');
+        if (pop && !pop.hidden) { ev.preventDefault?.(); ev.stopPropagation?.(); setSwitcherOpen(false, { returnFocus: true }); return; }
+        if (state.directorOpen && host.classList.contains('is-open')) { ev.preventDefault?.(); ev.stopPropagation?.(); toggleDirectorDrawer(false); }
+        return;
+    }
+    try {
+        const s = S();
+        if (s && s.enabled !== false && s.phoneLook?.shortcut && PSH.matchesShortcut(ev, s.phoneLook.shortcut)) { ev.preventDefault?.(); togglePopout(); }
+    } catch (e) { /* ignore before ST context is ready */ }
+};
+document.addEventListener('keydown', window.__phxKeydown);
 function closeSwitcherIfIframe() {
     const host = document.getElementById('phx-popout'); if (!host) return;
     const pop = host.querySelector('.phx-sw-pop'); if (!pop || pop.hidden) return;
@@ -2727,9 +2798,10 @@ function buildPopout() {
     const host = document.createElement('div'); host.id = 'phx-popout';
     host.innerHTML = `<div class="phx-pop-head"><span class="phx-pop-grip" aria-hidden="true">⋮⋮</span><button type="button" class="phx-sw-btn" data-sw-toggle aria-haspopup="listbox" aria-expanded="false" aria-controls="phx-sw-pop" title="Switch phone"></button>
     <button type="button" class="phx-btn phx-pill" data-pop="fx" title="Screen effects on/off for this phone">FX</button><button type="button" class="phx-btn phx-pill" data-pop="actas" title="Act as character: likes, shares, accepts and searches are recorded as this character's actions for the story">🎭</button>
-    <button type="button" class="phx-btn" data-pop="ai" title="Phone AI tools">✨</button><button type="button" class="phx-btn" data-pop="manage" title="Phones, cast and apps">⚙</button><button type="button" class="phx-btn" data-pop="zoom" title="Size">⤢</button><button type="button" class="phx-btn" data-pop="close" title="Close">✕</button>
+    <button type="button" class="phx-btn" data-pop="director" aria-expanded="false" title="Director (Plot)">🎬</button><button type="button" class="phx-btn" data-pop="ai" title="Phone AI tools">✨</button><button type="button" class="phx-btn" data-pop="manage" title="Phones, cast and apps">⚙</button><button type="button" class="phx-btn" data-pop="mode" title="Layout: float (click to cycle)">⊞</button><button type="button" class="phx-btn" data-pop="zoom" title="Size">⤢</button><button type="button" class="phx-btn" data-pop="close" title="Close">✕</button>
     <div class="phx-sw-pop" id="phx-sw-pop" hidden></div></div>
-    <div class="phx-pop-menu" hidden><button type="button" data-pop="editapp">📲 Open app in Studio</button><button type="button" data-pop="newapp">✨ Build an app for this phone</button><button type="button" data-pop="refreshapps">🔄 Refresh this phone's app content</button><button type="button" data-pop="scan">🔍 Detect cast from the story</button><button type="button" data-pop="gen">📱 Re-run phone AI on the latest reply</button></div>
+    <div class="phx-pop-menu" hidden><button type="button" data-pop="editapp">📲 Open app in Studio</button><button type="button" data-pop="theme">🎨 Theme &amp; look</button><button type="button" data-pop="extsettings">⚙ Extension settings</button><button type="button" data-pop="unlock-bypass" hidden>🔓 Bypass lock (author)</button><button type="button" data-pop="newapp">✨ Build an app for this phone</button><button type="button" data-pop="refreshapps">🔄 Refresh this phone's app content</button><button type="button" data-pop="scan">🔍 Detect cast from the story</button><button type="button" data-pop="gen">📱 Re-run phone AI on the latest reply</button></div>
+    <div class="phx-pop-director" data-pop-director hidden></div>
     <div class="phx-pop-body"><iframe class="phx-pop-frame" allowtransparency="true"></iframe></div>
     <div class="phx-pop-actions"></div>
     <div class="phx-tray"></div>`;
@@ -2739,9 +2811,10 @@ function buildPopout() {
     host.addEventListener('error', ev => { const t = ev && ev.target; if (t && t.tagName === 'IMG' && t.closest && t.closest('.phx-sw-ava')) t.hidden = true; }, true);
     // drag
     const head = host.querySelector('.phx-pop-head'); let drag = null;
-    head.addEventListener('pointerdown', e => { if (e.target.closest('button,select,input,.phx-sw-pop')) return; drag = { x: e.clientX, y: e.clientY, l: host.offsetLeft, t: host.offsetTop }; head.setPointerCapture(e.pointerId); });
+    head.addEventListener('pointerdown', e => { if (host.classList.contains('is-sheet') || PSH.normalizePopMode(S().phoneLook?.popMode) === 'docked' || e.target.closest('button,select,input,.phx-sw-pop')) return; drag = { x: e.clientX, y: e.clientY, l: host.offsetLeft, t: host.offsetTop }; head.setPointerCapture?.(e.pointerId); });
     head.addEventListener('pointermove', e => { if (!drag) return; host.style.left = (drag.l + e.clientX - drag.x) + 'px'; host.style.top = Math.max(0, drag.t + e.clientY - drag.y) + 'px'; });
     head.addEventListener('pointerup', () => { if (!drag) return; drag = null; s.popout.x = host.offsetLeft; s.popout.y = host.offsetTop; saveSettings(); });
+    head.addEventListener('pointercancel', () => { drag = null; });
     // character switcher pop-up
     const swBtn = host.querySelector('[data-sw-toggle]');
     const swPop = host.querySelector('.phx-sw-pop');
@@ -2819,10 +2892,15 @@ function buildPopout() {
             renderPopout(); decorateAll(); return;
         }
         if (what === 'actas') { s.actAs = !s.actAs; saveSettings(); toastr.info(s.actAs ? `Acting as ${E().charById(state.pop.pov).name}: likes, shares, accepts and searches go to the Story Queue.` : 'Act as character is off: browsing is private again.', 'Phone Sim', { timeOut: 3000, escapeHtml: true }); renderPopout(); return; }
-        if (what === 'zoom') { const z = [0.75, 0.9, 1, 1.15][([0.75, 0.9, 1, 1.15].indexOf(Number(s.popoutScale)) + 1) % 4]; s.popoutScale = z; host.style.setProperty('--phx-scale', z); saveSettings(); }
+        if (what === 'director') { menu.hidden = true; toggleDirectorDrawer(); return; }
+        if (what === 'mode') { const cur = PSH.normalizePopMode(S().phoneLook?.popMode); setPopMode(PSH.POP_MODES[(PSH.POP_MODES.indexOf(cur) + 1) % PSH.POP_MODES.length]); return; }
+        if (what === 'zoom') { const z = [0.75, 0.9, 1, 1.15][([0.75, 0.9, 1, 1.15].indexOf(Number(s.popoutScale)) + 1) % 4]; s.popoutScale = z; host.style.setProperty('--phx-scale', z); saveSettings(); placePopout(host); }
         if (what === 'manage') openManager(state.pop.pov);
         if (what === 'ai') { menu.hidden = !menu.hidden; return; }
         menu.hidden = true;
+        if (what === 'theme') { openManager(state.pop.pov, { tab: 'apps', app: '__home' }); return; }
+        if (what === 'extsettings') { openManager(state.pop.pov, { tab: 'settings' }); return; }
+        if (what === 'unlock-bypass') { state.pop.bypassLock = true; if (state.pop.pov) { const cur = getDeviceState(state.pop.pov); setDeviceState(state.pop.pov, { locked: false, fx: cur.fx.filter(t => t !== 'LOCK') }, { refresh: false }); } postToPop({ phxUnlock: true }); renderPopout(); return; }
         if (what === 'editapp') {
             const sc = activeScreen(state.pop.pov);
             const raw = (sc && (sc.app || sc.screen)) || '';
@@ -2839,6 +2917,8 @@ function buildPopout() {
     host.querySelector('.phx-tray').addEventListener('click', onTrayClick);
     host.querySelector('.phx-tray').addEventListener('change', onTrayChange);
     host.querySelector('.phx-tray').addEventListener('keydown', ev => { if (ev.key === 'Enter' && ev.target.matches('.phx-add-input')) { ev.preventDefault(); addManual(ev.target); } });
+    PSH.bindDirectorDrawer(host, shellHost);
+    PSH.syncPopoutChrome(host, shellHost(), {});
     return host;
 }
 const lastPhoneMessageId = () => { const ch = ctx().chat || []; for (let i = ch.length - 1; i >= 0; i--) if (extractBlocks(ch[i].mes).some(b => b.kind === 'tag')) return i; return -1; };
@@ -2866,7 +2946,7 @@ export function refreshQueueUi(opts = {}) {
     if (!(opts && opts.skipBadge)) updateBadge(opts);
     const tray = document.querySelector('#phx-popout .phx-tray'); if (!tray) return;
     const m = mem(); const s = S();
-    if (!m || !s.story.queue) { tray.innerHTML = ''; return; }
+    if (!m || !s.story.queue) { tray.innerHTML = ''; tray.classList?.remove('is-open'); tray.removeAttribute?.('data-open'); return; }
     const pend = state.memory.pending(); const chosen = new Set(computeHandoff(state.forceHandoff || [], epistemicNow()).chosen.map(q => q.id));
     const sent = m.queue.filter(q => q.status === 'sent' || q.status === 'retracted').slice(-5).reverse();
     const on = pend.filter(q => q.checked).length;
@@ -2877,6 +2957,8 @@ export function refreshQueueUi(opts = {}) {
         const sc = (r.ranked.find(x => x.id === id) || {}).score;
         return `<button class="phx-scene-chip ${st ? 'is-' + st : ''}" data-scene="${esc(id)}" title="Tap: pin → exclude → auto">${st === 'pin' ? '📌 ' : st === 'ex' ? '🚫 ' : ''}${esc(nameOf(id))}${sc != null && !st ? ` <small>${sc}</small>` : ''}</button>`;
     }).join('');
+    tray.classList?.toggle('is-open', !!state.trayOpen);
+    if (state.trayOpen) tray.setAttribute?.('data-open', '1'); else tray.removeAttribute?.('data-open');
     tray.innerHTML = `<button class="phx-tray-head" data-tray="toggle"><span>📖 ${pend.length ? `${on} of ${pend.length} phone update${pend.length === 1 ? '' : 's'} for the story` : 'Story Queue is empty'}</span><span class="phx-clock">${mem().clock && mem().clock.day ? esc(clockText()) : ''}</span><span>${state.trayOpen ? '▴' : '▾'}</span></button>
     <div class="phx-tray-body" ${state.trayOpen ? '' : 'hidden'}>
       <div class="phx-scene"><small>In this scene</small>${strip || '<small>nobody detected yet</small>'}</div>
@@ -4193,7 +4275,7 @@ function collectArmedPhotos() {
 export function storyTimeline(opts = {}) {
     const m = mem(); const s = S();
     let cal = '';
-    try { cal = m ? ((worldSheet().sections.calendar || {}).text || '') : ''; } catch (e) { /* ignore */ }
+    try { const cs = m ? (worldSheet().sections.calendar || {}) : null; cal = (cs && !cs.hidden && !cs.hideFromMe) ? (cs.text || '') : ''; } catch (e) { /* ignore */ }
     return ARCS.buildStoryTimeline(m, Object.assign({
         armedPhotos: collectArmedPhotos(),
         worldCalendarNote: cal,
@@ -5118,146 +5200,54 @@ function storyCalendar() {
 }
 function plotModel(pov) {
     const m = mem(); if (!m) return null;
-    const e = E(); const env = eventEnv();
-    return {
-        pov, povName: nameOf(pov), povs: povList().map(id => [id, nameOf(id)]),
-        events: (m.events || []).map(ev => ({ id: ev.id, name: ev.name, type: ev.type, enabled: ev.enabled, mode: ev.mode, recurring: ev.recurring, runs: ev.runs || 0, status: ev.enabled ? (isDue(ev, env).why || 'ready') : 'off' })),
-        suggestions: m.suggestions || [], log: (m.eventLog || []).slice(-10).reverse().map(l => ({ id: l.id, name: l.name, summary: l.summary, turn: l.turn })),
-        actions: (S().actions || []).map((a, i) => [i, a.label]), clock: clockText(), turn: m.turn || 0,
-        queue: state.memory.pending().filter(q => q.checked).length, eSystem: e.SYSTEM_IDS.size, calendar: storyCalendar(), usage: usageText().text,
-    };
+    return PSH.buildPlotModel({ m, pov, povIds: povList(), nameOf, isDue, env: eventEnv(), actions: S().actions, clock: clockText(), queueCount: state.memory.pending().filter(q => q.checked).length, systemCount: E().SYSTEM_IDS.size, calendar: storyCalendar(), usage: usageText().text, redact: (t, aboutIds) => redactForAuthor(m, t, { aboutIds, includeSecretNames: true }) });
 }
 const DIRECTOR_TARGETS = {
     text: 'as texts in a chat {{pov}} is in', call: 'as an incoming call or voicemail on {{pov}}\'s phone', news: 'as a news alert plus an article', post: 'as a social media post and its comments',
     app: 'as an update inside one of {{pov}}\'s apps', storm: 'as a lock screen full of notifications (LOCK tag)',
 };
 async function onPlotAction(d) {
-    const m = mem(); if (!m) return;
-    if (d.a === 'direct') { const pov = d.pov || state.pop.pov; const req = `${d.text} – show it ${P.fillTemplate(DIRECTOR_TARGETS[d.target] || DIRECTOR_TARGETS.text, { pov: nameOf(pov) })}.`; state.pop.screen = null; return runCustomAction(-1, pov, req); }
+    const m = mem(); if (!m || !d) return;
+    const epoch = state.chatEpoch; const alive = () => epoch === state.chatEpoch && mem() === m;
+    if (d.a === 'direct') { const pov = d.pov || state.pop.pov; const tpl = hasOwnKey(DIRECTOR_TARGETS, d.target) ? DIRECTOR_TARGETS[d.target] : DIRECTOR_TARGETS.text; const req = `${d.text} – show it ${P.fillTemplate(tpl, { pov: nameOf(pov) })}.`; state.pop.screen = null; return runCustomAction(-1, pov, req); }
     if (d.a === 'action') return runCustomAction(Number(d.i));
-    const ev = m.events.find(x => x.id === d.id);
-    if (d.a === 'toggle' && ev) { ev.enabled = !ev.enabled; if (ev.enabled) Object.assign(ev.state, { delayedUntil: null }); state.memory.save(); }
-    if (d.a === 'fire' && ev) await fireEvent(ev, { prompt: ev.prompt, manual: true });
+    const evs = Array.isArray(m.events) ? m.events : [];
+    const ev = evs.find(x => x && x.id === d.id);
+    if (d.a === 'toggle' && ev) { ev.enabled = !ev.enabled; if (ev.enabled) { ev.state = isPlain(ev.state) ? ev.state : {}; ev.state.delayedUntil = null; } state.memory.save(); }
+    if (d.a === 'fire' && ev) { await fireEvent(ev, { prompt: ev.prompt, manual: true }); if (!alive()) return; }
     if (d.a === 'edit') return openManager(state.pop.pov, { tab: 'events', event: d.id });
     if (d.a === 'sugg-run' || d.a === 'sugg-drop') {
-        const sg = m.suggestions.find(x => x.id === d.id); m.suggestions = m.suggestions.filter(x => x.id !== d.id);
-        const sev = sg && m.events.find(x => x.id === sg.eventId);
-        if (d.a === 'sugg-run' && sev) await fireEvent(sev, { prompt: sg.prompt, manual: true });
+        const sgs = Array.isArray(m.suggestions) ? m.suggestions : [];
+        const sg = sgs.find(x => x && x.id === d.id); m.suggestions = sgs.filter(x => x && x.id !== d.id);
+        const sev = sg && evs.find(x => x && x.id === sg.eventId);
+        if (d.a === 'sugg-run' && sev) { await fireEvent(sev, { prompt: sg.prompt, manual: true }); if (!alive()) return; }
         state.memory.save();
     }
-    if (d.a === 'undo') { if (await ctx().callGenericPopup('Undo this event? Its phone screens and public posts are removed (the narrator is told it did not happen if it was already sent).', ctx().POPUP_TYPE.CONFIRM)) undoEvent(d.id); }
+    if (d.a === 'undo') { const ok = await ctx().callGenericPopup('Undo this event? Its phone screens and public posts are removed (the narrator is told it did not happen if it was already sent).', ctx().POPUP_TYPE.CONFIRM); if (!alive()) return; if (ok) undoEvent(d.id); }
     if (d.a === 'queue') { state.trayOpen = true; refreshQueueUi(); return; }
-    if (isPopoutOpen()) state.pop.screen = 'phxplot'; refreshPopout();
+    refreshPopout();
 }
 
 /* ------------------------------------------------------------------ the phone's own Settings app */
-function settingsModel(pov) {
-    const s = S(); const c = (mem() && mem().cast[pov]) || {}; const name = nameOf(pov);
-    const sel = (v, opts) => ({ value: v, options: opts });
-    return [
-        { title: `This phone (${name})`, rows: [
-            Object.assign({ key: 'char.fxMode', label: 'Screen effects', type: 'select' }, sel(c.fxMode || '', [['', `Global (${s.fx ? 'on' : 'off'})`], ['on', 'Always on'], ['off', 'Always off']])),
-            Object.assign({ key: 'char.countTexts', label: 'My texts & calls count as story', type: 'select' }, sel(c.countTexts || '', [['', `Global (${s.story.countTexts ? 'yes' : 'no'})`], ['yes', 'Yes'], ['no', 'No']])),
-            { key: 'char.bgDay', label: 'Wallpaper', sub: 'image path or URL (blank = default)', type: 'text', value: c.bgDay || '' },
-            { key: 'char.texting', label: 'How I text', type: 'text', value: c.texting || '', placeholder: 'lowercase, lots of 💀' },
-            { key: 'char.area', label: 'Where I live', sub: 'local news from other areas is hidden', type: 'text', value: c.area || '', placeholder: 'city or region (optional)' },
-            { key: 'setstart', label: '📅 Story start date' + (storyDate() ? ' (' + storyDate() + ')' : ''), type: 'action' },
-            { key: 'homereset', label: '🏠 Reset home screen folders', type: 'action' },
-            { key: 'buildapp', label: '✨ Build an app for this phone', type: 'action' },
-            { key: 'refreshapps', label: '🔄 Refresh app content', type: 'action' },
-            { key: 'manage', label: 'Profile, portrait, colours, relationships…', type: 'action' },
-        ] },
-        { title: 'Story', rows: [
-            { key: 'actAs', label: '🎭 Act as character', sub: 'likes, shares, searches count as story', type: 'toggle', value: !!s.actAs },
-            { key: 'story.queue', label: 'Hand phone activity to the narrator', type: 'toggle', value: !!s.story.queue },
-            { key: 'story.countMinor', label: 'Likes & searches always count', type: 'toggle', value: !!s.story.countMinor },
-            { key: 'clock', label: 'Story clock', type: 'info', value: clockText() },
-            Object.assign({ key: 'npcs.privacy', label: '🔒 This scene is', sub: (() => { try { const r = sceneRating(); return `now: ${r.rating} (${r.why})`; } catch (e) { return ''; } })(), type: 'select' }, sel(s.npcs.privacy, [['auto', 'Rated automatically'], ['private', 'Private (no outsiders)'], ['semi', 'Semi-public'], ['public', 'Public']])),
-        ] },
-        { title: 'Phone AI', rows: [
-            { key: 'ai.replies', label: 'Contacts text back', type: 'toggle', value: !!s.ai.replies },
-            { key: 'ai.calls', label: 'Contacts pick up calls', type: 'toggle', value: !!s.ai.calls },
-            { key: 'ai.search', label: 'In-story web search', type: 'toggle', value: !!s.ai.search },
-            Object.assign({ key: 'ai.expansion', label: 'Expansion', type: 'select' }, sel(s.ai.expansion, [['faithful', 'Faithful'], ['light', 'Light'], ['rich', 'Rich']])),
-        ] },
-        { title: 'Display', rows: [
-            { key: 'fx', label: 'Screen effects (global)', type: 'toggle', value: !!s.fx },
-            { key: 'images.enabled', label: '🎨 Generate pictures', sub: 'photos, posts, portraits (see Extensions panel)', type: 'toggle', value: !!s.images.enabled },
-            { key: 'inline', label: 'Phones inside chat messages', type: 'toggle', value: !!s.inline },
-            { key: 'liveReveal', label: 'Live delivery', type: 'toggle', value: !!s.liveReveal },
-            { key: 'autoPopout', label: 'Pop out on new phone events', type: 'toggle', value: !!s.autoPopout },
-            { key: 'extsettings', label: 'All settings (Phone Sim Studio)', type: 'action' },
-        ] },
-        { title: 'Reset', note: 'Your story messages are never changed.', rows: [
-            { key: 'reset-history', label: `Clear ${name}'s texts & calls`, type: 'action', danger: true },
-            { key: 'reset-apps', label: `Clear ${name}'s apps & app content`, type: 'action', danger: true },
-            { key: 'reset-all', label: 'Clear everything but the profile', type: 'action', danger: true },
-            { key: 'delete', label: `Delete ${name} from this chat`, type: 'action', danger: true },
-        ] },
-    ];
+function settingsModel(pov, sums = null) {
+    const m = mem(); const e = E(); const ec = e.charById(pov) || {};
+    const c = (m && m.cast && hasOwnKey(m.cast, pov) && m.cast[pov]) || {};
+    const owner = Object.assign({ id: pov, name: nameOf(pov) }, ec, c, { rel: Object.assign({}, isPlain(ec.rel) ? ec.rel : {}, isPlain(c.rel) ? c.rel : {}), nick: Object.assign({}, isPlain(ec.nick) ? ec.nick : {}, isPlain(c.nick) ? c.nick : {}), num: Object.assign({}, isPlain(ec.num) ? ec.num : {}, isPlain(c.num) ? c.num : {}) });
+    const sp = text => PT.hasThemeSpoilerWith(themeHost(), text);
+    const visSums = Array.isArray(sums) ? sums : threadSummaries(Infinity, pov).filter(su => su.members.includes(pov));
+    const sc = PSH.buildSettingsContacts({ cast: m && m.cast, owner, pov, systemIds: e.SYSTEM_IDS, sums: visSums, dmTitle: (o, x) => e.dmTitle(o, e.charById(x.id)), hasSpoiler: sp });
+    const pKey = !BAD_KEYS.has(String(pov || '').trim()) ? (slug(pov) || pov) : '';
+    const phoneLayer = (m && pKey && isPlain(m.phoneThemes) && hasOwnKey(m.phoneThemes, pKey)) ? m.phoneThemes[pKey] : {};
+    return PSH.buildDiegeticSettingsModel({ owner, settings: S(), device: getDeviceState(pov), resolvedTheme: PT.resolveThemeWith(themeHost(), pov), phoneLayer, layout: getHomeLayout(pov) || {}, contacts: sc.contacts, world: Object.assign({}, library().world || {}, (m && m.world) || {}), nameOf: sc.nameOf, isHiddenContact: sc.isHiddenContact, hasSpoiler: sp });
 }
-const PHONE_CHAR_SETTINGS = {
-    fxMode: v => (v == null || v === '' || v === 'on' || v === 'off') ? (v || '') : undefined,
-    countTexts: v => (v == null || v === '' || v === 'yes' || v === 'no') ? (v || '') : undefined,
-    bgDay: v => { if (v != null && typeof v !== 'string') return undefined; const t = String(v || '').trim().slice(0, 500); return (/^(?:javascript|vbscript):/i.test(t) || /^data:(?!image\/)/i.test(t) || t.startsWith('//')) ? undefined : t; },
-    texting: v => (v == null || typeof v === 'string') ? String(v || '').slice(0, 300) : undefined,
-    area: v => (v == null || typeof v === 'string') ? String(v || '').slice(0, 120) : undefined,
-};
-const PHONE_BOOL_SETTINGS = new Set(['actAs', 'story.queue', 'story.countMinor', 'ai.replies', 'ai.calls', 'ai.search', 'fx', 'images.enabled', 'inline', 'liveReveal', 'autoPopout']);
-const PHONE_ENUM_SETTINGS = {
-    'npcs.privacy': new Set(['auto', 'private', 'semi', 'public']),
-    'ai.expansion': new Set(['faithful', 'light', 'rich']),
-};
-function applyPhoneSetting(key, value) {
-    if (typeof key !== 'string') return;
-    const ks = key.split('.'); if (ks.some(k => BAD_KEYS.has(k))) return;
-    const s = S(); const pov = state.pop.pov;
-    if (key.startsWith('char.')) {
-        const f = key.slice(5);
-        if (!Object.prototype.hasOwnProperty.call(PHONE_CHAR_SETTINGS, f)) return;
-        const nv = PHONE_CHAR_SETTINGS[f](value); if (nv === undefined) return;
-        const c = mem() && mem().cast[pov]; if (!c) return;
-        if (nv === '') delete c[f]; else c[f] = nv;
-        if (['texting', 'bgDay'].includes(f)) c.locked = true;
-        state.memory.save(); rebuildEngine();
-    } else {
-        if (PHONE_BOOL_SETTINGS.has(key)) { if (typeof value !== 'boolean') return; }
-        else if (Object.prototype.hasOwnProperty.call(PHONE_ENUM_SETTINGS, key)) { if (typeof value !== 'string' || !PHONE_ENUM_SETTINGS[key].has(value)) return; }
-        else return;
-        let o = s; for (const k of ks.slice(0, -1)) { if (!o || typeof o !== 'object') return; o = o[k]; }
-        if (!o || typeof o !== 'object') return;
-        o[ks[ks.length - 1]] = value;
-        saveSettings(); syncSettingsUi();
-        if (/^(inline|liveReveal)$/.test(key)) { rebuildEngine(); decorateAll(); }
-    }
-    updateInjection();
-    if (/fx|bgDay|actAs/i.test(key)) { state.pop.screen = 'phxsettings'; renderPopout(); decorateAll(); } else refreshQueueUi();
-}
-export function resetHomeLayout({ showApps = false } = {}) {
-    const m = mem(); if (!m) return false;
-    delete m.homeLayout;
-    state.memory.save(); rebuildEngine();
-    if (showApps && isPopoutOpen()) state.pop.screen = 'apps';
-    refreshPopout();
-    return true;
-}
-async function phoneSettingAction(a) {
-    const epoch = state.chatEpoch; const pov = state.pop.pov; const name = nameOf(pov); const c = ctx();
-    if (a === 'buildapp') { const req = await c.callGenericPopup(`What app should ${esc(name)}'s phone get? (blank = the AI decides)`, c.POPUP_TYPE.INPUT, ''); if (epoch === state.chatEpoch && req !== false && req != null) buildAppFor(pov, String(req)); return; }
-    if (a === 'refreshapps') return refreshAppContent(pov);
+function applyPhoneSetting(key, value, opts) { return PSH.applyPhoneSettingWith(shellHost(), key, value, opts); }
+export function resetHomeLayout(ownerIdOrOpts, opts) { return PSH.resetHomeLayoutWith(shellHost(), ownerIdOrOpts, opts); }
+async function phoneSettingAction(a, { ownerOk = true } = {}) {
+    if (PSH.handleDiegeticSettingActionWith(shellHost(), a, { ownerOk })) return;
+    const pov = state.pop.pov;
+    if (!ownerOk || !pov || PSH.isPopLockedWith(shellHost(), pov)) return;
     if (a === 'setstart') return askStoryStart(true);
-    if (a === 'homereset') { resetHomeLayout({ showApps: true }); return; }
-    if (a === 'manage') return openManager(pov);
     if (a === 'extsettings') return openManager(pov, { tab: 'settings', sub: 'display' });
-    const resets = { 'reset-history': ['history', 'texts and calls'], 'reset-apps': ['apps', 'apps and app content'], 'reset-all': ['all', 'everything except the profile'] };
-    if (Object.prototype.hasOwnProperty.call(resets, a)) {
-        if (!await c.callGenericPopup(`Clear ${resets[a][1]} on ${esc(name)}'s phone in this chat? Your story messages stay as they are.`, c.POPUP_TYPE.CONFIRM) || epoch !== state.chatEpoch) return;
-        state.memory.resetChar(pov, resets[a][0]); state.memory.save(); rebuildEngine(); updateInjection({ skipBadge: true }); if (isPopoutOpen()) state.pop.screen = 'phxsettings'; refreshPopout(); decorateAll(); return;
-    }
-    if (a === 'delete') {
-        const ok = await c.callGenericPopup(`Delete ${esc(name)} and their phone from this chat? They can join again if the story brings them back (or block that in Phones & cast).`, c.POPUP_TYPE.CONFIRM); if (!ok || epoch !== state.chatEpoch) return;
-        state.memory.deleteChar(pov, false); state.memory.save(); state.pop.pov = null; state.pop.ckey = null; state.pop.screen = null; state.pop.activeScreen = null; rebuildEngine(); updateInjection({ skipBadge: true }); refreshPopout(); decorateAll();
-    }
 }
 
 /** v4.34 phone activity for "something happens on a phone" triggers. */
@@ -5271,6 +5261,8 @@ function logAct(d) {
 async function onPhoneMessage(d) {
     if (!mem() || !state.pop.pov) return;
     const s = S(); const e = E();
+    const ownerMatches = () => !!(state.pop && state.pop.pov) && NOTIF.isSafeKey(d.owner) && (d.owner === e.charById(state.pop.pov).key || slug(d.owner) === slug(state.pop.pov));
+    if (PSH.isPopLockedWith(shellHost(), state.pop.pov) && d.phx !== 'devicestate' && !(d.phx === 'screen' && d.screen === 'lock')) return;
     try { logAct(d); } catch (e2) { /* */ }
     try {
         if (d.phx === 'openchat') { state.pop.ckey = d.target; state.pop.key = null; state.pop.fresh = null; state.pop.screen = 'chat'; return renderPopout(); }
@@ -5278,9 +5270,8 @@ async function onPhoneMessage(d) {
         if (d.phx === 'send') return phoneSend(d.text);
         if (d.phx === 'msgop') return messageOp(d);
         if (d.phx === 'delchat' && d.ckey) { const epoch = state.chatEpoch; const pov = state.pop.pov; const ok = await ctx().callGenericPopup(d.everyone ? `Delete “${esc(d.name || '')}” from every phone in it? Texts made on the phones are removed; narrator-written ones are only hidden (your story messages never change).` : `Delete “${esc(d.name || '')}” from ${esc(e.charById(pov).name)}'s phone? Other people keep their copy. New texts start a fresh chat.`, ctx().POPUP_TYPE.CONFIRM); if (ok && epoch === state.chatEpoch) { deleteChat(pov, d.ckey, !!d.everyone); toastr.success('Chat deleted.', 'Phone Sim'); } return; }
-        if (d.phx === 'setting') return applyPhoneSetting(d.key, d.value);
-        if (d.phx === 'setaction') return phoneSettingAction(d.a);
-        if (d.phx === 'plot') return onPlotAction(d);
+        if (d.phx === 'setting') return applyPhoneSetting(d.key, d.value, { ownerOk: ownerMatches(), hasOwner: d.owner !== undefined });
+        if (d.phx === 'setaction') return phoneSettingAction(d.a, { ownerOk: ownerMatches() });
         if (d.phx === 'editgroup') return openManager(state.pop.pov, { tab: 'groups', group: d.title });
         if (d.phx === 'call') return phoneCall(d.cid);
         if (d.phx === 'search') return phoneSearch(d.q, d.app);
@@ -5288,7 +5279,6 @@ async function onPhoneMessage(d) {
         if (d.phx === 'postattach') return pickPostPhoto(state.pop.pov, d.app, d.text);
         if (d.phx === 'refreshfeed') { if (isPopoutOpen()) state.pop.screen = d.app; return d.kind === 'forum' ? refreshForum(state.pop.pov, { manual: true }) : refreshNews({ manual: true }); }
         if (d.phx === 'forumfav') { setForumFav(state.pop.pov, d.board, !!d.on); return; }
-        const ownerMatches = () => !!(state.pop && state.pop.pov) && NOTIF.isSafeKey(d.owner) && (d.owner === e.charById(state.pop.pov).key || slug(d.owner) === slug(state.pop.pov));
         if (d.phx === 'seen' && typeof d.key === 'string' && d.key && !BAD_KEYS.has(d.key)) {
             if (!ownerMatches()) return;
             markAppSeen(state.pop.pov, d.key, { n: d.key === 'phone' ? d.n : null, fromFrame: true });
@@ -5299,7 +5289,9 @@ async function onPhoneMessage(d) {
             recordActiveScreen(state.pop.pov, { screen: d.screen, ckey: d.ckey || state.pop.ckey });
             return;
         }
-        if (d.phx === 'homelayout') { const m = mem(); if (m) { m.homeLayout = d.layout; state.memory.save(); rebuildEngine(); } return; }
+        if (d.phx === 'homelayout') { if (!ownerMatches()) return; PSH.handleHomeLayoutMessage(shellHost(), state.pop.pov, d); return; }
+        if (d.phx === 'devicestate') { if (!ownerMatches()) return; PSH.handleDeviceStateMessage(shellHost(), state.pop.pov, d); return; }
+        if (d.phx === 'markallread') { if (!ownerMatches()) return; if (Array.isArray(d.dismissIds) && d.dismissIds.length) PSH.dismissNotificationsWith(shellHost(), state.pop.pov, d.dismissIds, { refresh: false }); markAllRead(state.pop.pov, { includeShared: d.includeShared !== false }); return; }
         if (d.phx === 'snap') return takePhoto(state.pop.pov, d.hint);
         if (d.phx === 'photoview') {
             if (!ownerMatches()) return;
@@ -5833,7 +5825,7 @@ export async function runCustomAction(i, povOverride, requestOverride, opt = {})
         if (j.summary) queueStory({ kind: 'director', text: j.summary, chars: who.length ? who : [pov], knowers: who.length ? who : [pov], by: pov });
         state.memory.save(); updateInjection();
         if (last) openPopout({ key: last.key }); else refreshPopout();
-    } catch (err) { if (!isChatAbort(err) && !(err && err.budget) && epoch === state.chatEpoch) toastr.error(String(err.message || err), 'Phone Sim: action failed'); } finally { if (seed) seed.release(); if (t) toastr.clear(t); }
+    } catch (err) { if (!isChatAbort(err) && !(err && err.budget) && epoch === state.chatEpoch) toastr.error(redactSecrets(String((err && err.message) || err), s), 'Phone Sim: action failed', { escapeHtml: true }); } finally { if (seed) seed.release(); if (t) toastr.clear(t); }
 }
 
 /* ------------------------------------------------------------------ events */
@@ -5874,6 +5866,7 @@ export function resetChatTransientState({ resetScope = true, keepOtherChatUndo =
     AIG.clearSealedProposals();
     state.setupPending = false; state.setupSessionDismissed = false;
     state.cardTheme = null; state.cardThemeMeta = null;
+    state.directorOpen = false; state.directorTab = 'dir';
     state.spend = null; state.batch = null;
     state.popRenderSeq = (state.popRenderSeq || 0) + 1;
     state.appBridge = AB.resetBridgeRuntime(state.appBridge);
@@ -5885,7 +5878,7 @@ export function resetChatTransientState({ resetScope = true, keepOtherChatUndo =
     state.watching = false; state.backlogBusy = {}; state.newsBusy = false; state.forumBusy = false;
     state.offscreenBusy = false; state.conflictBusy = false; state.photoTrigBusy = false; state.lastMigrationPlan = null;
     for (const k of Object.keys(state)) if (k.startsWith('feedBusy_')) state[k] = false;
-    state.pop = { pov: null, ckey: null, key: null, screen: null, activeScreen: null, fresh: null, openPhoto: null, lockOnce: false, event: false };
+    state.pop = { pov: null, ckey: null, key: null, screen: null, activeScreen: null, fresh: null, openPhoto: null, lockOnce: false, event: false, bypassLock: false, extLocked: false };
     state.popScreens = Object.create(null);
     state.swQuery = ''; state.swSummary = null;
     setSwitcherOpen(false);
@@ -6576,6 +6569,7 @@ function registerCommands() {
     }, [SA.fromProps({ description: 'photo id / what it shows', typeList: [T.STRING], isRequired: true })], [SNA.fromProps({ name: 'pov', description: 'whose phone', typeList: [T.STRING] })]);
     add('phone-text', 'Text from a phone. <code>/phone-text pov=Sam to=Alex are you alive</code>', async (a, v) => {
         const e = E(); if (!mem()) return ''; const pov = e.getChar(a.pov || defaultPov()).id; const to = e.getChar(a.to || '').id;
+        if (state.pop.pov && state.pop.pov !== pov) { state.pop.bypassLock = false; state.pop.extLocked = false; }
         state.pop.pov = pov; state.pop.ckey = ckeyFor(pov, [to]); state.pop.screen = 'chat'; if (!document.getElementById('phx-popout')?.classList.contains('is-open')) openPopout({ pov, ckey: state.pop.ckey, screen: 'chat' });
         state.pop.fresh = 'WITH=' + to; await phoneSend(String(v || '')); return '';
     }, [SA.fromProps({ description: 'text', typeList: [T.STRING], isRequired: true })], [SNA.fromProps({ name: 'pov', description: 'whose phone', typeList: [T.STRING] }), SNA.fromProps({ name: 'to', description: 'who to text', typeList: [T.STRING] })]);
@@ -7005,7 +6999,9 @@ export function pictureGate(it, viewer = null, purpose = 'render', o = {}) {
 /** For the phone engine: may this file/id/URL show to viewer right now (fail-closed on held/ignored/event files)? */
 export function pictureVisible(key, viewer = null) {
     const hasOwn = (o, k) => !!(o && k && Object.prototype.hasOwnProperty.call(o, k));
-    const rawNoHash = String(key || '').split('#')[0].trim();
+    const rawNoHash0 = String(key || '').split('#')[0].trim();
+    const orig0 = themeOrigin();
+    const rawNoHash = (orig0 && rawNoHash0.startsWith(orig0 + '/thumbnail?')) ? rawNoHash0.slice(orig0.length) : rawNoHash0;
     const raw0 = /^\/?thumbnail\?/i.test(rawNoHash) ? rawNoHash : rawNoHash.split('?')[0].trim();
     if (!raw0) return true;
     const stripImg = s => s.replace(/^.*?\/user\/images\//i, '').replace(/^user\/images\//i, '');
@@ -7029,7 +7025,7 @@ export function pictureVisible(key, viewer = null) {
     }
     let dec = cur;
     try { dec = decodeURIComponent(cur); } catch (e) { /* keep cur */ }
-    if ((pk && String(pk.file || '').startsWith('_ui__')) || /\/_ui__/.test(dec)) return true;
+    const isUi = !!((pk && String(pk.file || '').startsWith('_ui__')) || /\/_ui__/.test(dec));
     const cands = [...new Set([cur, curRel, canonKey, dec].filter(Boolean))];
     let it = null;
     if (lib && lib.byKey) for (const k of cands) { it = lib.byKey.get(k); if (it) break; }
@@ -7068,7 +7064,7 @@ export function pictureVisible(key, viewer = null) {
             if (folder.startsWith(V.CHAT_PREFIX) && lib && lib.chatId && folder !== V.chatFolder(lib.chatId)) return false;
             if (!psReleased) {
                 if (/_events$/i.test(folder)) return false;
-                if (/(?:^|__)event(?:__|[-_])/i.test(fname) || /^evt__/i.test(fname) || /(?:^|__)(?:state-(?:locked|held)|when-|evt-)/i.test(fname)) return false;
+                if ((!isUi && (/(?:^|__)event(?:__|[-_])/i.test(fname) || /^evt__/i.test(fname))) || /(?:^|__)(?:state-(?:locked|held)|when-|evt-)/i.test(fname)) return false;
             }
         }
         if (viewers.length) {
@@ -7081,6 +7077,17 @@ export function pictureVisible(key, viewer = null) {
             if (viewers.some(v => nv.has(v))) return false;
         }
         return true;
+    }
+    if (isUi) {
+        const stItems = lib && lib.store && lib.store.items;
+        const stKey = stItems ? [it.key, ...cands].find(k => k && hasOwn(stItems, k) && isPlain(stItems[k])) : '';
+        const st = stKey ? stItems[stKey] : null;
+        const autoUi = it.kind === 'ignore' && it.bucket === 'ui' && it.desc === 'interface picture';
+        const ck = (lib && lib.chatKey) || '', lk = (lib && lib.legacyKey) || '';
+        const notHere = !!(it.notHere || (st && (st.notHere || (Array.isArray(st.notIn) && ((ck && st.notIn.includes(ck)) || (lk && st.notIn.includes(lk)))) || (st.chat && st.chat !== ck && (!lk || st.chat !== lk)))));
+        const evRole = (pk && /_events$/i.test(String(pk.folder || ''))) ? 'event' : undefined;
+        const gateIt = Object.assign({}, it, st || {}, { kind: (st && st.kind) || (autoUi ? 'ui' : it.kind), hidden: (st && hasOwn(st, 'hidden')) ? !!st.hidden : (autoUi ? false : !!it.hidden), role: (st && st.role) || it.role || evRole, notHere });
+        return pictureGate(gateIt, viewer, 'render').ok;
     }
     return pictureGate(it, viewer, 'render').ok;
 }
@@ -7378,10 +7385,10 @@ export function canFillApp(p) {
 }
 const blankAppProfile = (id, p = {}) => Object.assign({ id, label: id, icon: '📱', color: '#64748b', about: '', vibe: '', triggers: '', context: '', conditions: '', feedsStory: 'minor', disabled: false, installedOn: null, levers: {}, data: null, kit: '', source: 'library' }, p);
 /** Every phone app (library + system apps except Plot + custom/kit apps), merged with its profile and skin. */
-export function appProfiles() {
+export function appProfiles(ownerId = '') {
     const m = mem(); if (!m) return [];
     const ap = isPlain(m.appProfiles) ? m.appProfiles : {};
-    const sk = appSkinsNow();
+    const sk = appSkinsNow(ownerId);
     const hasOwn = (o, k) => !!o && !BAD_KEYS.has(k) && Object.prototype.hasOwnProperty.call(o, k);
     const skinOf = k => (hasOwn(sk, k) ? pickSkin(sk[k]) : {});
     const out = new Map();
@@ -7435,26 +7442,38 @@ export function saveAppProfile(id, patch) {
     // Keep m.appSkins and m.appProfiles unified so homeApps(), appProfiles(), and renderPhone() agree.
     const touchedSkin = SKIN_KEYS.filter(k => Object.prototype.hasOwnProperty.call(src, k));
     if (touchedSkin.length) {
+        const clearPtSkin = k => {
+            if (!isPlain(m.phoneTheme) || !isPlain(m.phoneTheme.appSkins) || !hasOwnKey(m.phoneTheme.appSkins, key) || !isPlain(m.phoneTheme.appSkins[key])) return;
+            delete m.phoneTheme.appSkins[key][k];
+            if (!Object.keys(m.phoneTheme.appSkins[key]).length) delete m.phoneTheme.appSkins[key];
+            if (!Object.keys(m.phoneTheme.appSkins).length) delete m.phoneTheme.appSkins;
+            if (!Object.keys(m.phoneTheme).length) m.phoneTheme = null;
+        };
+        const cleanSrc = pickSkin(src);
         if (!isCustom) {
             m.appSkins = m.appSkins || {};
+            const th = themeHost();
             const base = withBuiltinApps(library().apps).find(a => a.id === key) || SYSTEM_HOME_APPS.find(a => a.id === key);
-            const ctMap = AIG.activeCardThemeSkinsWith({ state, ctx }); const ct = ctMap && hasOwnKey(ctMap, key) && isPlain(ctMap[key]) ? pickSkin(ctMap[key]) : null;
-            const sk = pickSkin(m.appSkins[key]);
+            const parentMap = PT.resolveTheme({ global: (rawSettings() || {}).phoneTheme, card: AIG.activeCardThemeWith({ state, ctx }), chat: m.phoneTheme?.pack ? { pack: m.phoneTheme.pack } : null, origin: themeOrigin(), isChatIcon: ref => PT.isChatIconWith(th, ref) }).appSkins;
+            const ct = hasOwnKey(parentMap, key) && isPlain(parentMap[key]) ? pickSkin(parentMap[key]) : null;
+            const sk = pickSkin(hasOwnKey(m.appSkins, key) ? m.appSkins[key] : null);
             for (const k of touchedSkin) {
-                const v = typeof src[k] === 'string' ? src[k].trim() : src[k];
-                const fallback = (ct && ct[k]) || (base && base[k]);
-                if (v && v !== fallback) { sk[k] = v; cur[k] = v; }
+                const v = hasOwnKey(cleanSrc, k) ? cleanSrc[k] : (k === 'hidden' ? null : '');
+                const fallback = (ct && hasOwnKey(ct, k)) ? ct[k] : (k === 'hidden' ? false : (base && base[k]));
+                const keep = k === 'hidden' ? (v !== null && v !== fallback) : (!!v && v !== fallback);
+                if (keep) { sk[k] = v; cur[k] = v; }
                 else { delete sk[k]; delete cur[k]; }
+                clearPtSkin(k);
             }
             if (Object.keys(sk).length) m.appSkins[key] = sk; else delete m.appSkins[key];
         } else {
-            const hasSkin = !!(m.appSkins && Object.prototype.hasOwnProperty.call(m.appSkins, key));
-            const sk = hasSkin ? pickSkin(m.appSkins[key]) : null;
+            const hasSkin = hasOwnKey(m.appSkins, key);
+            let sk = hasSkin ? pickSkin(m.appSkins[key]) : null;
             for (const k of touchedSkin) {
-                const v = typeof src[k] === 'string' ? src[k].trim() : src[k];
+                const v = k === 'hidden' ? (cleanSrc.hidden === true) : (hasOwnKey(cleanSrc, k) ? cleanSrc[k] : '');
                 if (v) {
                     cur[k] = v;
-                    if (sk) sk[k] = v;
+                    if (hasSkin || k === 'iconImage' || k === 'hidden') { sk = sk || {}; sk[k] = v; }
                 } else {
                     if (k === 'label') {
                         const prevLabel = typeof prev.label === 'string' ? prev.label.trim() : '';
@@ -7465,16 +7484,19 @@ export function saveAppProfile(id, patch) {
                     }
                     if (sk) delete sk[k];
                 }
+                clearPtSkin(k);
             }
-            if (hasSkin) {
+            if (sk) {
+                m.appSkins = m.appSkins || {};
                 if (Object.keys(sk).length) m.appSkins[key] = sk; else delete m.appSkins[key];
             }
         }
+        state.themeRev = (state.themeRev || 0) + 1;
     }
     ap[key] = cur;
     // custom apps: push the master copy to every phone that has it
-    if (isCustom) for (const ph of Object.values(m.phones || {})) (ph.apps || []).forEach(a => { if ('x-' + slug(a.id) === key) ['label', 'icon', 'color', 'about', 'vibe', 'html', 'css', 'js', 'kit'].forEach(k => { if (cur[k] !== undefined && !(k === 'label' && !String(cur[k]).trim())) a[k] = cur[k]; }); });
-    state.memory.save(); rebuildEngine(); refreshPopout();
+    if (isCustom) for (const ph of Object.values(m.phones || {})) (ph.apps || []).forEach(a => { if ('x-' + slug(a.id) === key) { ['label', 'icon', 'color', 'about', 'vibe', 'html', 'css', 'js', 'kit'].forEach(k => { if (cur[k] !== undefined && !(k === 'label' && !String(cur[k]).trim())) a[k] = cur[k]; }); ['iconImage', 'hidden'].forEach(k => { if (cur[k] !== undefined) a[k] = cur[k]; else if (touchedSkin.includes(k)) delete a[k]; }); } });
+    state.memory.save(); rebuildEngine(); refreshPopout(); if (touchedSkin.length) decorateAll();
     return cur;
 }
 /** Install or remove an app on one phone (both directions of the sync go through here). */
@@ -7495,27 +7517,39 @@ export function setAppInstalled(id, charId, on) {
     state.memory.save(); rebuildEngine(); refreshPopout();
 }
 /** What renderPhone needs for one owner: custom apps (kits filled in, disabled ones dropped) + library apps to hide. */
-function hiddenAppsFor(ownerId) {
+function hiddenAppsFor(ownerId, skins = null) {
     const m = mem(); const ap = (m && m.appProfiles) || {};
-    return Object.entries(ap).filter(([k, p]) => !k.startsWith('x-') && p && (p.disabled || (Array.isArray(p.installedOn) && !p.installedOn.includes(ownerId)))).map(([k]) => k);
+    const out = new Set(Object.entries(ap).filter(([k, p]) => !k.startsWith('x-') && p && (p.disabled || (Array.isArray(p.installedOn) && !p.installedOn.includes(ownerId)))).map(([k]) => k));
+    const skMap = skins || appSkinsNow(ownerId);
+    for (const [k, p] of Object.entries(ap)) if (p && p.hidden === true && !(hasOwnKey(skMap, k) && skMap[k] && skMap[k].hidden === false)) out.add(k);
+    for (const [k, sk] of Object.entries(skMap)) if (sk && sk.hidden === true) out.add(k);
+    return [...out];
 }
 function appsFor(ownerId) {
     const m = mem(); const ph = (m && m.phones[ownerId]) || { apps: [] }; const ap = (m && m.appProfiles) || {};
+    const allSk = appSkinsNow(ownerId);
     const customApps = (ph.apps || []).map(a => {
-        const key = (a.html || a.js || a.kit) ? 'x-' + slug(a.id) : slug(a.id); const p = ap[key] || {};
+        const key = (a.html || a.js || a.kit) ? 'x-' + slug(a.id) : slug(a.id); const p = (hasOwnKey(ap, key) && isPlain(ap[key])) ? ap[key] : {};
         if (p.disabled) return null;
-        const sk = (m && m.appSkins && !BAD_KEYS.has(key) && Object.prototype.hasOwnProperty.call(m.appSkins, key)) ? pickSkin(m.appSkins[key]) : null;
-        if (a.kit || p.kit) { const kit = a.kit || p.kit; const code = (p.html || p.js) ? { html: p.html || '', css: p.css || '', js: p.js || '' } : kitCode(kit, p.levers); return Object.assign({}, a, sk || {}, code, { data: p.data || kitDefaults(kit), levers: Object.assign({}, KIT_LEVERS[kit] || {}, p.levers || {}) }); }
-        return sk && Object.keys(sk).length ? Object.assign({}, a, sk) : a;
+        const pSk = pickSkin({ iconImage: p.iconImage, hidden: p.hidden });
+        const sk = Object.assign(pSk, hasOwnKey(allSk, key) ? pickSkin(allSk[key]) : {});
+        if (a.kit || p.kit) { const kit = a.kit || p.kit; const code = (p.html || p.js) ? { html: p.html || '', css: p.css || '', js: p.js || '' } : kitCode(kit, p.levers); return Object.assign({}, a, sk, code, { data: p.data || kitDefaults(kit), levers: Object.assign({}, KIT_LEVERS[kit] || {}, p.levers || {}) }); }
+        return Object.keys(sk).length ? Object.assign({}, a, sk) : a;
     }).filter(Boolean);
-    const hiddenApps = hiddenAppsFor(ownerId);
+    const hiddenApps = hiddenAppsFor(ownerId, allSk);
     return { customApps, hiddenApps };
 }
 const appEnabled = id => { const p = ((mem() || {}).appProfiles || {})[slug(id)] || ((mem() || {}).appProfiles || {})['x-' + slug(id)]; return !(p && p.disabled); };
-/** Story context for enabled app profiles (only the ones with something to say). */
-function appsSheet() {
-    const list = appProfiles().filter(p => !p.disabled && (p.context || p.triggers || p.conditions));
-    return list.map(p => `- ${p.id} "${p.label}"${p.about ? ': ' + p.about : ''}${p.context ? ' | context: ' + p.context : ''}${p.triggers ? ' | shows up when: ' + p.triggers : ''}${p.conditions ? ' | conditions: ' + p.conditions : ''}`).join('\n');
+/** Story context for enabled app profiles (renamed brands line + profiles with story context). */
+export function appsSheet() {
+    const m = mem();
+    const th = themeHost();
+    const isSp = t => PT.hasThemeSpoilerWith(th, t);
+    const hApps = m ? homeApps() : [];
+    const brands = m ? PT.renamedBrandsLine(hApps, null, { disabledIds: disabledAppsSet(), hasSpoiler: isSp }) : '';
+    const list = appProfiles().filter(p => !p.disabled && p.hidden !== true && !isSp(p.id) && (p.context || p.triggers || p.conditions));
+    const rows = list.map(p => { const baseLbl = hApps.find(a => a.id === p.id)?.base?.label || ''; const lbl = isSp(p.label) ? (baseLbl && !isSp(baseLbl) ? baseLbl : p.id) : p.label; return `- ${p.id} "${lbl}"${p.about ? ': ' + p.about : ''}${p.context ? ' | context: ' + p.context : ''}${p.triggers ? ' | shows up when: ' + p.triggers : ''}${p.conditions ? ' | conditions: ' + p.conditions : ''}`; });
+    return [brands, ...rows].filter(Boolean).join('\n');
 }
 /* ---------- World Design Brief (m.worldDesign) ---------- */
 function hasPublicSpoiler(m, text) {
@@ -7554,6 +7588,7 @@ function hasPublicSpoiler(m, text) {
     }
     for (const c of Object.values(m.cast || {})) {
         if (!c || typeof c !== 'object') continue;
+        if (c.hideFromMe === true && (matchesSecret(c.name) || matchesSecret(c.handle))) return true;
         if (c.persona && c.persona.secrets && matchesSecret(c.persona.secrets)) return true;
         if (c.kind === 'mystery' && c.mystery && !c.mystery.revealed) {
             const y = c.mystery;
@@ -7591,14 +7626,16 @@ export function saveWorldDesign(patch) {
     const m = mem(); if (!m) return null;
     if (patch === null) {
         m.worldDesign = null;
-        state.memory.save(); rebuildEngine(); refreshPopout();
+        state.themeRev = (state.themeRev || 0) + 1;
+        state.memory.save(); rebuildEngine(); refreshPopout(); decorateAll();
         return WDES.defaultWorldDesign();
     }
     if (!isPlain(patch)) return getWorldDesign();
     const base = isPlain(m.worldDesign) ? m.worldDesign : WDES.defaultWorldDesign();
     const source = typeof patch.source === 'string' && WDES.WORLD_DESIGN_SOURCES.includes(patch.source) ? patch.source : 'user';
     m.worldDesign = WDES.buildWorldDesign(patch, { base, source, updatedAt: Date.now() });
-    state.memory.save(); rebuildEngine(); refreshPopout();
+    state.themeRev = (state.themeRev || 0) + 1;
+    state.memory.save(); rebuildEngine(); refreshPopout(); decorateAll();
     return WDES.normalizeWorldDesign(m.worldDesign);
 }
 /** Generate and cache `m.worldDesign` from public-only worldSheet, lore, card, and story facts (no hidden/hideFromMe leaks). */
@@ -10907,8 +10944,65 @@ export const proposeAppTheme = opts => AIG.proposeAppTheme(proposeHost(), opts);
 export const cardThemeInfo = () => AIG.cardThemeInfoWith(proposeHost());
 export const readActiveCardTheme = opts => AIG.readActiveCardThemeWith(proposeHost(), opts);
 export const saveActiveCardTheme = (patch, opts) => AIG.saveActiveCardThemeWith(proposeHost(), patch, opts);
+export const deleteActiveCardTheme = opts => AIG.deleteActiveCardThemeWith(proposeHost(), opts);
 
-export const api = { AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+/* ------------------------------------------------------------------ Phone Theme & Diegetic OS Shell */
+const themeBaseImgPath = () => { const s = S(); if (s.imgBase && s.imgBase.trim()) return s.imgBase.trim().replace(/\/?$/, '/'); try { if (typeof document !== 'undefined' && document.baseURI) return new URL('user/images/', document.baseURI).href; } catch (_e) { /* opaque/about: baseURI */ } return 'user/images/'; };
+function themeHost() {
+    return {
+        state, mem, S, rawSettings, ctx, origin: themeOrigin, baseImgPath: themeBaseImgPath, chatEpoch: () => state.chatEpoch,
+        baseApps: baseThemeApps, homeApps, cardThemeInfo, activeCardTheme: () => AIG.activeCardThemeWith({ state, ctx }),
+        readActiveCardTheme, saveActiveCardTheme, deleteActiveCardTheme,
+        resolveAsset: ref => resolveAsset(ref, { includeHidden: true }), inferBucket: it => AM.inferBucket(it),
+        pictureVisible, assetAboutIds, hasPublicSpoiler, containsHiddenSpoiler, snapshot,
+        scrubCredentials: txt => AIP.scrubProseCredentials(AIP.scrubProseCredentials(txt, S()), rawSettings()),
+        saveMemory: () => state.memory.save(), saveSettings, rebuildEngine, refreshPopout, decorateAll, syncSettingsUi,
+    };
+}
+function shellHost() {
+    return {
+        state, mem, S, isPopoutOpen, plotModel, onPlotAction, setThemeField, resetThemeLayer,
+        toast: msg => { if (typeof toastr !== 'undefined' && toastr.info) toastr.info(String(msg || ''), 'Phone Sim', { escapeHtml: true }); },
+        onError: err => { if (typeof toastr !== 'undefined' && toastr.error) toastr.error(redactSecrets(String((err && err.message) || err), S()), 'Phone Sim', { escapeHtml: true }); },
+        syncChrome: oid => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; const p = oid || state.pop?.pov || ''; if (h) PSH.syncPopoutChrome(h, shellHost(), { pov: p, isLocked: PSH.isPopLockedWith(shellHost(), p) }); },
+        saveMemory: () => state.memory.save(), saveSettings, syncSettingsUi,
+        rebuildEngine, renderPopout, refreshPopout, decorateAll, updateInjection, refreshQueueUi,
+    };
+}
+export const PHONE_THEME = PT;
+export const PHONE_SHELL = PSH;
+export const {
+    THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES,
+    APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK,
+    resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets,
+    createThemeProposeProvider,
+} = PT;
+export const inspectThemePack = (raw, opts) => PT.inspectThemePackWith(themeHost(), raw, opts);
+export const buildThemePreviewDoc = opts => PT.buildThemePreviewDoc(Object.assign({ origin: themeOrigin() }, isPlain(opts) ? Object.fromEntries(Object.entries(opts).filter(([k, v]) => !BAD_KEYS.has(k) && v !== undefined)) : {}));
+export const {
+    LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS,
+    parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex,
+} = PSH;
+export const resolveIconImage = (ref, viewer = null) => PT.resolveIconImageWith(themeHost(), ref, viewer);
+export const getThemeModel = ownerId => PT.getThemeModelWith(themeHost(), ownerId);
+export const setThemeField = (scope, path, value, opts) => PT.setThemeFieldWith(themeHost(), scope, path, value, opts);
+export const patchThemeLayer = (scope, patch, opts) => PT.patchThemeLayerWith(themeHost(), scope, patch, opts);
+export const resetThemeField = (scope, path, opts) => PT.resetThemeFieldWith(themeHost(), scope, path, opts);
+export const resetThemeLayer = (scope, opts) => PT.resetThemeLayerWith(themeHost(), scope, opts);
+export const promoteChatThemeToCard = opts => PT.promoteChatThemeToCardWith(themeHost(), opts);
+export const copyCardThemeToChat = opts => PT.copyCardThemeToChatWith(themeHost(), opts);
+export const exportThemePack = opts => PT.exportThemePackWith(themeHost(), opts);
+export const importThemePack = (raw, opts) => PT.importThemePackWith(themeHost(), raw, opts);
+export const getHomeLayout = ownerId => PSH.getHomeLayoutWith(shellHost(), ownerId);
+export const setHomeLayout = (ownerId, layout, opts) => PSH.setHomeLayoutWith(shellHost(), ownerId, layout, opts);
+export const getDeviceState = ownerId => PSH.getDeviceStateWith(shellHost(), ownerId);
+export const setDeviceState = (ownerId, patch, opts) => PSH.setDeviceStateWith(shellHost(), ownerId, patch, opts);
+export const resetDeviceState = (ownerId, opts) => PSH.resetDeviceStateWith(shellHost(), ownerId, opts);
+export const syncDeviceFx = (ownerId, tags, opts) => PSH.syncDeviceFxWith(shellHost(), ownerId, tags, opts);
+export const setContactBlocked = (ownerId, targetId, blocked, opts) => PSH.setContactBlockedWith(shellHost(), ownerId, targetId, blocked, opts);
+AIP.registerThemeProposeProvider(PT.createThemeProposeProvider(themeHost));
+
+export const api = { PHONE_THEME: PT, PHONE_SHELL: PSH, THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES, APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK, LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS, resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets, buildThemePreviewDoc, inspectThemePack, createThemeProposeProvider, resolveIconImage, getThemeModel, setThemeField, patchThemeLayer, resetThemeField, resetThemeLayer, promoteChatThemeToCard, copyCardThemeToChat, exportThemePack, importThemePack, deleteActiveCardTheme, appsSheet, getHomeLayout, setHomeLayout, getDeviceState, setDeviceState, resetDeviceState, syncDeviceFx, setContactBlocked, setPopMode, placePopout: () => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; if (h && h.classList?.contains('is-open')) placePopout(h); }, togglePopout, toggleDirectorDrawer, parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex, AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

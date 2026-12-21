@@ -396,7 +396,7 @@ function scrollKey(el, counts) {
     return `${base}#${occ}`;
 }
 
-const FOCUS_ATTRS = ['data-focus-key', 'data-s', 'data-path', 'data-f', 'data-r', 'data-ui', 'data-dkey', 'data-sreset', 'data-aperm', 'data-alim', 'data-wd', 'data-wd-hex', 'data-ae', 'data-cc-set', 'data-cc-optprice', 'data-cc-optint', 'data-cc-temp', 'data-cc-tier', 'name'];
+const FOCUS_ATTRS = ['data-focus-key', 'data-s', 'data-path', 'data-f', 'data-r', 'data-ui', 'data-dkey', 'data-sreset', 'data-aperm', 'data-alim', 'data-wd', 'data-wd-hex', 'data-ae', 'data-cc-set', 'data-cc-optprice', 'data-cc-optint', 'data-cc-temp', 'data-cc-tier', 'data-th-path', 'data-th-hex', 'data-th-range', 'data-th-icon-url', 'data-th-icon-sel', 'data-th-list', 'data-th-reset', 'data-th-pack', 'data-th-scope', 'data-th-screen', 'data-th-act', 'data-pl-th', 'data-pl-th-hex', 'data-pl-treset', 'data-pl-act', 'data-pl-dev', 'data-pl-home', 'data-pl-widget', 'data-su-pack', 'name'];
 const attrToDataset = attr => attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 function readAttr(el, attr) {
     if (!el) return '';

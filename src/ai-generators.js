@@ -55,11 +55,21 @@ const parseTime24 = v => {
     if (!tm || Number(tm[1]) > 23 || Number(tm[2]) > 59) return '';
     return `${tm[1].padStart(2, '0')}:${tm[2]}`;
 };
-const collectStrings = (val, out = [], depth = 0) => {
+const collectStrings = (val, out = [], depth = 0, includeKeys = false) => {
     if (val == null || depth > 6) return out.join(' ');
     if (typeof val === 'string') { if (val) out.push(val); }
-    else if (Array.isArray(val)) { for (const x of val) collectStrings(x, out, depth + 1); }
-    else if (isPlain(val)) { for (const [k, x] of Object.entries(val)) if (!BAD_KEYS.has(k)) collectStrings(x, out, depth + 1); }
+    else if (Array.isArray(val)) { for (const x of val) collectStrings(x, out, depth + 1, includeKeys); }
+    else if (isPlain(val)) {
+        for (const [k, x] of Object.entries(val)) {
+            if (BAD_KEYS.has(k)) continue;
+            if (includeKeys && x != null && x !== '') {
+                out.push(k);
+                const sp = k.replace(/[_-]+/g, ' ');
+                if (sp !== k) out.push(sp);
+            }
+            collectStrings(x, out, depth + 1, includeKeys);
+        }
+    }
     return out.join(' ');
 };
 const redactCallLogs = (host, callMeta) => {
@@ -360,7 +370,8 @@ async function runUndoList(undos, alive, { reverse = true } = {}) {
     return { ok: true };
 }
 
-function finish(host, { save = true, rebuild = false, inject = false, popout = false, decorate = false, badge = false, syncUi = false } = {}) {
+function finish(host, { save = true, rebuild = false, inject = false, popout = false, decorate = false, badge = false, syncUi = false, theme = false } = {}) {
+    if (theme && host?.state) host.state.themeRev = (Number(host.state.themeRev) || 0) + 1;
     if (save) {
         if (typeof host.saveMemory === 'function') host.saveMemory();
         else if (getMemoryStore(host)?.save) getMemoryStore(host).save();
@@ -611,8 +622,8 @@ export function sanitizeSkin(raw) {
         const ico = sliceGraphemes(stripHiddenTags(String(raw.icon)).trim(), 1);
         if (ico) out.icon = ico;
     }
-    if (hasOwn(raw, 'color') && raw.color != null) {
-        const col = hexColor(raw.color);
+    if (hasOwn(raw, 'color') && typeof raw.color === 'string') {
+        const col = hexColor(raw.color) || WDES.safeDesignColor(raw.color, '');
         if (col) out.color = col;
     }
     return out;
@@ -642,13 +653,26 @@ function sanitizeSkinMap(map) {
 
 const isSupportedThemeSchema = data => !hasOwn(data, 'schema') || data.schema === THEME_SCHEMA;
 
-/** Return active card/group `appSkins` only when `state.cardThemeMeta.file` matches the active card/group target. */
-export function activeCardThemeSkinsWith(host) {
+const THEME_NESTED_KEYS = ['palette', 'fonts', 'variants'];
+const THEME_NULLABLE_KEYS = new Set([
+    'pack', 'surfaceMode', 'palette', 'fonts', 'radius', 'iconShape', 'bezel', 'bubbleStyle',
+    'emojiBank', 'carrier', 'signalLabel', 'tld', 'currency', 'dateFormat', 'timeFormat',
+    'weekdays', 'months', 'era', 'variants', 'terms', 'appSkins', 'customCss',
+]);
+
+/** Return active card/group theme document only when `state.cardThemeMeta.file` matches the active card/group target. */
+export function activeCardThemeWith(host) {
     const st = host?.state;
-    if (!st || !isPlain(st.cardTheme) || !isPlain(st.cardTheme.appSkins)) return null;
+    if (!st || !isPlain(st.cardTheme)) return null;
     const info = cardThemeInfoWith(host);
     if (!info.available || !isPlain(st.cardThemeMeta) || st.cardThemeMeta.file !== info.file) return null;
-    return st.cardTheme.appSkins;
+    return st.cardTheme;
+}
+
+/** Return active card/group `appSkins` only when `state.cardThemeMeta.file` matches the active card/group target. */
+export function activeCardThemeSkinsWith(host) {
+    const ct = activeCardThemeWith(host);
+    return (ct && isPlain(ct.appSkins)) ? ct.appSkins : null;
 }
 
 /** Describe the active character card or group theme file target (never mutates card PNGs). */
@@ -713,6 +737,12 @@ async function readThemeDetailed(host, info) {
     return readJsonDetailed(info.file);
 }
 
+function withThemeStatus(out, src) {
+    const st = src && src.status;
+    if (typeof st === 'number' && Number.isFinite(st)) out.status = st;
+    return out;
+}
+
 /** Read the active card/group theme file (fail-soft on 404; records errors so saves never clobber corrupt or newer-schema files). */
 export async function readActiveCardThemeWith(host, opts = {}) {
     const o = isPlain(opts) ? opts : {};
@@ -732,7 +762,7 @@ export async function readActiveCardThemeWith(host, opts = {}) {
             st.cardTheme = null;
             st.cardThemeMeta = { file: info.file, kind: info.kind, key: info.key, loaded: true, found: false, error: '', corrupt: false, unsupportedSchema: false };
         }
-        return { ok: true, found: false, data: null, info: cardThemeInfoWith(host) };
+        return withThemeStatus({ ok: true, found: false, data: null, info: cardThemeInfoWith(host) }, res);
     }
     if (!res || !res.ok || !isPlain(res.data)) {
         const corrupt = !!(res && (res.corrupt || (res.ok && !isPlain(res.data))));
@@ -742,7 +772,7 @@ export async function readActiveCardThemeWith(host, opts = {}) {
             st.cardThemeMeta = { file: info.file, kind: info.kind, key: info.key, loaded: false, found: false, error, corrupt, unsupportedSchema: false };
         }
         if (!o.silent) console.warn('[Phone Sim] card theme read failed:', info.file, error);
-        return { ok: false, found: false, data: null, corrupt, needsForce: corrupt, error, info: cardThemeInfoWith(host) };
+        return withThemeStatus({ ok: false, found: false, data: null, corrupt, needsForce: false, error, info: cardThemeInfoWith(host) }, res);
     }
     const data = sanitizeJsonObject(cloneSanitized(res.data));
     if (!isSupportedThemeSchema(data) && !o.force) {
@@ -752,15 +782,15 @@ export async function readActiveCardThemeWith(host, opts = {}) {
             st.cardThemeMeta = { file: info.file, kind: info.kind, key: info.key, loaded: false, found: false, error, corrupt: false, unsupportedSchema: true };
         }
         if (!o.silent) console.warn('[Phone Sim] card theme schema refused:', info.file, error);
-        return { ok: false, found: false, data: null, corrupt: false, unsupportedSchema: true, needsForce: true, error, info: cardThemeInfoWith(host) };
+        return withThemeStatus({ ok: false, found: false, data: null, corrupt: false, unsupportedSchema: true, needsForce: true, error, info: cardThemeInfoWith(host) }, res);
     }
     if (hasOwn(data, 'appSkins')) data.appSkins = sanitizeSkinMap(data.appSkins);
     if (st) {
         st.cardTheme = data;
         st.cardThemeMeta = { file: info.file, kind: info.kind, key: info.key, loaded: true, found: true, error: '', corrupt: false, unsupportedSchema: false };
     }
-    if (o.refresh) finish(host, { save: false, rebuild: true, popout: true });
-    return { ok: true, found: true, data: cloneSanitized(data), info: cardThemeInfoWith(host) };
+    if (o.refresh) finish(host, { save: false, rebuild: true, popout: true, decorate: true, theme: true });
+    return withThemeStatus({ ok: true, found: true, data: cloneSanitized(data), info: cardThemeInfoWith(host) }, res);
 }
 
 function themeWriterFor(host, info) {
@@ -780,11 +810,17 @@ async function writeThemeDocSafe(host, info, doc) {
     try {
         const written = await writer(info.kind === 'group' ? info.groupId : info.avatar, doc);
         if (written === false || (isPlain(written) && written.ok === false)) {
-            return { ok: false, error: (written && written.error) || `Could not save ${info.file}.` };
+            return withThemeStatus({ ok: false, needsForce: false, error: (written && written.error) || `Could not save ${info.file}.` }, written);
         }
-        return { ok: true, written };
+        return withThemeStatus({ ok: true, written }, written);
     } catch (e) {
-        return { ok: false, error: `Could not save ${info.file}: ${String(e?.message || e)}` };
+        const msg = String(e?.message || e);
+        const out = withThemeStatus({ ok: false, needsForce: false, error: `Could not save ${info.file}: ${msg}` }, e);
+        if (out.status === undefined) {
+            const sm = /^Could not save [^:]+:\s*(\d{3})\b/.exec(msg);
+            if (sm) out.status = Number(sm[1]);
+        }
+        return out;
     }
 }
 
@@ -812,11 +848,11 @@ async function removeThemeFileLocked(host, info, { requireSameTarget = null } = 
         const emptyDoc = { schema: THEME_SCHEMA, appSkins: {} };
         const wr = await writeThemeDocSafe(host, info, emptyDoc);
         if (requireSameTarget && !requireSameTarget()) return { ok: false, aborted: true, error: 'Chat or card changed.', info };
-        if (!wr.ok) return { ok: false, error: wr.error, info };
+        if (!wr.ok) return withThemeStatus({ ok: false, needsForce: false, error: wr.error, info }, wr);
         const savedData = (wr.written && isPlain(wr.written.data)) ? cloneSanitized(wr.written.data) : emptyDoc;
         return { ok: true, deleted: false, data: savedData };
     }
-    return { ok: false, error: `Could not delete ${info.file}: ${(del && del.error) || 'unknown error'}`, info };
+    return withThemeStatus({ ok: false, needsForce: false, error: `Could not delete ${info.file}: ${(del && del.error) || 'unknown error'}`, info }, del);
 }
 
 /** Delete (or clear if delete endpoint is unsupported) the active card/group theme file, guarded by `expectedFile`. */
@@ -833,6 +869,34 @@ export async function deleteActiveCardThemeWith(host, opts = {}) {
     const sameTarget = () => snap.alive() && cardThemeInfoWith(host).file === info.file;
     // Use a separate queue namespace from vault.writeJson/deleteThemeFile to avoid self-deadlock.
     return enqueueFileOp(`theme-rmw:${info.file}`, async () => {
+        if (!sameTarget()) return { ok: false, aborted: true, error: 'Chat or card changed.', info };
+        if (!o.force) {
+            const curRes = await readThemeDetailed(host, info);
+            if (!sameTarget()) return { ok: false, aborted: true, error: 'Chat or card changed.', info };
+            if (curRes && curRes.status === 404) {
+                if (host?.state && cardThemeInfoWith(host).file === info.file) {
+                    host.state.cardTheme = null;
+                    host.state.cardThemeMeta = { file: info.file, kind: info.kind, key: info.key, loaded: true, found: false, error: '', corrupt: false, unsupportedSchema: false };
+                }
+                if (o.refresh !== false) finish(host, { save: false, rebuild: true, popout: true, decorate: true, theme: true });
+                return withThemeStatus({ ok: true, deleted: true, file: info.file, data: null, info: cardThemeInfoWith(host) }, curRes);
+            }
+            if (!curRes || !curRes.ok || !isPlain(curRes.data)) {
+                const corrupt = !!(curRes && (curRes.corrupt || (curRes.ok && !isPlain(curRes.data))));
+                const msg = (curRes && curRes.error) || 'Existing theme file could not be read; refusing to delete.';
+                return withThemeStatus({ ok: false, error: `Refused to delete ${info.file}: ${msg}`, corrupt, needsForce: corrupt, info }, curRes);
+            }
+            const parsed = sanitizeJsonObject(cloneSanitized(curRes.data));
+            if (!isSupportedThemeSchema(parsed)) {
+                return withThemeStatus({
+                    ok: false,
+                    unsupportedSchema: true,
+                    needsForce: true,
+                    error: `Refused to delete ${info.file}: unsupported theme schema "${String(parsed.schema)}".`,
+                    info,
+                }, curRes);
+            }
+        }
         const res = await removeThemeFileLocked(host, info, { requireSameTarget: sameTarget });
         if (!res.ok) return res;
         if (host?.state && cardThemeInfoWith(host).file === info.file) {
@@ -844,7 +908,7 @@ export async function deleteActiveCardThemeWith(host, opts = {}) {
                 host.state.cardThemeMeta = { file: info.file, kind: info.kind, key: info.key, loaded: true, found: true, error: '', corrupt: false, unsupportedSchema: false };
             }
         }
-        if (o.refresh !== false) finish(host, { save: false, rebuild: true, popout: true });
+        if (o.refresh !== false) finish(host, { save: false, rebuild: true, popout: true, decorate: true, theme: true });
         return { ok: true, deleted: !!res.deleted, file: info.file, data: res.data ? cloneSanitized(res.data) : null, info: cardThemeInfoWith(host) };
     });
 }
@@ -899,18 +963,18 @@ export async function saveActiveCardThemeWith(host, patch, opts = {}) {
                 if (!o.force) {
                     const corrupt = !!(curRes && (curRes.corrupt || (curRes.ok && !isPlain(curRes.data))));
                     const msg = (curRes && curRes.error) || 'Existing theme file could not be read; refusing to overwrite.';
-                    return { ok: false, error: `Refused to overwrite ${info.file}: ${msg}`, corrupt, needsForce: corrupt, info };
+                    return withThemeStatus({ ok: false, error: `Refused to overwrite ${info.file}: ${msg}`, corrupt, needsForce: corrupt, info }, curRes);
                 }
             } else {
                 const parsed = sanitizeJsonObject(cloneSanitized(curRes.data));
                 if (!isSupportedThemeSchema(parsed) && !o.force) {
-                    return {
+                    return withThemeStatus({
                         ok: false,
                         unsupportedSchema: true,
                         needsForce: true,
                         error: `Refused to overwrite ${info.file}: unsupported theme schema "${String(parsed.schema)}".`,
                         info,
-                    };
+                    }, curRes);
                 }
                 existing = parsed;
                 hadPrevious = true;
@@ -924,28 +988,77 @@ export async function saveActiveCardThemeWith(host, patch, opts = {}) {
         let next;
         if (o.replace) {
             next = Object.assign({ schema: THEME_SCHEMA }, cleanPatch);
-            if (hasOwn(next, 'appSkins')) next.appSkins = sanitizeSkinMap(next.appSkins);
+            if (hasOwn(next, 'appSkins')) {
+                if (next.appSkins === null) delete next.appSkins;
+                else next.appSkins = sanitizeSkinMap(next.appSkins);
+            }
         } else {
             next = Object.assign({}, existing || {}, cleanPatch, {
                 schema: THEME_SCHEMA,
                 updatedAt: Date.now(),
             });
-            if (hasOwn(cleanPatch, 'appSkins')) {
-                const baseSkins = (existing && isPlain(existing.appSkins)) ? sanitizeSkinMap(existing.appSkins) : {};
-                const merged = Object.assign({}, baseSkins);
-                for (const [appId, v] of Object.entries(isPlain(cleanPatch.appSkins) ? cleanPatch.appSkins : {})) {
-                    if (!isSafeKey(appId)) continue;
-                    if (v === null) { delete merged[appId]; continue; }
-                    const sk = sanitizeThemeSkinEntry(v);
-                    if (Object.keys(sk).length) merged[appId] = Object.assign({}, merged[appId] || {}, sk);
+            for (const k of THEME_NULLABLE_KEYS) {
+                if (hasOwn(cleanPatch, k) && cleanPatch[k] === null) delete next[k];
+            }
+            for (const k of THEME_NESTED_KEYS) {
+                if (!hasOwn(cleanPatch, k) || !isPlain(cleanPatch[k])) continue;
+                const merged = Object.assign({}, (existing && isPlain(existing[k])) ? existing[k] : {});
+                for (const [sk, sv] of Object.entries(cleanPatch[k])) {
+                    if (!isSafeKey(sk)) continue;
+                    if (sv === null) delete merged[sk];
+                    else if (sv !== undefined) merged[sk] = sv;
                 }
-                next.appSkins = merged;
+                if (Object.keys(merged).length) next[k] = merged; else delete next[k];
+            }
+            if (hasOwn(cleanPatch, 'terms') && isPlain(cleanPatch.terms)) {
+                const merged = {};
+                for (const [ak, av] of Object.entries((existing && isPlain(existing.terms)) ? existing.terms : {})) {
+                    if (isSafeKey(ak) && isPlain(av)) merged[ak] = Object.assign({}, av);
+                }
+                for (const [ak, av] of Object.entries(cleanPatch.terms)) {
+                    if (!isSafeKey(ak)) continue;
+                    if (av === null) { delete merged[ak]; continue; }
+                    if (!isPlain(av)) continue;
+                    const cur = Object.assign({}, (hasOwn(merged, ak) && isPlain(merged[ak])) ? merged[ak] : {});
+                    for (const [tk, tv] of Object.entries(av)) {
+                        if (!isSafeKey(tk)) continue;
+                        if (tv === null) delete cur[tk];
+                        else if (tv !== undefined) cur[tk] = tv;
+                    }
+                    if (Object.keys(cur).length) merged[ak] = cur; else delete merged[ak];
+                }
+                if (Object.keys(merged).length) next.terms = merged; else delete next.terms;
+            }
+            if (hasOwn(cleanPatch, 'appSkins')) {
+                if (cleanPatch.appSkins === null) {
+                    delete next.appSkins;
+                } else if (isPlain(cleanPatch.appSkins)) {
+                    const baseSkins = (existing && isPlain(existing.appSkins)) ? sanitizeSkinMap(existing.appSkins) : {};
+                    const merged = Object.assign({}, baseSkins);
+                    for (const [appId, v] of Object.entries(cleanPatch.appSkins)) {
+                        if (!isSafeKey(appId)) continue;
+                        if (v === null) { delete merged[appId]; continue; }
+                        if (!isPlain(v)) continue;
+                        const cur = Object.assign({}, (hasOwn(merged, appId) && isPlain(merged[appId])) ? merged[appId] : {});
+                        const sk = sanitizeThemeSkinEntry(v);
+                        Object.assign(cur, sk);
+                        for (const [fk, fv] of Object.entries(v)) {
+                            if (isSafeKey(fk) && fv === null) delete cur[fk];
+                        }
+                        if (Object.keys(cur).length) merged[appId] = cur; else delete merged[appId];
+                    }
+                    if (Object.keys(merged).length) next.appSkins = merged; else delete next.appSkins;
+                } else if (existing && isPlain(existing.appSkins)) {
+                    next.appSkins = sanitizeSkinMap(existing.appSkins);
+                } else {
+                    delete next.appSkins;
+                }
             }
         }
 
         const wr = await writeThemeDocSafe(host, info, next);
         if (!sameTarget()) return { ok: false, aborted: true, error: 'Chat or card changed.', info };
-        if (!wr.ok) return { ok: false, error: wr.error, info };
+        if (!wr.ok) return withThemeStatus({ ok: false, needsForce: false, error: wr.error, info }, wr);
         const written = wr.written;
         const savedData = (written && isPlain(written.data)) ? cloneSanitized(written.data) : next;
         if (host?.state) {
@@ -953,7 +1066,7 @@ export async function saveActiveCardThemeWith(host, patch, opts = {}) {
             host.state.cardTheme = supported ? savedData : null;
             host.state.cardThemeMeta = { file: info.file, kind: info.kind, key: info.key, loaded: true, found: true, error: supported ? '' : `Unsupported theme schema "${String(savedData.schema)}".`, corrupt: false, unsupportedSchema: !supported };
         }
-        if (o.refresh !== false) finish(host, { save: false, rebuild: true, popout: true });
+        if (o.refresh !== false) finish(host, { save: false, rebuild: true, popout: true, decorate: true, theme: true });
         return {
             ok: true,
             file: (written && written.file) || info.file,
@@ -2355,7 +2468,11 @@ function parseAppThemeItems(host, m, s, j, list, opts = {}, { callMeta = null, w
     if (prov && typeof prov.parseItems === 'function') {
         const po = buildProviderOpts(opts);
         try {
-            const extra = prov.parseItems(j, { host, m, s, apps: list, opts: po.opts, providerOpts: po.providerOpts });
+            const extra = prov.parseItems(j, {
+                host, m, s, apps: list, opts: po.opts, providerOpts: po.providerOpts,
+                warnings: warn,
+                onSpoiler: () => { spoiled = true; redactCallLogs(host, callMeta); },
+            });
             for (const it of Array.isArray(extra) ? extra : []) {
                 if (!isPlain(it)) continue;
                 const cleanIt = cloneSanitized(it);
@@ -2432,17 +2549,19 @@ async function applyAppThemeItems(host, m, s, items, { target = 'chat', force = 
         const pr = await prov.applyItems(provItems, { host, m, s, target, force, providerOpts: cleanProvOpts });
         if (!isAlive()) return { ok: false, aborted: true, appliedCount: 0, warnings };
         if (isPlain(pr)) {
-            if (pr.ok === false) return { ok: false, error: pr.error || 'Theme provider failed.', appliedCount: 0, warnings };
-            appliedCount += Number(pr.appliedCount) || 0;
-            if (isPlain(pr.themePatch)) provThemePatch = cloneSanitized(pr.themePatch);
-            if (typeof pr.undo === 'function') { provUndo = pr.undo; diskUndos.push(pr.undo); }
             if (Array.isArray(pr.warnings)) warnings.push(...pr.warnings);
+            if (pr.ok === false) return withThemeStatus({ ok: false, error: pr.error || 'Theme provider failed.', needsForce: pr.needsForce !== undefined ? !!pr.needsForce : false, appliedCount: 0, warnings }, pr);
+            appliedCount += Number(pr.appliedCount) || 0;
+            if (isPlain(pr.themePatch) && Object.keys(pr.themePatch).length) provThemePatch = cloneSanitized(pr.themePatch);
+            if (typeof pr.undo === 'function') { provUndo = pr.undo; diskUndos.push(pr.undo); }
         }
     }
 
     let savedCardRecord = null;
-    if (target === 'card' && (Object.keys(skinPatch).length || provThemePatch)) {
-        if (provThemePatch && checkTextSpoiler(host, m, collectStrings(provThemePatch))) {
+    let skinCount = 0;
+    const hasProvPatch = !!(provThemePatch && Object.keys(provThemePatch).length);
+    if (target === 'card' && (Object.keys(skinPatch).length || hasProvPatch)) {
+        if (hasProvPatch && checkTextSpoiler(host, m, collectStrings(provThemePatch, [], 0, true))) {
             await rollbackProv();
             return { ok: false, error: 'Refused to save card theme: provider patch referenced a hidden detail.', appliedCount: 0, warnings };
         }
@@ -2450,7 +2569,7 @@ async function applyAppThemeItems(host, m, s, items, { target = 'chat', force = 
         if (Object.keys(skinPatch).length) {
             const mergedSkins = isPlain(payload.appSkins) ? sanitizeSkinMap(payload.appSkins) : {};
             for (const [appId, sk] of Object.entries(skinPatch)) {
-                mergedSkins[appId] = Object.assign({}, mergedSkins[appId] || {}, sk);
+                mergedSkins[appId] = Object.assign({}, (hasOwn(mergedSkins, appId) && isPlain(mergedSkins[appId])) ? mergedSkins[appId] : {}, sk);
             }
             payload.appSkins = mergedSkins;
         }
@@ -2461,10 +2580,11 @@ async function applyAppThemeItems(host, m, s, items, { target = 'chat', force = 
             const fail = { ok: false, error: saved.error, aborted: !!saved.aborted, appliedCount: 0, warnings };
             if (saved.unsupportedSchema !== undefined) fail.unsupportedSchema = !!saved.unsupportedSchema;
             if (saved.corrupt !== undefined) fail.corrupt = !!saved.corrupt;
-            if (saved.needsForce !== undefined) fail.needsForce = !!saved.needsForce;
-            return fail;
+            fail.needsForce = saved.needsForce !== undefined ? !!saved.needsForce : false;
+            return withThemeStatus(fail, saved);
         }
-        appliedCount += Object.keys(skinPatch).length;
+        skinCount = Object.keys(skinPatch).length;
+        appliedCount += skinCount;
         const prev = saved.previous;
         const hadPrev = saved.hadPrevious;
         const savedFile = saved.file || initialCardInfo.file;
@@ -2477,15 +2597,33 @@ async function applyAppThemeItems(host, m, s, items, { target = 'chat', force = 
         });
     } else if (Object.keys(skinPatch).length) {
         const restoreMem = snapshotMemKeys(m, ['appSkins', 'appProfiles']);
+        const prevPtSkins = (isPlain(m.phoneTheme) && isPlain(m.phoneTheme.appSkins)) ? cloneSanitized(m.phoneTheme.appSkins) : null;
+        let touchedPtSkins = false;
+        let clearedPt = false;
         m.appSkins = isPlain(m.appSkins) ? m.appSkins : {};
         for (const [appId, sk] of Object.entries(skinPatch)) {
-            m.appSkins[appId] = Object.assign({}, sanitizeSkin(m.appSkins[appId]), sk);
-            if (!appId.startsWith('x-') && m.appProfiles && hasOwn(m.appProfiles, appId) && isPlain(m.appProfiles[appId])) {
+            m.appSkins[appId] = Object.assign({}, sanitizeThemeSkinEntry(hasOwn(m.appSkins, appId) ? m.appSkins[appId] : null), sk);
+            if (isPlain(m.phoneTheme) && isPlain(m.phoneTheme.appSkins) && hasOwn(m.phoneTheme.appSkins, appId) && isPlain(m.phoneTheme.appSkins[appId])) {
+                for (const k of SKIN_KEYS) if (hasOwn(sk, k)) { delete m.phoneTheme.appSkins[appId][k]; touchedPtSkins = true; }
+                if (!Object.keys(m.phoneTheme.appSkins[appId]).length) delete m.phoneTheme.appSkins[appId];
+            }
+            if (!appId.startsWith('x-') && m.appProfiles && hasOwn(m.appProfiles, appId) && isPlain(m.appProfiles[appId]) && m.appProfiles[appId].source !== 'custom') {
                 for (const k of SKIN_KEYS) if (hasOwn(sk, k)) delete m.appProfiles[appId][k];
             }
             appliedCount++;
+            skinCount++;
         }
-        localUndos.push(restoreMem);
+        if (touchedPtSkins && isPlain(m.phoneTheme) && isPlain(m.phoneTheme.appSkins) && !Object.keys(m.phoneTheme.appSkins).length) {
+            delete m.phoneTheme.appSkins;
+            if (!Object.keys(m.phoneTheme).length) { m.phoneTheme = null; clearedPt = true; }
+        }
+        localUndos.push(() => {
+            restoreMem();
+            if (touchedPtSkins && prevPtSkins) {
+                if (isPlain(m.phoneTheme)) m.phoneTheme.appSkins = cloneSanitized(prevPtSkins);
+                else if (clearedPt && m.phoneTheme == null) m.phoneTheme = { appSkins: cloneSanitized(prevPtSkins) };
+            }
+        });
     }
 
     if (safeDesignItems.length) {
@@ -2511,6 +2649,7 @@ async function applyAppThemeItems(host, m, s, items, { target = 'chat', force = 
     return {
         ok: true,
         appliedCount,
+        skinCount,
         warnings,
         diskUndo,
         localUndo,
@@ -2527,7 +2666,7 @@ async function applyAppThemeItems(host, m, s, items, { target = 'chat', force = 
                 if (isPlain(lr) && lr.ok === false) return lr;
             }
             if (!isAlive()) return { ok: false, aborted: true, error: 'Chat changed during undo.' };
-            finish(host, { save: true, rebuild: true, popout: true });
+            finish(host, { save: true, rebuild: true, popout: true, decorate: true, theme: true });
             return { ok: true };
         },
     };
@@ -4846,7 +4985,7 @@ export function proposeAppBlueprint(host, opts = {}) {
 
 /* ------------------------------------------------------------------ 11. appTheme & themeAppsAIWith */
 
-const APP_THEME_PROPOSE_SYSTEM = `You rename the built-in apps on story characters' phones so the home screen fits the story's world, era, and tone (brand-like names, 1-2 words, max ${APP_LABEL_MAX} characters). For each app keep its purpose; pick ONE emoji icon and a hex colour that suits the brand. The "plot" app is the author's out-of-world tool: keep its purpose obvious. Never use real trademarks or reveal secrets.
+const APP_THEME_PROPOSE_SYSTEM = `You rename the built-in apps on story characters' phones so the home screen fits the story's world, era, and tone (brand-like names, 1-2 words, max ${APP_LABEL_MAX} characters). For each app keep its purpose; pick ONE emoji icon and a hex colour that suits the brand. Never use real trademarks or reveal secrets.
 Reply with ONLY JSON: { "apps": [{ "id": "app id from the list", "label": "", "icon": "one emoji", "color": "#hex", "why": "" }], "why": "one line" }`;
 
 async function applyAppTheme({ host, m, s, proposal, items, opts, alive }) {
@@ -4858,7 +4997,7 @@ async function applyAppTheme({ host, m, s, proposal, items, opts, alive }) {
     if (!res.ok) return res;
     const markedStep = !!(step && res.appliedCount > 0);
     if (markedStep) markSetupStep(m, step);
-    finish(host, { save: markedStep || target !== 'card' || items.some(i => i.key.startsWith('design.')), rebuild: true, popout: true });
+    finish(host, { save: markedStep || target !== 'card' || items.some(i => i.key.startsWith('design.')), rebuild: true, popout: true, decorate: true, theme: true });
     const baseUndo = res.undo;
     const undo = markedStep ? async () => {
         const isAlive = typeof alive === 'function' ? alive : () => true;
@@ -4871,17 +5010,23 @@ async function applyAppTheme({ host, m, s, proposal, items, opts, alive }) {
         finish(host, { save: true });
         return { ok: true };
     } : baseUndo;
-    return Object.assign(res, { undo, undoLabel: target === 'card' ? 'App theme (card)' : 'App theme (chat)', result: { target } });
+    return Object.assign(res, { undo, undoLabel: target === 'card' ? 'App theme (card)' : 'App theme (chat)', result: { target, skinCount: res.skinCount } });
 }
 
 export function proposeAppTheme(host, opts = {}) {
     const o = isPlain(opts) ? opts : {};
     const target = o.target === 'card' ? 'card' : 'chat';
     const po = buildProviderOpts(o);
+    const hasProv = !!getThemeProposeProvider();
+    const rawStyled = po.providerOpts.includeStyled !== undefined ? po.providerOpts.includeStyled : o.includeStyled;
+    const rawDeep = po.providerOpts.includeDeep !== undefined ? po.providerOpts.includeDeep : o.includeDeep;
+    const wantsStyled = hasProv && (rawStyled === undefined ? true : normalizeBool(rawStyled));
+    const wantsDeep = hasProv && normalizeBool(rawDeep);
+    const maxTokens = 1500 + (wantsStyled ? 400 : 0) + (wantsDeep ? 700 : 0) + (o.includeDesign ? 500 : 0);
     return runProposal(host, {
         kind: 'appTheme', callKind: 'suggest', title: 'Theme home screen apps',
         defaultSources: ['world', 'design', 'messages', 'card'],
-        maxTokens: 1500, publicOnly: true, withMeta: true, worldUse: 'apps',
+        maxTokens, publicOnly: true, withMeta: true, worldUse: 'apps',
         buildPrompt: ({ m, s, collected }) => {
             const list = themeAppList(host, { target, opts: o });
             const prov = getThemeProposeProvider();
@@ -4934,7 +5079,15 @@ export async function themeAppsAIWith(host, note = '', opts = {}) {
             return 0;
         }
         const n = applied.appliedCount;
-        toast(host, 'success', `${n} app${n === 1 ? '' : 's'} themed for ${o.target === 'card' ? 'this card' : 'this story'}.`);
+        const appN = typeof applied.result?.skinCount === 'number' ? applied.result.skinCount : n;
+        const extraN = Math.max(0, n - appN);
+        const where = o.target === 'card' ? 'this card' : 'this story';
+        const msg = extraN === 0
+            ? `${appN} app${appN === 1 ? '' : 's'} themed for ${where}.`
+            : (appN > 0
+                ? `${appN} app${appN === 1 ? '' : 's'} and ${extraN} theme setting${extraN === 1 ? '' : 's'} updated for ${where}.`
+                : `${extraN} theme setting${extraN === 1 ? '' : 's'} updated for ${where}.`);
+        toast(host, 'success', msg);
         return n;
     } finally {
         clearToast(host, t);
@@ -5977,11 +6130,9 @@ async function applySetupApps({ host, m, s, proposal, items, opts, alive }) {
 
     const themeRes = await applyAppThemeItems(host, m, s, items, { target, force: !!opts.force, alive: isAlive, providerOpts });
     if (!themeRes.ok) return themeRes;
-    if (themeRes.appliedCount > 0) {
-        appliedCount += themeRes.appliedCount;
-        if (themeRes.diskUndo) diskUndos.push(themeRes.diskUndo);
-        if (themeRes.localUndo) localUndos.push(themeRes.localUndo);
-    }
+    if (themeRes.appliedCount > 0) appliedCount += themeRes.appliedCount;
+    if (themeRes.diskUndo) diskUndos.push(themeRes.diskUndo);
+    if (themeRes.localUndo) localUndos.push(themeRes.localUndo);
     warnings.push(...(themeRes.warnings || []));
 
     const optRes = await applyOptInAppItems(host, m, s, items, { scope: opts.scope || '', alive: isAlive });
@@ -6037,7 +6188,7 @@ async function applySetupApps({ host, m, s, proposal, items, opts, alive }) {
     }
     if (appliedCount > 0) { markSetupStep(m, 'apps'); touchedMem = true; }
     if (touchedMem) localUndos.push(restoreMem);
-    finish(host, { save: true, rebuild: true, inject: true, popout: true, badge: true });
+    finish(host, { save: true, rebuild: true, inject: true, popout: true, decorate: true, badge: true, theme: true });
     return {
         ok: true, appliedCount, warnings, result: { target },
         undoLabel: 'Story setup: Apps, theme & starters',
@@ -6049,7 +6200,7 @@ async function applySetupApps({ host, m, s, proposal, items, opts, alive }) {
             const lr = await runUndoList(localUndos, isAlive, { reverse: true });
             if (!isAlive()) return { ok: false, aborted: true, error: 'Chat changed during undo.' };
             if (isPlain(lr) && lr.ok === false) return lr;
-            finish(host, { save: true, rebuild: true, inject: true, popout: true, badge: true });
+            finish(host, { save: true, rebuild: true, inject: true, popout: true, decorate: true, badge: true, theme: true });
             return { ok: true };
         },
     };

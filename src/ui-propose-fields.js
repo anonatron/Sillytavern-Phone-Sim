@@ -17,6 +17,8 @@ import { KITS } from './appkits.js';
 import { listCapabilities } from './app-bridge.js';
 import { normalizeCapabilities, sanitizePermissions } from './app-patch.js';
 import { contrastInk, parseColor } from './ui-helpers.js';
+import { safeDesignColor } from './world-design.js';
+import { DEFAULT_WEEKDAYS, DEFAULT_MONTHS } from './phone-theme.js';
 import {
     isHiddenMystery, hiddenMysteryIds, arcHiddenMysteryIds, containsPathSpoiler, redactPathForAuthor,
 } from './ui-studio.js';
@@ -423,16 +425,15 @@ function toHex6(v, fallback = '#64748b') {
 function parseCssColor(raw, { allowAlpha = false } = {}) {
     const h = hexColor(raw);
     if (h) return h;
-    if (!allowAlpha || !raw || raw.length > 48) return '';
-    if (!/^(?:#(?:[0-9a-f]{4}|[0-9a-f]{8})|(?:rgba?|hsla?)\()/i.test(raw)) return '';
-    if (safeColor(raw, '') !== raw || !parseColor(raw)) return '';
-    const rm = /^rgba?\(\s*([\d.]+)(%?)\s*[, ]\s*([\d.]+)(%?)\s*[, ]\s*([\d.]+)(%?)(?:\s*[,/]\s*([\d.]+)(%?))?\s*\)$/i.exec(raw);
-    if (rm) {
-        const okCh = (n, pct) => { const v = Number(n); return Number.isFinite(v) && v >= 0 && v <= (pct ? 100 : 255); };
-        const okA = rm[7] == null || (Number.isFinite(Number(rm[7])) && Number(rm[7]) >= 0 && Number(rm[7]) <= (rm[8] ? 100 : 1));
-        if (!okCh(rm[1], rm[2]) || !okCh(rm[3], rm[4]) || !okCh(rm[5], rm[6]) || !okA) return '';
-    }
-    return raw;
+    if (!allowAlpha || typeof raw !== 'string') return '';
+    return safeDesignColor(raw, '');
+}
+
+function fixedThemeSlots(item) {
+    if (!item || !isPlain(item.meta)) return null;
+    if (item.meta.themePath === 'weekdays') return { labels: DEFAULT_WEEKDAYS, maxLen: 18 };
+    if (item.meta.themePath === 'months') return { labels: DEFAULT_MONTHS, maxLen: 24 };
+    return null;
 }
 
 function safeKeys(obj) {
@@ -1020,12 +1021,13 @@ function makeBuilder(item, idx, ctx) {
         const hid = isRed(raw);
         const fbSafe = safeColor(fallback, '#64748b');
         const hex = hid ? toHex6(fbSafe, '#64748b') : toHex6(raw, fbSafe);
-        const safe = hid ? fbSafe : safeColor(raw, fbSafe);
+        const safe = hid ? fbSafe : (allowAlpha ? safeDesignColor(raw, fbSafe) : safeColor(raw, fbSafe));
         const shown = hid ? '' : (raw || hex);
         const ph = hid ? REDACTED_TEXT : fbSafe;
         const ariaTxt = redLabel(aria || label || 'Hex colour');
-        const w = /^(?:rgba?|hsla?)\(/i.test(shown) ? '13em' : '7em';
-        const make = id => `<div class="phx-prop-color"><input type="color" id="${esc(id)}" ${pAttr(segs)} data-pf-kind="color" data-pf-fb="${esc(fbSafe)}" data-no-assist="1" value="${esc(hex)}"${disAttr}><input class="text_pole" type="text" ${pAttr(segs)} data-pf-kind="colorhex" data-pf-fb="${esc(fbSafe)}" data-pf-alpha="${allowAlpha ? '1' : '0'}"${hid ? ' data-pf-redacted="1"' : ''} data-no-assist="1" value="${esc(shown)}" placeholder="${esc(ph)}" aria-label="${esc(ariaTxt)}" style="width:${w}"${disAttr}><span class="phx-prop-swatch" style="background:${esc(safe)}"></span></div>`;
+        const pickerAria = label ? '' : ` aria-label="${esc(redLabel(aria || 'Colour'))} picker"`;
+        const w = /^(?:rgba?|hsla?)\(/i.test(shown) ? '13em' : (shown.length > 9 ? '9em' : '7em');
+        const make = id => `<div class="phx-prop-color"><input type="color" id="${esc(id)}" ${pAttr(segs)} data-pf-kind="color" data-pf-fb="${esc(fbSafe)}" data-no-assist="1" value="${esc(hex)}"${pickerAria}${disAttr}><input class="text_pole" type="text" ${pAttr(segs)} data-pf-kind="colorhex" data-pf-fb="${esc(fbSafe)}" data-pf-alpha="${allowAlpha ? '1' : '0'}"${hid ? ' data-pf-redacted="1"' : ''} data-no-assist="1" value="${esc(shown)}" placeholder="${esc(ph)}" aria-label="${esc(ariaTxt)}" style="width:${w}"${disAttr}><span class="phx-prop-swatch" style="background:${esc(safe)}"></span></div>`;
         return label ? fld(label, make, { cls }) : make(ctx.uid('k'));
     };
     const sel = (segs, val, options, { label = '', cls = '', rerender = false, includeCurrent = true, blank = null, aria = '', hideHiddenChars = false } = {}) => {
@@ -1089,6 +1091,22 @@ function makeBuilder(item, idx, ctx) {
         }).join('');
         const inner = `<div class="phx-prop-list">${rows || '<small class="phx-dim">(empty)</small>'}${!dis ? `<div class="phx-row">${btn('add', segs, esc(addLabel), { tpl: 'str' })}</div>` : ''}</div>`;
         return label ? `<div class="phx-fld${cls ? ' ' + cls : ''}"><div class="phx-fld-head"><span>${label}</span></div>${inner}</div>` : inner;
+    };
+    const fixedStrList = (segs, arr, { labels = [], maxLen = 0 } = {}) => {
+        const list = Array.isArray(arr) ? arr : (typeof arr === 'string' ? arr.split(',').map(x => x.trim()) : []);
+        const rows = labels.map((lbl, i) => {
+            const v = i < list.length && list[i] != null ? list[i] : '';
+            const clr = !dis ? btn('clear', segs, '✕', { i, title: `Clear ${lbl}` }) : '';
+            return fld(esc(lbl), id => {
+                const raw = safeString(v);
+                const hid = isRed(raw, { allowOwnSecret: !!allowSecId });
+                const shown = hid ? '' : raw;
+                const shownPh = hid ? REDACTED_TEXT : lbl;
+                const ml = maxLen > 0 ? ` maxlength="${maxLen}"` : '';
+                return `<div class="phx-prop-lrow"><input class="text_pole" type="text" id="${esc(id)}" ${pAttr([...segs, i])} data-pf-kind="str" data-no-assist="1"${hid ? ' data-pf-redacted="1"' : ''}${ml} value="${esc(shown)}" placeholder="${esc(shownPh)}"${disAttr}>${clr}</div>`;
+            });
+        }).join('');
+        return `<div class="phx-prop-list phx-theme-calgrid is-${labels.length}" data-pf-fixed-list="${labels.length}">${rows}</div>`;
     };
 
     const kvEditor = (segs, obj, { label = '', valueType = 'text', options = [], allowAdd = true, depth = 0, cls = '', charKeys = false } = {}) => {
@@ -1350,15 +1368,21 @@ function makeBuilder(item, idx, ctx) {
     return {
         about, dis, disAttr, pAttr, dkey, redLabel,
         fld, chk, txt, area, num, rng, col, sel, chips, btn,
-        strList, kvEditor, recordBody, triggersEditor, networksEditor,
+        strList, fixedStrList, kvEditor, recordBody, triggersEditor, networksEditor,
         entityEditor, activityEditor, outreachEditor, stageEditor, iconPreview, sealedField,
     };
 }
 
 const FIELD_RENDERERS = Object.assign(Object.create(null), {
-    text: (it, b) => isItemSealed(it)
-        ? b.sealedField([], '', 'Proposed value', it.proposed)
-        : b.txt([], it.proposed, { ph: 'Enter text', aria: it.label || 'Value' }),
+    text: (it, b) => {
+        if (isItemSealed(it)) return b.sealedField([], '', 'Proposed value', it.proposed);
+        if (isPlain(it.meta) && it.meta.themeProvider && typeof it.meta.themePath === 'string'
+            && it.meta.themePath.startsWith('palette.')
+            && safeDesignColor(String(it.proposed || '').trim(), '')) {
+            return b.col([], it.proposed, { allowAlpha: true, aria: it.label || 'Colour' });
+        }
+        return b.txt([], it.proposed, { ph: 'Enter text', aria: it.label || 'Value' });
+    },
     textarea: (it, b) => isItemSealed(it)
         ? b.sealedField([], '', 'Proposed text', it.proposed, { multiline: true })
         : b.area([], it.proposed, { rows: 3, ph: 'Enter text', aria: it.label || 'Value' }),
@@ -1376,9 +1400,13 @@ const FIELD_RENDERERS = Object.assign(Object.create(null), {
         if (!opts.length) return b.strList([], it.proposed, { ph: 'Item', addLabel: '＋ Add item' });
         return b.chips([], it.proposed, opts, { hideHiddenChars: isCharPickerItem(it) });
     },
-    color: (it, b) => b.col([], it.proposed, { allowAlpha: true }),
+    color: (it, b) => b.col([], it.proposed, { allowAlpha: true, aria: it.label || 'Colour' }),
     tags: (it, b) => b.strList([], it.proposed, { ph: 'Tag', addLabel: '＋ Add tag' }),
-    list: (it, b) => b.strList([], it.proposed, { ph: 'Item', addLabel: '＋ Add item' }),
+    list: (it, b) => {
+        const spec = fixedThemeSlots(it);
+        if (spec) return b.fixedStrList([], it.proposed, spec);
+        return b.strList([], it.proposed, { ph: 'Item', addLabel: '＋ Add item' });
+    },
     bubbles: (it, b) => {
         const o = isPlain(it.proposed) ? it.proposed : {};
         const ownBg = safeColor(o.own, '#2563eb');
@@ -2157,6 +2185,18 @@ export function applyFieldChange(item, el, ctx, { commit = true } = {}) {
     } else if (item.type === 'knows' && segs.length === 1 && segs[0] === 'text' && raw.length > KNOWS_TEXT_MAX) {
         nextVal = sliceSafeHead(raw, KNOWS_TEXT_MAX);
     }
+    const fixedSpec = segs.length === 1 ? fixedThemeSlots(item) : null;
+    if (fixedSpec) {
+        const idx = Number(segs[0]);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= fixedSpec.labels.length) return { handled: true, changed: false };
+        const cur = Array.isArray(item.proposed) ? item.proposed : (typeof item.proposed === 'string' ? item.proposed.split(',').map(x => x.trim()) : []);
+        const padded = fixedSpec.labels.map((_, j) => (j < cur.length && cur[j] != null ? safeString(cur[j]) : ''));
+        if (fixedSpec.maxLen > 0 && nextVal.length > fixedSpec.maxLen) nextVal = sliceSafeHead(nextVal, fixedSpec.maxLen);
+        if (commit && nextVal !== raw) el.value = nextVal;
+        padded[idx] = nextVal;
+        item.proposed = padded;
+        return { handled: true, changed: true, rerender };
+    }
     if (commit && nextVal !== raw) el.value = nextVal;
     setAt(item, segs, nextVal);
     let needRr = rerender;
@@ -2177,11 +2217,29 @@ export function applyFieldAction(item, btn, ctx) {
     const segs = decPath(ctx, btn.dataset.pfPath);
     if (!segs) return { handled: true, changed: false, warning: 'Invalid field path.' };
 
+    const fixedSpec = !segs.length ? fixedThemeSlots(item) : null;
     if (act === 'add') {
+        if (fixedSpec) return { handled: true, changed: false };
         const arr = ensureArrayAt(item, segs);
         if (!arr) return { handled: true, changed: false };
         arr.push(templateFor(btn.dataset.pfTpl || 'str', item));
         if (item.type === 'appBlueprint' && segs.length === 1 && segs[0] === 'capabilities') recomputeBlueprintPermissions(item.proposed);
+        return { handled: true, changed: true, rerender: true };
+    }
+    if (act === 'clear' || (act === 'del' && fixedSpec)) {
+        const i = Number(btn.dataset.pfI);
+        if (fixedSpec) {
+            if (!Number.isInteger(i) || i < 0 || i >= fixedSpec.labels.length) return { handled: true, changed: false };
+            const cur = Array.isArray(item.proposed) ? item.proposed : (typeof item.proposed === 'string' ? item.proposed.split(',').map(x => x.trim()) : []);
+            const padded = fixedSpec.labels.map((_, j) => (j < cur.length && cur[j] != null ? safeString(cur[j]) : ''));
+            if (padded[i] === '' && cur.length <= fixedSpec.labels.length) return { handled: true, changed: false };
+            padded[i] = '';
+            item.proposed = padded;
+            return { handled: true, changed: true, rerender: true };
+        }
+        const cur = getAt(item.proposed, segs);
+        if (!Array.isArray(cur) || !Number.isInteger(i) || i < 0 || i >= cur.length || cur[i] === '') return { handled: true, changed: false };
+        cur[i] = '';
         return { handled: true, changed: true, rerender: true };
     }
     if (act === 'del') {

@@ -607,7 +607,9 @@ function itemDiffHtml(draft, idx, ctx) {
     }
 
     const changed = hasItemChanged(draft);
-    const isTextLike = draft.type === 'text' || draft.type === 'textarea' || (draft.type === 'work' && typeof draft.proposed === 'string');
+    const isThemePalette = draft.type === 'text' && isPlain(draft.meta) && !!draft.meta.themeProvider
+        && typeof draft.meta.themePath === 'string' && draft.meta.themePath.startsWith('palette.');
+    const isTextLike = (draft.type === 'text' && !isThemePalette) || draft.type === 'textarea' || (draft.type === 'work' && typeof draft.proposed === 'string');
     const longDiff = (nowText.length > 60 || propText.length > 60) && (typeof draft.now === 'string' || typeof draft.proposed === 'string' || isTextLike);
     let diffBlock = '';
     if (!sealed && !draft.redacted && changed && (isTextLike || longDiff) && (nowText || propText) && nowText !== REDACTED_TEXT && propText !== REDACTED_TEXT) {
@@ -695,7 +697,14 @@ export function renderProposalReview(proposal, api, opts = {}) {
     const enableHtml = state.showEnableTicked
         ? `<label class="checkbox_label" for="${esc(enId)}"><input type="checkbox" id="${esc(enId)}" data-prop-enable ${state.enableTicked ? 'checked' : ''}> Enable ticked starters on apply</label>`
         : '';
-    const cardInfo = (state.showTarget && api && typeof api.cardThemeInfo === 'function') ? api.cardThemeInfo() : null;
+    let cardInfo = null;
+    if (state.showTarget && api) {
+        try {
+            cardInfo = typeof api.cardThemeInfo === 'function'
+                ? (api.cardThemeInfo() || null)
+                : (typeof api.getThemeModel === 'function' ? (api.getThemeModel('')?.cardInfo || null) : null);
+        } catch (_e) { cardInfo = null; }
+    }
     const targetHtml = state.showTarget
         ? renderThemeTargetHtml(cardInfo, state.target, { id: `${state.prefix}-tgt`, attr: 'data-prop-rev-target', m, settings: s, aboutIds: pAbout })
         : '';
@@ -884,9 +893,10 @@ export function bindProposalReview(host, api, proposalOrState, opts = {}) {
             res = await invoke(applyOpts);
             if (!opAlive()) return { ok: false, aborted: true };
             const effTarget = applyOpts.target || state.proposal.target || '';
-            const canForceRetry = !!(res && res.needsForce !== false && (
+            const statusNum = Number(res && res.status);
+            const isServerErr = Number.isFinite(statusNum) && statusNum >= 500 && statusNum < 600;
+            const canForceRetry = !!(res && res.needsForce !== false && !isServerErr && (
                 res.needsForce === true || res.corrupt === true || res.unsupportedSchema === true
-                || /corrupt|overwrite|force|schema|version/i.test(String(res.error || ''))
             ));
             if (res && !res.ok && !res.aborted && !res.cancelled && effTarget === 'card' && !applyOpts.force && canForceRetry) {
                 const fbMsg = res.unsupportedSchema
@@ -1131,7 +1141,7 @@ export function bindProposalReview(host, api, proposalOrState, opts = {}) {
         if (host._phxRevCleanup === destroy) host._phxRevCleanup = null;
     };
     host._phxRevCleanup = destroy;
-    return { state, applyTicked: runApply, getSelectedItems, destroy };
+    return { state, applyTicked: runApply, getSelectedItems, redraw: fullRedraw, destroy };
 }
 
 /* ------------------------------------------------------------------ API-mix & Budget presets */
