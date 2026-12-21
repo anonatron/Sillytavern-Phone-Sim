@@ -19,13 +19,110 @@ export function iframeMain() {
   const toast = t => { let el = $('.qt-toast'); if (!el) { el = document.createElement('div'); el.className = 'qt-toast'; $('.qt-phone-shell').appendChild(el); } el.textContent = t; el.classList.add('is-on'); clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove('is-on'), 1800); };
   const escH = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-  // ---- navigation
+  // ---- badge sync + navigation
+  let syncFolderBadges = () => {};
+  let lastReportedScreen = '';
+  const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+  const paintBadge = (el, n, sharedOnly) => {
+    const count = Math.max(0, Number(n) || 0);
+    el.dataset.badge = String(count);
+    let b = el.querySelector('.qt-badge');
+    if (!count) { if (b) b.remove(); return; }
+    if (!b) { b = document.createElement('span'); b.className = 'qt-badge'; el.appendChild(b); }
+    b.textContent = String(count);
+    b.classList.toggle('is-shared', !!sharedOnly);
+  };
+  const setTileBadge = (appId, unread, personal, shared) => {
+    const u = Math.max(0, Number(unread) || 0);
+    const p = personal == null ? u : Math.max(0, Number(personal) || 0);
+    const sh = shared == null ? 0 : Math.max(0, Number(shared) || 0);
+    const shOnly = u > 0 && p === 0 && sh > 0;
+    $$('.qt-app[data-seen]').forEach(t => {
+      if (t.dataset.seen !== appId) return;
+      t.dataset.personal = String(p);
+      t.dataset.shared = String(sh);
+      paintBadge(t, u, shOnly);
+    });
+  };
+  const appOfScreen = name => {
+    if (!name || name === 'apps' || name === 'lock') return '';
+    if (name === 'chat' || name === 'chats' || /^convo-\d+$/.test(name)) return 'chats';
+    if (name === 'contacts' || /^contact-\d+$/.test(name)) return 'contacts';
+    const scr = $$('.qt-screen').find(s => s.dataset.screen === name);
+    if (scr && scr.dataset.app) return scr.dataset.app;
+    if (name.startsWith('x-')) return name;
+    if ($$('.qt-app[data-seen]').some(t => t.dataset.seen === name)) return name;
+    return name.replace(/-(?:t-\d+|b-\d+|u-\d+|me|\d+)$/, '');
+  };
+  const reportScreen = name => {
+    if (!interactive || !name) return;
+    const key = name + '|' + (frame.dataset.ckey || '');
+    if (key === lastReportedScreen) return;
+    lastReportedScreen = key;
+    post('screen', { screen: name, app: appOfScreen(name), ckey: frame.dataset.ckey || '' });
+  };
+  const applyBadgePayload = payload => {
+    if (!payload || typeof payload !== 'object') return;
+    const apps = payload.apps && typeof payload.apps === 'object' ? payload.apps : null;
+    if (apps) {
+      Object.keys(apps).forEach(id => {
+        if (id === 'phone' || id === '__proto__' || id === 'constructor' || id === 'prototype') return;
+        const v = apps[id];
+        if (v && typeof v === 'object') setTileBadge(id, v.unread, v.personal, v.shared);
+        else setTileBadge(id, v, v, 0);
+      });
+    }
+    if (payload.clearPhone) setTileBadge('phone', 0, 0, 0);
+    const chats = payload.chats && typeof payload.chats === 'object' ? payload.chats : null;
+    if (chats) {
+      $$('.qt-li[data-ckey]').forEach(li => {
+        const ck = li.dataset.ckey;
+        if (!ck || !hasOwn(chats, ck)) return;
+        const u = Math.max(0, Number(chats[ck]) || 0);
+        const tm = li.querySelector('.qt-li-time'); if (!tm) return;
+        let ub = tm.querySelector('.qt-unread');
+        if (u > 0) {
+          const dot = tm.querySelector('.qt-dot'); if (dot) dot.remove();
+          if (!ub) { ub = document.createElement('span'); ub.className = 'qt-unread'; tm.appendChild(ub); }
+          ub.textContent = String(u);
+        } else if (ub) {
+          ub.remove();
+          if (li.dataset.go === 'chat' && !tm.querySelector('.qt-dot')) { const dot = document.createElement('span'); dot.className = 'qt-dot'; tm.appendChild(dot); }
+        }
+      });
+    }
+    syncFolderBadges();
+  };
   function show(name, push) {
     if (!$$('.qt-screen').some(s => s.dataset.screen === name)) return;
     $$('.qt-folder-pop').forEach(p => p.remove());
     $$('.qt-screen').forEach(s => s.classList.toggle('is-active', s.dataset.screen === name));
     if (push !== false && stack[stack.length - 1] !== name) stack.push(name);
-    if (interactive) { const tile = $$('.qt-app[data-total]').find(x => x.dataset.go === name); if (tile && tile.dataset.total !== '' && +tile.dataset.badge) { post('seen', { key: tile.dataset.seen, n: +tile.dataset.total }); tile.dataset.badge = '0'; const b = tile.querySelector('.qt-badge'); if (b) b.remove(); } } // v4.31: opening an app clears its badge
+    if (interactive) {
+      const appId = appOfScreen(name);
+      if (name === 'chat' && frame.dataset.ckey) {
+        const curLi = $$('.qt-li[data-go="chat"]').find(li => li.dataset.ckey === frame.dataset.ckey);
+        const ub = curLi && curLi.querySelector('.qt-unread');
+        if (ub) {
+          const cleared = Math.max(0, Number(ub.textContent) || 0);
+          const tm = ub.parentNode; ub.remove();
+          if (tm && !tm.querySelector('.qt-dot')) { const dot = document.createElement('span'); dot.className = 'qt-dot'; tm.appendChild(dot); }
+          const ct = $$('.qt-app[data-seen]').find(x => x.dataset.seen === 'chats');
+          if (ct) setTileBadge('chats', Math.max(0, (+ct.dataset.badge || 0) - cleared));
+          syncFolderBadges();
+          post('seen', { key: 'c:' + frame.dataset.ckey });
+        }
+      } else if (appId && appId !== 'chats') {
+        const matches = $$('.qt-app[data-seen]').filter(x => x.dataset.seen === appId);
+        const withBadge = matches.find(x => x.dataset.total !== '' && (+x.dataset.badge || 0) > 0);
+        if (withBadge) {
+          post('seen', { key: appId, n: +withBadge.dataset.total || 0 });
+          setTileBadge(appId, 0, 0, 0);
+          syncFolderBadges();
+        }
+      }
+      reportScreen(name);
+    }
     if (name === 'chat') { toBottom(); if (scroller) scroller.dispatchEvent(new Event('scroll')); startReveal(); }
   }
   document.addEventListener('click', e => {
@@ -124,16 +221,35 @@ export function iframeMain() {
   const grid = $('.qt-grid[data-home]');
   if (grid) {
     const homeScr = grid.closest('.qt-screen');
-    const tiles = {}; $$('.qt-tiles .qt-app[data-hid]').forEach(t => { tiles[t.dataset.hid.slice(2)] = t; });
+    const tiles = Object.create(null); $$('.qt-tiles .qt-app[data-hid]').forEach(t => { tiles[t.dataset.hid.slice(2)] = t; });
     let model = []; try { model = JSON.parse(grid.dataset.home || '[]'); } catch (e) { model = []; }
     const HOLD = 5000;
     const save = () => { if (interactive) post('homelayout', { layout: model }); };
+    const folderCounts = f => {
+      let n = 0, p = 0, sh = 0;
+      (f.apps || []).forEach(id => {
+        const ds = tiles[id] && tiles[id].dataset; if (!ds) return;
+        const u = +ds.badge || 0;
+        n += u;
+        p += ds.personal != null ? (+ds.personal || 0) : u;
+        sh += +ds.shared || 0;
+      });
+      return { n, sharedOnly: n > 0 && p === 0 && sh > 0 };
+    };
+    syncFolderBadges = () => {
+      $$('.qt-folder[data-folder]', grid).forEach(el => {
+        const f = model[+el.dataset.folder];
+        if (!f || typeof f === 'string') return;
+        const fc = folderCounts(f);
+        paintBadge(el, fc.n, fc.sharedOnly);
+      });
+    };
     const folderTile = (f, i) => {
       const d = document.createElement('div'); d.className = 'qt-app qt-folder'; d.dataset.folder = i; d.dataset.hid = 'f:' + i;
       const ic = document.createElement('div'); ic.className = 'qt-app-ic qt-folder-ic';
       f.apps.slice(0, 9).forEach(id => { const t = tiles[id]; if (!t) return; const src = $('.qt-app-ic', t); const m = document.createElement('i'); m.style.background = src.style.background; m.textContent = src.textContent; ic.appendChild(m); });
       const lb = document.createElement('div'); lb.className = 'qt-app-lb'; lb.textContent = f.name; d.append(ic, lb);
-      const n = f.apps.reduce((s, id) => s + (+((tiles[id] || {}).dataset || {}).badge || 0), 0); if (n) { const b = document.createElement('span'); b.className = 'qt-badge'; b.textContent = n; d.appendChild(b); }
+      const fc = folderCounts(f); paintBadge(d, fc.n, fc.sharedOnly);
       return d;
     };
     const render = () => { grid.innerHTML = ''; model.forEach((x, i) => { if (typeof x === 'string') { if (tiles[x]) grid.appendChild(tiles[x].cloneNode(true)); } else grid.appendChild(folderTile(x, i)); }); };
@@ -277,6 +393,7 @@ export function iframeMain() {
       post('app', { appId: appFrame.dataset.appid || '', kind: String(d.phxApp), state: d.state, text: d.text, data: d.data }); return;
     }
     if (ev.source !== parent) return;
+    if (d.phxBadges) { applyBadgePayload(d.phxBadges); return; }
     if (d.phxSearch) { const out = $$('[data-results]').find(x => x.dataset.results === String(d.app || '')); if (out) out.innerHTML = (d.answer ? '<div class="qb-result" style="background:rgba(232,240,254,.95)"><div>' + escH(d.answer) + '</div></div>' : '') + (d.results || []).map(r => '<div class="qb-result"><small>' + escH(r.url || '') + '</small><b>' + escH(r.title || '') + '</b><div>' + escH(r.snippet || '') + '</div></div>').join(''); }
     if (d.phxCall) { if (cs.dataset.state === 'dial') { cs.dataset.transcript = d.transcript || ''; if (d.answered === false) { st0('No answer'); setTimeout(() => call.end('No answer'), 1200); } else call.answer(); } }
     if (d.phxStatus) { $$('.qt-sending').forEach(r => r.classList.remove('qt-sending')); const m = $$('.qt-row-meta--right').pop(); if (m) m.textContent = d.phxStatus; }
@@ -418,7 +535,21 @@ export function iframeMain() {
   $$('.qt-txtt-block[data-txtt-id]').forEach(initBlock);
 
   toBottom(); setTimeout(toBottom, 250);
-  if (frame.dataset.start && !$('.qt-screen.is-active[data-screen="lock"]') && $$('.qt-screen').some(s => s.dataset.screen === frame.dataset.start)) { stack.length = 0; stack.push('apps'); show(frame.dataset.start); }
+  if (!($('.qt-screen.is-active[data-screen="lock"]'))) {
+    const hasScr = s => !!s && $$('.qt-screen').some(el => el.dataset.screen === s);
+    const want = frame.dataset.start || '';
+    const base = want ? appOfScreen(want) : '';
+    const target = hasScr(want) ? want : (hasScr(base) ? base : (!$('.qt-screen.is-active') ? (hasScr('apps') ? 'apps' : 'chat') : ''));
+    if (target) {
+      stack.length = 0;
+      stack.push('apps');
+      if (base && base !== target && base !== 'apps' && hasScr(base)) stack.push(base);
+      show(target);
+    } else {
+      const cur = $('.qt-screen.is-active');
+      if (cur && cur.dataset.screen) reportScreen(cur.dataset.screen);
+    }
+  }
   { const av = $('.qt-screen.is-active [data-autoview]'); if (av) setTimeout(() => av.click(), 300); }
   if ($('.qt-screen.is-active[data-screen="chat"]')) startReveal();
   else if ($('.qt-screen.is-active[data-screen="lock"]')) { [400, 1500].forEach(t => setTimeout(buzz, t)); }

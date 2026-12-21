@@ -1,0 +1,1172 @@
+// Thin Extensions Drawer, in-context Studio settings panels, and shared
+// single-fire settings synchronization/binding (no double-fire, no blank->0 coercion).
+import { esc } from './engine.js';
+import { DEFAULT_NARRATOR_DIRECTION } from './prompts.js';
+import { IMAGE_USES, IMAGE_BACKENDS, IMAGE_APPROVAL } from './images.js';
+import { STYLE_DIALS } from './style.js';
+import { NPC_DEFAULTS } from './npcs.js';
+import { estBadge, estTitle } from './ui-budget.js';
+import { tip, advGroup, resetBtn, getByPath, setByPath, countChanged, valuesEqual } from './ui-helpers.js';
+import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump } from './ui-studio.js';
+
+const ctx = () => SillyTavern.getContext();
+const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur ?? '') === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
+const rst = (k, l = '') => resetBtn(k, l);
+const defsOf = api => (api && api.DEFAULTS) || {};
+const isDiscrete = t => !!t && (String(t.tagName || '').toUpperCase() === 'SELECT' || ['checkbox', 'radio', 'color', 'file'].includes(t.type));
+const splitPipe = raw => { const s = String(raw || ''); const i = s.indexOf('|'); return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)]; };
+const isSharedReadKey = k => k === 'notifications.sharedRead' || String(k || '').startsWith('notifications.sharedApps.');
+const SHARED_READ_KEYS = ['notifications.sharedRead', 'notifications.sharedApps.news', 'notifications.sharedApps.forum', 'notifications.sharedApps.weather', 'notifications.sharedApps.social', 'notifications.sharedApps.calendar', 'notifications.sharedApps.jobs'];
+let _profSeq = 0;
+
+const fldId = (prefix, key) => `${prefix || 'phx-s'}-${String(key || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+const fld = (prefix, key, caption, control, extras = '', { cls = '', after = '' } = {}) => {
+    const id = fldId(prefix, key);
+    const ctrl = String(control).replace(/^(\s*<(?:input|select|textarea)\b)/i, `$1 id="${esc(id)}"`);
+    return `<div class="phx-fld${cls ? ' ' + cls : ''}"><div class="phx-fld-head"><label for="${esc(id)}">${caption}</label>${extras ? ' ' + extras : ''}</div>${ctrl}${after}</div>`;
+};
+const chk = (input, caption, extras = '', { cls = '' } = {}) =>
+    `<div class="phx-chk${cls ? ' ' + cls : ''}"><label class="checkbox_label">${input} ${caption}</label>${extras ? ' ' + extras : ''}</div>`;
+
+function inboxCountOf(api) {
+    try {
+        const m = api && api.state && api.state.memory && api.state.memory.mem;
+        return m && api.NOTIF && typeof api.NOTIF.pendingInboxCount === 'function' ? api.NOTIF.pendingInboxCount(m) : 0;
+    } catch (e) { return 0; }
+}
+
+function apiEndpointFields(s, profileId, pfx = 'phx-s') {
+    const ai = s.ai || {};
+    return `
+      ${chk(`<input type="checkbox" data-s="ai.enabled" ${ai.enabled ? 'checked' : ''}>`, 'Use the phone AI', rst('ai.enabled'))}
+      ${chk(`<input type="checkbox" data-s="ai.auto" ${ai.auto ? 'checked' : ''}>`, 'Run automatically on new &lt;phone&gt; tags', `${tip('Expands narrator <phone> tags into full screens. Independent of Pause all background AI.', { cost: '1 expand call per new tag' })} ${rst('ai.auto')}`)}
+      ${fld(pfx, 'ai.source', 'API for phone calls', `<select class="text_pole" data-s="ai.source">${opt('main', ai.source, 'Same as chat (current API)')}${opt('profile', ai.source, 'Connection profile')}${opt('custom', ai.source, 'Custom OpenAI-compatible endpoint')}</select>`, rst('ai.source'))}
+      <div class="phx-src phx-src-profile">
+        <label>Connection profile <select class="text_pole" id="${esc(profileId)}" data-profile-sel="ai"></select></label>
+        ${chk(`<input type="checkbox" data-s="ai.usePreset" ${ai.usePreset ? 'checked' : ''}>`, 'Use the profile’s sampler preset', rst('ai.usePreset'))}
+      </div>
+      <div class="phx-src phx-src-custom">
+        <label>Endpoint URL <input class="text_pole" data-s="ai.customUrl" placeholder="https://openrouter.ai/api/v1" value="${esc(ai.customUrl || '')}"></label>
+        <label>Model <input class="text_pole" data-s="ai.customModel" placeholder="e.g. anthropic/claude-sonnet-4.5" value="${esc(ai.customModel || '')}"></label>
+        <label>API key <input class="text_pole" type="password" autocomplete="off" data-s="ai.customKey" value="${esc(ai.customKey || '')}"></label>
+        <small class="phx-dim">Stored globally in SillyTavern settings (never inside chat overrides or memory exports).</small>
+      </div>`;
+}
+
+/* ------------------------------------------------------------------ Thin Drawer */
+export function drawerHtml(s, api) {
+    const n = inboxCountOf(api);
+    return `
+<div class="phx-settings inline-drawer">
+  <div class="inline-drawer-toggle inline-drawer-header"><b>📱 Phone Sim</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+  <div class="inline-drawer-content">
+    <div class="phx-scope">
+      <label><input type="radio" name="phx-scope" value="global" checked> All chats</label>
+      <label><input type="radio" name="phx-scope" value="chat"> This chat only</label>
+      <small data-ovcount></small>
+      <button type="button" class="menu_button phx-mini" data-ui="ovclear" title="Clear all chat-only overrides">↺ Clear</button>
+    </div>
+    <div class="phx-row">
+      <label class="checkbox_label"><input type="checkbox" data-s="enabled" ${s.enabled ? 'checked' : ''}> Enable Phone Sim</label>
+      ${chk(`<input type="checkbox" data-s="ai.pauseBackground" ${s.ai && s.ai.pauseBackground ? 'checked' : ''}>`, 'Pause background AI', tip('Pauses background automations, watcher, feeds, memories, outreach, and off-screen calls. Manual clicks and <phone> tag expansion stay independent.', { cost: '0 bg tokens while paused' }))}
+    </div>
+    <div class="phx-row phx-drawer-launch">
+      <button type="button" class="menu_button" data-ui="open">📱 Open Phone</button>
+      <button type="button" class="menu_button" data-ui="manage">⚙ Open Studio</button>
+    </div>
+    <div class="phx-row phx-drawer-jumps">
+      <button type="button" class="menu_button phx-mini" data-jump="overview:inbox">📥 Inbox<span class="phx-hub-badge" data-inbox-badge ${n ? '' : 'hidden'}>${esc(n || '')}</span></button>
+      <button type="button" class="menu_button phx-mini" data-ui="autoedit">⚡ Plot &amp; Automations</button>
+      <button type="button" class="menu_button phx-mini" data-jump="settings:costs">💰 Budget &amp; Settings</button>
+    </div>
+    <h4>💰 Cost Center</h4>
+    <div id="phx-budget"></div>
+    <h4>🤖 API setup</h4>
+    ${apiEndpointFields(s, 'phx_profile', 'phx-d')}
+    <div class="phx-row">
+      <button type="button" class="menu_button phx-mini" data-jump="settings:costs:routing">🔀 Per-tier routing</button>
+      <button type="button" class="menu_button phx-mini" data-jump="settings:api">⚙ All AI settings</button>
+    </div>
+  </div>
+</div>`;
+}
+
+/* ------------------------------------------------------------------ Studio: Budget & Settings */
+export function apiSettingsHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '' } = {}) {
+    const ai = s.ai || {}; const D = defsOf(api); const pfx = 'phx-s' + idSuffix;
+    const advPaths = ['ai.temperature', 'ai.appTokens', 'ai.replies', 'ai.calls', 'ai.search'];
+    return `<div data-settings-pane="api">
+      <small>Default Phone AI connection and call behavior. Route individual call kinds to fast, standard, or strong models in Cost Center.</small>
+      <div class="phx-row" style="margin:6px 0">
+        ${chk(`<input type="checkbox" data-s="enabled" ${s.enabled ? 'checked' : ''}>`, 'Enable Phone Sim', rst('enabled'))}
+        ${chk(`<input type="checkbox" data-s="ai.pauseBackground" ${ai.pauseBackground ? 'checked' : ''}>`, 'Pause all background AI', `${tip('Holds scheduled background calls while leaving manual clicks and <phone> tag expansion controlled separately.', { cost: '0 bg tokens while paused' })} ${rst('ai.pauseBackground')}`)}
+      </div>
+      <div class="phx-sec">
+        ${apiEndpointFields(s, 'phx_studio_profile' + idSuffix, pfx)}
+        <div class="phx-row" style="margin-top:6px">
+          <button type="button" class="menu_button phx-mini" data-jump="settings:costs:routing">🔀 Per-tier model routing</button>
+          <button type="button" class="menu_button phx-mini" data-jump="settings:costs:caps">🎚 Calls &amp; Caps</button>
+        </div>
+      </div>
+      <div class="phx-grid2">
+        ${fld(pfx, 'ai.expansion', 'Expansion', `<select class="text_pole" data-s="ai.expansion">${opt('faithful', ai.expansion, 'Faithful (only the narrator’s texts)')}${opt('light', ai.expansion, 'Light (small realistic touches)')}${opt('rich', ai.expansion, 'Rich (extra texts, calls, app content)')}</select>`, `${tip('Controls how much the phone AI adds beyond the narrator’s <phone> tag.', { example: 'Light adds small realistic touches; Rich adds extra texts and app content.', cost: 'Higher = more output tokens' })} ${rst('ai.expansion')}`)}
+        ${fld(pfx, 'ai.contextMessages', 'Story messages sent', `<input class="text_pole" type="number" min="0" max="40" data-s="ai.contextMessages" value="${esc(ai.contextMessages)}">`, `${tip('Recent chat messages sent to phone AI calls.', { cost: 'Higher = more input tokens per call' })} ${rst('ai.contextMessages')}`)}
+        ${fld(pfx, 'ai.maxTokens', 'Max reply tokens', `<input class="text_pole" type="number" min="300" max="200000" step="100" data-s="ai.maxTokens" value="${esc(ai.maxTokens)}">`, rst('ai.maxTokens'))}
+      </div>
+      ${advGroup('api-adv', 'Advanced AI & interactive calls', `
+        <div class="phx-grid2">
+          ${fld(pfx, 'ai.appTokens', 'Max tokens for building apps', `<input class="text_pole" type="number" min="1000" max="200000" step="1000" data-s="ai.appTokens" value="${esc(ai.appTokens)}">`, rst('ai.appTokens'))}
+          ${fld(pfx, 'ai.temperature', 'Temperature (custom)', `<input class="text_pole" type="number" min="0" max="2" step="0.05" data-s="ai.temperature" value="${esc(ai.temperature)}">`, rst('ai.temperature'))}
+        </div>
+        ${chk(`<input type="checkbox" data-s="ai.replies" ${ai.replies ? 'checked' : ''}>`, 'Contacts answer when you text from the phone', rst('ai.replies'))}
+        ${chk(`<input type="checkbox" data-s="ai.calls" ${ai.calls ? 'checked' : ''}>`, 'Contacts can pick up when you call', rst('ai.calls'))}
+        ${chk(`<input type="checkbox" data-s="ai.search" ${ai.search ? 'checked' : ''}>`, 'Browser searches return in-story results', rst('ai.search'))}
+      `, { changed: countChanged(s, D, advPaths), openMap, simple })}
+      ${!hasChat ? `<h4>🎨 Global Pictures &amp; Vision</h4>${picturesSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}
+      <h4>⚡ Global Automations, Feeds &amp; Off-screen Life</h4>${automationsSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}
+      <h4>🧠 Global Character Memories</h4>${memoriesSettingsHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}` : ''}
+    </div>`;
+}
+
+export function styleNarratorHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '' } = {}) {
+    const D = defsOf(api); const pfx = 'phx-s' + idSuffix; const st = s.style || {}; const wb = s.web || {}; const nr = s.narrator || {}; const sy = s.story || {};
+    const styleAdv = ['web.beliefs'];
+    const narAdv = ['narrator.tiered', 'narrator.depth', 'narrator.worldDepth', 'narrator.staticDepth', 'narrator.legacyTags', 'narrator.groupBeatEvery', 'narrator.groupBeatLines'];
+    const storyAdv = ['story.countMinor', 'story.holdOffScene', 'story.desStrict', 'story.sceneWindow', 'story.sceneTopK', 'story.recapScope'];
+    return `<div data-settings-pane="style">
+      <h4>🎭 Narrative style</h4>
+      <small>Shapes the compact style guide sent to the narrator and aligns recommended defaults with Cost Center presets.</small>
+      <div class="phx-grid2 phx-style">${Object.entries(STYLE_DIALS).map(([k, d]) => fld(pfx, 'style.' + k, esc(d.label), `<select class="text_pole" data-s="style.${esc(k)}">${d.options.map(([v, l]) => opt(v, st[k], l)).join('')}</select>`, rst('style.' + k), { after: `<small class="phx-dim" data-stdesc="${esc(k)}"></small>` })).join('')}</div>
+      <div class="phx-note" data-styletier></div>
+      <div class="phx-grid2">
+        ${chk(`<input type="checkbox" data-s="style.inject" ${st.inject !== false ? 'checked' : ''}>`, 'Send the style guide to the narrator', rst('style.inject'))}
+        ${chk(`<input type="checkbox" data-s="style.strictPov" ${st.strictPov ? 'checked' : ''}>`, 'Strict POV firewall', `${tip('Withholds other characters’ private texts, inner worlds, narrator-only lore, and hidden continuity outside the active POV.', { cost: '0 extra calls; may shrink prompt' })} ${rst('style.strictPov')}`)}
+        ${fld(pfx, 'web.psychology', 'Psychology &amp; beliefs', `<select class="text_pole" data-s="web.psychology">${opt('auto', wb.psychology || 'auto', 'Auto (follows style)')}${opt('on', wb.psychology || 'auto', 'Always on')}${opt('off', wb.psychology || 'auto', 'Off')}</select>`, rst('web.psychology'))}
+        ${hasChat ? `<label>Active POV <small>(this chat; also in header)</small><select class="text_pole" data-ui="activePov"><option value="">(auto)</option></select></label>` : '<div><small class="phx-dim">Open a chat to pick or lock its active POV.</small></div>'}
+      </div>
+      ${hasChat ? `<label class="checkbox_label"><input type="checkbox" data-ui="povLocked"> Lock active POV (ignore POV markers in new replies)</label>` : ''}
+      ${advGroup('style-adv', 'Advanced psychology', `
+        ${chk(`<input type="checkbox" data-s="web.beliefs" ${wb.beliefs !== false ? 'checked' : ''}>`, 'Inject active POV beliefs hint', `${tip('Sends the active POV character’s stored beliefs (including mistaken ones) when psychology is active.', { cost: 'Small narrator prompt block' })} ${rst('web.beliefs')}`)}
+      `, { changed: countChanged(s, D, styleAdv), openMap, simple })}
+      <div class="phx-row" style="margin:6px 0">
+        ${hasChat ? `<button type="button" class="menu_button phx-mini" data-jump="plot:quests:threads">🔒 Locked plot lines (Plot Arcs → Threads &amp; Locks)</button>
+        <button type="button" class="menu_button phx-mini" data-jump="continuity:names">🕶 Secret names &amp; raw-secret policy</button>` : '<small class="phx-dim">Locked plot lines are per-chat and live in Plot Arcs → Threads &amp; Locks.</small>'}
+      </div>
+
+      <h4>🖊 Narrator</h4>
+      <div class="phx-grid2">
+        ${chk(`<input type="checkbox" data-s="narrator.inject" ${nr.inject ? 'checked' : ''}>`, 'Teach the narrator the &lt;phone&gt; tag', rst('narrator.inject'))}
+        ${chk(`<input type="checkbox" data-s="narrator.recap" ${nr.recap ? 'checked' : ''}>`, 'Remind narrator of recent texts + notes', rst('narrator.recap'))}
+        ${fld(pfx, 'narrator.recapLines', 'Recap lines', `<input class="text_pole" type="number" min="0" max="40" data-s="narrator.recapLines" value="${esc(nr.recapLines)}">`, rst('narrator.recapLines'))}
+        ${chk(`<input type="checkbox" data-s="narrator.groupBeat" ${nr.groupBeat ? 'checked' : ''}>`, 'Group chat beats in the scene', `${tip('Every N replies, shows the latest lines of a present character’s group chat so they can react on screen.')} ${rst('narrator.groupBeat')}`)}
+      </div>
+      ${advGroup('narrator-adv', 'Advanced narrator depths & legacy tags', `
+        ${chk(`<input type="checkbox" data-s="narrator.tiered" ${nr.tiered !== false ? 'checked' : ''}>`, 'Tiered injection depths (static / world / immediate)', `${tip('Splits stable rules, world/dynamics, and immediate updates across three depths for better prompt caching.')} ${rst('narrator.tiered')}`)}
+        ${chk(`<input type="checkbox" data-s="narrator.legacyTags" ${nr.legacyTags ? 'checked' : ''}>`, 'Also render v3 <code>[[PHONE:…]]</code> / <code>[[INTERNAL:…]]</code> blocks', rst('narrator.legacyTags'))}
+        <div class="phx-grid2">
+          ${fld(pfx, 'narrator.depth', 'Immediate depth', `<input class="text_pole" type="number" min="0" max="20" data-s="narrator.depth" value="${esc(nr.depth)}">`, rst('narrator.depth'))}
+          ${fld(pfx, 'narrator.worldDepth', 'World / dynamics depth', `<input class="text_pole" type="number" min="0" max="30" data-s="narrator.worldDepth" value="${esc(nr.worldDepth ?? 4)}">`, rst('narrator.worldDepth'))}
+          ${fld(pfx, 'narrator.staticDepth', 'Static rules depth', `<input class="text_pole" type="number" min="0" max="40" data-s="narrator.staticDepth" value="${esc(nr.staticDepth ?? 6)}">`, rst('narrator.staticDepth'))}
+          ${fld(pfx, 'narrator.groupBeatEvery', 'Group beat: every N replies', `<input class="text_pole" type="number" min="1" max="50" data-s="narrator.groupBeatEvery" value="${esc(nr.groupBeatEvery)}">`, rst('narrator.groupBeatEvery'))}
+          ${fld(pfx, 'narrator.groupBeatLines', 'Group beat: lines shown', `<input class="text_pole" type="number" min="2" max="15" data-s="narrator.groupBeatLines" value="${esc(nr.groupBeatLines)}">`, rst('narrator.groupBeatLines'))}
+        </div>
+      `, { changed: countChanged(s, D, narAdv), openMap, simple })}
+      ${fld(pfx, 'narrator.direction', 'Narrator direction', `<textarea class="text_pole" rows="6" data-s="narrator.direction">${esc(nr.direction || '')}</textarea>`, rst('narrator.direction'))}
+      <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="resetdir">↺ Reset direction</button></div>
+
+      <h4>📖 Story Queue &amp; context</h4>
+      <div class="phx-grid2">
+        ${chk(`<input type="checkbox" data-s="story.countTexts" ${sy.countTexts ? 'checked' : ''}>`, 'Texts and calls I make count as story', rst('story.countTexts'))}
+        ${chk(`<input type="checkbox" data-s="story.queue" ${sy.queue ? 'checked' : ''}>`, 'Hand phone activity to narrator (Story Queue)', rst('story.queue'))}
+        ${fld(pfx, 'story.queueStyle', 'Hand-off style', `<select class="text_pole" data-s="story.queueStyle">${opt('compact', sy.queueStyle, 'Compact notes (no extra call)')}${opt('woven', sy.queueStyle, 'Woven prose (one small phone AI call)')}</select>`, `${tip('Compact sends concise bullets for free; Woven turns them into prose.', { cost: 'Woven: 1 small phone AI call' })} ${rst('story.queueStyle')}`)}
+        ${fld(pfx, 'story.queueBudget', 'Hand-off budget (items/turn)', `<input class="text_pole" type="number" min="0" max="30" data-s="story.queueBudget" value="${esc(sy.queueBudget)}">`, rst('story.queueBudget'))}
+        ${chk(`<input type="checkbox" data-s="story.badge" ${sy.badge ? 'checked' : ''}>`, 'Show Story Queue count on the send-bar badge', rst('story.badge'), { cls: 'phx-span2' })}
+      </div>
+      ${advGroup('story-adv', 'Advanced scene ranking & queue', `
+        ${chk(`<input type="checkbox" data-s="story.countMinor" ${sy.countMinor ? 'checked' : ''}>`, 'Likes, shares, searches always count (else only with 🎭 Act as character)', rst('story.countMinor'))}
+        ${chk(`<input type="checkbox" data-s="story.holdOffScene" ${sy.holdOffScene ? 'checked' : ''}>`, 'Hold off-scene queue items until a participant is present', rst('story.holdOffScene'))}
+        ${chk(`<input type="checkbox" data-s="story.desStrict" ${sy.desStrict ? 'checked' : ''}>`, 'Strict DES presence (only DES-listed + pinned + POV)', rst('story.desStrict'))}
+        <div class="phx-grid2">
+          ${fld(pfx, 'story.sceneWindow', 'Scene window (messages read)', `<input class="text_pole" type="number" min="1" max="30" data-s="story.sceneWindow" value="${esc(sy.sceneWindow)}">`, rst('story.sceneWindow'))}
+          ${fld(pfx, 'story.sceneTopK', 'Characters ranked into context', `<input class="text_pole" type="number" min="1" max="15" data-s="story.sceneTopK" value="${esc(sy.sceneTopK)}">`, rst('story.sceneTopK'))}
+          ${fld(pfx, 'story.recapScope', 'Recap covers', `<select class="text_pole" data-s="story.recapScope">${opt('scene', sy.recapScope, 'Chats of characters in the scene')}${opt('all', sy.recapScope, 'All recent chats')}</select>`, rst('story.recapScope'))}
+        </div>
+      `, { changed: countChanged(s, D, storyAdv), openMap, simple })}
+      ${!hasChat ? `<h4>🕶 Global Names &amp; Secrets</h4>${namesSecretsHtml(s)}
+      <h4>👤 Global Cast &amp; NPC Defaults</h4>
+      <div class="phx-sec">${chk(`<input type="checkbox" data-s="autoAcceptCast" ${s.autoAcceptCast ? 'checked' : ''}>`, 'Auto-accept new cast', rst('autoAcceptCast'))}</div>
+      ${npcAdvHtml(s, api, { simple, openMap, hasChat: false, idSuffix })}` : ''}
+    </div>`;
+}
+
+export function weatherSettingsHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '' } = {}) {
+    const D = defsOf(api); const pfx = 'phx-s' + idSuffix; const w = s.weather || {};
+    const m = api.state && api.state.memory && api.state.memory.mem;
+    const clk = (m && m.clock) || {};
+    const cur = [clk.day ? `Day ${clk.day}` : '', clk.date || clk.dateText || '', clk.time || ''].filter(Boolean).join(' · ') || 'not set';
+    return `<div data-settings-pane="weather">
+      <div class="phx-dash-top">
+        <div><b>📅 Story start date</b><br><small class="phx-dim">${hasChat ? `Current clock: ${esc(cur)}` : 'Open a chat to set its start date.'}</small></div>
+        <button type="button" class="menu_button" data-ui="setstart" ${hasChat ? '' : 'disabled'}>📅 Story start date</button>
+      </div>
+      <small>No AI call: today follows the DES tracker when it has weather, and the forecast shifts gradually with the season.</small>
+      <div class="phx-grid2" style="margin-top:6px">
+        ${chk(`<input type="checkbox" data-s="weather.enabled" ${w.enabled !== false ? 'checked' : ''}>`, 'Weather app on every phone', rst('weather.enabled'))}
+        ${chk(`<input type="checkbox" data-s="weather.inject" ${w.inject !== false ? 'checked' : ''}>`, 'Tell the narrator today’s weather &amp; forecast', rst('weather.inject'))}
+        ${fld(pfx, 'weather.units', 'Units', `<select class="text_pole" data-s="weather.units">${opt('C', w.units, '°C')}${opt('F', w.units, '°F')}</select>`, rst('weather.units'))}
+        ${fld(pfx, 'weather.climate', 'Climate', `<select class="text_pole" data-s="weather.climate">${[['auto', 'Guess from the location'], ['temperate', 'Temperate'], ['coastal', 'Coastal / mild'], ['continental', 'Continental (cold winters)'], ['desert', 'Desert'], ['tropical', 'Tropical'], ['subarctic', 'Subarctic']].map(([v, l]) => opt(v, w.climate, l)).join('')}</select>`, rst('weather.climate'))}
+        ${chk(`<input type="checkbox" data-s="weather.askStart" ${w.askStart !== false ? 'checked' : ''}>`, 'Ask for the story’s start date (MM-DD, 24 h time, weekday) when a chat has none', rst('weather.askStart'), { cls: 'phx-span2' })}
+      </div>
+      ${advGroup('weather-adv', 'Advanced forecast cadence & hemisphere', `
+        <div class="phx-grid2">
+          ${fld(pfx, 'weather.every', 'Update every (turns)', `<input class="text_pole" type="number" min="1" max="50" data-s="weather.every" value="${esc(w.every ?? 1)}">`, rst('weather.every'))}
+          ${fld(pfx, 'weather.ahead', 'Days ahead in narrator note', `<input class="text_pole" type="number" min="0" max="6" data-s="weather.ahead" value="${esc(w.ahead ?? 3)}">`, rst('weather.ahead'))}
+          ${fld(pfx, 'weather.hemisphere', 'Hemisphere <small>(season triggers)</small>', `<select class="text_pole" data-s="weather.hemisphere">${opt('north', w.hemisphere, 'Northern')}${opt('south', w.hemisphere, 'Southern')}</select>`, rst('weather.hemisphere'))}
+        </div>
+      `, { changed: countChanged(s, D, ['weather.every', 'weather.ahead', 'weather.hemisphere']), openMap, simple })}
+    </div>`;
+}
+
+export function displaySettingsHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '' } = {}) {
+    const D = defsOf(api); const pfx = 'phx-s' + idSuffix; const pl = s.phoneLook || {}; const nf = s.notifications || {}; const sa = nf.sharedApps || {};
+    const notifPaths = SHARED_READ_KEYS;
+    const advPaths = ['autoWeather', 'autoHackFx', 'inlineLast', 'phoneLinesVisible', 'flavorChats', 'readReceipts', 'historyLines'];
+    return `<div data-settings-pane="display">
+      <div class="phx-grid2">
+        ${chk(`<input type="checkbox" data-s="showLauncher" ${s.showLauncher !== false ? 'checked' : ''}>`, 'Show 📱 phone launcher next to Send', `${tip('Keeps the send-bar phone button visible even when Story Queue is off. The Extensions wand menu entry is always available.')} ${rst('showLauncher')}`)}
+        ${chk(`<input type="checkbox" data-s="inline" ${s.inline ? 'checked' : ''}>`, 'Show phones inside chat messages', rst('inline'))}
+        ${chk(`<input type="checkbox" data-s="showChip" ${s.showChip ? 'checked' : ''}>`, 'Show the 📱 card above each phone', rst('showChip'))}
+        ${chk(`<input type="checkbox" data-s="autoPopout" ${s.autoPopout ? 'checked' : ''}>`, 'Pop the phone out on new phone events', rst('autoPopout'))}
+        ${chk(`<input type="checkbox" data-s="liveReveal" ${s.liveReveal ? 'checked' : ''}>`, 'Live delivery (texts arrive one by one)', rst('liveReveal'))}
+        ${chk(`<input type="checkbox" data-s="fx" ${s.fx ? 'checked' : ''}>`, 'Screen effects (rain, cracks, glitch, buzz)', rst('fx'))}
+        ${fld(pfx, 'dateStamps', 'Date stamps between messages', `<select class="text_pole" data-s="dateStamps">${opt('both', s.dateStamps, 'Story day and date (Day 3 · Fri, Mar 6)')}${opt('day', s.dateStamps, 'Story day only (Day 3)')}${opt('date', s.dateStamps, 'Date only (when given)')}${opt('off', s.dateStamps, 'Off')}</select>`, rst('dateStamps'))}
+        ${fld(pfx, 'defaultPov', 'Default phone (POV)', `<input class="text_pole" data-s="defaultPov" placeholder="auto" value="${esc(s.defaultPov || '')}">`, rst('defaultPov'))}
+        ${fld(pfx, 'phoneLook.textSize', 'Phone text size <small>(1 = original)</small>', `<input class="text_pole" type="number" min="0.8" max="1.8" step="0.05" data-s="phoneLook.textSize" value="${esc(pl.textSize ?? 1.15)}">`, rst('phoneLook.textSize'))}
+        ${fld(pfx, 'phoneLook.frost', 'Bubble frost <small>(0 clear – 0.9 solid)</small>', `<input class="text_pole" type="number" min="0" max="0.9" step="0.05" data-s="phoneLook.frost" value="${esc(pl.frost ?? 0.55)}">`, rst('phoneLook.frost'))}
+        ${fld(pfx, 'fillerMode', 'Older chats on each phone', `<select class="text_pole" data-s="fillerMode">${opt('ai', s.fillerMode || 'ai', '✨ Written per character by the phone AI (one call per phone)')}${opt('canned', s.fillerMode || 'ai', 'Quick generic lines (no AI)')}${opt('off', s.fillerMode || 'ai', 'None')}</select>`, `${tip('Generates ambient prior chat history for a phone.', { cost: 'AI mode: 1 call per phone; Canned/None: 0 tokens' })} ${rst('fillerMode')}`, { cls: 'phx-span2' })}
+      </div>
+      <div class="phx-row" style="margin:6px 0">
+        <button type="button" class="menu_button phx-mini" data-ui="homereset" ${hasChat ? '' : 'disabled title="Open a chat first"'}>🏠 Reset home screen folders</button>
+      </div>
+      ${advGroup('display-notif', '🔔 Notifications & shared read-state', `
+        <small>Checking a shared public app on any phone clears its unread badge across all phones. Personal DMs, group chats, mentions, and private feeds always stay per character. Clearing a badge is author-only and never tells the AI an absent character read it.</small>
+        ${chk(`<input type="checkbox" data-s="notifications.sharedRead" ${nf.sharedRead !== false ? 'checked' : ''}>`, 'Sync unread badges for shared apps', rst('notifications.sharedRead'))}
+        <div class="phx-chips">
+          ${[['news', '📰 News'], ['forum', '🗨️ Forum'], ['weather', '🌤 Weather'], ['social', '📸 Social (public)'], ['calendar', '🗓️ Calendar'], ['jobs', '💼 Jobs']].map(([k, l]) => chk(`<input type="checkbox" data-s="notifications.sharedApps.${k}" ${sa[k] ? 'checked' : ''}>`, l, rst('notifications.sharedApps.' + k))).join('')}
+        </div>
+      `, { changed: countChanged(s, D, notifPaths), openMap, simple: false })}
+      ${advGroup('display-adv', 'Advanced display & chat history', `
+        ${chk(`<input type="checkbox" data-s="readReceipts" ${s.readReceipts !== false ? 'checked' : ''}>`, 'Show read receipts on messages', rst('readReceipts'))}
+        ${chk(`<input type="checkbox" data-s="autoWeather" ${s.autoWeather ? 'checked' : ''}>`, 'Rain/snow in the narration shows on the screen', rst('autoWeather'))}
+        ${chk(`<input type="checkbox" data-s="autoHackFx" ${s.autoHackFx ? 'checked' : ''}>`, '‘unknown’ senders add the hacked effect', rst('autoHackFx'))}
+        <div class="phx-grid2">
+          ${fld(pfx, 'inlineLast', 'Inline phones in last N messages', `<input class="text_pole" type="number" min="1" max="20" data-s="inlineLast" value="${esc(s.inlineLast)}">`, rst('inlineLast'))}
+          ${fld(pfx, 'phoneLinesVisible', 'Texts visible before “Show earlier”', `<input class="text_pole" type="number" min="2" max="30" data-s="phoneLinesVisible" value="${esc(s.phoneLinesVisible)}">`, rst('phoneLinesVisible'))}
+          ${fld(pfx, 'historyLines', 'Prior history lines per thread', `<input class="text_pole" type="number" min="0" max="200" data-s="historyLines" value="${esc(s.historyLines ?? 24)}">`, rst('historyLines'))}
+          ${fld(pfx, 'flavorChats', 'Background chats in Messages', `<input class="text_pole" type="number" min="0" max="8" data-s="flavorChats" value="${esc(s.flavorChats)}">`, rst('flavorChats'))}
+        </div>
+      `, { changed: countChanged(s, D, advPaths), openMap, simple })}
+      ${advGroup('display-actions', 'Custom pop-out actions', `
+        <small>Buttons under the pop-out phone. One per line: <code>label | what should happen</code>. <code>{{pov}}</code> = whose phone is open.</small>
+        <textarea class="text_pole" rows="6" data-ui="actions">${esc((s.actions || []).map(a => a.label + ' | ' + a.prompt).join('\n'))}</textarea>
+      `, { changed: countChanged(s, D, ['actions']), openMap, simple })}
+    </div>`;
+}
+
+export function integrationsSettingsHtml(s, api, { hasChat = true, idSuffix = '' } = {}) {
+    const pfx = 'phx-s' + idSuffix;
+    const ig = s.integrations || {}; const bm = ig.bunnymo || {}; const tv = ig.tunnel || {}; const des = ig.des || {};
+    let statusHtml = '';
+    if (hasChat && typeof api.integrationStatus === 'function') {
+        try {
+            const st = api.integrationStatus(); const t = st.des && st.des.tracker;
+            statusHtml = `<div class="phx-note"><small>🐰 BunnyMo: ${esc(st.bunnymo.found)} tagged profile(s) · 🔭 TunnelVision: ${st.tunnel.installed ? 'found' : 'not found'} (keywords ${st.tunnel.skipping ? 'skipped' : 'written'}) · 💀 DES: ${st.des.installed ? 'found' : 'not found'}${t ? ' (' + esc([t.time, t.date, t.weather, t.location].filter(Boolean).join(' · ')) + ')' : ''}</small></div>`;
+        } catch (e) { /* */ }
+    }
+    return `<div data-settings-pane="integrations">
+      ${statusHtml}
+      <div class="phx-sec">
+        ${chk(`<input type="checkbox" data-s="integrations.bunnymo.enabled" ${bm.enabled ? 'checked' : ''}>`, '<b>🐰 BunnyMo / CarrotKernel</b>: read &lt;BunnymoTags&gt; from chat and active lorebooks', rst('integrations.bunnymo.enabled'))}
+        <div class="phx-grid2">
+          <label class="checkbox_label"><input type="checkbox" data-s="integrations.bunnymo.autoAttach" ${bm.autoAttach ? 'checked' : ''}> Attach tags to matching profiles automatically</label>
+          <label class="checkbox_label"><input type="checkbox" data-s="integrations.bunnymo.useInPrompts" ${bm.useInPrompts ? 'checked' : ''}> Give tags to the phone AI (voice, outreach, fills)</label>
+          <label class="checkbox_label"><input type="checkbox" data-s="integrations.bunnymo.writeForNew" ${bm.writeForNew ? 'checked' : ''}> Write tags for generated contacts</label>
+        </div>
+      </div>
+      <div class="phx-sec">
+        ${fld(pfx, 'integrations.tunnel.mode', '<b>🔭 TunnelVision</b>: skip lorebook keywords', `<select class="text_pole" data-s="integrations.tunnel.mode">${opt('auto', tv.mode, 'Automatically when TunnelVision is installed')}${opt('on', tv.mode, 'Always')}${opt('off', tv.mode, 'Never (always write keywords)')}</select>`, rst('integrations.tunnel.mode'))}
+      </div>
+      <div class="phx-sec">
+        ${chk(`<input type="checkbox" data-s="integrations.des.enabled" ${des.enabled ? 'checked' : ''}>`, '<b>💀 Doom’s Enhancement Suite</b>: read its scene tracker', rst('integrations.des.enabled'))}
+        <div class="phx-grid2">
+          <label class="checkbox_label"><input type="checkbox" data-s="integrations.des.clock" ${des.clock ? 'checked' : ''}> Time and date drive the story clock</label>
+          <label class="checkbox_label"><input type="checkbox" data-s="integrations.des.scene" ${des.scene ? 'checked' : ''}> Listed characters count as in the scene</label>
+          <label class="checkbox_label"><input type="checkbox" data-s="integrations.des.weather" ${des.weather ? 'checked' : ''}> Weather feeds events, rules, and picture variants</label>
+          <label class="checkbox_label"><input type="checkbox" data-s="integrations.des.location" ${des.location ? 'checked' : ''}> Location feeds events and rules</label>
+        </div>
+        <small class="phx-dim">DES portraits act as avatar fallbacks. Phone plot arcs are never copied into DES’s quest list.</small>
+      </div>
+    </div>`;
+}
+
+export function libraryDataHtml(s, api, { hasChat = true } = {}) {
+    const M = api.state && api.state.memory; const m = M && M.mem;
+    const chatBox = hasChat && m ? `<div class="phx-sec" style="margin-bottom:10px">
+      <b>💾 This chat’s phone memory</b>
+      <small class="phx-dim phx-break" style="display:block">File: user/files/${esc(M.file || '')} · API keys and custom endpoint URLs are stripped on export and import.</small>
+      <div class="phx-row" style="margin-top:6px">
+        <button type="button" class="menu_button" data-act="export">⬇ Export memory</button>
+        <label class="menu_button">⬆ Import<input type="file" accept=".json" data-import hidden></label>
+        <button type="button" class="menu_button" data-act="prune">🧹 Drop screens from deleted messages</button>
+        <button type="button" class="menu_button redWarningBG phx-red" data-act="wipe">Wipe this chat’s phone memory</button>
+      </div>
+    </div>` : '<div class="phx-note"><small>Open a chat to export, import, prune, or wipe chat-specific phone memory. The global library below can still be edited.</small></div>';
+    return `<div class="phx-lib-pane">${chatBox}
+      <h4>📚 Story-wide library</h4>
+      <small>When a story mentions someone from the library, they join that chat’s phones with their details (portraits, colors, nicknames, groups).</small>
+      <label>Library <select class="text_pole" data-lib>${opt('default', s.library === 'custom' ? 'custom' : 'default', 'Default (fresh: the AI detects everyone)')}${opt('custom', s.library === 'custom' ? 'custom' : 'default', 'Custom (edit or import below)')}</select></label>
+      <label>Custom library JSON <small data-lib-dirty class="phx-warn" hidden>● unsaved changes</small><textarea class="text_pole phx-mono" rows="14" data-libjson>${esc(JSON.stringify(s.customLibrary || api.DEFAULT_LIBRARY, null, 1))}</textarea></label>
+      <div class="phx-row">
+        <button type="button" class="menu_button" data-act="savelib">💾 Save as custom library</button>
+        ${hasChat && m ? '<button type="button" class="menu_button" data-act="castToLib">Copy this chat’s cast into custom library</button>' : ''}
+        <label class="menu_button">⬆ Import library file<input type="file" accept=".json" data-libfile hidden></label>
+        <button type="button" class="menu_button" data-act="exportlib">⬇ Export library</button>
+      </div></div>`;
+}
+
+/* ------------------------------------------------------------------ In-context panels */
+export function autosHtml(api) {
+    let rows = []; try { rows = api.automationRows(); } catch (e) { return '<small>Open a chat to see its automations.</small>'; }
+    if (!rows.length) return '<small>No automations in this chat yet. Add one below, start from a template, or ask the AI for ideas.</small>';
+    const kinds = { event: '📣 Event', rule: '⚡ Rule', cadence: '🔁 App activity', outreach: '📤 Outreach', offlife: '🌒 Live phones', offday: '📝 Daily summary' };
+    return `<div class="phx-table-wrap"><table class="phx-dash phx-autotab"><tr><th></th><th>Automation</th><th>Runs when</th><th>Now</th><th>Max tok</th><th></th></tr>${rows.map(r => `<tr class="${r.on ? '' : 'is-off'}">
+      <td><input type="checkbox" data-auton="${esc(r.kind + '|' + r.id)}" ${r.on ? 'checked' : ''} aria-label="Toggle ${esc(r.name)}"></td>
+      <td><a href="#" data-autoopen="${esc(r.kind + '|' + r.id)}">${esc(r.icon)} ${esc(r.name)}</a><br><small class="phx-dim">${esc(kinds[r.kind] || r.kind)}${r.runs ? ` · ran ${esc(r.runs)}×` : ''}</small></td>
+      <td><small>${esc(r.when)}</small></td><td><small>${esc(r.on ? r.status : 'off')}</small></td><td><small>${esc(r.tokens)}</small></td>
+      <td><button type="button" class="menu_button phx-mini" data-autowhy="${esc(r.kind + '|' + r.id)}" title="Zero-cost trigger check (0 tokens)">Why?</button></td>
+    </tr>`).join('')}</table></div>
+    <div data-why-slot="overview"></div>
+    <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="autorefresh">↻ Refresh</button></div>`;
+}
+
+export function automationsSettingsHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '' } = {}) {
+    const D = defsOf(api); const pfx = 'phx-s' + idSuffix; const ev = s.events || {}; const rl = s.rules || {}; const ou = s.outreach || {}; const au = s.automations || {};
+    const ol = s.offscreenLife || {};
+    const ns = api && typeof api.npcSettings === 'function' ? api.npcSettings() : Object.assign({}, NPC_DEFAULTS, s.npcs || {});
+    const limPaths = ['automations.combinedMax', 'events.perTurn', 'events.perDay', 'events.tokens', 'events.mode', 'events.chance', 'events.chanceStep', 'outreach.perTurn', 'outreach.tokens', 'outreach.mode', 'outreach.contactsCount', 'outreach.fillMessages', 'rules.perTurn', 'rules.tokens', 'rules.mode'];
+    const feedKeys = [['news', '📰 News'], ['forum', '🗨️ Forum'], ['social', '📸 Social'], ['calendar', '🗓️ Calendar'], ['jobs', '💼 Jobs']];
+    const feedPaths = feedKeys.flatMap(([k]) => ['mode', 'every', 'tokens', 'focus'].map(f => `feeds.schedule.${k}.${f}`));
+    const offPaths = ['offscreenLife.enabled', 'offscreenLife.every', 'offscreenLife.maxPeople', 'offscreenLife.minAbsent', 'offscreenLife.tokens', 'offscreenLife.networks', 'offscreenLife.images', 'npcs.offscreen', 'npcs.offscreenMax'];
+    const sched = (s.feeds && s.feeds.schedule) || {};
+    const runDis = hasChat ? '' : ' disabled title="Open a chat first"';
+    return `<div data-settings-pane="automations" style="margin-bottom:8px">
+      <div class="phx-dash-top">
+        <div class="phx-row">
+          ${chk(`<input type="checkbox" data-s="events.enabled" ${ev.enabled ? 'checked' : ''}>`, 'Events', rst('events.enabled'))}
+          ${chk(`<input type="checkbox" data-s="rules.enabled" ${rl.enabled ? 'checked' : ''}>`, 'Rules', rst('rules.enabled'))}
+          ${chk(`<input type="checkbox" data-s="outreach.enabled" ${ou.enabled ? 'checked' : ''}>`, 'Outreach', rst('outreach.enabled'))}
+          ${chk(`<input type="checkbox" data-s="automations.combine" ${au.combine !== false ? 'checked' : ''}>`, 'Share one call', `${tip('Automations due on the same message share one combined AI call. Photo-sharing rules still run separately.', { cost: 'Saves duplicate prompt tokens' })} ${rst('automations.combine')}`)}
+          ${chk(`<input type="checkbox" data-s="automations.afterReply" ${au.afterReply ? 'checked' : ''}>`, 'Heavy jobs after reply', `${tip('Runs off-screen life, character memories, and shared feeds after the narrator reply arrives instead of before send.')} ${rst('automations.afterReply')}`)}
+        </div>
+        <div class="phx-row">
+          <button type="button" class="menu_button phx-mini" data-jump="settings:costs:caps">💰 Caps</button>
+          <button type="button" class="menu_button phx-mini" data-jump="settings:costs:log">📜 Call log</button>
+          <button type="button" class="menu_button phx-mini" data-jump="settings:costs:queue">🧪 Dry-run</button>
+        </div>
+      </div>
+      ${hasChat ? advGroup('auto-overview', '📋 All automations & quick toggles', `<div id="phx-autos">${autosHtml(api)}</div>`, { openMap, simple: false }) : ''}
+      ${advGroup('auto-feeds', '📰 Shared feeds', `
+        <small>Apps every phone shares. Each runs on its own schedule and token limit with everyday world-building (never reveals plot unless an event made it public).</small>
+        ${feedKeys.map(([k, l]) => { const ek = k === 'news' || k === 'forum' ? k : 'feed:' + k; const fc = sched[k] || {}; return `<div class="phx-cadrow phx-feedrow"><div class="phx-row"><b style="flex:1">${l}</b>${estBadge(api, ek, { liveKey: ek })}<button type="button" class="menu_button phx-mini" data-feedrun="${k}" data-est-title="${ek}" ${hasChat ? `title="${esc(estTitle(api, ek) || 'Run now')}"` : 'disabled title="Open a chat first"'}>▶ Run now</button></div>
+          <div class="phx-grid2">
+            ${fld(pfx, `feeds.schedule.${k}.mode`, 'When', `<select class="text_pole" data-s="feeds.schedule.${k}.mode">${opt('off', fc.mode, 'Off')}${opt('day', fc.mode, 'Once per story day')}${opt('every', fc.mode, 'Every N messages')}</select>`, rst(`feeds.schedule.${k}.mode`))}
+            ${fld(pfx, `feeds.schedule.${k}.every`, 'Every N messages', `<input class="text_pole" type="number" min="1" max="200" data-s="feeds.schedule.${k}.every" value="${esc(fc.every ?? 10)}">`, rst(`feeds.schedule.${k}.every`))}
+            ${fld(pfx, `feeds.schedule.${k}.tokens`, 'Max tokens', `<input class="text_pole" type="number" min="200" max="200000" step="100" data-s="feeds.schedule.${k}.tokens" value="${esc(fc.tokens ?? 1000)}">`, rst(`feeds.schedule.${k}.tokens`))}
+            ${fld(pfx, `feeds.schedule.${k}.focus`, 'Focus <small>(optional)</small>', `<input class="text_pole" data-s="feeds.schedule.${k}.focus" value="${esc(fc.focus || '')}" placeholder="e.g. the upcoming festival">`, rst(`feeds.schedule.${k}.focus`))}
+          </div></div>`; }).join('')}
+      `, { changed: countChanged(s, D, feedPaths), openMap, simple: false })}
+      ${advGroup('auto-offscreen', '🌒 Off-screen life (Live phones & Daily summary)', `
+        <small>Two separate systems keep absent core characters moving. Untick “Include in off-screen life” on a character’s Autonomy &amp; Memories tab to exclude them from both.</small>
+        <div class="phx-arc-subbox">
+          <b>📱 Live off-screen phone activity</b>
+          <small>Every N messages, absent characters (and optionally their networks) send isolated texts, group replies, and posts using only what they saw, were told, or read publicly.</small>
+          ${chk(`<input type="checkbox" data-s="offscreenLife.enabled" ${ol.enabled ? 'checked' : ''}>`, 'Enable live off-screen phone activity', rst('offscreenLife.enabled'))}
+          <div class="phx-grid2">
+            ${fld(pfx, 'offscreenLife.every', 'Every N messages', `<input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.every" value="${esc(ol.every ?? 6)}">`, rst('offscreenLife.every'))}
+            ${fld(pfx, 'offscreenLife.maxPeople', 'People per run', `<input class="text_pole" type="number" min="1" max="6" data-s="offscreenLife.maxPeople" value="${esc(ol.maxPeople ?? 2)}">`, rst('offscreenLife.maxPeople'))}
+            ${fld(pfx, 'offscreenLife.minAbsent', 'Away at least (messages)', `<input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.minAbsent" value="${esc(ol.minAbsent ?? 4)}">`, rst('offscreenLife.minAbsent'))}
+            ${fld(pfx, 'offscreenLife.tokens', 'Max tokens', `<input class="text_pole" type="number" min="300" max="20000" step="100" data-s="offscreenLife.tokens" value="${esc(ol.tokens ?? 1500)}">`, rst('offscreenLife.tokens'))}
+            <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.networks" ${ol.networks ? 'checked' : ''}> Their networks join in</label>
+            <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.images" ${ol.images ? 'checked' : ''}> Allow a picture</label>
+          </div>
+          <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="offrun" data-est-title="offscreen-life"${runDis || ` title="${esc(estTitle(api, 'offscreen-life'))}"`}>▶ Run live off-screen phones now</button>${estBadge(api, 'offscreen-life', { liveKey: 'offscreen-life' })}<small data-offwho class="phx-dim"></small></div>
+        </div>
+        <div class="phx-arc-subbox">
+          <b>📝 Daily off-screen summary</b>
+          <small>Once per story day, writes 1 short continuity line per absent core character (no phone screens or texts). Automatically skips anyone already covered that day by live off-screen phone activity.</small>
+          <div class="phx-grid2">
+            ${fld(pfx, 'npcs.offscreen', 'Mode', `<select class="text_pole" data-s="npcs.offscreen">${opt('auto', ns.offscreen, 'Auto (with Immersive style)')}${opt('on', ns.offscreen, 'On')}${opt('off', ns.offscreen, 'Off')}</select>`, rst('npcs.offscreen'))}
+            ${fld(pfx, 'npcs.offscreenMax', 'Max people per day', `<input class="text_pole" type="number" min="0" max="12" data-s="npcs.offscreenMax" value="${esc(ns.offscreenMax ?? 3)}">`, rst('npcs.offscreenMax'))}
+          </div>
+          <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="offdayrun" data-est-title="offscreen"${runDis || ` title="${esc(estTitle(api, 'offscreen'))}"`}>▶ Run daily summary now</button>${estBadge(api, 'offscreen', { liveKey: 'offscreen' })}<small data-offdaywho class="phx-dim"></small></div>
+        </div>
+      `, { changed: countChanged(s, D, offPaths), openMap, simple: false })}
+      ${advGroup('auto-limits', 'Advanced: automation limits & defaults', `
+        ${fld(pfx, 'automations.combinedMax', 'Max tokens for a shared call <small>(0 = their total)</small>', `<input class="text_pole" type="number" min="0" max="200000" step="100" data-s="automations.combinedMax" value="${esc(au.combinedMax ?? 2400)}">`, rst('automations.combinedMax'))}
+        <b>📣 Events</b>
+        <div class="phx-grid2">
+          ${fld(pfx, 'events.perTurn', 'Events per turn (max)', `<input class="text_pole" type="number" min="1" max="5" data-s="events.perTurn" value="${esc(ev.perTurn)}">`, rst('events.perTurn'))}
+          ${fld(pfx, 'events.perDay', 'Events per story day (0 = no cap)', `<input class="text_pole" type="number" min="0" max="20" data-s="events.perDay" value="${esc(ev.perDay)}">`, rst('events.perDay'))}
+          ${fld(pfx, 'events.tokens', 'New events: token limit', `<input class="text_pole" type="number" min="200" max="200000" step="100" data-s="events.tokens" value="${esc(ev.tokens)}">`, rst('events.tokens'))}
+          ${fld(pfx, 'events.mode', 'New events: mode', `<select class="text_pole" data-s="events.mode">${opt('approve', ev.mode, 'Activate with approval')}${opt('surprise', ev.mode, 'Surprise me')}${opt('suggest', ev.mode, 'Suggest only')}</select>`, rst('events.mode'))}
+          ${fld(pfx, 'events.chance', 'New events: chance %', `<input class="text_pole" type="number" min="1" max="100" data-s="events.chance" value="${esc(ev.chance)}">`, rst('events.chance'))}
+          ${fld(pfx, 'events.chanceStep', 'New events: +% per miss', `<input class="text_pole" type="number" min="0" max="100" data-s="events.chanceStep" value="${esc(ev.chanceStep)}">`, rst('events.chanceStep'))}
+        </div>
+        <b>📤 Outreach &amp; contacts</b>
+        <div class="phx-grid2">
+          ${fld(pfx, 'outreach.perTurn', 'Outreach per turn (max)', `<input class="text_pole" type="number" min="1" max="5" data-s="outreach.perTurn" value="${esc(ou.perTurn)}">`, rst('outreach.perTurn'))}
+          ${fld(pfx, 'outreach.tokens', 'Token limit per outreach', `<input class="text_pole" type="number" min="200" max="4000" step="100" data-s="outreach.tokens" value="${esc(ou.tokens)}">`, rst('outreach.tokens'))}
+          ${fld(pfx, 'outreach.mode', 'Ask first?', `<select class="text_pole" data-s="outreach.mode">${opt('surprise', ou.mode, 'No, send silently')}${opt('approve', ou.mode, 'Yes, ask before each one')}</select>`, rst('outreach.mode'))}
+          ${fld(pfx, 'outreach.contactsCount', 'Contact generator: default count', `<input class="text_pole" type="number" min="1" max="15" data-s="outreach.contactsCount" value="${esc(ou.contactsCount)}">`, rst('outreach.contactsCount'))}
+          ${fld(pfx, 'outreach.fillMessages', 'AI fill: story messages to read', `<input class="text_pole" type="number" min="0" max="200" data-s="outreach.fillMessages" value="${esc(ou.fillMessages)}">`, rst('outreach.fillMessages'))}
+        </div>
+        <b>⚡ Rules</b>
+        <div class="phx-grid2">
+          ${fld(pfx, 'rules.perTurn', 'Rules per turn (max)', `<input class="text_pole" type="number" min="1" max="5" data-s="rules.perTurn" value="${esc(rl.perTurn)}">`, rst('rules.perTurn'))}
+          ${fld(pfx, 'rules.tokens', 'Token limit per rule', `<input class="text_pole" type="number" min="200" max="4000" step="100" data-s="rules.tokens" value="${esc(rl.tokens)}">`, rst('rules.tokens'))}
+          ${fld(pfx, 'rules.mode', 'Ask first?', `<select class="text_pole" data-s="rules.mode">${opt('surprise', rl.mode, 'No, run silently')}${opt('approve', rl.mode, 'Yes, ask before each one')}</select>`, rst('rules.mode'))}
+        </div>
+      `, { changed: countChanged(s, D, limPaths), openMap, simple })}
+    </div>`;
+}
+
+export function memoriesSettingsHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '' } = {}) {
+    const D = defsOf(api); const pfx = 'phx-s' + idSuffix; const mm = s.memories || {};
+    return `<div data-settings-pane="memories" class="phx-sec">
+      <small>Every N messages, characters and NPCs with Memories switched on get biased lorebook entries for what they perceived in scenes they attended (even without a phone). Entries go into this chat’s lorebook.</small>
+      <div class="phx-grid2" style="margin-top:6px">
+        ${chk(`<input type="checkbox" data-s="memories.enabled" ${mm.enabled ? 'checked' : ''}>`, 'Write character memories', rst('memories.enabled'))}
+        ${chk(`<input type="checkbox" data-s="memories.approve" ${mm.approve ? 'checked' : ''}>`, 'Ask me first (review in inbox)', rst('memories.approve'))}
+        ${fld(pfx, 'memories.every', 'Every N messages', `<input class="text_pole" type="number" min="1" max="200" data-s="memories.every" value="${esc(mm.every ?? 6)}">`, rst('memories.every'))}
+        ${chk(`<input type="checkbox" data-s="memories.perChar" ${mm.perChar ? 'checked' : ''}>`, 'One isolated call per character', `${tip('Prevents cross-leaking inner worlds and phone views between characters.', { cost: '1 call per present character' })} ${rst('memories.perChar')}`)}
+      </div>
+      ${advGroup('mem-adv', 'Advanced memory window & timestamps', `
+        <div class="phx-grid2">
+          ${fld(pfx, 'memories.maxMessages', 'Look back at most (messages)', `<input class="text_pole" type="number" min="2" max="60" data-s="memories.maxMessages" value="${esc(mm.maxMessages ?? 16)}">`, rst('memories.maxMessages'))}
+          ${fld(pfx, 'memories.timeFormat', 'Title time format', `<select class="text_pole" data-s="memories.timeFormat">${opt('24', mm.timeFormat || '24', '24-hour (21:30)')}${opt('12', mm.timeFormat || '24', '12-hour (9:30 PM)')}</select>`, rst('memories.timeFormat'))}
+        </div>
+      `, { changed: countChanged(s, D, ['memories.maxMessages', 'memories.timeFormat']), openMap, simple })}
+      <div class="phx-row" style="margin-top:6px"><button type="button" class="menu_button phx-mini" data-ui="memrun" data-est-title="memories" ${hasChat ? `title="${esc(estTitle(api, 'memories'))}"` : 'disabled title="Open a chat first"'}>▶ Write memories now</button>${estBadge(api, 'memories', { liveKey: 'memories' })}<small data-memwho class="phx-dim"></small></div>
+    </div>`;
+}
+
+export function namesSecretsHtml(s) {
+    const nm = s.names || {}; const wb = s.web || {};
+    return `<div data-settings-pane="names" class="phx-sec">
+      <b>Global secret-name &amp; spoiler policy</b>
+      <small class="phx-dim" style="display:block">Applies across all characters in the active settings scope (All chats or This chat only).</small>
+      ${chk(`<input type="checkbox" data-s="names.tellReal" ${nm.tellReal === true ? 'checked' : ''}>`, 'Tell AIs exact secret real names to avoid', `${tip('Off (recommended) keeps real names out of prompts. Turn on only if a card or lorebook already prints the real name and the model keeps using it.')} ${rst('names.tellReal')}`)}
+      ${chk(`<input type="checkbox" data-s="names.leakToast" ${nm.leakToast !== false ? 'checked' : ''}>`, 'Warn with a toast if a secret name or mystery identity slips', rst('names.leakToast'))}
+      ${chk(`<input type="checkbox" data-s="web.secrets" ${wb.secrets !== false ? 'checked' : ''}>`, 'Inject safe secret guidance for scene characters', rst('web.secrets'))}
+      ${chk(`<input type="checkbox" data-s="web.rawSecrets" ${wb.rawSecrets ? 'checked' : ''}>`, 'Send raw secrets &amp; mystery truths to prompts (higher leak risk)', `${tip('Off (recommended): prompts receive only compiled non-spoiler safe briefs, never raw secrets, mystery truths, or locked-thread premises.')} ${rst('web.rawSecrets')}`)}
+    </div>`;
+}
+
+export function npcAdvHtml(s, api, { simple = false, openMap = null, hasChat = true, idSuffix = '' } = {}) {
+    const D = defsOf(api); const pfx = 'phx-npc' + idSuffix;
+    const ns = api && typeof api.npcSettings === 'function' ? api.npcSettings() : Object.assign({}, NPC_DEFAULTS, s.npcs || {});
+    return `<div data-settings-pane="npcs">${advGroup('npcs-adv', 'Advanced NPC thresholds', `
+      <div class="phx-grid2">
+        ${fld(pfx, 'npcs.promoteAfter', 'Suggest promoting after N replies', `<input class="text_pole" type="number" min="1" max="100" data-s="npcs.promoteAfter" value="${esc(ns.promoteAfter ?? 5)}">`, rst('npcs.promoteAfter'))}
+        ${fld(pfx, 'npcs.offscreenMax', 'Daily off-screen summary max people', `<input class="text_pole" type="number" min="0" max="12" data-s="npcs.offscreenMax" value="${esc(ns.offscreenMax ?? 3)}">`, rst('npcs.offscreenMax'))}
+      </div>
+      <div class="phx-row"><button type="button" class="menu_button phx-mini" data-jump="${hasChat ? 'plot:offscreen' : 'settings:api:auto-offscreen'}">🌒 Open Off-screen life settings</button></div>
+    `, { changed: countChanged(s, D, ['npcs.promoteAfter', 'npcs.offscreenMax']), openMap, simple })}</div>`;
+}
+
+export function appsSettingsHtml(s, api, { simple = false, openMap = null, idSuffix = '' } = {}) {
+    const D = defsOf(api); const pfx = 'phx-app' + idSuffix;
+    return `<div data-settings-pane="apps" style="margin-bottom:6px">${advGroup('apps-settings', '⚙ App build & AI settings', `
+      <div class="phx-grid2">
+        ${fld(pfx, 'ai.appTokens', 'Max tokens for building apps', `<input class="text_pole" type="number" min="1000" max="200000" step="1000" data-s="ai.appTokens" value="${esc((s.ai || {}).appTokens ?? 8000)}">`, `${tip('Output token ceiling when building or editing custom apps. Dedicated coding tier & Custom App Studio arrive in Phase 4B.', { cost: 'Up to 4 calls (1 + up to 3 continuations)' })} ${rst('ai.appTokens')}`)}
+      </div>
+      <div class="phx-row">
+        <button type="button" class="menu_button phx-mini" data-jump="settings:costs:routing">🔀 Model routing</button>
+        <button type="button" class="menu_button phx-mini" data-jump="plot:feeds">📰 Shared feed schedules</button>
+      </div>
+    `, { changed: countChanged(s, D, ['ai.appTokens']), openMap, simple })}</div>`;
+}
+
+export function picturesSettingsHtml(s, api, { simple = false, openMap = null, idSuffix = '' } = {}) {
+    const D = defsOf(api); const pfx = 'phx-s' + idSuffix; const im = s.images || {}; const uses = im.uses || {}; const vi = s.vision || {}; const ph = s.photos || {};
+    const imgPaths = ['images.enabled', 'images.backend', 'images.approval', 'images.customUrl', 'images.customModel', 'images.customKey', 'images.size', 'images.perTurn', 'images.perDay', 'images.promptMode', 'images.style', 'images.negative', 'images.queue', ...IMAGE_USES.map(([v]) => `images.uses.${v}`)];
+    const visPaths = ['vision.enabled', 'vision.source', 'vision.profileId', 'vision.customUrl', 'vision.customModel', 'vision.customKey'];
+    const phPaths = ['photos.offerToAI', 'photos.maxOffered', 'photos.autoScan', 'photos.scope', 'photos.eventScope', 'photos.rollLibrary', 'imgBase', 'paths'];
+    return `<div data-settings-pane="pictures" style="margin-bottom:8px">
+      ${advGroup('pic-gen', '🎨 Picture generation settings', `
+        <small>Uses SillyTavern’s Image Generation extension or an OpenAI-compatible image endpoint. Off by default.</small>
+        ${chk(`<input type="checkbox" data-s="images.enabled" ${im.enabled ? 'checked' : ''}>`, 'Generate pictures', rst('images.enabled'))}
+        <div class="phx-grid2">
+          ${fld(pfx, 'images.backend', 'Generator', `<select class="text_pole" data-s="images.backend">${IMAGE_BACKENDS.map(([v, l]) => opt(v, im.backend, l)).join('')}</select>`, rst('images.backend'))}
+          ${fld(pfx, 'images.approval', 'Before generating', `<select class="text_pole" data-s="images.approval">${IMAGE_APPROVAL.map(([v, l]) => opt(v, im.approval, l)).join('')}</select>`, rst('images.approval'))}
+          <label>Image endpoint URL (custom) <input class="text_pole" data-s="images.customUrl" placeholder="https://api.openai.com/v1" value="${esc(im.customUrl || '')}"></label>
+          <label>Image model (custom) <input class="text_pole" data-s="images.customModel" placeholder="e.g. gpt-image-1" value="${esc(im.customModel || '')}"></label>
+          <label>Image API key (custom) <input class="text_pole" type="password" autocomplete="off" data-s="images.customKey" value="${esc(im.customKey || '')}"></label>
+          ${fld(pfx, 'images.size', 'Size (custom)', `<input class="text_pole" data-s="images.size" value="${esc(im.size || '')}">`, rst('images.size'))}
+          ${fld(pfx, 'images.perTurn', 'Pictures per turn (max)', `<input class="text_pole" type="number" min="0" max="10" data-s="images.perTurn" value="${esc(im.perTurn ?? 1)}">`, rst('images.perTurn'))}
+          ${fld(pfx, 'images.perDay', 'Pictures per story day (0 = no cap)', `<input class="text_pole" type="number" min="0" max="50" data-s="images.perDay" value="${esc(im.perDay ?? 0)}">`, rst('images.perDay'))}
+          ${fld(pfx, 'images.promptMode', 'Prompts written by', `<select class="text_pole" data-s="images.promptMode">${opt('ai', im.promptMode, 'The phone AI (uses looks + story)')}${opt('template', im.promptMode, 'A template (style + photo id + look)')}</select>`, rst('images.promptMode'))}
+        </div>
+        ${fld(pfx, 'images.style', 'Style (added to every prompt)', `<input class="text_pole" data-s="images.style" value="${esc(im.style || '')}">`, rst('images.style'))}
+        ${fld(pfx, 'images.negative', 'Negative prompt', `<input class="text_pole" data-s="images.negative" value="${esc(im.negative || '')}">`, rst('images.negative'))}
+        <span class="phx-chips">${IMAGE_USES.map(([v, l]) => `<label class="checkbox_label"><input type="checkbox" data-s="images.uses.${esc(v)}" ${uses[v] ? 'checked' : ''}>${esc(l)}</label>`).join('')}</span>
+        ${chk(`<input type="checkbox" data-s="images.queue" ${im.queue ? 'checked' : ''}>`, 'Also add each new photo to the Story Queue', rst('images.queue'))}
+      `, { changed: countChanged(s, D, imgPaths), openMap, simple: false })}
+      ${advGroup('pic-vision', '👁 Read pictures (vision for naming)', `
+        <small>When on, ✨ Name with AI sends a small copy of each picture to a vision-capable model.</small>
+        ${chk(`<input type="checkbox" data-s="vision.enabled" ${vi.enabled ? 'checked' : ''}>`, 'Images in AI calls (read pictures to name them)', `${tip('Reads image pixels instead of guessing from file names.', { cost: '1 vision call per picture' })} ${rst('vision.enabled')}`)}
+        <div class="phx-grid2">
+          ${fld(pfx, 'vision.source', 'Picture reader', `<select class="text_pole" data-s="vision.source">${opt('custom', vi.source, 'Custom OpenAI-compatible endpoint')}${opt('profile', vi.source, 'Connection profile')}${opt('st', vi.source, 'SillyTavern Image Captioning (Multimodal)')}</select>`, rst('vision.source'))}
+          <div class="phx-vsrc phx-vsrc-profile"><label>Connection profile <select id="${esc('phx_vprofile' + idSuffix)}" class="text_pole" data-profile-sel="vision"></select></label></div>
+          <label class="phx-vsrc phx-vsrc-custom">Endpoint URL <input class="text_pole" data-s="vision.customUrl" placeholder="${esc((s.ai && s.ai.customUrl) || 'https://api.openai.com/v1')} (blank = phone AI’s)" value="${esc(vi.customUrl || '')}"></label>
+          <label class="phx-vsrc phx-vsrc-custom">Model <input class="text_pole" data-s="vision.customModel" placeholder="e.g. gpt-4o-mini" value="${esc(vi.customModel || '')}"></label>
+          <label class="phx-vsrc phx-vsrc-custom">API key <input class="text_pole" type="password" autocomplete="off" data-s="vision.customKey" value="${esc(vi.customKey || '')}"></label>
+        </div>
+        <div class="phx-row"><span class="phx-vstat"></span><button type="button" class="menu_button phx-mini" data-ui="vtest">Test</button></div>
+      `, { changed: countChanged(s, D, visPaths), openMap, simple: false })}
+      ${advGroup('pic-paths', '📁 Photo scope, AI offer & fallback paths', `
+        <div class="phx-grid2">
+          ${chk(`<input type="checkbox" data-s="photos.offerToAI" ${ph.offerToAI ? 'checked' : ''}>`, 'Offer existing photos to phone AI', rst('photos.offerToAI'))}
+          ${chk(`<input type="checkbox" data-s="photos.autoScan" ${ph.autoScan !== false ? 'checked' : ''}>`, 'Auto-scan pictures on chat open', rst('photos.autoScan'))}
+          ${chk(`<input type="checkbox" data-s="photos.rollLibrary" ${ph.rollLibrary !== false ? 'checked' : ''}>`, 'Photos app shows saved pictures', rst('photos.rollLibrary'))}
+          ${fld(pfx, 'photos.maxOffered', 'Max photos offered to AI', `<input class="text_pole" type="number" min="0" max="100" data-s="photos.maxOffered" value="${esc(ph.maxOffered ?? 15)}">`, `${tip('Caps how many existing photos are listed per phone AI call.', { cost: 'Lower = fewer input tokens' })} ${rst('photos.maxOffered')}`)}
+          ${fld(pfx, 'photos.scope', 'New camera-roll photo scope', `<select class="text_pole" data-s="photos.scope">${opt('chat', ph.scope, 'This chat only')}${opt('story', ph.scope, 'Library (every chat)')}</select>`, rst('photos.scope'))}
+          ${fld(pfx, 'photos.eventScope', 'New event photo scope', `<select class="text_pole" data-s="photos.eventScope">${opt('chat', ph.eventScope, 'This chat only')}${opt('story', ph.eventScope, 'Library (every chat)')}</select>`, rst('photos.eventScope'))}
+        </div>
+        <small class="phx-dim">Blank base = <code>user/images/</code>. Fallback paths below are only checked after <code>PhoneSim_chat_&lt;id&gt;/</code> and <code>PhoneSim_library/</code>.</small>
+        <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="resetpaths">↺ Reset paths to standard layout</button></div>
+        ${fld(pfx, 'imgBase', 'Image base URL', `<input class="text_pole" data-s="imgBase" placeholder="(auto)" value="${esc(s.imgBase || '')}">`, rst('imgBase'))}
+        <div class="phx-grid2">${Object.entries(s.paths || {}).map(([k, v]) => `<label>${esc(k)} <input class="text_pole" data-path="${esc(k)}" value="${esc(v)}"></label>`).join('')}</div>
+      `, { changed: countChanged(s, D, phPaths), openMap, simple })}
+    </div>`;
+}
+
+export function themeStudioSlotHtml() {
+    return `<div class="phx-sec">
+      <h3>🖌 Theme Studio &amp; Base App Customizer <span class="phx-badge phx-badge-est">Planned · Phase 6A</span></h3>
+      <p><small>Full phone OS themes, per-card theme scope (<code>All chats</code> / <code>This card</code> / <code>This chat</code>), and base-app layout customization are scheduled for Phase 6A. Today you can customize app names, icons, colors, text size, bubble frost, and per-phone wallpapers/bubbles below:</small></p>
+      <div class="phx-row">
+        <button type="button" class="menu_button" data-jump="apps:apps:__home">🏠 Home screen: names &amp; icons</button>
+        <button type="button" class="menu_button" data-jump="settings:display">📱 Text size, frost &amp; FX</button>
+        <button type="button" class="menu_button" data-jump="cast:cast">👤 Per-phone wallpapers &amp; bubbles</button>
+      </div>
+    </div>`;
+}
+
+/* ------------------------------------------------------------------ sync & binding */
+export function showSrcIn(wrap, api) {
+    if (!wrap || !api || typeof wrap.querySelectorAll !== 'function') return;
+    const s = api.S();
+    const aiSrc = (s.ai && s.ai.source) || 'main';
+    const vSrc = (s.vision && s.vision.source) || 'custom';
+    wrap.querySelectorAll('.phx-src').forEach(el => { el.style.display = el.classList.contains('phx-src-' + aiSrc) ? '' : 'none'; });
+    wrap.querySelectorAll('.phx-vsrc').forEach(el => { el.style.display = el.classList.contains('phx-vsrc-' + vSrc) ? '' : 'none'; });
+    wrap.querySelectorAll('.phx-vstat').forEach(st => {
+        if (typeof api.visionStatus !== 'function') return;
+        const v = api.visionStatus(s);
+        st.textContent = v.text;
+        if (st.classList) { st.classList.toggle('phx-ok', v.ok === true); st.classList.toggle('phx-warn', v.ok === false); }
+    });
+}
+
+export function markOverridesIn(wrap, api) {
+    if (!wrap || !api || typeof wrap.querySelectorAll !== 'function') return;
+    const hasChat = !!(api.state && api.state.memory && api.state.memory.mem);
+    if (!hasChat && api.state.settingsScope === 'chat') api.state.settingsScope = 'global';
+    const scope = api.state.settingsScope || 'global';
+    const doc = wrap.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const markOne = (el, key) => {
+        if (!el || !key) return;
+        const fldBox = typeof el.closest === 'function' ? el.closest('.phx-fld') : null;
+        const chkBox = typeof el.closest === 'function' ? el.closest('.phx-chk') : null;
+        const lbl = typeof el.closest === 'function' ? el.closest('label') : null;
+        const host = (fldBox && typeof fldBox.querySelector === 'function' && fldBox.querySelector('.phx-fld-head'))
+            || chkBox || lbl || el.parentNode;
+        if (!host || !host.children) return;
+        const dot = Array.from(host.children).find(ch => ch.classList && ch.classList.contains('phx-ovdot') && ch.dataset && ch.dataset.ovclear === key);
+        const on = hasChat && typeof api.isOverridden === 'function' && api.isOverridden(key);
+        if (on && !dot && doc && typeof doc.createElement === 'function' && typeof host.insertBefore === 'function') {
+            const d = doc.createElement('span');
+            d.className = 'phx-ovdot'; d.dataset.ovclear = key;
+            d.title = 'Set for this chat only. Click to use the all-chats value.';
+            d.textContent = '●';
+            host.insertBefore(d, host === el.parentNode && !lbl ? el : (host.firstChild || null));
+        }
+        if (!on && dot && typeof dot.remove === 'function') dot.remove();
+    };
+    wrap.querySelectorAll('[data-s]').forEach(el => markOne(el, el.dataset && el.dataset.s));
+    wrap.querySelectorAll('#phx_profile, [data-profile-sel="ai"]').forEach(el => markOne(el, 'ai.profileId'));
+    wrap.querySelectorAll('#phx_vprofile, [data-profile-sel="vision"]').forEach(el => markOne(el, 'vision.profileId'));
+    wrap.querySelectorAll('[data-path]').forEach(el => { if (el.dataset && el.dataset.path) markOne(el, 'paths.' + el.dataset.path); });
+    wrap.querySelectorAll('[data-ui="actions"]').forEach(el => markOne(el, 'actions'));
+    wrap.querySelectorAll('[data-lib]').forEach(el => markOne(el, 'library'));
+    wrap.querySelectorAll('[data-libjson]').forEach(el => markOne(el, 'customLibrary'));
+    const n = hasChat && typeof api.overrideCount === 'function' ? api.overrideCount() : 0;
+    wrap.querySelectorAll('[data-ovcount]').forEach(c => { c.textContent = n ? `${n} override${n === 1 ? '' : 's'}` : ''; });
+    wrap.querySelectorAll('[data-ui="ovclear"]').forEach(b => { b.disabled = !hasChat || !n; });
+    wrap.querySelectorAll('input[name="phx-scope"], input[name="phx-studio-scope"]').forEach(r => {
+        r.checked = r.value === scope;
+        if (r.value === 'chat') r.disabled = !hasChat;
+    });
+    wrap.querySelectorAll('[data-scope-btn]').forEach(b => {
+        const v = b.dataset.scopeBtn;
+        b.classList.toggle('is-on', v === scope);
+        if (typeof b.setAttribute === 'function') b.setAttribute('aria-pressed', v === scope ? 'true' : 'false');
+        if (v === 'chat') b.disabled = !hasChat;
+    });
+    if (wrap.classList) wrap.classList.toggle('is-chatscope', hasChat && scope === 'chat');
+}
+
+export function styleNoteIn(wrap, api) {
+    if (!wrap || !api || typeof wrap.querySelectorAll !== 'function') return;
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    const el = wrap.querySelector('[data-styletier]');
+    if (el && typeof api.styleInfo === 'function') {
+        const i = api.styleInfo();
+        Object.entries(STYLE_DIALS).forEach(([k, d]) => {
+            const o = d.options.find(x => x[0] === i.style[k]);
+            const sm = wrap.querySelector(`[data-stdesc="${k}"]`);
+            if (sm) sm.textContent = o ? o[2] : '';
+        });
+        el.innerHTML = `<b>Cost tier: ${esc(i.tierLabel)}</b>` + (i.changes.length
+            ? `<br><small>Recommended for this style: ${i.changes.map(c => `${esc(c.label)} ${esc(String(c.from))} → <b>${esc(String(c.to))}</b>`).join(' · ')}</small><div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="stylerec">Use the recommended settings (${esc(i.changes.length)})</button></div>`
+            : '<br><small>Your settings already match this style.</small>');
+    }
+    const m = api.state && api.state.memory && api.state.memory.mem;
+    const cur = (m && m.currentPov) || '';
+    const ppl = Object.values((m && m.cast) || {}).filter(x => x && x.id && !x.pending && x.kind !== 'entity' && x.kind !== 'mystery');
+    wrap.querySelectorAll('[data-ui="activePov"]').forEach(povSel => {
+        if (ae === povSel) return;
+        povSel.innerHTML = `<option value="">(auto)</option>${ppl.map(x => `<option value="${esc(x.id)}" ${x.id === cur ? 'selected' : ''}>${esc(x.name || x.id)}</option>`).join('')}`;
+        povSel.value = ppl.some(x => x.id === cur) ? cur : '';
+    });
+    wrap.querySelectorAll('[data-ui="povLocked"]').forEach(chk => { chk.checked = !!(m && m.povLocked); });
+}
+
+function refreshAdvBadgesIn(wrap, api, s) {
+    if (!wrap || typeof wrap.querySelectorAll !== 'function') return;
+    const D = defsOf(api);
+    const doc = wrap.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    wrap.querySelectorAll('details.phx-adv').forEach(det => {
+        const pathSet = new Set();
+        det.querySelectorAll('[data-s]').forEach(el => { if (el.dataset && el.dataset.s) pathSet.add(el.dataset.s); });
+        if (det.querySelector('[data-path]')) pathSet.add('paths');
+        if (det.querySelector('[data-ui="actions"]')) pathSet.add('actions');
+        if (det.querySelector('[data-profile-sel="ai"]')) pathSet.add('ai.profileId');
+        if (det.querySelector('[data-profile-sel="vision"]')) pathSet.add('vision.profileId');
+        if (!pathSet.size) return;
+        const n = countChanged(s, D, [...pathSet]);
+        if (det.classList) det.classList.toggle('has-changed', n > 0);
+        const sm = Array.from(det.children || []).find(ch => String(ch.tagName || '').toUpperCase() === 'SUMMARY');
+        if (!sm) return;
+        const kids = Array.from(sm.children || []);
+        let badge = kids.find(ch => ch.classList && ch.classList.contains('phx-adv-badge'));
+        if (n > 0) {
+            if (!badge && doc && typeof doc.createElement === 'function' && typeof sm.insertBefore === 'function') {
+                badge = doc.createElement('span');
+                badge.className = 'phx-adv-badge';
+                const hint = kids.find(ch => ch.classList && ch.classList.contains('phx-adv-hint')) || null;
+                sm.insertBefore(badge, hint);
+            }
+            if (badge) {
+                if (badge.dataset) badge.dataset.advChanged = String(n);
+                badge.textContent = `· ${n} changed`;
+            }
+        } else if (badge && typeof badge.remove === 'function') {
+            badge.remove();
+        }
+    });
+}
+
+export function syncSettingsContainer(wrap, api) {
+    if (!wrap || !api || typeof wrap.querySelectorAll !== 'function') return;
+    const s = api.S();
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    wrap.querySelectorAll('[data-s]').forEach(el => {
+        const v = getByPath(s, el.dataset.s);
+        if (el.type === 'checkbox') el.checked = !!v;
+        else if (ae !== el) el.value = v ?? '';
+    });
+    wrap.querySelectorAll('[data-path]').forEach(el => {
+        if (ae !== el) el.value = (s.paths && Object.prototype.hasOwnProperty.call(s.paths, el.dataset.path) ? s.paths[el.dataset.path] : '') ?? '';
+    });
+    wrap.querySelectorAll('[data-ui="actions"]').forEach(el => {
+        if (ae !== el) el.value = (s.actions || []).map(a => a.label + ' | ' + a.prompt).join('\n');
+    });
+    const aiPid = (s.ai && s.ai.profileId) || '';
+    const vPid = (s.vision && s.vision.profileId) || '';
+    wrap.querySelectorAll('#phx_profile, [data-profile-sel="ai"]').forEach(el => { if (ae !== el) el.value = aiPid; });
+    wrap.querySelectorAll('#phx_vprofile, [data-profile-sel="vision"]').forEach(el => { if (ae !== el) el.value = vPid; });
+    wrap.querySelectorAll('[data-est]').forEach(el => {
+        try { const e = api.estimateCall(el.dataset.est); if (e) { el.textContent = e.badge; el.title = estTitle(api, el.dataset.est); } } catch (x) { /* */ }
+    });
+    wrap.querySelectorAll('[data-est-title]').forEach(el => {
+        const t = estTitle(api, el.dataset.estTitle); if (t) el.title = t;
+    });
+    wrap.querySelectorAll('[data-lib]').forEach(el => {
+        if (ae !== el) el.value = s.library === 'custom' ? 'custom' : 'default';
+    });
+    const ix = inboxCountOf(api);
+    wrap.querySelectorAll('[data-inbox-badge]').forEach(el => { el.textContent = ix ? String(ix) : ''; el.hidden = !ix; });
+    refreshAdvBadgesIn(wrap, api, s);
+    showSrcIn(wrap, api);
+    markOverridesIn(wrap, api);
+    styleNoteIn(wrap, api);
+}
+
+export function bindProfileDropdowns(wrap, api, { onSync = null } = {}) {
+    if (!wrap || !api || typeof wrap.querySelectorAll !== 'function') return;
+    const s = api.S();
+    const doc = wrap.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const bindOne = (el, kind) => {
+        if (!el || !el.id || el.dataset.cmBound) return;
+        el.dataset.cmBound = '1';
+        if (doc && typeof doc.getElementById === 'function') {
+            const existing = doc.getElementById(el.id);
+            if (existing && existing !== el) el.id = `${el.id}_${++_profSeq}`;
+        }
+        const cur = kind === 'vision' ? s.vision.profileId : s.ai.profileId;
+        try {
+            const svc = ctx().ConnectionManagerRequestService;
+            if (!svc || typeof svc.handleDropdown !== 'function') throw new Error('no cm');
+            svc.handleDropdown('#' + el.id, cur, p => {
+                const live = api.S();
+                const next = p ? p.id : '';
+                const prev = kind === 'vision' ? (live.vision.profileId || '') : (live.ai.profileId || '');
+                if (prev !== next) {
+                    if (kind === 'vision') live.vision.profileId = next;
+                    else live.ai.profileId = next;
+                    api.saveSettings();
+                }
+                if (typeof onSync === 'function') onSync();
+                else { showSrcIn(wrap, api); markOverridesIn(wrap, api); }
+            });
+            el.dataset.cmManaged = '1';
+        } catch (e) {
+            if (el.tagName === 'SELECT') {
+                // Populate from extensionSettings.connectionManager.profiles if available; otherwise show note.
+                let list = [];
+                try { list = ctx().extensionSettings.connectionManager.profiles || []; } catch (x) { list = []; }
+                if (Array.isArray(list) && list.length) {
+                    el.innerHTML = `<option value="">(pick a profile)</option>${list.map(p => opt(p.id, cur, p.name || p.id)).join('')}`;
+                    el.value = cur || '';
+                } else {
+                    el.outerHTML = '<small class="phx-dim">Connection Manager is not available in this SillyTavern.</small>';
+                }
+            }
+        }
+    };
+    wrap.querySelectorAll('#phx_profile, [data-profile-sel="ai"]').forEach(el => bindOne(el, 'ai'));
+    wrap.querySelectorAll('#phx_vprofile, [data-profile-sel="vision"]').forEach(el => bindOne(el, 'vision'));
+}
+
+export function applySettingSideEffects(key, api, wrap) {
+    const s = api.S();
+    if (key === 'ai.source' || /^vision\./.test(key)) showSrcIn(wrap, api);
+    if (/^style\./.test(key)) styleNoteIn(wrap, api);
+    if (/^feeds\.schedule\./.test(key)) {
+        const sc = s.feeds && s.feeds.schedule;
+        if (key === 'feeds.schedule.news.mode' && sc && sc.news) {
+            const want = sc.news.mode === 'day';
+            if (s.feeds.newsDaily !== want) { s.feeds.newsDaily = want; api.saveSettings(); }
+        } else if (key === 'feeds.schedule.forum.mode' && sc && sc.forum) {
+            const want = sc.forum.mode === 'day';
+            if (s.feeds.forumDaily !== want) { s.feeds.forumDaily = want; api.saveSettings(); }
+        }
+        api.rebuildEngine(); api.refreshPopout();
+    }
+    if (/^(notifications\.|showLauncher$)/.test(key)) {
+        if (isSharedReadKey(key) && typeof api.syncSharedReadToggle === 'function') {
+            api.syncSharedReadToggle(key, !!getByPath(s, key));
+        }
+        api.rebuildEngine(); api.refreshPopout();
+        if (typeof api.updateBadge === 'function') api.updateBadge();
+    }
+    if (/^(narrator|enabled|story|style|web|names|npcs)/.test(key)) {
+        if (typeof api.refreshQueueUi === 'function') {
+            api.updateInjection({ skipBadge: true });
+            api.refreshQueueUi();
+        } else {
+            api.updateInjection();
+        }
+    }
+    if (key === 'fx') { api.decorateAll(); api.refreshPopout(); }
+    if (/^weather\./.test(key)) {
+        if (key === 'weather.climate' || key === 'weather.enabled') {
+            const M = api.state.memory;
+            const m0 = M && M.mem;
+            if (m0 && m0.weather) {
+                m0.weather.days = {}; m0.weather.climate = null;
+                if (typeof M.save === 'function') M.save();
+            }
+        }
+        api.runWeather(true); api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout();
+    }
+    if (/^phoneLook\./.test(key)) { api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); }
+    if (/^(phoneLinesVisible|historyLines|readReceipts|dateStamps|liveReveal|autoWeather|autoHackFx|flavorChats|fillerMode|imgBase|inline|showChip|inlineLast|enabled|narrator\.legacyTags|photos\.rollLibrary)$/.test(key)) {
+        api.rebuildEngine(); api.decorateAll(); api.refreshPopout();
+    }
+    if (key === 'ai.pauseBackground' || /^feeds\.|^offscreenLife\.|^memories\.|^npcs\.offscreen|^events\.|^rules\.|^outreach\.|^automations\./.test(key)) {
+        if (api.redrawBudget) api.redrawBudget();
+    }
+}
+
+/**
+ * Bind single-fire settings, scope, reset (`data-sreset`), and automation-runner
+ * handlers on either the Thin Drawer or the Studio root.
+ */
+export function bindSettingsEvents(wrap, api, { onSync = () => {}, onOpenManager = () => {}, onJump = null, onRedraw = null, onAutosDraw = null, onEventsRedraw = null } = {}) {
+    if (!wrap || typeof wrap.addEventListener !== 'function') return;
+    const jump = spec => {
+        if (typeof onJump === 'function') onJump(spec);
+        else onOpenManager(null, parseJump(spec));
+    };
+
+    const commitSetting = (t, { fromChange = false } = {}) => {
+        if (!t || !t.dataset) return false;
+        const s = api.S();
+        if (t.name === 'phx-scope' || t.name === 'phx-studio-scope') {
+            const hasChat = !!(api.state.memory && api.state.memory.mem);
+            api.state.settingsScope = (t.value === 'chat' && hasChat) ? 'chat' : 'global';
+            onSync();
+            return true;
+        }
+        if (t.dataset.profileSel && fromChange) {
+            if (t.dataset.cmManaged === '1') { onSync(); return true; }
+            const isVis = t.dataset.profileSel === 'vision';
+            const prev = isVis ? (s.vision.profileId || '') : (s.ai.profileId || '');
+            if (prev === t.value) return true;
+            if (isVis) { s.vision.profileId = t.value; api.saveSettings(); showSrcIn(wrap, api); }
+            else { s.ai.profileId = t.value; api.saveSettings(); }
+            onSync();
+            return true;
+        }
+        if (t.dataset.s) {
+            const key = t.dataset.s;
+            const cur = getByPath(s, key);
+            const def = getByPath(defsOf(api), key);
+            const isNum = t.type === 'number' || t.type === 'range' || typeof cur === 'number' || typeof def === 'number';
+            let v;
+            if (t.type === 'checkbox') {
+                v = !!t.checked;
+            } else if (isNum && t.tagName !== 'SELECT') {
+                const raw = String(t.value ?? '').trim();
+                if (raw === '' || !Number.isFinite(Number(raw))) {
+                    if (fromChange) t.value = cur ?? def ?? '';
+                    return true; // never coerce cleared number input to 0
+                }
+                v = Number(raw);
+            } else {
+                v = t.value;
+            }
+            if (Object.is(cur, v)) return true; // skip duplicate commit (e.g. change after input)
+            if (!setByPath(s, key, v)) return true;
+            api.saveSettings();
+            applySettingSideEffects(key, api, wrap);
+            onSync();
+            return true;
+        }
+        if (t.dataset.path) {
+            const k = t.dataset.path;
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
+            if (s.paths[k] === t.value) return true;
+            s.paths[k] = t.value; api.saveSettings(); api.rebuildEngine(); onSync();
+            return true;
+        }
+        if (t.dataset.ui === 'activePov') {
+            const M = api.state.memory;
+            if (M && M.mem) { M.mem.currentPov = t.value; M.mem.povFromMesId = null; M.save(); api.updateInjection(); onSync(); }
+            return true;
+        }
+        if (t.dataset.ui === 'povLocked') {
+            const M = api.state.memory;
+            if (M && M.mem) { M.mem.povLocked = !!t.checked; M.save(); api.updateInjection(); onSync(); }
+            return true;
+        }
+        if (t.dataset.ui === 'actions') {
+            const next = String(t.value || '').split('\n').map(l => l.split('|')).filter(p => p.length >= 2 && p[0].trim()).map(p => ({ label: p[0].trim(), prompt: p.slice(1).join('|').trim() }));
+            if (JSON.stringify(next) === JSON.stringify(s.actions || [])) return true;
+            s.actions = next; api.saveSettings(); api.refreshPopout(); onSync();
+            return true;
+        }
+        return false;
+    };
+
+    wrap.addEventListener('input', e => {
+        const t = e && e.target;
+        if (!t || isDiscrete(t)) return;
+        commitSetting(t, { fromChange: false });
+    });
+
+    wrap.addEventListener('change', e => {
+        const t = e && e.target; if (!t) return;
+        if (t.dataset && t.dataset.auton) {
+            api.setAutomationOn(t.dataset.auton, !!t.checked);
+            if (onAutosDraw) onAutosDraw();
+            onSync();
+            if (api.redrawBudget) api.redrawBudget({ skipAutos: !!onAutosDraw });
+            if (typeof onEventsRedraw === 'function') onEventsRedraw();
+            return;
+        }
+        commitSetting(t, { fromChange: true });
+    });
+
+    wrap.addEventListener('focusout', e => {
+        const t = e && e.target;
+        if (!t || !t.dataset || !t.dataset.s || t.type !== 'number') return;
+        if (String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value))) {
+            const cur = getByPath(api.S(), t.dataset.s);
+            const def = getByPath(defsOf(api), t.dataset.s);
+            t.value = cur ?? def ?? '';
+        }
+    });
+
+    wrap.addEventListener('click', async e => {
+        const t = e && e.target; if (!t || typeof t.closest !== 'function') return;
+        const scBtn = t.closest('[data-scope-btn]');
+        if (scBtn) {
+            e.preventDefault();
+            const hasChat = !!(api.state.memory && api.state.memory.mem);
+            const v = scBtn.dataset.scopeBtn;
+            api.state.settingsScope = (v === 'chat' && hasChat) ? 'chat' : 'global';
+            onSync();
+            return;
+        }
+        const ov = t.closest('[data-ovclear]');
+        if (ov) {
+            e.preventDefault(); e.stopPropagation();
+            const key = ov.dataset.ovclear;
+            const prevVal = getByPath(api.S(), key);
+            api.ovClear(key.split('.'));
+            const nextVal = getByPath(api.S(), key);
+            if (isSharedReadKey(key) && !!prevVal !== !!nextVal && typeof api.syncSharedReadToggle === 'function') {
+                api.syncSharedReadToggle(key, !!nextVal);
+            }
+            if (key === 'customLibrary') {
+                const ta = wrap.querySelector('[data-libjson]');
+                const d = wrap.querySelector('[data-lib-dirty]');
+                if (ta && (!d || d.hidden)) ta.value = JSON.stringify(api.S().customLibrary || api.DEFAULT_LIBRARY, null, 1);
+            }
+            onSync(); api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
+            if (api.redrawBudget) api.redrawBudget();
+            return;
+        }
+        const sr = t.closest('[data-sreset]');
+        if (sr) {
+            e.preventDefault(); e.stopPropagation();
+            const k = sr.dataset.sreset;
+            let def = getByPath(defsOf(api), k);
+            if (def === undefined && k.startsWith('npcs.')) def = getByPath(NPC_DEFAULTS, k.slice(5));
+            if (def === undefined) return;
+            const copy = def && typeof def === 'object' ? JSON.parse(JSON.stringify(def)) : def;
+            const hasChat = !!(api.state && api.state.memory && api.state.memory.mem);
+            const inChatScope = hasChat && api.state.settingsScope === 'chat' && typeof api.ovClear === 'function';
+            const raw = inChatScope && typeof api.rawSettings === 'function' ? api.rawSettings() : null;
+            const gVal = raw ? getByPath(raw, k) : undefined;
+            if (inChatScope && (gVal === undefined || valuesEqual(gVal, def))) {
+                api.ovClear(k.split('.'));
+                if (k === 'feeds.schedule.news.mode' || k === 'feeds.schedule.forum.mode') {
+                    const legacyKey = k.includes('.news.') ? 'newsDaily' : 'forumDaily';
+                    const gLegacy = raw ? getByPath(raw, `feeds.${legacyKey}`) : undefined;
+                    if (gLegacy === undefined || gLegacy === (def === 'day')) api.ovClear(['feeds', legacyKey]);
+                }
+            } else {
+                setByPath(api.S(), k, copy);
+                api.saveSettings();
+            }
+            applySettingSideEffects(k, api, wrap);
+            onSync();
+            toastr.info('Restored the default.', 'Phone Sim');
+            return;
+        }
+        const why = t.closest('[data-autowhy]');
+        if (why && !why.closest('[data-plot-host]')) {
+            e.preventDefault();
+            const [k, id] = splitPipe(why.dataset.autowhy);
+            const info = explainAutomation(api, k, id);
+            const scopeEl = why.closest('.phx-sec, #phx-autos, .phx-cast-edit') || wrap;
+            const slot = scopeEl.querySelector('[data-why-slot]') || wrap.querySelector('[data-why-slot]');
+            if (slot) slot.innerHTML = explainAutomationHtml(info);
+            return;
+        }
+        const jp = t.closest('[data-jump]');
+        if (jp && !jp.closest('[data-plot-host]')) {
+            e.preventDefault();
+            jump(jp.dataset.jump);
+            return;
+        }
+        const f = t.closest('[data-feedrun]');
+        if (f) {
+            e.preventDefault();
+            f.disabled = true;
+            try { await api.runSharedFeed(f.dataset.feedrun, { manual: true }); }
+            finally { f.disabled = false; if (api.redrawBudget) api.redrawBudget(); }
+            return;
+        }
+        const ae = t.closest('[data-autoopen]');
+        if (ae) {
+            e.preventDefault();
+            const [k, id] = splitPipe(ae.dataset.autoopen);
+            if (k === 'offlife' || k === 'offday') {
+                const d = wrap.querySelector('details[data-dkey="auto-offscreen"]');
+                if (d) { d.open = true; if (typeof d.scrollIntoView === 'function') d.scrollIntoView({ behavior: 'smooth' }); }
+                else jump('plot:offscreen');
+                return;
+            }
+            if (k === 'outreach') onOpenManager(null, { tab: 'events', event: 'outreach:' + id });
+            else onOpenManager(null, { tab: 'events', event: k === 'event' ? id : k === 'rule' ? 'rule:' + id : '__cadence' });
+            return;
+        }
+        const b = t.closest('[data-ui]');
+        if (!b || ['TEXTAREA', 'SELECT', 'INPUT'].includes(String(b.tagName || '').toUpperCase())) return;
+        const u = b.dataset.ui;
+        const s = api.S();
+        if (u === 'open') { api.openPopout(); return; }
+        if (u === 'manage') { onOpenManager(); return; }
+        if (u === 'autoedit') { onOpenManager(null, { tab: 'events' }); return; }
+        if (u === 'scan') {
+            if (b.disabled) return;
+            const epoch = api.state.chatEpoch; const m0 = api.state.memory && api.state.memory.mem;
+            b.disabled = true;
+            try { await api.scanCast(); }
+            finally { b.disabled = false; }
+            if (api.state.chatEpoch === epoch && (api.state.memory && api.state.memory.mem) === m0 && onRedraw) onRedraw();
+            return;
+        }
+        if (u === 'autorefresh') { if (onAutosDraw) onAutosDraw(); return; }
+        if (u === 'ovclear') {
+            const M = api.state.memory; const m0 = M && M.mem; if (!m0) return;
+            const n = typeof api.overrideCount === 'function' ? api.overrideCount() : 0;
+            if (!n) return;
+            const epoch = api.state.chatEpoch;
+            if (!(await confirmDialog(`Clear all ${n} chat-only setting override${n === 1 ? '' : 's'} and return to the all-chats values?`))) return;
+            if (api.state.chatEpoch !== epoch || M.mem !== m0) return;
+            const beforeShared = SHARED_READ_KEYS.map(k => [k, !!getByPath(api.S(), k)]);
+            api.ovClear([]);
+            if (typeof api.syncSharedReadToggle === 'function') {
+                for (const [k, prev] of beforeShared) {
+                    const next = !!getByPath(api.S(), k);
+                    if (prev !== next) api.syncSharedReadToggle(k, next);
+                }
+            }
+            const ta = wrap.querySelector('[data-libjson]');
+            const d = wrap.querySelector('[data-lib-dirty]');
+            if (ta && (!d || d.hidden)) ta.value = JSON.stringify(api.S().customLibrary || api.DEFAULT_LIBRARY, null, 1);
+            onSync(); api.rebuildEngine(); api.updateInjection({ skipBadge: true }); api.refreshPopout(); api.decorateAll();
+            if (api.redrawBudget) api.redrawBudget();
+            toastr.info('This chat uses the all-chats settings again.', 'Phone Sim');
+            return;
+        }
+        if (u === 'stylerec') {
+            const i = api.styleInfo();
+            i.changes.forEach(c => setByPath(s, c.path, c.to));
+            api.saveSettings(); onSync(); api.updateInjection(); api.rebuildEngine();
+            toastr.success(`${i.changes.length} setting${i.changes.length === 1 ? '' : 's'} set for this style.`, 'Phone Sim');
+            return;
+        }
+        if (u === 'resetdir') {
+            const epoch = api.state.chatEpoch; const m0 = api.state.memory && api.state.memory.mem;
+            if (!(await confirmDialog('Reset the narrator direction to the built-in default?'))) return;
+            if (api.state.chatEpoch !== epoch || (api.state.memory && api.state.memory.mem) !== m0) return;
+            api.S().narrator.direction = DEFAULT_NARRATOR_DIRECTION;
+            api.saveSettings(); api.updateInjection(); onSync();
+            toastr.info('Narrator direction reset.', 'Phone Sim');
+            return;
+        }
+        if (u === 'resetpaths') {
+            const epoch = api.state.chatEpoch; const m0 = api.state.memory && api.state.memory.mem;
+            if (!(await confirmDialog('Reset all fallback image paths to the standard layout?'))) return;
+            if (api.state.chatEpoch !== epoch || (api.state.memory && api.state.memory.mem) !== m0) return;
+            api.S().paths = JSON.parse(JSON.stringify(api.DEFAULTS.paths));
+            api.saveSettings(); api.rebuildEngine(); api.decorateAll(); api.refreshPopout(); onSync();
+            toastr.info('Image paths reset.', 'Phone Sim');
+            return;
+        }
+        if (u === 'vtest') {
+            if (b.disabled) return;
+            const epoch = api.state.chatEpoch;
+            const m0 = api.state.memory && api.state.memory.mem;
+            const st = wrap.querySelector('.phx-vstat'); if (st) st.textContent = 'Testing…';
+            b.disabled = true;
+            let res = null;
+            try { res = await api.testVision(s); }
+            finally { b.disabled = false; }
+            if (!res || res.aborted || res.stale) return;
+            if (api.state.chatEpoch !== epoch || (api.state.memory && api.state.memory.mem) !== m0) return;
+            api.saveSettings(); showSrcIn(wrap, api); onSync();
+            return;
+        }
+        if (u === 'setstart') {
+            const epoch = api.state.chatEpoch;
+            await api.askStoryStart({ force: true });
+            if (api.state.chatEpoch === epoch && onRedraw) onRedraw();
+            return;
+        }
+        if (u === 'homereset') {
+            const M = api.state.memory; const m0 = M && M.mem; if (!m0) return;
+            const epoch = api.state.chatEpoch;
+            if (!(await confirmDialog('Reset home screen folders to the default layout for this chat?'))) return;
+            if (api.state.chatEpoch !== epoch || M.mem !== m0) return;
+            if (typeof api.resetHomeLayout === 'function') api.resetHomeLayout();
+            else { delete m0.homeLayout; M.save(); api.rebuildEngine(); api.refreshPopout(); }
+            toastr.success('Home screen folders reset.', 'Phone Sim');
+            return;
+        }
+        if (u === 'memrun') {
+            e.preventDefault();
+            if (b.disabled) return;
+            const epoch = api.state.chatEpoch; const m0 = api.state.memory && api.state.memory.mem;
+            b.disabled = true;
+            let n = 0;
+            try { n = await api.runMemories({ force: true, manual: true }); }
+            finally { b.disabled = false; }
+            if (api.state.chatEpoch !== epoch || (api.state.memory && api.state.memory.mem) !== m0) return;
+            if (api.redrawBudget) api.redrawBudget();
+            if (onRedraw && n) onRedraw();
+            const w = wrap.querySelector('[data-memwho]');
+            if (w) w.textContent = n ? `${n} memor${n === 1 ? 'y' : 'ies'} ${api.S().memories.approve ? 'waiting for approval' : 'written'}.` : 'Nothing new to remember (switch Memories on for someone in the scene first).';
+            return;
+        }
+        if (u === 'offrun') {
+            e.preventDefault();
+            const epoch = api.state.chatEpoch; const m0 = api.state.memory && api.state.memory.mem;
+            const n = await api.runOffscreenLife({ force: true, manual: true });
+            if (api.state.chatEpoch !== epoch || (api.state.memory && api.state.memory.mem) !== m0) return;
+            const w = wrap.querySelector('[data-offwho]');
+            if (w) w.textContent = n ? `Ran for ${n}.` : 'Nobody is off-screen long enough yet.';
+            if (api.redrawBudget) api.redrawBudget();
+            return;
+        }
+        if (u === 'offdayrun') {
+            e.preventDefault();
+            const w = wrap.querySelector('[data-offdaywho]');
+            const m0 = api.state.memory && api.state.memory.mem;
+            const curDay = Number((m0 && m0.clock && m0.clock.day) || 1);
+            if (!m0) { if (w) w.textContent = 'Open a chat first.'; return; }
+            if (curDay <= 1) { if (w) w.textContent = 'Starts on Day 2 (summarizes the previous story day).'; return; }
+            const epoch = api.state.chatEpoch;
+            const st = {};
+            if (w) w.textContent = 'Running…';
+            const n = await api.offscreenDay(curDay, { manual: true, _status: st });
+            if (api.state.chatEpoch !== epoch || (api.state.memory && api.state.memory.mem) !== m0) return;
+            if (w) {
+                if (st.busy) w.textContent = 'Daily summary is already running.';
+                else if (n) w.textContent = `Summarized Day ${curDay - 1} for ${n}${st.error ? ` (some failed: ${st.error})` : ''}.`;
+                else if (st.budget) w.textContent = 'Blocked by token budget.';
+                else if (st.error) w.textContent = `Failed: ${st.error}`;
+                else w.textContent = `Nobody left to summarize for Day ${curDay - 1}.`;
+            }
+            if (api.redrawBudget) api.redrawBudget();
+        }
+    });
+}

@@ -17,7 +17,11 @@ export function defaultLoreSettings() {
 /** Merge defaults: character override -> source settings. Blank / 'auto' means "AI decides". */
 export function effectiveDefaults(sourceCfg, charCfg) {
     const out = Object.assign({}, sourceCfg);
-    for (const [k, v] of Object.entries(charCfg || {})) if (v !== '' && v != null && v !== 'inherit') out[k] = v;
+    for (const [k, v] of Object.entries(charCfg || {})) {
+        if (v === '' || v == null || v === 'inherit') continue;
+        if ((k === 'on' || k === 'autoApprove') && (v === 'yes' || v === 'no')) out[k] = v === 'yes';
+        else out[k] = v;
+    }
     return out;
 }
 const clean = s => String(s || '').replace(/[^\w\s'·\-]+/g, ' ').replace(/\s+/g, ' ').trim();

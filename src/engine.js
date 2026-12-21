@@ -11,6 +11,7 @@
  */
 import { PHONE_CSS_FN } from './phone-css.js';
 import { iframeMain } from './phone-runtime.js';
+import { contrastInk } from './ui-helpers.js';
 
 // Image layout inside SillyTavern's user/images/ (v4.26; one folder level: ST's image API can't make deeper folders,
 // so the rest of the hierarchy is in the file name, separated by "__", owner first):
@@ -110,7 +111,7 @@ export function createEngine(story, opts = {}) {
     const CAN_SEE = opts.canSee || (() => true);
     // image store lookup (per-chat folder > story folder > shared), with the conditions active while rendering
     const FIND = opts.find || (() => '');
-    let CUR_TOKENS = [], CUR_APP = '', CUR_SKIN = '', CUR_VIEWER = null;
+    let CUR_TOKENS = [], CUR_APP = '', CUR_APP_ID = '', CUR_SKIN = '', CUR_VIEWER = null;
     const toks = () => CUR_APP ? [...CUR_TOKENS, ...CUR_APP.split(' ')] : CUR_TOKENS;
     // a photo: generated picture > PhoneSim_<owner>/photo__<id> > PhoneSim_shared/photo__<id> (fail-closed on IMG_BLOCKED)
     const photoUrls = (id, owner, viewer = CUR_VIEWER) => {
@@ -148,7 +149,24 @@ export function createEngine(story, opts = {}) {
     const CHARACTERS = (story.characters || []).map(c => Object.assign({ aliases: [], rel: {}, nick: {}, overlays: [] }, JSON.parse(JSON.stringify(c))));
     const CHAR_BY_KEY = Object.create(null), ALIAS = Object.create(null), PUB_ALIAS = Object.create(null);
     const secNames = c => { const s = c && c.secret; if (!s) return []; return (Array.isArray(s.names) ? s.names : String(s.names || '').split(',')).map(x => String(x).trim()).filter(Boolean); };
-    CHARACTERS.forEach(c => { c.id = slug(c.id) || slug(c.name); if (!c.name) c.name = c.id.charAt(0).toUpperCase() + c.id.slice(1); if (!c.handle) c.handle = c.name; c.key = c.id.toUpperCase(); c.palette = Object.assign({}, DEFAULT_PALETTE, c.colors || {}); CHAR_BY_KEY[c.key] = c; });
+    CHARACTERS.forEach(c => {
+        c.id = slug(c.id) || slug(c.name);
+        if (!c.name) c.name = c.id.charAt(0).toUpperCase() + c.id.slice(1);
+        if (!c.handle) c.handle = c.name;
+        c.key = c.id.toUpperCase();
+        const col = c.colors && typeof c.colors === 'object' ? c.colors : null;
+        const pal = Object.assign({}, DEFAULT_PALETTE, col || {});
+        if (col && (col.leftBg || col.leftBorder)) {
+            if (!col.leftText) pal.leftText = contrastInk(col.leftBg || col.leftBorder, { light: DEFAULT_PALETTE.leftText, dark: '#111827', backdrop: '#0e101c' });
+            else if (col.leftText === '#fafdff' && col.leftBg) pal.leftText = contrastInk(col.leftBg, { light: '#fafdff', dark: '#111827', backdrop: '#0e101c' });
+        }
+        if (col && (col.rightBg || col.rightBorder)) {
+            if (!col.rightText) pal.rightText = contrastInk(col.rightBg || col.rightBorder, { light: DEFAULT_PALETTE.rightText, dark: '#111827', backdrop: '#0e101c' });
+            else if (col.rightText === '#fff8fd' && col.rightBg) pal.rightText = contrastInk(col.rightBg, { light: '#fff8fd', dark: '#111827', backdrop: '#0e101c' });
+        }
+        c.palette = pal;
+        CHAR_BY_KEY[c.key] = c;
+    });
     const addAlias = (a, c, pub = false) => { const n = norm(a); if (!n) return; if (!ALIAS[n]) ALIAS[n] = c.key; if (pub && !PUB_ALIAS[n]) PUB_ALIAS[n] = c.key; };
     CHARACTERS.forEach(c => {
         const sn = secNames(c); const rev = !!(c.secret && c.secret.revealed);
@@ -501,13 +519,17 @@ export function createEngine(story, opts = {}) {
         const titleFor = s => s.kind === 'group' ? s.title : s.kind === 'self' ? 'Notes to self' : (s.pairName || dmTitle(owner, charById(s.members.find(id => id !== owner.id))));
         const dmOf = s => s.kind === 'dm' ? s.members.find(id => id !== owner.id) : null;
         const lastTxt = [...th.messages].reverse().find(m => ['text', 'meme', 'social', 'loc'].includes(m.kind));
-        list.push({ cur: true, ckey: th.ckey, name: th.chat.title, cid: th.chat.kind === 'dm' ? th.chat.contact.id : null, time: th.headerTime || 'now', unread: 0,
+        const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+        const isLocked = !!((th.moods && th.moods.some(x => String(x).toUpperCase() === 'LOCK')) || (owner && Array.isArray(owner.overlays) && owner.overlays.some(x => String(x).toUpperCase() === 'LOCK')));
+        const curUnread = ((isLocked || (ctx.startScreen && ctx.startScreen !== 'chat')) && hasOwn(ctx.chatUnread, th.ckey)) ? Math.max(0, Number(ctx.chatUnread[th.ckey]) || 0) : 0;
+        list.push({ cur: true, ckey: th.ckey, name: th.chat.title, cid: th.chat.kind === 'dm' ? th.chat.contact.id : null, time: th.headerTime || 'now', unread: curUnread,
             preview: lastTxt ? (lastTxt.kind === 'text' ? lastTxt.text : lastTxt.kind === 'meme' ? '[meme]' : lastTxt.kind === 'loc' ? '📍 Location' : '📷 Photo') : '' });
         const used = new Set([th.ckey]);
         const maxStory = ctx.interactive ? 60 : 9;
         for (const s of ctx.history) {
             if (used.has(s.ckey) || list.length >= maxStory || !s.lines || !s.lines.length) continue; used.add(s.ckey);
-            const total = s.lines.length; const unread = ctx.seen ? Math.max(0, total - (ctx.seen['c:' + s.ckey] || 0)) : 0; // v4.31: new since you last opened it
+            const total = Number.isFinite(s.totalLines) ? s.totalLines : s.lines.length;
+            const unread = hasOwn(ctx.chatUnread, s.ckey) ? Math.max(0, Number(ctx.chatUnread[s.ckey]) || 0) : (ctx.seen ? Math.max(0, total - (hasOwn(ctx.seen, 'c:' + s.ckey) ? (Number(ctx.seen['c:' + s.ckey]) || 0) : 0)) : 0);
             list.push({ ckey: s.ckey, name: titleFor(s), cid: dmOf(s), lines: s.lines.slice(-30), time: s.time, tag: 'earlier in story', preview: s.lines[s.lines.length - 1].text, story: true, total, unread });
         }
         let n = 0;
@@ -586,7 +608,7 @@ export function createEngine(story, opts = {}) {
     const grad = s => { const h = hueOf(s); return `background-image:linear-gradient(135deg,hsl(${h},70%,45%),hsl(${(h + 50) % 360},70%,30%))`; };
     const imgStyle = (img, seed, owner) => { if (!img) return grad(seed); const us = photoUrls(img, owner).map(cssUrl).filter(Boolean); return us.length ? `background-image:${us.map(u => `url('${esc(u)}')`).join(',')},linear-gradient(135deg,#334,#556)` : grad(seed); };
     const AGO = ['just now', '12m', '1h', '3h', 'Today', 'Yesterday', '2d', 'Last week'];
-    const detailScreen = (id, title, body) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(id)}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(title)}</b></div><div class="qt-pane">${body}</div></div>`;
+    const detailScreen = (id, title, body) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(id)}"${CUR_APP_ID ? ` data-app="${esc(CUR_APP_ID)}"` : ''}><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(title)}</b></div><div class="qt-pane">${body}</div></div>`;
 
     /* v4.27: story date in the tracker's own words (DES), else the calendar date, else weekday + story day */
     function dateLabel(day, short) {
@@ -666,7 +688,7 @@ export function createEngine(story, opts = {}) {
                 const tile = (p, i) => `<div class="qs-tile${p.img ? '' : ' is-text'}" style="${imgStyle(p.img, (p.text || '') + i, p.by)}" ${p.img ? `data-act="view" data-src="${esc(photoUrl(p.img, p.by))}" data-cap="${esc(p.text || '')}"` : ''}>${p.img ? '' : `<span>${esc(String(p.text || '').slice(0, 60))}</span>`}</div>`;
                 const profile = (c, id) => { const mine = all.filter(p => p.by === c.id).reverse(); const r = seeded(c.id + 'fol'); const fol = c.id === owner.id ? 80 + Math.floor(r() * 900) : 40 + Math.floor(r() * 20000);
                     const rel = c.id === owner.id ? '' : (REL_LABEL[(owner.rel || {})[c.id]] || (owner.rel || {})[c.id] || (c.networks ? Object.keys(c.networks).filter(n => (owner.networks || {})[n]).map(n => ((story.networks || []).find(x => x.id === n) || {}).name || n).join(', ') : ''));
-                    return `<div class="qt-screen qx qx-social" data-screen="${esc(id)}" style="${accent}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(c.handle)}</b></div><div class="qt-pane" style="padding:0"><div class="qa">
+                    return `<div class="qt-screen qx qx-social" data-screen="${esc(id)}" data-app="${esc(A)}" style="${accent}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(c.handle)}</b></div><div class="qt-pane" style="padding:0"><div class="qa">
               <div class="qs-prof"><div class="qs-prof-top">${ava(c, 'qs-prof-ava')}<div class="qs-stats"><div><b>${mine.length}</b><small>posts</small></div><div><b>${fol.toLocaleString()}</b><small>followers</small></div><div><b>${(20 + Math.floor(r() * 700)).toLocaleString()}</b><small>following</small></div></div></div>
               <div class="qs-prof-name">${esc(c.name)}</div>${rel ? `<div class="qs-prof-rel">${esc(rel)}</div>` : ''}${(c.id === owner.id ? (c.publicBio || c.bio) : c.publicBio) ? `<div class="qs-prof-bio">${esc(c.id === owner.id ? (c.publicBio || c.bio) : c.publicBio)}</div>` : ''}
               ${c.id !== owner.id && ctx.interactive ? `<div class="qs-prof-btns"><button class="qs-btn is-on" data-act="like" data-n="0">Follow</button><button class="qs-btn" data-act="newchat" data-cid="${esc(c.id)}">Message</button></div>` : ''}</div>
@@ -880,8 +902,14 @@ export function createEngine(story, opts = {}) {
         CUR_VIEWER = owner.id || null; CUR_APP = ''; CUR_TOKENS = [isNight ? 'night' : 'day', ...[...active0].map(x => String(x).toLowerCase()), ...(ctx.tokens || []).map(x => String(x).toLowerCase())];
         try {
         const pal = owner.palette || DEFAULT_PALETTE, bg = bgUrls(owner);
+        const lText = safeColor(pal.leftText, DEFAULT_PALETTE.leftText);
+        const rText = safeColor(pal.rightText, DEFAULT_PALETTE.rightText);
+        const lDarkInk = contrastInk(lText, { fallback: null }) === '#fafdff';
+        const rDarkInk = contrastInk(rText, { fallback: null }) === '#fafdff';
         const style = [`--bg-image-day:${bg.dayCss}`, `--bg-image-night:${bg.nightCss}`, `--bubble-left-bg:${safeColor(pal.leftBg, DEFAULT_PALETTE.leftBg)}`, `--bubble-left-border:${safeColor(pal.leftBorder, DEFAULT_PALETTE.leftBorder)}`,
-            `--bubble-left-text:${safeColor(pal.leftText, DEFAULT_PALETTE.leftText)}`, `--bubble-right-bg:${safeColor(pal.rightBg, DEFAULT_PALETTE.rightBg)}`, `--bubble-right-border:${safeColor(pal.rightBorder, DEFAULT_PALETTE.rightBorder)}`, `--bubble-right-text:${safeColor(pal.rightText, DEFAULT_PALETTE.rightText)}`].join(';');
+            `--bubble-left-text:${lText}`, `--bubble-left-frost:${lDarkInk ? 'rgba(244,246,252,max(var(--phx-frost,.55),.65))' : 'rgba(14,16,28,var(--phx-frost,.55))'}`, `--bubble-left-shadow:${lDarkInk ? '0 1px 1px rgba(255,255,255,.45)' : '0 1px 1px rgba(0,0,0,.55)'}`,
+            `--bubble-right-bg:${safeColor(pal.rightBg, DEFAULT_PALETTE.rightBg)}`, `--bubble-right-border:${safeColor(pal.rightBorder, DEFAULT_PALETTE.rightBorder)}`,
+            `--bubble-right-text:${rText}`, `--bubble-right-frost:${rDarkInk ? 'rgba(244,246,252,max(var(--phx-frost,.55),.65))' : 'rgba(14,16,28,var(--phx-frost,.55))'}`, `--bubble-right-shadow:${rDarkInk ? '0 1px 1px rgba(255,255,255,.45)' : '0 1px 1px rgba(0,0,0,.55)'}`].join(';');
         const day = th.day, dotw = WEEKDAYS[(((day || 1) - 1) + W.startWeekday) % 7];
         const loc = th.flags.LOC || locationForDay(day);
         const headerTime = th.headerTime || (isNight ? '20:00' : '08:23');
@@ -935,12 +963,12 @@ export function createEngine(story, opts = {}) {
         const liHtml = chats.map((c, i) => { const ch = c.cid ? charById(c.cid) : null;
             const go = c.cur ? 'chat' : (ctx.interactive && c.story ? '' : 'convo-' + i);
             return `<div class="qt-li glass" data-fitem ${go ? `data-go="${go}" data-ckey="${esc(c.ckey || '')}"` : `data-act="openchat" data-ckey="${esc(c.ckey)}"`} data-chatname="${esc(c.name)}" ${c.cid ? `data-cid="${esc(c.cid)}"` : ''}>${ch ? ava(ch, 'qt-li-ava') : '<div class="qt-li-ava">👥</div>'}
-    <div class="qt-li-main"><div class="qt-li-name">${esc(c.name)}</div><div class="qt-li-prev">${esc(c.preview)}</div></div><div class="qt-li-time">${esc(c.time || '')}${c.cur ? '<span class="qt-dot"></span>' : c.unread ? `<span class="qt-unread">${c.unread}</span>` : ''}</div></div>`; }).join('');
-        const convoHtml = chats.map((c, i) => c.cur ? '' : `<div class="qt-screen" data-screen="convo-${i}"><div class="qt-appbar glass"><span data-go="back">‹</span>${(() => { if (c.cid) return ava(charById(c.cid), 'qt-header-avatar-main'); const ids = [...new Set(c.lines.map(l => l.sid).filter(x => x && x !== owner.id))].slice(0, 5); return ids.length ? `<span class="qt-appbar-avas">${ids.map(x => ava(charById(x), 'qt-header-avatar-circle')).join('')}</span>` : ''; })()}<b>${esc(c.name)}</b><small>${esc(c.tag || '')}</small></div>
+    <div class="qt-li-main"><div class="qt-li-name">${esc(c.name)}</div><div class="qt-li-prev">${esc(c.preview)}</div></div><div class="qt-li-time">${esc(c.time || '')}${c.unread ? `<span class="qt-unread">${c.unread}</span>` : c.cur ? '<span class="qt-dot"></span>' : ''}</div></div>`; }).join('');
+        const convoHtml = chats.map((c, i) => c.cur ? '' : `<div class="qt-screen" data-screen="convo-${i}" data-app="chats"><div class="qt-appbar glass"><span data-go="back">‹</span>${(() => { if (c.cid) return ava(charById(c.cid), 'qt-header-avatar-main'); const ids = [...new Set(c.lines.map(l => l.sid).filter(x => x && x !== owner.id))].slice(0, 5); return ids.length ? `<span class="qt-appbar-avas">${ids.map(x => ava(charById(x), 'qt-header-avatar-circle')).join('')}</span>` : ''; })()}<b>${esc(c.name)}</b><small>${esc(c.tag || '')}</small></div>
     <div class="qt-pane qt-pane--chat">${(() => { let ls = null; return c.lines.map(l => { const me = l.sid === owner.id, who = charById(l.sid); const sep = l.stamp && l.stamp !== ls ? (ls = l.stamp, `<div class="qt-divider qt-daystamp">${esc(l.stamp)}</div>`) : ''; const tm = l.time ? `<i class="qt-mini-time">${esc(l.time)}</i>` : ''; return sep + (me ? `<div class="qt-mini qt-mini--me">${esc(l.text)}${tm}</div>` : `<div class="qt-mrow">${ava(who, 'qt-avatar-bubble')}<div class="qt-mini qt-mini--them">${c.cid ? '' : `<small>${esc(who.handle)}</small>`}${esc(l.text)}${tm}</div></div>`); }).join(''); })()}<div class="qt-hint">— older messages archived —</div></div></div>`).join('');
         const contacts = buildContacts(th, chats);
         let lastL = ''; const contactList = contacts.map((x, i) => { const L = String(x.name || '#').trim().charAt(0).toUpperCase(); const h = L !== lastL ? `<div class="qco-letter">${esc(lastL = L)}</div>` : ''; return h + `<div class="qt-li glass" data-fitem data-go="contact-${i}">${ava(x.c, 'qt-li-ava')}<div class="qt-li-main"><div class="qt-li-name">${esc(x.name)}</div><div class="qt-li-prev">${esc(x.rel || x.c.name)}</div></div></div>`; }).join('');
-        const contactScreens = contacts.map((x, i) => `<div class="qt-screen qx qx-contacts" data-screen="contact-${i}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>Contact</b></div><div class="qt-pane qt-ccard">
+        const contactScreens = contacts.map((x, i) => `<div class="qt-screen qx qx-contacts" data-screen="contact-${i}" data-app="contacts"><div class="qt-appbar glass"><span data-go="back">‹</span><b>Contact</b></div><div class="qt-pane qt-ccard">
     ${ava(x.c, 'qt-ccard-ava')}<div class="qt-ccard-name">${esc(x.name)}</div><div class="qt-ccard-sub">${esc(x.c.name)}${x.rel ? ' · ' + esc(x.rel) : ''}</div>${x.c.publicBio ? `<div class="qt-ccard-bio">${esc(x.c.publicBio)}</div>` : ''}
     <div class="qt-ccard-btns"><button ${x.chatIdx >= 0 ? `data-go="${chats[x.chatIdx].cur ? 'chat' : (ctx.interactive && chats[x.chatIdx].story ? '' : 'convo-' + x.chatIdx)}"` + (ctx.interactive && chats[x.chatIdx].story ? ` data-act="openchat" data-ckey="${esc(chats[x.chatIdx].ckey)}"` : '') : (ctx.interactive ? `data-act="newchat" data-cid="${esc(x.c.id)}"` : 'disabled')}>💬<small>Message</small></button><button data-act="dial" data-cid="${esc(x.c.id)}" data-name="${esc(x.name)}" data-ava="${esc(avatarUrl(x.c))}">📞<small>Call</small></button><button data-act="block" data-cid="${esc(x.c.id)}">🚫<small>Block</small></button></div></div></div>`).join('');
         const socials = th.messages.filter(m => m.kind === 'social' && m.social && m.social.type === 'IMAGE').map(m => m.social.trigger);
@@ -949,14 +977,37 @@ export function createEngine(story, opts = {}) {
         const SKIN_KEYS = new Set(['label', 'icon', 'color']);
         const SK = Object.assign(Object.create(null), story.appSkins || {}); const allApps = allApps0.map(a => SK[a.id] && typeof SK[a.id] === 'object' ? Object.assign({}, a, Object.fromEntries(Object.entries(SK[a.id]).filter(([k, v]) => SKIN_KEYS.has(k) && v).map(([k, v]) => [k, k === 'color' ? safeColor(v, a.color || '#64748b') : v]))) : a);
         const appLabel = (id, d) => { const a = allApps.find(x => x.id === id || x.type === id); return (a && a.label) || (SK[id] && SK[id].label) || d; };
-        const totalOf = id => id === 'chats' ? 0 : id === 'gallery' ? (Array.isArray(ctx.photoRoll) ? ctx.photoRoll.filter(p => p.tag !== 'Saved').length : socials.length) : id === 'phone' ? th.messages.filter(m => m.kind === 'event' && m.ev === 'CALL' && /missed|voicemail/.test(m.state)).length : ((ctx.extraFeeds || {})[id] || []).length + (ctx.seen ? 0 : (th.feeds[id] || []).length);
-        // v4.31: badges count only what is new since this phone last opened the app (ctx.seen[appId] = how many it had then)
-        const badge = id => id === 'chats' ? chats.reduce((s, c) => s + (c.unread || 0), 0) : Math.max(0, totalOf(id) - ((ctx.seen || {})[id] || 0));
-        const tileHtml = a => { const b = badge(a.id); return `<div class="qt-app" data-go="${esc(a.id)}" data-hid="a:${esc(a.id)}" data-badge="${b || 0}" data-seen="${esc(a.id)}" data-total="${a.id === 'chats' ? '' : totalOf(a.id)}"><div class="qt-app-ic" style="background:${safeColor(a.color, '#64748b')}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge">${b}</span>` : ''}</div>`; };
+        const hasOwnB = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+        const totalOf = id => {
+            if (id === 'chats') return 0;
+            if (id === 'phone') return th.messages.filter(m => m.kind === 'event' && m.ev === 'CALL' && /missed|voicemail/.test(m.state)).length;
+            if (hasOwnB(ctx.badges, id) && ctx.badges[id] && typeof ctx.badges[id] === 'object' && Number.isFinite(ctx.badges[id].total)) return Math.max(0, ctx.badges[id].total);
+            if (id === 'gallery') return Array.isArray(ctx.photoRoll) ? ctx.photoRoll.filter(p => p.tag !== 'Saved').length : socials.length;
+            return ((ctx.extraFeeds || {})[id] || []).length + (ctx.seen ? 0 : (th.feeds[id] || []).length);
+        };
+        // Monotonic badges from ctx.badges when provided (with personal/shared split); legacy ctx.seen fallback for inline phones.
+        const badgeInfo = id => {
+            if (id !== 'phone' && hasOwnB(ctx.badges, id)) {
+                const v = ctx.badges[id];
+                if (v && typeof v === 'object') {
+                    const p = Math.max(0, Number(v.personal) || 0);
+                    const sh = Math.max(0, Number(v.shared) || 0);
+                    const u = Number.isFinite(v.unread) ? Math.max(0, v.unread) : p + sh;
+                    return { unread: u, personal: p, shared: sh };
+                }
+                const u = Math.max(0, Number(v) || 0);
+                return { unread: u, personal: u, shared: 0 };
+            }
+            if (id === 'chats') { const u = chats.reduce((s, c) => s + (c.unread || 0), 0); return { unread: u, personal: u, shared: 0 }; }
+            const seenN = hasOwnB(ctx.seen, id) ? (Number(ctx.seen[id]) || 0) : 0;
+            const u = Math.max(0, totalOf(id) - seenN);
+            return { unread: u, personal: u, shared: 0 };
+        };
+        const tileHtml = a => { const bi = badgeInfo(a.id); const b = bi.unread; const shOnly = b > 0 && bi.personal === 0 && bi.shared > 0; return `<div class="qt-app" data-go="${esc(a.id)}" data-hid="a:${esc(a.id)}" data-badge="${b}" data-personal="${bi.personal}" data-shared="${bi.shared}" data-seen="${esc(a.id)}" data-total="${a.id === 'chats' ? '' : totalOf(a.id)}"><div class="qt-app-ic" style="background:${safeColor(a.color, '#64748b')}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge${shOnly ? ' is-shared' : ''}">${b}</span>` : ''}</div>`; };
         const home = homeModel(allApps); const byId = new Map(allApps.map(a => [a.id, a]));
-        const folderHtml = (f, i) => { const n = f.apps.reduce((s0, id) => s0 + (badge(id) || 0), 0); return `<div class="qt-app qt-folder" data-folder="${i}" data-hid="f:${i}"><div class="qt-app-ic qt-folder-ic">${f.apps.slice(0, 9).map(id => byId.get(id)).map(a => `<i style="background:${safeColor(a.color, '#64748b')}">${esc(a.icon)}</i>`).join('')}</div><div class="qt-app-lb">${esc(f.name)}</div>${n ? `<span class="qt-badge">${n}</span>` : ''}</div>`; };
+        const folderHtml = (f, i) => { let n = 0, p = 0, sh = 0; for (const id of f.apps) { const bi = badgeInfo(id); n += bi.unread; p += bi.personal; sh += bi.shared; } const shOnly = n > 0 && p === 0 && sh > 0; return `<div class="qt-app qt-folder" data-folder="${i}" data-hid="f:${i}" data-badge="${n}"><div class="qt-app-ic qt-folder-ic">${f.apps.slice(0, 9).map(id => byId.get(id)).map(a => `<i style="background:${safeColor(a.color, '#64748b')}">${esc(a.icon)}</i>`).join('')}</div><div class="qt-app-lb">${esc(f.name)}</div>${n ? `<span class="qt-badge${shOnly ? ' is-shared' : ''}">${n}</span>` : ''}</div>`; };
         const appsHtml = `<div class="qt-home-time">${esc(headerTime)}</div><div class="qt-home-date">${esc(dateLabel(day))}${loc ? ' · ' + esc(loc) : ''}</div><div class="qt-grid" data-home="${esc(JSON.stringify(home))}">${home.map((x, i) => typeof x === 'string' ? tileHtml(byId.get(x)) : folderHtml(x, i)).join('')}</div><div class="qt-tiles" hidden>${allApps.map(tileHtml).join('')}</div>`;
-        const appScreens = allApps.filter(a => !['chats', 'contacts'].includes(a.type)).map(a => { CUR_APP = [a.id, a.type].filter(Boolean).join(' ').toLowerCase(); try { return renderApp(a, th, rnd, socials, ctx.extraFeeds, ctx); } finally { CUR_APP = ''; } }).join('');
+        const appScreens = allApps.filter(a => !['chats', 'contacts'].includes(a.type)).map(a => { CUR_APP = [a.id, a.type].filter(Boolean).join(' ').toLowerCase(); CUR_APP_ID = a.id; try { return renderApp(a, th, rnd, socials, ctx.extraFeeds, ctx); } finally { CUR_APP = ''; CUR_APP_ID = ''; } }).join('');
 
         let lockHtml = '';
         const notes = [];

@@ -99,12 +99,24 @@ export function styleTier(st) {
         + (({ immersive: 2, concentrated: 1, whimsical: 0 })[st.world] || 0);
     return score <= 1 ? 'light' : score >= 5 ? 'max' : 'balanced';
 }
-export const TIER_LABEL = { light: 'Light (0-1 extra AI calls per reply)', balanced: 'Balanced (about 1 extra call per reply)', max: 'Max (2-4 extra calls per reply, bigger context)' };
+export const TIER_LABEL = {
+    light: 'Light (0-1 extra AI calls per reply)',
+    balanced: 'Balanced (about 1 extra call per reply)',
+    max: 'Rich / Max (2-4 extra calls per reply, bigger context)',
+};
 
-const TIER_SET = {
+/** Single source of truth for context/cadence tier values shared by style recommendations and Cost Center presets. */
+export const TIER_SET = {
     light: { 'narrator.recapLines': 6, 'narrator.groupBeatEvery': 15, 'story.queueBudget': 3, 'ai.contextMessages': 4, 'ai.maxTokens': 1000, 'ai.expansion': 'faithful', 'events.perTurn': 1, 'outreach.perTurn': 1, 'rules.perTurn': 1 },
     balanced: { 'narrator.recapLines': 12, 'narrator.groupBeatEvery': 10, 'story.queueBudget': 6, 'ai.contextMessages': 8, 'ai.maxTokens': 1600, 'ai.expansion': 'light', 'events.perTurn': 1, 'outreach.perTurn': 1, 'rules.perTurn': 1 },
-    max: { 'narrator.recapLines': 24, 'narrator.groupBeatEvery': 6, 'story.queueBudget': 12, 'ai.contextMessages': 20, 'ai.maxTokens': 3000, 'ai.expansion': 'rich', 'events.perTurn': 2, 'outreach.perTurn': 2, 'rules.perTurn': 2 },
+    max: { 'narrator.recapLines': 20, 'narrator.groupBeatEvery': 6, 'story.queueBudget': 10, 'ai.contextMessages': 14, 'ai.maxTokens': 2400, 'ai.expansion': 'rich', 'events.perTurn': 2, 'outreach.perTurn': 2, 'rules.perTurn': 2 },
+};
+
+/** Cost Center context presets derived directly from TIER_SET (`rich` maps to the `max` style tier). */
+export const CONTEXT_PRESETS = {
+    light: { label: 'Light', tier: 'light', about: 'Small prompts, few background calls', set: Object.assign({}, TIER_SET.light, { 'copilot.ai': false, 'images.enabled': false }) },
+    balanced: { label: 'Balanced', tier: 'balanced', about: 'The defaults', set: Object.assign({}, TIER_SET.balanced) },
+    rich: { label: 'Rich', tier: 'max', about: 'More memory and more life on the phones (matches Max style tier)', set: Object.assign({}, TIER_SET.max) },
 };
 /** Settings this style recommends (path → value). You see them before they are applied. */
 export function styleRecommended(st) {

@@ -184,31 +184,102 @@ export async function callVisionAI(prompt, b64, s, o = {}) {
     return { text, finishReason, usage, source, model: usedModel };
 }
 const profileModel = v => { try { const p = ((ctx().extensionSettings.connectionManager || {}).profiles || []).find(x => x.id === v.profileId); return (p && p.model) || ''; } catch (e) { return ''; } };
+/** Redact configured API keys, custom endpoint URLs/hosts, and common credential tokens from a message. */
+export function redactSecrets(text, s = null) {
+    let out = String(text == null ? '' : text);
+    if (!out) return '';
+    const secrets = new Set();
+    const addKey = v => { const t = typeof v === 'string' ? v.trim() : ''; if (t) secrets.add(t); };
+    const addUrl = v => {
+        const t = typeof v === 'string' ? v.trim() : '';
+        if (!t) return;
+        secrets.add(t);
+        secrets.add(t.replace(/\/+$/, ''));
+        try {
+            const u = new URL(t);
+            if (u.origin && u.origin !== 'null') secrets.add(u.origin);
+            if (u.host) secrets.add(u.host);
+        } catch (e) { /* non-URL string */ }
+    };
+    const scanCfg = cfg => {
+        if (!cfg || typeof cfg !== 'object') return;
+        addKey(cfg.customKey);
+        addKey(cfg.apiKey);
+        addUrl(cfg.customUrl);
+    };
+    if (s && typeof s === 'object') {
+        scanCfg(s.vision);
+        scanCfg(s.ai);
+        const tiers = s.ai && s.ai.tiers;
+        if (tiers && typeof tiers === 'object') for (const t of Object.values(tiers)) scanCfg(t);
+    }
+    const ordered = [...secrets].filter(Boolean).sort((a, b) => b.length - a.length);
+    for (const sec of ordered) {
+        if (out.includes(sec)) out = out.split(sec).join('[redacted]');
+    }
+    out = out
+        .replace(/(\/\/)[^/\s:@]+:[^/\s@]+@/g, '$1[redacted]@')
+        .replace(/\b(Bearer)\s+[^\s"',;)]+/gi, '$1 [redacted]')
+        .replace(/([?&](?:key|api_key|apikey|token|access_token)=)[^&\s"'<>]+/gi, '$1[redacted]')
+        .replace(/\b(?:sk|pk|rk|ghp|AIza)[A-Za-z0-9_-]{12,}\b/g, '[redacted]');
+    return out;
+}
 /** What the settings page shows next to "Read pictures": is the chosen API able to take images? */
 export function visionStatus(s) {
-    const v = s.vision || {}; const c = ctx();
+    const v = (s && s.vision) || {}; const ai = (s && s.ai) || {}; const c = ctx();
     if (v.source === 'st') {
         const cap = (c.extensionSettings || {}).caption || {};
         if (cap.source !== 'multimodal') return { ok: false, text: 'SillyTavern Image Captioning is not set to "Multimodal" (Extensions → Image Captioning).' };
         return { ok: true, text: `Image Captioning: ${cap.multimodal_api || '?'} / ${cap.multimodal_model || 'default model'}` };
     }
-    const model = v.source === 'profile' ? profileModel(v) : (v.customModel || (s.ai.source === 'custom' ? s.ai.customModel : ''));
+    const model = v.source === 'profile' ? profileModel(v) : (v.customModel || (ai.source === 'custom' ? ai.customModel : ''));
     if (v.check && v.check.model === (v.source + ':' + model)) return { ok: v.check.ok, text: v.check.ok ? `✓ ${model || 'this connection'} read a test picture` : `✕ ${model || 'this connection'} could not read a test picture${v.check.why ? ': ' + v.check.why : ''}` };
     if (!model && v.source !== 'profile') return { ok: false, text: 'No model set yet.' };
     return { ok: null, text: model && VISION_MODEL_RE.test(model) ? `${model} usually accepts images. Press Test to be sure.` : `Not sure ${model || 'this connection'} accepts images. Press Test.` };
 }
-/** Send a tiny test picture (a red square) and see if the model can say its colour. */
+/** Send a tiny test picture (a red square) and return `{ ok, model, why, at, aborted? }` without mutating `s`. */
 export async function testVision(s, o = {}) {
-    const v = s.vision || (s.vision = {});
+    const srcV = (s && s.vision && typeof s.vision === 'object') ? s.vision : {};
+    const srcAi = (s && s.ai && typeof s.ai === 'object') ? s.ai : {};
+    const vSource = srcV.source;
+    const snapTiers = Object.create(null);
+    if (srcAi.tiers && typeof srcAi.tiers === 'object') {
+        for (const [tk, tv] of Object.entries(srcAi.tiers)) {
+            if (tv && typeof tv === 'object') snapTiers[tk] = { customUrl: tv.customUrl || '', customKey: tv.customKey || '', apiKey: tv.apiKey || '' };
+        }
+    }
+    const snap = {
+        vision: {
+            enabled: !!srcV.enabled,
+            source: vSource || 'custom',
+            customUrl: srcV.customUrl || '',
+            customModel: srcV.customModel || '',
+            customKey: srcV.customKey || '',
+            apiKey: srcV.apiKey || '',
+            profileId: srcV.profileId || '',
+        },
+        ai: {
+            source: srcAi.source || 'main',
+            customUrl: srcAi.customUrl || '',
+            customModel: srcAi.customModel || '',
+            customKey: srcAi.customKey || '',
+            apiKey: srcAi.apiKey || '',
+            profileId: srcAi.profileId || '',
+            tiers: snapTiers,
+        },
+    };
     const cv = document.createElement('canvas'); cv.width = cv.height = 32; const g = cv.getContext('2d'); g.fillStyle = '#e11d48'; g.fillRect(0, 0, 32, 32);
     const b64 = cv.toDataURL('image/jpeg', 0.9).split(',')[1];
-    const model = v.source === 'profile' ? profileModel(v) : (v.customModel || (s.ai.source === 'custom' ? s.ai.customModel : ''));
+    const model = vSource === 'profile' ? profileModel(snap.vision) : (snap.vision.customModel || (snap.ai.source === 'custom' ? snap.ai.customModel : ''));
     const prompt = 'What single colour fills this image? Answer with one word.';
     try {
-        const res = typeof o.caller === 'function' ? await o.caller(prompt, b64) : await callVisionAI(prompt, b64, s, o);
+        const res = typeof o.caller === 'function' ? await o.caller(prompt, b64, snap) : await callVisionAI(prompt, b64, snap, o);
         const t = typeof res === 'string' ? res : (res && res.text) || '';
         const ok = /red|crimson|pink|rose|magenta|scarlet/i.test(t);
-        v.check = { ok, model: v.source + ':' + model, why: ok ? '' : `it answered “${t.slice(0, 60)}”`, at: Date.now() };
-    } catch (e) { v.check = { ok: false, model: v.source + ':' + model, why: String(e.message || e).slice(0, 120), at: Date.now() }; }
-    return v.check;
+        return { ok, model: vSource + ':' + model, why: ok ? '' : `it answered “${redactSecrets(t, snap).slice(0, 60)}”`, at: Date.now() };
+    } catch (e) {
+        const check = { ok: false, model: vSource + ':' + model, why: redactSecrets(String((e && e.message) || e), snap).slice(0, 120), at: Date.now() };
+        if (e && (e.chatChanged || e.aborted || e.name === 'AbortError')) check.aborted = true;
+        return check;
+    }
 }

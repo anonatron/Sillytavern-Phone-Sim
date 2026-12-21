@@ -17,6 +17,22 @@ export function renderImagesTab(host, api, ui) {
     ui.b = ui.b || { kind: 'photo', eventId: '', situation: '', owner: 'shared', desc: '' };
     ui.cf = ui.cf || { request: '', owner: '', kind: '', eventId: '', scope: '' };
     ui.pf = ui.pf || { q: '', kind: '', ev: '', show: 'all' };
+    if (ui.focusPhoto) {
+        const hit = (lib.items || []).find(x => x && (x.key === ui.focusPhoto || x.id === ui.focusPhoto));
+        if (hit) {
+            if (hit.status === 'inbox') ui.picView = 'inbox';
+            else {
+                ui.picView = 'people';
+                ui.picWho = hit.owner || 'shared';
+                ui.picTab = ['profile', 'wallpaper', 'overlay', 'expression'].includes(hit.kind) ? 'profile' : hit.role === 'event' ? 'events' : 'saved';
+            }
+            ui.pf.q = hit.id || hit.file || '';
+            ui.pf.kind = '';
+            ui.pf.ev = '';
+            ui.pf.show = 'all';
+        }
+        ui.focusPhoto = null;
+    }
     let busy = '';
     const castIds = () => Object.keys(m.cast || {}).filter(id => !api.E().SYSTEM_IDS.has(id));
     const usesText = (uses, id) => { const l = uses.get(id) || []; if (!l.length) return 'not used yet'; return `used ${l.length}× · ` + [...new Set(l.map(u => (u.title || u.members.map(nameOf).join(' & ')) + (u.stamp ? ` (${u.stamp.split(' · ')[0]})` : '')))].slice(0, 3).join(', '); };
@@ -40,8 +56,9 @@ export function renderImagesTab(host, api, ui) {
             ${(() => { const a = api.pictureAccess(it.key); if (!a) return ''; return `<small class="${a.ok ? '' : 'phx-warn'}" title="The same check the phones use">👁 ${a.ok ? (a.roll.length ? 'In the Photos app of ' + esc(a.roll.join(', ')) : 'In nobody\'s Photos app yet') + (a.ai ? ' · the phone AI may use it' : '') : 'Shown nowhere right now: ' + esc(a.why)}</small>`; })()}
             <div class="phx-schema">${it.needsDesc ? '<small class="phx-warn">Needs a description before it can be named</small>' : `<code title="File name by the naming schema">${esc(it.schemaName)}</code>`}${it.named ? ' ✓' : it.needsDesc ? `<button class="menu_button phx-mini" data-mi="ainame" title="Describe it (reads the picture if Images in AI calls is on)">✨</button>` : `<button class="menu_button phx-mini" data-mi="rename" title="Save a copy under this name in the phone folders">Rename</button><button class="menu_button phx-mini" data-mi="ainame" title="Let the phone AI describe and name it">✨</button>`}</div>
             ${it.role === 'event' ? (() => { const r = (m.rules || []).find(x => x.then && x.then.action === 'photo' && x.then.photo === it.key); const nm = Object.fromEntries([...Object.values(m.cast).map(c => [c.id, c.name || c.id]), ...(m.networks || []).map(n => [n.id, n.name])]); return `<div class="phx-prule">${r ? `<small>⚡ ${esc(ruleSummary(r, nm))}</small>` : '<small class="phx-warn">No rule yet: it is never sent.</small>'}<button class="menu_button phx-mini" data-mi="photorule">${r ? 'Edit rule' : '⚡ Add rule'}</button>${r ? '<button class="menu_button phx-mini" data-mi="unrule" title="Take this photo out of its rule (the rule is turned off)">Remove from rule</button>' : ''}</div>`; })() : ''}
+            ${it.eventId ? `<button type="button" class="menu_button phx-mini" data-mi="openev" data-evid="${esc(it.eventId)}">📣 Open event</button>` : ''}
             <small title="${esc(it.path || it.url)}">${esc(it.id)} · ${esc(usesText(uses, it.id))}</small>
-            <small class="phx-dim">${esc(it.src === 'folder' ? it.folder + '/' + it.file : it.src === 'phonesim' ? it.folder + '/' + it.file : ({ card: 'Character card', persona: 'Persona', des: 'DES portrait', sprite: 'Sprite' })[it.src] + ': ' + (it.label || it.file))}${it.why ? ' · matched by ' + esc(it.why) : ''}${it.alt ? ' · could also be ' + esc(nameOf(it.alt)) : ''}${it.tidiedTo ? ' · copied by Tidy' : ''}</small>
+            <small class="phx-dim phx-break">${esc(it.src === 'folder' ? it.folder + '/' + it.file : it.src === 'phonesim' ? it.folder + '/' + it.file : ({ card: 'Character card', persona: 'Persona', des: 'DES portrait', sprite: 'Sprite' })[it.src] + ': ' + (it.label || it.file))}${it.why ? ' · matched by ' + esc(it.why) : ''}${it.alt ? ' · could also be ' + esc(nameOf(it.alt)) : ''}${it.tidiedTo ? ' · copied by Tidy' : ''}</small>
             <div class="phx-row phx-rmrow">${ownerFirst ? `<label class="checkbox_label" title="Tick to give several at once"><input type="checkbox" data-pick="${esc(it.key)}" ${ui.picked && ui.picked.has(it.key) ? 'checked' : ''}> pick</label>` : ''}${(it.hidden && it.kind !== 'ignore') || it.notHere ? '<button class="menu_button phx-mini" data-mi="unhide" title="Use it on the phones again">↩ Show again</button>' : `<button class="menu_button phx-mini" data-mi="hide" title="Hidden in every chat. The file stays.">🚫 Hide</button>${it.circuit === 'chat' ? '' : '<button class="menu_button phx-mini" data-mi="nothere" title="Not offered in this chat. Other chats keep it. The file stays.">⊘ Not in this chat</button>'}`}${it.src === 'phonesim' ? '<button class="menu_button phx-mini phx-danger" data-mi="delfile" title="Delete the file from user/images">🗑 Delete file</button>' : ''}${it.manual ? '<button class="menu_button phx-mini" data-mi="reset" title="Forget your changes to this picture">↺ Reset</button>' : ''}</div>
           </div></div>`;
     };
@@ -120,7 +137,7 @@ export function renderImagesTab(host, api, ui) {
           ${list.length > 1 ? `<div class="phx-row"><button class="menu_button" data-ng="*">🎨 Generate all ${list.length}</button></div>` : ''}
           ${list.map(x => {
             const pool = lib.of(x.owner, ['photo', 'selfie', 'post', 'news', 'meme']).slice(0, 80);
-            return `<div class="phx-imgrow"><div class="phx-imgph">📷</div><div class="phx-imgmain"><b>${esc(x.desc)}</b><small>${esc(nameOf(x.owner))} · in ${esc(x.where.join(', '))}${x.stamp ? ' · ' + esc(x.stamp) : ''}</small><small class="phx-dim">id: ${esc(x.id)}</small></div>
+            return `<div class="phx-imgrow"><div class="phx-imgph">📷</div><div class="phx-imgmain"><b>${esc(x.desc)}</b><small>${esc(nameOf(x.owner))} · in ${esc(x.where.join(', '))}${x.stamp ? ' · ' + esc(x.stamp) : ''}</small><small class="phx-dim phx-break">id: ${esc(x.id)}</small></div>
               <div class="phx-col"><button class="menu_button phx-mini" data-ng="${esc(x.id)}" title="The phone AI writes a prompt from the post or chat around it, then the picture is generated">🎨 Generate</button><label class="menu_button phx-mini phx-upload">⬆ Choose file<input type="file" accept="image/*" hidden data-need="${esc(x.id)}" data-owner="${esc(x.owner)}"></label>
               ${pool.length ? `<select class="text_pole" data-needpick="${esc(x.id)}">${opt('', '', 'use a picture I have…')}${pool.map(it => opt(it.key, '', it.desc.slice(0, 50))).join('')}</select>` : ''}</div></div>`;
         }).join('') || '<small>Nothing missing. Every photo on the phones has a picture.</small>'}`;
@@ -131,7 +148,7 @@ export function renderImagesTab(host, api, ui) {
         return `<small>Pictures for planned events (news photos, flyers, CCTV stills). They stay hidden from the phone AI until the event fires, then show up in its news or messages. Like events themselves, they can carry subtle clues, never reveals.</small>
           ${evs.map(e => {
             const pics = lib.items.filter(it => it.eventId && it.eventId.toLowerCase() === String(e.id).toLowerCase() && !it.hidden && !it.dupOf);
-            return `<h4>📣 ${esc(e.name)} <small>${fired.has(e.id) ? 'fired' : 'not fired yet'} · ${pics.length} picture${pics.length === 1 ? '' : 's'}</small></h4>
+            return `<div class="phx-row"><h4 style="margin:6px 0;flex:1">📣 ${esc(e.name)} <small>${fired.has(e.id) ? 'fired' : 'not fired yet'} · ${pics.length} picture${pics.length === 1 ? '' : 's'}</small></h4><button type="button" class="menu_button phx-mini" data-mi="openev" data-evid="${esc(e.id)}">Open event</button></div>
               <div class="phx-row"><label class="menu_button phx-mini phx-upload">⬆ Add picture<input type="file" accept="image/*" multiple hidden data-evup="${esc(e.id)}"></label></div>
               <div class="phx-imggrid">${pics.map(it => card(it, uses)).join('')}</div>`;
         }).join('') || '<small>No events yet. Make one in the Events tab, then attach pictures here or with the event field on any picture.</small>'}`;
@@ -140,7 +157,7 @@ export function renderImagesTab(host, api, ui) {
         const done = Object.entries(m.images || {}).sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
         const wait = m.imageSlots || [];
         const why = { limit: 'over the limit', manual: 'waiting for you', later: 'you said later', failed: 'failed last time' };
-        return `${s.images.enabled ? '' : '<div class="phx-note">Picture generation is off. Turn it on in the Phone Sim settings (🎨 Pictures). You can still manage pictures made earlier.</div>'}
+        return `${s.images.enabled ? '' : '<div class="phx-note">Picture generation is off. Turn it on in 🎨 Picture generation settings above. You can still manage pictures made earlier.</div>'}
         <h4>Waiting to be generated (${wait.length})</h4>
         ${wait.map((x, i) => `<div class="phx-imgrow"><div class="phx-imgph">📷</div><div class="phx-imgmain"><b>${esc(x.desc)}</b><small>${esc(x.use)} · ${esc(nameOf(x.owner))}'s phone · ${esc(why[x.reason] || '')}</small>${x.near ? `<small class="phx-imgnear">${esc(x.near)}</small>` : ''}</div>
           <div class="phx-col"><button class="menu_button" data-im="gen" data-i="${i}">🎨 Generate</button><button class="menu_button" data-im="drop" data-i="${i}">Dismiss</button></div></div>`).join('') || '<small>Nothing waiting.</small>'}
@@ -182,7 +199,7 @@ export function renderImagesTab(host, api, ui) {
           </div>
           ${ui.picCreate ? createForm() : ''}
           ${ui.storage ? storagePanel(ui.storage, s) : ''}
-          <details class="phx-guide"><summary>📛 Naming guide: name files so the phone AI finds the right one</summary>
+          <details class="phx-guide" data-dkey="pic-guide"><summary>📛 Naming guide: name files so the phone AI finds the right one</summary>
             <p><code>TYPE__event-situation-character-short_description.ext</code>, for example <code>GIF__school-maya-happy_dance.gif</code>, <code>SOCIAL__rooftop-night-jordan-city_view.png</code>, <code>NEWS__blackout-downtown-police_cordon.jpg</code>.</p>
             <small>TYPE: SOCIAL (a photo someone sends), SELFIE, POST, MEME, GIF (reaction GIF, emoji, sticker), SCENE (a place), NEWS, PROFILE, WALLPAPER, OVERLAY. Event id and situation words (place, time, weather, mood) are optional. The character is found by name, nickname or id anywhere in the name; the words after it describe the picture. Case does not matter, and _ or - both work between words. Files can sit in any folder of user/images; put them in <code>PhoneSim_&lt;character&gt;</code> for all chats or use "This chat only" on the card.</small>
             <div class="phx-row phx-builder">
@@ -377,11 +394,19 @@ export function renderImagesTab(host, api, ui) {
                 try { rows = await api.aiNameMedia(); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); }
                 busy = ''; draw(); if (rows.length) await reviewNames(rows, api, lib, m); return after();
             }
+            if (a === 'openev' && mi.dataset.evid) {
+                if (ui && typeof ui.openTab === 'function') ui.openTab('events', mi.dataset.evid);
+                else if (typeof api.openManager === 'function') api.openManager(null, { tab: 'events', event: mi.dataset.evid });
+                return;
+            }
             if (a === 'photorule' && cardEl) {
                 const it = lib.byKey.get(cardEl.dataset.key); if (!it) return;
                 m.rules = m.rules || []; let r = m.rules.find(x => x.then && x.then.action === 'photo' && x.then.photo === it.key);
                 if (!r) { r = newRule({ name: 'Share: ' + String(it.desc).replace(/^[^:]*:\s*/, '').slice(0, 40), when: { event: it.eventId || '', chance: 100 }, often: { mode: 'once', n: 1 }, then: { action: 'photo', photo: it.key, photoLabel: String(it.desc).replace(/^[^:]*:\s*/, ''), who: 'owner', where: 'dm' } }); m.rules.push(r); api.state.memory.save(); }
-                ui.openRule = r.id; ui.focusEvent = 'rule:' + r.id; const tb = (host.closest('.phx-manager') || document).querySelector('.phx-mtabs [data-tab="events"]'); if (tb) tb.click(); return;
+                ui.openRule = r.id; ui.focusEvent = 'rule:' + r.id;
+                if (ui && typeof ui.openTab === 'function') ui.openTab('events', 'rule:' + r.id);
+                else if (typeof api.openManager === 'function') api.openManager(null, { tab: 'events', event: 'rule:' + r.id });
+                return;
             }
             if (a === 'moveev') { busy = 'Moving event pictures…'; draw(); try { const r = await api.moveEventPictures(); toastr.success(`${r.moved} moved${r.left ? `; ${r.left} need a description first` : ''}.`, 'Phone Sim'); } catch (e) { toastr.error(String(e.message || e), 'Phone Sim'); } busy = ''; return after(); }
             if (a === 'create') { ui.picCreate = true; return draw(); }
@@ -461,7 +486,7 @@ async function reviewNames(rows, api, lib, m) {
     const vision = api.S().vision.enabled;
     box.innerHTML = `<h3>✨ Check the new names</h3><small>${vision ? 'Each picture was looked at by the picture reader.' : 'Names come only from words already in the file names. Pictures with nothing to go on need a few words from you (or turn on “Images in AI calls” in settings).'} Nothing changes until you press Apply. Copies go to the PhoneSim folders; originals stay.</small>
       ${rows.map((r, i) => `<div class="phx-nrow" data-n="${i}"><input type="checkbox" data-nk ${r.desc ? 'checked' : ''}><img src="${esc(r.url)}" alt="">
-        <div class="phx-ncol"><small class="phx-dim">${esc(r.folder ? r.folder + '/' : '')}${esc(r.file)}${r.error ? ' · ⚠ ' + esc(r.error) : ''}</small>
+        <div class="phx-ncol"><small class="phx-dim phx-break">${esc(r.folder ? r.folder + '/' : '')}${esc(r.file)}${r.error ? ' · ⚠ ' + esc(r.error) : ''}</small>
           <div class="phx-row"><input class="text_pole" data-nf="desc" value="${esc(r.desc)}" placeholder="what it shows (2-4 words)">
             <select class="text_pole" data-nf="owner">${owners.map(x => o(x, r.owner, names(x))).join('')}</select>
             <select class="text_pole" data-nf="kind">${MEDIA_KINDS.map(([k, l]) => o(k, r.kind, l)).join('')}</select></div>
@@ -489,7 +514,7 @@ async function uploadDetails(files, owner, api, m, { role = 'saved', kind = '' }
     const box = document.createElement('div'); box.className = 'phx-namerev';
     const previews = files.map(f => URL.createObjectURL(f));
     box.innerHTML = `<h3>⬆ Add ${files.length} picture${files.length === 1 ? '' : 's'} ${owner === '' ? 'to the Inbox' : 'for ' + esc(owner === 'shared' ? 'anyone' : api.E().charById(owner).name)}</h3><small>${owner === '' ? 'They go to the PhoneSim_inbox folder until you pick whose they are. ' : ''}A few words on what each shows gives it a name the phone AI understands. Leave blank to describe later.</small>
-      ${files.map((f, i) => `<div class="phx-nrow" data-n="${i}"><img src="${esc(previews[i])}" alt=""><div class="phx-ncol"><small class="phx-dim">${esc(f.name)}</small>
+      ${files.map((f, i) => `<div class="phx-nrow" data-n="${i}"><img src="${esc(previews[i])}" alt=""><div class="phx-ncol"><small class="phx-dim phx-break">${esc(f.name)}</small>
         <div class="phx-row"><input class="text_pole" data-nf="desc" value="${esc(guess(f))}" placeholder="what it shows (2-4 words)"><select class="text_pole" data-nf="kind">${MEDIA_KINDS.filter(([k]) => k !== 'ignore').map(([k, l]) => o(k, kind || (owner === 'shared' ? 'meme' : 'photo'), l)).join('')}</select></div>
         <div class="phx-row"><input class="text_pole" data-nf="situation" placeholder="when / where (optional)"><select class="text_pole" data-nf="role">${o('saved', role, '📁 Camera roll')}${o('event', role, '⏳ Event photo')}</select><select class="text_pole" data-nf="eventId">${o('', '', 'no event')}${evs.map(e => o(e.id, '', '📣 ' + e.name)).join('')}</select></div></div></div>`).join('')}`;
     const ok = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', { okButton: 'Upload', cancelButton: 'Cancel', wide: true, allowVerticalScrolling: true });

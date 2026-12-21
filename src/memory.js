@@ -20,13 +20,14 @@ const feedKey = it => { const o = it && typeof it === 'object' ? it : { title: i
 import { normalizeProfile, REL_REVERSE, mirrorRel, kindOf } from './profiles.js';
 import { newRule } from './rules.js';
 import { normalizeArc, normalizeThread, threadParties } from './arcs.js';
+import { NOTIF_VERSION, migrateNotifications, bumpSharedSeq, bumpPrivateSeq, onShareFeedMove, mergePhoneNotif, isSafeKey } from './notifications.js';
 
 const ctx = () => SillyTavern.getContext();
 export const MEMORY_VERSION = 2;
 
 export function emptyMemory(chatId) {
     return {
-        version: MEMORY_VERSION, chatId, created: Date.now(), updated: Date.now(), relV: 3,
+        version: MEMORY_VERSION, chatId, created: Date.now(), updated: Date.now(), relV: 3, notifV: NOTIF_VERSION,
         world: {},          // networkName, chatAppName, socialAppName, location overrides found by the AI
         cast: {},           // id -> character profile (only characters introduced in THIS chat)
         groups: [],         // [{ name, members }]
@@ -45,6 +46,8 @@ export function emptyMemory(chatId) {
         eventLog: [],       // [{ id, eventId, name, at, turn, summary, recordKeys, publicIds, queueId, knowers }]
         flags: [],          // story flags set by events ("fired:<id>", custom)
         publicFeeds: {},    // appId -> [items] shown on every phone (public events)
+        sharedSeq: {},      // appId -> monotonic sequence/version counter for publicFeeds + weather (author UI only)
+        sharedSeen: {},     // appId -> shared author read watermark across all phones (never in-world knowledge)
         suggestions: [],    // suggest-only events waiting in the Plot app
         quests: [],         // Quests tab (see quests.js)
         loreInbox: [],      // lorebook drafts waiting for approval: [{ id, source, charId, book, entry, knowers, ref, at }]
@@ -203,15 +206,23 @@ export function rewriteCharId(m, oldId, newId, { merge = false } = {}) {
     }
     swMap(m.phones, sw, (pk, pd) => {
         pk.feeds = pk.feeds || {};
-        for (const [app, items] of Object.entries(pd.feeds || {})) pk.feeds[app] = [...(pk.feeds[app] || []), ...(items || [])];
+        const prevKeepLens = Object.create(null);
+        for (const [app, items] of Object.entries(pd.feeds || {})) {
+            prevKeepLens[app] = Array.isArray(pk.feeds[app]) ? pk.feeds[app].length : 0;
+            pk.feeds[app] = [...(pk.feeds[app] || []), ...(items || [])];
+        }
+        mergePhoneNotif(pk, pd, prevKeepLens);
         pk.apps = [...(pk.apps || []), ...(pd.apps || []).filter(a => !(pk.apps || []).some(b => b.id === a.id))];
         pk.appState = Object.assign({}, pd.appState || {}, pk.appState || {});
         if (pd.seen) pk.seen = Object.assign({}, pd.seen, pk.seen || {});
+        if (!pk.lastScreen && pd.lastScreen && typeof pd.lastScreen === 'object') pk.lastScreen = Object.assign({}, pd.lastScreen);
         return pk;
     });
     for (const ph of Object.values(m.phones || {})) {
         if (!ph || typeof ph !== 'object') continue;
         swMap(ph.seen, swCkey, (a, b) => Math.max(Number(a) || 0, Number(b) || 0));
+        swMap(ph.seenSeq, swCkey, (a, b) => (Number(a) || 0) + (Number(b) || 0));
+        if (ph.lastScreen && typeof ph.lastScreen === 'object' && ph.lastScreen.ckey) ph.lastScreen.ckey = swCkey(ph.lastScreen.ckey);
         swFeeds(ph.feeds);
     }
     swFeeds(m.publicFeeds);
@@ -467,6 +478,7 @@ export class PhoneMemory {
         if (!mem) mem = emptyMemory(chatId);
         else sanitizeJsonObject(mem);
         const relV0 = (mem && mem.relV) || 0;
+        const notifV0 = (mem && mem.notifV) || 0;
         mem = Object.assign(emptyMemory(chatId), mem);
         if (Array.isArray(mem.pending) && mem.pending.length) { // v1 -> v2
             mem.pending.forEach(p => mem.queue.push(makeQueueItem({ text: p.text, at: p.at, kind: 'legacy' })));
@@ -488,6 +500,7 @@ export class PhoneMemory {
         mem.rules = (mem.rules || []).map(r => newRule(r));
         mem.quests = (Array.isArray(mem.quests) ? mem.quests : []).map(q => normalizeArc(q));
         if (Array.isArray(mem.threads)) mem.threads = mem.threads.map(t => normalizeThread(t));
+        migrateNotifications(mem, { forceLegacy: notifV0 < NOTIF_VERSION });
         mem.version = MEMORY_VERSION;
         this.mem = mem; this.file = file;
         // network group chats follow both sides: group members tick the network, network ticks fill the group
@@ -763,20 +776,59 @@ export class PhoneMemory {
     /** mode: 'history' | 'apps' | 'all' (everything except the profile). Story chat messages are never touched. */
     resetChar(id, mode) {
         if (!this.mem || !id) return;
+        const clearedCkeys = new Set();
         if (mode === 'history' || mode === 'all') {
-            for (const [k, r] of Object.entries(this.mem.blocks)) {
+            for (const [k, r] of Object.entries(this.mem.blocks || {})) {
+                if (!r || typeof r !== 'object') continue;
                 const involved = r.pov === id || String(r.ckey || '').split(/[:+]/).includes(id);
                 if (!involved) continue;
+                if (r.ckey) clearedCkeys.add(String(r.ckey));
                 if (['user', 'action', 'event', 'rule'].includes(r.kind) || String(k).startsWith('u:')) delete this.mem.blocks[k];
                 else r.cleared = true; // narrator-made phone screens: hidden from the phones, the story message stays
             }
         }
+        if (mode === 'history') {
+            const surviving = new Set();
+            for (const r of Object.values(this.mem.blocks || {})) {
+                if (r && !r.cleared && r.ckey) surviving.add(String(r.ckey));
+            }
+            const shouldDrop = ck => {
+                if (!ck || surviving.has(ck)) return false;
+                if (clearedCkeys.has(ck)) return true;
+                return ck.startsWith('D:') && ck.slice(2).split('+').includes(id);
+            };
+            const ph = this.mem.phones && Object.prototype.hasOwnProperty.call(this.mem.phones, id) ? this.mem.phones[id] : null;
+            if (ph && typeof ph === 'object') {
+                if (ph.seenSeq) {
+                    for (const k of Object.keys(ph.seenSeq)) if (k.startsWith('c:') && shouldDrop(k.slice(2))) delete ph.seenSeq[k];
+                    delete ph.seenSeq['a:phone'];
+                }
+                if (ph.seen) {
+                    for (const k of Object.keys(ph.seen)) if (k.startsWith('c:') && shouldDrop(k.slice(2))) delete ph.seen[k];
+                    delete ph.seen.phone;
+                }
+                if (ph.lastScreen && typeof ph.lastScreen === 'object') {
+                    ph.lastScreen.ckey = '';
+                    if (ph.lastScreen.screen === 'chat') ph.lastScreen.screen = 'chats';
+                }
+            }
+        }
         if (mode === 'apps' || mode === 'all') this.mem.phones[id] = { apps: [], feeds: {}, appState: {} };
         if (mode === 'all') { delete this.mem.minds[id]; this.mem.queue = this.mem.queue.filter(q => !(q.status === 'new' && q.by === id)); }
+        if (typeof this.onResetChar === 'function') { try { this.onResetChar(id, mode); } catch (e) { /* ignore */ } }
     }
     deleteChar(id, block) {
         const m = this.mem; if (!m || !id) return;
         delete m.cast[id]; delete m.phones[id]; delete m.minds[id];
+        for (const ph of Object.values(m.phones || {})) {
+            if (!ph || typeof ph !== 'object' || !ph.lastScreen || typeof ph.lastScreen !== 'object') continue;
+            const ck = String(ph.lastScreen.ckey || '');
+            if (ck.startsWith('D:') && ck.slice(2).split('+').includes(id)) {
+                ph.lastScreen.ckey = '';
+                if (ph.lastScreen.screen === 'chat') ph.lastScreen.screen = 'chats';
+            }
+        }
+        if (typeof this.onDeleteChar === 'function') { try { this.onDeleteChar(id); } catch (e) { /* ignore */ } }
         if (m.hiddenChats) delete m.hiddenChats[id];
         if (m.inventory) delete m.inventory[id];
         if (m.backlog) {
@@ -922,33 +974,67 @@ export class PhoneMemory {
     /** NPCs and people without a phone profile: no app content on their own phone (they can still text). */
     noPhoneContent(id) { const c = this.mem && this.mem.cast && this.mem.cast[id]; return !!(c && (c.kind === 'npc' || c.kind === 'entity' || c.kind === 'mystery' || c.hasPhone === false)); }
     addFeed(owner, appId, items) {
-        if (!owner || !appId || !items) return [];
+        if (!owner || !appId || !items || !isSafeKey(String(owner)) || !isSafeKey(String(appId))) return [];
         let k = slug(appId) || 'notes'; if (k === 'guild') k = 'jobs';
+        if (!isSafeKey(k)) return [];
         if (this.sharedFeeds.has(k)) return this.addPublic(k, items);
         if (this.noPhoneContent(owner)) return []; // v4.31: NPCs and people without a phone profile get no app content of their own
-        const added = (Array.isArray(items) ? items : [items]).filter(Boolean).map(liftPhoto);
+        const added = (Array.isArray(items) ? items : [items]).filter(Boolean).map(it => liftPhoto(it && typeof it === 'object' && !Array.isArray(it) ? Object.assign({}, it) : it));
         if (!added.length) return [];
-        const f = this.phone(owner).feeds;
-        f[k] = [...(f[k] || []), ...added].slice(-40);
+        const oid = slug(owner);
+        if (!isSafeKey(oid)) return [];
+        const ph = this.phone(oid);
+        const f = ph.feeds;
+        const prev = Array.isArray(f[k]) ? f[k] : [];
+        bumpPrivateSeq(ph, k, added.length, { prevLen: prev.length, items: added, mem: this.mem, pov: oid });
+        const combined = [...prev, ...added];
+        if (k === 'camera' && combined.length > 40) {
+            const evicted = Array.isArray(ph.camEvicted) ? ph.camEvicted : (ph.camEvicted = []);
+            const seenEv = new Set(evicted);
+            for (const it of combined.slice(0, combined.length - 40)) {
+                const img = it && typeof it === 'object' && it.img ? String(it.img).trim().toLowerCase() : '';
+                if (img && !seenEv.has(img)) { seenEv.add(img); evicted.push(img); }
+            }
+            if (evicted.length > 500) {
+                const drop = evicted.length - 500;
+                evicted.splice(0, drop);
+                ph.camEvictedBase = (Number(ph.camEvictedBase) || 0) + drop;
+            }
+        }
+        f[k] = combined.slice(-40);
         return added;
     }
     /** v4.27: News and the forum are one shared feed for everyone (same world, same headlines). Dedupes by title. */
     addPublic(appId, items, extra) {
-        if (!this.mem) return []; const k = slug(appId); const pf = this.mem.publicFeeds || (this.mem.publicFeeds = {});
-        const list = pf[k] || (pf[k] = []); const seen = new Set(list.map(feedKey).filter(Boolean)); const added = [];
+        if (!this.mem || !isSafeKey(String(appId || ''))) return [];
+        let k = slug(appId); if (k === 'guild') k = 'jobs';
+        if (!isSafeKey(k)) return [];
+        const pf = this.mem.publicFeeds || (this.mem.publicFeeds = {});
+        const list = Array.isArray(pf[k]) ? pf[k] : (pf[k] = []);
+        const prevLen = list.length;
+        const seen = new Set(list.map(feedKey).filter(Boolean)); const added = [];
         (Array.isArray(items) ? items : [items]).filter(Boolean).map(liftPhoto).forEach(it => {
             const key = feedKey(it); if (key && seen.has(key)) return; if (key) seen.add(key);
             const o = typeof it === 'object' && !Array.isArray(it) ? Object.assign({}, it, extra || {}) : it; list.push(o); added.push(o);
         });
+        if (added.length) bumpSharedSeq(this.mem, k, added.length, { prevLen, items: added });
         pf[k] = list.slice(-(k === 'forum' ? 120 : 60)); return added;
     }
     /** Move items that older versions kept on each phone into the shared feed (once per app). */
     shareFeeds(ids) {
-        if (!this.mem) return false; let moved = false; ids = [...new Set((ids || []).map(slug).filter(Boolean))];
+        if (!this.mem) return false; let moved = false; ids = [...new Set((ids || []).filter(isSafeKey).map(slug).filter(isSafeKey))];
         this.sharedFeeds = new Set(ids); const done = this.mem.sharedFeedsDone || (this.mem.sharedFeedsDone = []);
         for (const k of ids) {
             if (done.includes(k)) continue; done.push(k); moved = true;
-            for (const ph of Object.values(this.mem.phones || {})) { const f = ph && ph.feeds; if (f && Array.isArray(f[k]) && f[k].length) { this.addPublic(k, f[k]); delete f[k]; } }
+            for (const ph of Object.values(this.mem.phones || {})) {
+                const f = ph && ph.feeds;
+                if (f && Array.isArray(f[k]) && f[k].length) {
+                    const prevPrivLen = f[k].length;
+                    const added = this.addPublic(k, f[k]);
+                    delete f[k];
+                    onShareFeedMove(this.mem, ph, k, added.length, prevPrivLen);
+                }
+            }
         }
         return moved;
     }

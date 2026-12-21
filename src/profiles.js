@@ -1,5 +1,6 @@
 // Profiles (v4.9): every person or thing in the phone world is a profile with a kind, network memberships,
 // activity levels and optional outreach rules. Pure logic here; the AI calls and wiring live in index.js.
+import { contrastInk } from './ui-helpers.js';
 
 export const KINDS = [
     ['character', '👤 Character', 'A main or recurring person with their own phone.'],
@@ -162,7 +163,18 @@ export const FILL_SOURCES = [['messages', 'Recent story messages (this chat)'], 
 const HEX_RE = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i;
 export function hexColor(v) { const m = HEX_RE.exec(String(v || '').trim()); if (!m) return ''; let h = m[1]; if (h.length === 3) h = h.split('').map(x => x + x).join(''); return '#' + h.toLowerCase(); }
 const rgbaOf = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
-export function paletteFrom(l, r) { return { leftBg: rgbaOf(l, .55), leftBorder: l, leftText: '#fafdff', rightBg: rgbaOf(r, .6), rightBorder: r, rightText: '#fff8fd' }; }
+export function paletteFrom(l, r) {
+    const lh = hexColor(l) || '#5aa9ff';
+    const rh = hexColor(r) || '#f070d2';
+    return {
+        leftBg: rgbaOf(lh, .55),
+        leftBorder: lh,
+        leftText: contrastInk(lh, { light: '#fafdff', dark: '#111827' }),
+        rightBg: rgbaOf(rh, .6),
+        rightBorder: rh,
+        rightText: contrastInk(rh, { light: '#fff8fd', dark: '#111827' }),
+    };
+}
 export function bubblesOf(c) { return c && c.colors && c.colors.leftBorder ? { own: c.colors.rightBorder, theirs: c.colors.leftBorder } : null; }
 
 /* ---------- people & contacts (v4.18) ---------- */
@@ -202,12 +214,14 @@ export function peopleRows(c) {
  * fills in every member of that network; a row for one person always wins over the network row.
  * Returns { rel, num, via } where via[id] = network id that supplied the link.
  */
+const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 export function effectiveLinks(c, cast) {
     const rel = Object.assign({}, c.rel || {}); const num = Object.assign({}, c.num || {}); const via = {};
     const own = new Set([...Object.keys(c.rel || {}), ...Object.keys(c.num || {}), ...Object.keys(c.nick || {})]);
     for (const [nid, v] of Object.entries(c.netRel || {})) {
+        if (!nid || BAD_KEYS.has(nid)) continue;
         for (const o of Object.values(cast || {})) {
-            if (!o || o.id === c.id || !o.networks || !o.networks[nid] || own.has(o.id) || via[o.id]) continue;
+            if (!o || !o.id || BAD_KEYS.has(String(o.id)) || o.id === c.id || !o.networks || !Object.hasOwn(o.networks, nid) || !o.networks[nid] || own.has(o.id) || Object.hasOwn(via, o.id)) continue;
             if (v && v.type) rel[o.id] = v.type;
             num[o.id] = !!(v && v.number); via[o.id] = nid;
         }
@@ -218,10 +232,17 @@ export function effectiveLinks(c, cast) {
 export function setPeopleRows(c, rows) {
     c.rel = {}; c.nick = {}; c.num = {}; c.netRel = {};
     for (const r of rows || []) {
-        if (!r || !r.id || r.id === c.id) continue;
-        if (String(r.id).startsWith('net:')) { c.netRel[r.id.slice(4)] = { type: String(r.type || '').trim().toLowerCase(), number: !!r.number }; continue; }
-        if (r.type) c.rel[r.id] = String(r.type).trim().toLowerCase();
-        c.num[r.id] = !!r.number;
-        if (r.number && r.savedAs && String(r.savedAs).trim()) c.nick[r.id] = String(r.savedAs).trim();
+        if (!r || !r.id) continue;
+        const rid = String(r.id);
+        if (rid === c.id || rid === '__new' || rid.startsWith('grp:') || BAD_KEYS.has(rid)) continue;
+        if (rid.startsWith('net:')) {
+            const nid = rid.slice(4);
+            if (!nid || BAD_KEYS.has(nid)) continue;
+            c.netRel[nid] = { type: String(r.type || '').trim().toLowerCase(), number: !!r.number };
+            continue;
+        }
+        if (r.type) c.rel[rid] = String(r.type).trim().toLowerCase();
+        c.num[rid] = !!r.number;
+        if (r.number && r.savedAs && String(r.savedAs).trim()) c.nick[rid] = String(r.savedAs).trim();
     }
 }

@@ -2,8 +2,8 @@
 import { esc } from './engine.js';
 
 const ctx = () => SillyTavern.getContext();
-const SKIP = '.phx-mono,[data-libjson],[data-adata],[data-notes],[data-acode],[data-import],[data-qs-note],[data-qf="premise"]';
-const labelOf = el => { const l = el.closest('label'); const t = l ? [...l.childNodes].filter(n => n.nodeType === 3 || (n.tagName === 'SMALL')).map(n => n.textContent).join(' ').trim() : ''; return t || el.placeholder || el.dataset.f || 'text'; };
+const SKIP = '.phx-mono,[data-libjson],[data-adata],[data-st-notes],[data-s="narrator.direction"],[data-ui="actions"],[data-acode],[data-import],[data-qs-note],[data-qf="premise"]';
+const labelOf = el => { const fld = el.closest('.phx-fld'); const l = el.closest('label') || (fld && fld.querySelector('.phx-fld-head label')); const t = l ? [...l.childNodes].filter(n => n.nodeType === 3 || (n.tagName === 'SMALL')).map(n => n.textContent).join(' ').trim() : ''; return t || el.placeholder || el.dataset.f || 'text'; };
 const PRIVATE_FIELD = 'input[type="password"],[data-my],[data-sec],[data-psy="secrets"],[data-qf="premise"],[data-ltpremise],[data-qs-note],[data-qf="revealBrief"]';
 function inClosedSpoiler(x) {
     let d = x.closest('details');

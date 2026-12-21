@@ -3,16 +3,21 @@ import { esc } from './engine.js';
 import { WORLD_SECTIONS, WORLD_USES, mergePulled } from './world.js';
 import { EVENT_PLACES, EVENT_TYPES, EVENT_OUTPUTS, EVENT_MODES, TIMING_KINDS, EVERY_UNITS, EVENT_TEMPLATES, newEvent } from './events.js';
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
-import { renderRulesTab } from './ui-rules.js';
+import { renderRulesTab, suggestRulesFlow, recentPhotoSharesHtml } from './ui-rules.js';
 import { newRule } from './rules.js';
 import { estBadge, estTitle } from './ui-budget.js';
+import { captureUiState, restoreUiState } from './ui-helpers.js';
+import { explainAutomation, explainAutomationHtml, confirmDialog } from './ui-studio.js';
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
+const badNum = t => String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
 
 /* ------------------------------------------------------------------ World */
 export function renderWorldTab(host, api, ui) {
-    const M = api.state.memory; const sheet = api.worldSheet(); const src = sheet.sources;
+    const M = api.state.memory; const m0 = M.mem; const epoch = api.state.chatEpoch;
+    const alive = () => M.mem === m0 && api.state.chatEpoch === epoch;
+    const sheet = api.worldSheet(); const src = sheet.sources;
     let preview = ui.worldPreview || null;
     const books = (() => { try { return ctx().getWorldInfoNames() || []; } catch (e) { return []; } })();
     const active = new Set([ctx().chatMetadata && ctx().chatMetadata.world_info, (() => { try { const c = ctx(); return c.characters[c.characterId].data.extensions.world; } catch (e) { return null; } })()].filter(Boolean));
@@ -20,7 +25,7 @@ export function renderWorldTab(host, api, ui) {
     const draw = () => {
         const rawSec = !!(api.S().web || {}).rawSecrets;
         host.innerHTML = `<small>The world sheet makes every phone generation fit your setting. Pull it with AI from the sources you pick, then edit, hide or lock each section. <b>Hidden</b> sections send only their <b>safe brief</b> unless “Send raw secrets” is on (<b>Off-limits</b> is always hidden and omitted from public calls).</small>
-      <details class="phx-wsrc" ${sheet.updated ? '' : 'open'}><summary><b>Sources for "Pull world details"</b></summary>
+      <details class="phx-wsrc" data-dkey="world-src" ${sheet.updated ? '' : 'open'}><summary><b>Sources for "Pull world details"</b></summary>
         <div class="phx-chipsrow">${[['description', 'Card description'], ['personality', 'Personality'], ['scenario', 'Scenario'], ['persona', 'Your persona'], ['notes', "Creator's notes"], ['authorsNote', "Author's note"], ['phoneMemory', 'Phone memory']].map(([k, l]) => `<label class="checkbox_label"><input type="checkbox" data-wsrc="${k}" ${src[k] ? 'checked' : ''}>${l}</label>`).join('')}</div>
         <label>Story messages to read <input class="text_pole" type="number" min="0" max="200" data-wsrc="messages" value="${esc(src.messages)}" style="width:80px"></label>
         <div><small>Lorebooks:</small><div class="phx-chipsrow">${books.map(b => `<label class="checkbox_label"><input type="checkbox" data-wlore="${esc(b)}" ${src.lore.includes(b) ? 'checked' : ''}>${esc(b)}${active.has(b) ? ' <small>(active)</small>' : ''}</label>`).join('') || '<small>none</small>'}</div></div>
@@ -37,13 +42,16 @@ export function renderWorldTab(host, api, ui) {
     host.onclick = async e => {
         const b = e.target.closest('[data-w]'); if (!b) return;
         const a = b.dataset.w;
-        if (a === 'pull' || a === 'refresh') { const j = await api.pullWorld({ preview: true }); if (j) { preview = ui.worldPreview = Object.assign(j, { _refresh: a === 'refresh' }); draw(); } }
+        if (a === 'pull' || a === 'refresh') { const j = await api.pullWorld({ preview: true }); if (!alive()) return; if (j) { preview = ui.worldPreview = Object.assign(j, { _refresh: a === 'refresh' }); draw(); } }
         if (a === 'accept' && preview) { const only = [...host.querySelectorAll('[data-wkeep]:checked')].map(x => x.dataset.wkeep); mergePulled(sheet, preview, { refresh: !!preview._refresh, only }); preview = ui.worldPreview = null; M.save(); draw(); toastr.success('World sheet updated.', 'Phone Sim'); api.draftLore('world', api.worldLoreFacts(only), { knowers: ['public'], ref: 'world' }); }
         if (a === 'discard') { preview = ui.worldPreview = null; draw(); }
     };
     host.onchange = host.oninput = e => {
         const t = e.target;
-        if (t.dataset.wsrc) { src[t.dataset.wsrc] = t.type === 'checkbox' ? t.checked : Number(t.value); M.save(); return; }
+        if (t.dataset.wsrc) {
+            if (t.type !== 'checkbox' && badNum(t)) { if (e.type === 'change') t.value = src[t.dataset.wsrc] ?? 0; return; }
+            src[t.dataset.wsrc] = t.type === 'checkbox' ? t.checked : Number(t.value); M.save(); return;
+        }
         if (t.dataset.wlore) { const n = t.dataset.wlore; src.lore = t.checked ? [...new Set([...src.lore, n])] : src.lore.filter(x => x !== n); M.save(); return; }
         if (t.dataset.wsec) {
             const sec = sheet.sections[t.dataset.wsec];
@@ -55,12 +63,20 @@ export function renderWorldTab(host, api, ui) {
             sheet.updated = Date.now(); M.save();
         }
     };
+    if (typeof host.addEventListener === 'function') {
+        host.addEventListener('focusout', e => {
+            const t = e && e.target;
+            if (t && t.dataset && t.dataset.wsrc && t.type === 'number' && alive() && badNum(t)) t.value = src[t.dataset.wsrc] ?? 0;
+        });
+    }
     draw();
 }
 
 /* ------------------------------------------------------------------ Events */
 export function renderEventsTab(host, api, ui) {
     const M = api.state.memory; const m = M.mem; const e = api.E(); const s = api.S();
+    const epoch = api.state.chatEpoch;
+    const alive = () => M.mem === m && api.state.chatEpoch === epoch;
     let sel = ui.eventSel || (m.events[0] && m.events[0].id) || null;
     const chars = () => e.CHARACTERS.filter(c => !e.SYSTEM_IDS.has(c.id) && (m.cast[c.id] || api.scene().ranked.some(r => r.id === c.id)));
     // v4.31: people grouped (main characters with a phone, other characters, NPCs, entities), plus networks and group chats
@@ -79,26 +95,47 @@ export function renderEventsTab(host, api, ui) {
     const photoList = () => { try { return [...api.state.media.byId.values()].filter(it => !it.hidden && it.kind !== 'profile' && it.kind !== 'wallpaper' && it.kind !== 'ignore').slice(0, 400); } catch (x) { return []; } };
     const sec = (key, title, body, openDef = false) => { const o = ui.evOpen && key in ui.evOpen ? ui.evOpen[key] : openDef; return `<details class="phx-sec phx-autosec" data-sec="${key}" ${o ? 'open' : ''}><summary><b>${title}</b></summary>${body}</details>`; };
     const draw = () => {
+        if (!alive()) return;
+        const snap = captureUiState(host);
         const ev = m.events.find(x => x.id === sel);
         const env = api.eventEnv(); const rows = api.automationRows(); const A = s.automations || {};
-        const group = (kind, title, sub) => { const list = rows.filter(r => r.kind === kind); if (!list.length) return ''; return `<div class="phx-autogrp"><small class="phx-dim">${title}${sub ? ' · ' + sub : ''}</small>${list.map(r => { const key = kind === 'event' ? r.id : kind + ':' + r.id; return `<div class="phx-cast-item ${key === sel ? 'is-on' : ''} ${r.on ? '' : 'is-off'}" data-evsel="${esc(key)}"><span class="phx-gico">${r.icon}</span><span>${esc(r.name)}<small>${esc(r.when)}</small><small class="phx-dim">${esc(r.on ? r.status : 'off')}${r.runs ? ` · ran ${r.runs}×` : ''}</small></span></div>`; }).join('')}</div>`; };
+        const group = (kind, title, sub) => { const list = rows.filter(r => r.kind === kind); if (!list.length) return ''; return `<div class="phx-autogrp"><small class="phx-dim">${title}${sub ? ' · ' + sub : ''}</small>${list.map(r => { const key = kind === 'event' ? r.id : kind + ':' + r.id; return `<div class="phx-cast-item ${key === sel ? 'is-on' : ''} ${r.on ? '' : 'is-off'}" data-evsel="${esc(key)}"><span class="phx-gico">${esc(r.icon)}</span><span>${esc(r.name)}<small>${esc(r.when)}</small><small class="phx-dim">${esc(r.on ? r.status : 'off')}${r.runs ? ` · ran ${esc(r.runs)}×` : ''}</small></span></div>`; }).join('')}</div>`; };
         host.innerHTML = `<div class="phx-cast">
       <div class="phx-cast-list">
         <div class="phx-row"><button class="menu_button" data-ev="new">＋ New</button><select class="text_pole" data-evtpl style="flex:1"><option value="">From a template…</option>${EVENT_TEMPLATES.map((t, i) => `<option value="${i}">${esc(t.name)}</option>`).join('')}</select></div>
         <div class="phx-row"><input class="text_pole" data-ideadir placeholder="Ideas about… (optional)" style="flex:1"><button class="menu_button" data-ev="ideas" title="${esc(estTitle(api, 'suggest'))}">✨ Ideas</button></div>
-        <details class="phx-sec"><summary><small>⚙️ One call per message</small></summary>
+        ${ui.hideCombineBox ? '' : `<details class="phx-sec" data-dkey="ev-combine"><summary><small>⚙️ One call per message</small></summary>
           <label class="checkbox_label"><input type="checkbox" data-auto="combine" ${A.combine !== false ? 'checked' : ''}> Automations due on the same message share one call</label>
           <label>Max tokens for a shared call <small>(0 = their total)</small><input class="text_pole" type="number" min="0" step="100" data-auto="combinedMax" value="${esc(A.combinedMax ?? 2400)}"></label>
-          <small class="phx-dim">Picture-sharing rules always run on their own. The Budget center counts the shared call as "combined".</small></details>
+          <small class="phx-dim">Picture-sharing rules always run on their own. The Cost Center counts the shared call as "combined".</small></details>`}
         ${group('event', '📣 Events', 'story moments with their own triggers')}
         ${group('rule', '⚡ Rules', 'small routine beats, photo shares, flags')}
+        <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ev="newrule">＋ New rule</button><button type="button" class="menu_button phx-mini" data-ev="suggestrules" title="${esc(estTitle(api, 'suggest'))}">✨ Suggest rules</button></div>
         <div class="phx-autogrp"><small class="phx-dim">🔁 App activity · keeps apps and group chats alive</small><div class="phx-cast-item ${sel === '__cadence' ? 'is-on' : ''}" data-evsel="__cadence"><span class="phx-gico">🔁</span><span>App activity<small>${api.cadenceList().filter(c => c.enabled).length} on · networks / groups every N messages</small></span></div></div>
-        ${group('outreach', '📤 Outreach', 'set on each profile')}
-        <button class="menu_button phx-mini" data-ev="newrule">＋ New rule</button>
-        ${(m.eventLog || []).length ? `<details><summary>Fired (${m.eventLog.length})</summary>${m.eventLog.slice(-15).reverse().map(l => `<div class="phx-evlog"><b>${esc(l.name)}</b> <small>turn ${l.turn}</small><br><small>${esc(l.summary)}</small> <button class="menu_button phx-mini" data-evundo="${esc(l.id)}">↶ Undo</button></div>`).join('')}</details>` : ''}
+        ${group('outreach', '📤 Outreach', 'includes disabled · edit on profile')}
+        ${recentPhotoSharesHtml(m)}
+        ${(m.eventLog || []).length ? `<details data-dkey="ev-fired"><summary>Fired (${m.eventLog.length})</summary>${m.eventLog.slice(-15).reverse().map(l => `<div class="phx-evlog"><b>${esc(l.name)}</b> <small>turn ${esc(l.turn)}</small><br><small>${esc(l.summary)}</small> <button class="menu_button phx-mini" data-evundo="${esc(l.id)}">↶ Undo</button></div>`).join('')}</details>` : ''}
       </div>
-      <div class="phx-cast-edit">${sel === '__cadence' ? cadForm() : String(sel || '').startsWith('rule:') ? '<div data-rulehost></div>' : ev ? evForm(ev, env) : '<small>Pick an automation on the left, start from a template, or ask for ideas. Every automation has the same parts: <b>When</b> (triggers), <b>Who</b>, <b>Where</b>, <b>Pictures</b> and <b>How often</b>, with call settings tucked under Advanced.</small>'}</div></div>`;
+      <div class="phx-cast-edit">${sel === '__cadence' ? cadForm() : String(sel || '').startsWith('rule:') ? '<div data-rulehost></div>' : String(sel || '').startsWith('outreach:') ? outForm(sel.slice(9)) : ev ? evForm(ev, env) : '<small>Pick an automation on the left, start from a template, or ask for ideas. Every automation has the same parts: <b>When</b> (triggers), <b>Who</b>, <b>Where</b>, <b>Pictures</b> and <b>How often</b>, with call settings tucked under Advanced.</small>'}</div></div>`;
         const rh = host.querySelector('[data-rulehost]'); if (rh) { ui.onlyRule = sel.slice(5); ui.afterRule = k => { sel = ui.eventSel = k; draw(); }; renderRulesTab(rh, api, ui); } else ui.onlyRule = null;
+        restoreUiState(host, snap);
+    };
+    const outForm = cid => {
+        const c = m.cast && Object.prototype.hasOwnProperty.call(m.cast, cid) ? m.cast[cid] : null;
+        if (!c || !c.outreach) return '<small>Outreach profile not found.</small>';
+        const o = c.outreach;
+        return `<div class="phx-row"><h4 style="margin:0;flex:1">📤 ${esc(c.name || c.id)} — Outreach</h4>
+          <label class="checkbox_label"><input type="checkbox" data-outon="${esc(cid)}" ${o.enabled ? 'checked' : ''}> On</label></div>
+          <small class="phx-evstat">${esc(o.enabled ? api.outreachStatus(cid) : 'Off (disabled — switch on here or on the profile).')}</small>
+          <div class="phx-sec"><small>Channels: <b>${esc((o.channels || []).join(', ') || 'none')}</b> · Schedule: <b>${esc(o.schedule === 'every' ? `every ${o.every} turns` : `${o.chance}% per turn (cooldown ${o.cooldownTurns})`)}</b> · Target: <b>${esc(o.target || 'networks')}</b> · Sent: <b>${esc((o.state && o.state.runs) || 0)}×</b></small></div>
+          <div class="phx-row">
+            <button type="button" class="menu_button" data-ev="outprof" data-id="${esc(cid)}">👤 Edit on profile</button>
+            <button type="button" class="menu_button" data-ev="outsend" data-id="${esc(cid)}">📤 Send one now</button>
+            <button type="button" class="menu_button phx-mini" data-ev="why" data-wk="outreach" data-wid="${esc(cid)}">❓ Why didn’t this fire?</button>
+            <button type="button" class="menu_button phx-mini" data-jump="settings:costs:caps">💰 Cap</button>
+            <button type="button" class="menu_button phx-mini" data-jump="settings:costs:log">📜 Call log</button>
+          </div>
+          <div data-evwhy></div>`;
     };
     const cadForm = () => {
         const L = api.cadenceList(); const apps = appList();
@@ -111,8 +148,9 @@ export function renderEventsTab(host, api, ui) {
           <label>Every <span class="phx-row"><input class="text_pole" type="number" min="1" max="200" data-cf="every" value="${esc(c.every)}" style="width:70px"> messages</span></label>
           <label>Max tokens <input class="text_pole" type="number" min="100" max="200000" step="100" data-cf="tokens" value="${esc(c.tokens)}"></label>
           <label class="phx-span2">Focus <small>(optional)</small><input class="text_pole" data-cf="prompt" value="${esc(c.prompt || '')}" placeholder="e.g. hype for Saturday's match"></label></div>
-          <details class="phx-sec" ${(c.triggers || []).length ? 'open' : ''}><summary><small>⏰ Only when… (${(c.triggers || []).length} triggers)</small></summary>${triggersBlock('cad:' + c.id, c, Object.assign(triggerOptions(api), { hint: 'Optional. When set, the row only runs on its every-N message if these also hold.' }))}</details>
-          <div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-cf="enabled" ${c.enabled ? 'checked' : ''}> On</label><button class="menu_button phx-mini" data-ev="cadrun" data-id="${esc(c.id)}">▶ Run now</button><button class="menu_button phx-mini phx-red" data-ev="caddel" data-id="${esc(c.id)}">✕ Remove</button></div></div>`).join('')}
+          <details class="phx-sec" data-dkey="cad-trig-${esc(c.id)}" ${(c.triggers || []).length ? 'open' : ''}><summary><small>⏰ Only when… (${(c.triggers || []).length} triggers)</small></summary>${triggersBlock('cad:' + c.id, c, Object.assign(triggerOptions(api), { hint: 'Optional. When set, the row only runs on its every-N message if these also hold.' }))}</details>
+          <div class="phx-row"><label class="checkbox_label"><input type="checkbox" data-cf="enabled" ${c.enabled ? 'checked' : ''}> On</label><button class="menu_button phx-mini" data-ev="cadrun" data-id="${esc(c.id)}">▶ Run now</button><button type="button" class="menu_button phx-mini" data-ev="why" data-wk="cadence" data-wid="${esc(c.id)}">❓ Why?</button><button class="menu_button phx-mini phx-red" data-ev="caddel" data-id="${esc(c.id)}">✕ Remove</button></div>
+          <div data-evwhy></div></div>`).join('')}
         <button class="menu_button" data-ev="cadnew">＋ Add app activity</button>`;
     };
     const evForm = (ev, env) => {
@@ -184,57 +222,110 @@ export function renderEventsTab(host, api, ui) {
       ${sec('pics', `🖼 Pictures <small>(${ev.media && ev.media.generate ? 'generate one' : 'none new'}${(ev.photos || []).length ? ' · ' + ev.photos.length + ' pinned' : ''})</small>`, pics)}
       ${sec('how', `🔁 How often <small>(${esc((EVENT_MODES.find(x => x[0] === ev.mode) || ['', ''])[1])})</small>`, how)}
       ${sec('adv', `⚙️ Advanced call <small>(${esc(ev.tokens)} tokens)</small>`, adv)}
-      <div class="phx-row"><button class="menu_button" data-ev="fire">⚡ Fire now</button>${estBadge(api, 'events', { fallbackCap: ev.tokens, preferFallback: true })}<button class="menu_button" data-ev="dryrun" title="Inspect the exact prompt and token estimate without calling the AI">🔍 Dry-run prompt</button><button class="menu_button" data-ev="test">🧪 Test (preview, nothing saved)</button><button class="menu_button" data-ev="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ev="del">Delete</button></div>
+      <div class="phx-row"><button class="menu_button" data-ev="fire">⚡ Fire now</button>${estBadge(api, 'events', { fallbackCap: ev.tokens, preferFallback: true })}<button type="button" class="menu_button phx-mini" data-ev="why" data-wk="event" data-wid="${esc(ev.id)}" title="Zero-cost trigger check (0 tokens)">❓ Why didn’t this fire?</button><button class="menu_button" data-ev="dryrun" title="Inspect the exact prompt and token estimate without calling the AI">🔍 Dry-run prompt</button><button class="menu_button" data-ev="test">🧪 Test (preview, nothing saved)</button><button type="button" class="menu_button phx-mini" data-jump="settings:costs:caps">💰 Cap</button><button type="button" class="menu_button phx-mini" data-jump="settings:costs:log">📜 Call log</button><button class="menu_button" data-ev="dup">⧉ Duplicate</button><button class="menu_button phx-red" data-ev="del">Delete</button></div>
+      <div data-evwhy></div>
       <small>Id: <code>${esc(ev.id)}</code> · fired ${ev.runs || 0}×</small>`;
     };
     const isDueText = (ev, env) => { const d = api.isDue(ev, env); if (!ev.enabled) return 'Off.'; if (d.due) return `Eligible now: ${ev.timing.kind === 'random' ? 'fires at the next turn' : 'rolls ' + Math.min(100, ev.chance + (ev.state.bonus || 0)) + '% at the next turn'}.`; return 'Waiting: ' + (d.why || ''); };
     const cur = () => m.events.find(x => x.id === sel);
     const save = () => { M.save(); };
     host.onclick = async ev0 => {
+        if (!alive()) return;
         const t = ev0.target;
-        const si = t.closest('[data-evsel]'); if (si) { const k = si.dataset.evsel; if (k.startsWith('outreach:')) { ui.openProfile && ui.openProfile(k.slice(9)); return; } sel = ui.eventSel = k.startsWith('cadence:') ? '__cadence' : k; draw(); return; }
-        const un = t.closest('[data-evundo]'); if (un) { if (await ctx().callGenericPopup('Undo this event? Its phone screens and public posts are removed.', ctx().POPUP_TYPE.CONFIRM)) { api.undoEvent(un.dataset.evundo); draw(); } return; }
+        const jp = t.closest('[data-jump]'); if (jp && ui && typeof ui.jump === 'function') { ev0.preventDefault(); ui.jump(jp.dataset.jump); return; }
+        const ua = t.closest('[data-ra="undoac"]'); if (ua && !ua.closest('[data-rulehost]')) { ev0.preventDefault(); ua.disabled = true; try { await api.undoActivity(ua.dataset.ac); } finally { ua.disabled = false; } if (!alive()) return; draw(); return; }
+        const si = t.closest('[data-evsel]'); if (si) { const k = si.dataset.evsel; sel = ui.eventSel = k.startsWith('cadence:') ? '__cadence' : k; draw(); return; }
+        const un = t.closest('[data-evundo]'); if (un) { if ((await ctx().callGenericPopup('Undo this event? Its phone screens and public posts are removed.', ctx().POPUP_TYPE.CONFIRM)) && alive()) { api.undoEvent(un.dataset.evundo); draw(); } return; }
         const b = t.closest('[data-ev]'); if (!b) return; const a = b.dataset.ev; const ev = cur();
+        if (a === 'why') { const slot = (b.closest('.phx-cadrow, .phx-cast-edit') || host).querySelector('[data-evwhy]'); if (slot) slot.innerHTML = explainAutomationHtml(explainAutomation(api, b.dataset.wk, b.dataset.wid)); return; }
+        if (a === 'outprof') { if (ui.openProfile) ui.openProfile(b.dataset.id, { charTab: 'autonomy' }); return; }
+        if (a === 'outsend') { b.disabled = true; try { await api.sendOutreach(b.dataset.id, { manual: true }); } finally { b.disabled = false; } if (!alive()) return; draw(); return; }
+        if (a === 'suggestrules') { const added = await suggestRulesFlow(api, (host.querySelector('[data-ideadir]') || {}).value || ''); if (!alive()) return; if (added.length) { sel = ui.eventSel = 'rule:' + added[0].id; draw(); } return; }
         if (a === 'cadnew') { api.newCadence(); draw(); return; }
         if (a === 'newrule') { const r = newRule({ state: { armedTurn: m.turn || 0 } }); m.rules = m.rules || []; m.rules.push(r); sel = ui.eventSel = 'rule:' + r.id; save(); draw(); return; }
-        if (a === 'ideas') { const out = await api.automationIdeas((host.querySelector('[data-ideadir]') || {}).value || ''); if (out.length) sel = ui.eventSel = out[0].id; draw(); return; }
-        if (a === 'caddel') { const L = api.cadenceList(); const i = L.findIndex(x => x.id === b.dataset.id); if (i >= 0) L.splice(i, 1); save(); draw(); return; }
-        if (a === 'cadrun') { await api.runCadenceNow(b.dataset.id); draw(); return; }
-        if (a === 'new') { const n = newEvent({ mode: s.events.mode, tokens: s.events.tokens, chance: s.events.chance, chanceStep: s.events.chanceStep, state: { armedTurn: m.turn || 0 } }); m.events.push(n); sel = ui.eventSel = n.id; save(); draw(); }
-        if (a === 'suggest') { const out = await api.suggestEvents(); if (out.length) sel = ui.eventSel = out[0].id; draw(); }
+        if (a === 'ideas') { const out = await api.automationIdeas((host.querySelector('[data-ideadir]') || {}).value || ''); if (!alive()) return; if (out.length) sel = ui.eventSel = out[0].id; draw(); return; }
+        if (a === 'caddel') { if (!(await confirmDialog('Remove this app activity row?')) || !alive()) return; const L = api.cadenceList(); const i = L.findIndex(x => x.id === b.dataset.id); if (i >= 0) L.splice(i, 1); save(); draw(); return; }
+        if (a === 'cadrun') { await api.runCadenceNow(b.dataset.id); if (!alive()) return; draw(); return; }
+        if (a === 'new') { const n = newEvent({ mode: s.events.mode, tokens: s.events.tokens, chance: s.events.chance, chanceStep: s.events.chanceStep, state: { armedTurn: m.turn || 0 } }); m.events.push(n); sel = ui.eventSel = n.id; save(); draw(); return; }
+        if (a === 'suggest') { const out = await api.suggestEvents(); if (!alive()) return; if (out.length) sel = ui.eventSel = out[0].id; draw(); return; }
         if (!ev) return;
-        if (a === 'fill') { const dir = (host.querySelector('[data-evdir]') || {}).value || ''; if (!dir.trim()) { toastr.info('Write what you want first.', 'Phone Sim'); return; } ui.evDir = dir; if (await api.fillAutomation(ev, dir)) { ui.evOpen = Object.assign({}, ui.evOpen, { when: true, who: true, where: true }); draw(); } return; }
+        if (a === 'fill') { const dir = (host.querySelector('[data-evdir]') || {}).value || ''; if (!dir.trim()) { toastr.info('Write what you want first.', 'Phone Sim'); return; } ui.evDir = dir; const ok = await api.fillAutomation(ev, dir); if (!alive()) return; if (ok) { ui.evOpen = Object.assign({}, ui.evOpen, { when: true, who: true, where: true }); draw(); } return; }
         if (a === 'photoadd') { ev.photos = [...(ev.photos || []), { id: '', desc: '', where: 'ai' }]; save(); draw(); return; }
         if (a === 'photodel') { ev.photos = (ev.photos || []).filter((_, i) => i !== +b.dataset.i); save(); draw(); return; }
-        if (a === 'fire') { await api.fireEvent(ev, { prompt: ev.prompt, manual: true }); draw(); }
+        if (a === 'fire') { await api.fireEvent(ev, { prompt: ev.prompt, manual: true }); if (!alive()) return; draw(); return; }
         if (a === 'dryrun') {
             const r = await api.dryRunEvent(ev.id);
+            if (!alive()) return;
             if (r) {
                 const box = document.createElement('div');
                 box.innerHTML = `<h3>Dry-run prompt: ${esc(ev.name)}</h3><div class="phx-row"><span class="phx-est">~${esc(r.estIn)} in / ≤${esc(r.outCap)} out tok</span><small>tier: ${esc(r.tier || '')} · ${esc(r.model || r.source || '')} · 0 tokens spent</small></div><h4>System</h4><pre class="phx-inspect-pre">${esc(r.system || '')}</pre><h4>User</h4><pre class="phx-inspect-pre">${esc(r.user || '')}</pre>`;
                 await ctx().callGenericPopup(box, ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true });
             }
+            return;
         }
         if (a === 'test') {
             const r = await api.fireEvent(ev, { prompt: ev.prompt, preview: true, manual: true });
+            if (!alive()) return;
             if (r && r.scripts) {
                 const box = document.createElement('div'); box.innerHTML = `<h3>Preview: ${esc(ev.name)}</h3><small>${esc((r.j && r.j.summary) || '')}</small>${r.scripts.map(sc => `<pre class="phx-pre">${esc(sc)}</pre>`).join('')}${((r.j && r.j.public) || []).map(p => `<pre class="phx-pre">[public ${esc(p.app)}] ${esc(JSON.stringify(p.items, null, 1))}</pre>`).join('')}`;
                 await ctx().callGenericPopup(box, ctx().POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true });
             }
+            return;
         }
-        if (a === 'dup') { const n = newEvent(Object.assign({}, JSON.parse(JSON.stringify(ev)), { id: undefined, name: ev.name + ' (copy)', runs: 0, state: { armedTurn: m.turn || 0 } })); delete n.id; const nn = newEvent(n); m.events.push(nn); sel = ui.eventSel = nn.id; save(); draw(); }
-        if (a === 'del') { if (await ctx().callGenericPopup(`Delete the event "${esc(ev.name)}"?`, ctx().POPUP_TYPE.CONFIRM)) { const dead = ev.id; m.events = m.events.filter(x => x.id !== dead); (m.quests || []).forEach(q => { if (!q) return; if (Array.isArray(q.linkedEvents)) q.linkedEvents = q.linkedEvents.filter(x => x !== dead); (q.stages || []).forEach(st => { if (st && st.linkedEventId === dead) st.linkedEventId = ''; }); }); sel = ui.eventSel = m.events[0] ? m.events[0].id : null; save(); draw(); } }
+        if (a === 'dup') { const n = newEvent(Object.assign({}, JSON.parse(JSON.stringify(ev)), { id: undefined, name: ev.name + ' (copy)', runs: 0, state: { armedTurn: m.turn || 0 } })); delete n.id; const nn = newEvent(n); m.events.push(nn); sel = ui.eventSel = nn.id; save(); draw(); return; }
+        if (a === 'del') { if ((await ctx().callGenericPopup(`Delete the event "${esc(ev.name)}"?`, ctx().POPUP_TYPE.CONFIRM)) && alive()) { const dead = ev.id; m.events = m.events.filter(x => x.id !== dead); (m.quests || []).forEach(q => { if (!q) return; if (Array.isArray(q.linkedEvents)) q.linkedEvents = q.linkedEvents.filter(x => x !== dead); (q.stages || []).forEach(st => { if (st && st.linkedEventId === dead) st.linkedEventId = ''; }); }); sel = ui.eventSel = m.events[0] ? m.events[0].id : null; save(); draw(); } }
     };
+    const restoreEvNum = t => {
+        if (!t || !t.dataset || t.type !== 'number') return false;
+        if (t.dataset.auto) { t.value = (s.automations && s.automations[t.dataset.auto]) ?? 2400; return true; }
+        if (t.dataset.cf) {
+            const row = t.closest('[data-cad]');
+            const c = row && api.cadenceList().find(x => x.id === row.dataset.cad);
+            if (c) t.value = c[t.dataset.cf] ?? '';
+            return true;
+        }
+        const ev = cur(); if (!ev) return false;
+        if (t.dataset.e === 'contextMessages') {
+            if (String(t.value ?? '').trim() === '') return false;
+            t.value = ev.contextMessages ?? '';
+            return true;
+        }
+        if (t.dataset.e) { t.value = ev[t.dataset.e] ?? ''; return true; }
+        if (t.dataset.t) { t.value = (ev.timing && ev.timing[t.dataset.t]) ?? ''; return true; }
+        if (t.dataset.c) { t.value = (ev.conditions && ev.conditions[t.dataset.c]) ?? ''; return true; }
+        if (t.dataset.ch) { t.value = (ev.chain && ev.chain[t.dataset.ch]) ?? ''; return true; }
+        return false;
+    };
+    if (typeof host.addEventListener === 'function') {
+        host.addEventListener('focusout', ev0 => {
+            const t = ev0 && ev0.target;
+            if (!t || !alive() || t.type !== 'number' || !badNum(t)) return;
+            restoreEvNum(t);
+        });
+    }
     host.onchange = ev0 => {
+        if (!alive()) return;
         const t = ev0.target;
+        if (t.dataset.outon) { api.setAutomationOn('outreach|' + t.dataset.outon, !!t.checked); if (api.redrawAutos) api.redrawAutos(); draw(); return; }
         if (t.dataset.evtpl !== undefined) { if (t.value !== '') { const n = api.addEventFromTemplate(+t.value); if (n) sel = ui.eventSel = n.id; draw(); } return; }
-        if (t.dataset.auto) { s.automations = s.automations || {}; s.automations[t.dataset.auto] = t.type === 'checkbox' ? t.checked : Number(t.value); api.saveSettings(); return; }
+        if (t.dataset.auto) {
+            if (t.type !== 'checkbox' && badNum(t)) { restoreEvNum(t); return; }
+            s.automations = s.automations || {}; s.automations[t.dataset.auto] = t.type === 'checkbox' ? t.checked : Number(t.value); api.saveSettings(); return;
+        }
         if (t.dataset.evdir !== undefined) { ui.evDir = t.value; return; }
-        if (t.dataset.cf) { const row = t.closest('[data-cad]'); const c = api.cadenceList().find(x => x.id === row.dataset.cad); if (c) { c[t.dataset.cf] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; save(); } return; }
+        if (t.dataset.cf) {
+            const row = t.closest('[data-cad]'); const c = row && api.cadenceList().find(x => x.id === row.dataset.cad);
+            if (c) {
+                if (t.type === 'number' && badNum(t)) { t.value = c[t.dataset.cf] ?? ''; return; }
+                c[t.dataset.cf] = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value; save();
+            }
+            return;
+        }
         const ev = cur(); if (!ev) return;
+        if (t.dataset.e === 'contextMessages' && String(t.value ?? '').trim() === '') { delete ev.contextMessages; save(); return; }
+        if (t.type === 'number' && badNum(t)) { restoreEvNum(t); return; }
         const val = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;
         let redraw = false;
-        if (t.dataset.e === 'contextMessages' && t.value === '') { delete ev.contextMessages; save(); return; }
         if (t.dataset.e) {
             if (t.dataset.e === 'arcId') {
                 const prev = ev.arcId || '';
@@ -265,5 +356,6 @@ export function renderEventsTab(host, api, ui) {
     });
     if (ui.ruleScope) { const r = newRule({ name: 'New rule', scope: ui.ruleScope, state: { armedTurn: m.turn || 0 } }); m.rules = m.rules || []; m.rules.push(r); ui.ruleScope = null; sel = ui.eventSel = 'rule:' + r.id; save(); }
     if (ui.focusEvent !== undefined) { if (ui.focusEvent) sel = ui.eventSel = ui.focusEvent; ui.focusEvent = undefined; }
+    ui.redrawEvents = draw;
     draw();
 }

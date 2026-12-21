@@ -137,7 +137,7 @@ export class MediaLibrary {
     constructor() {
         this.items = []; this.byId = new Map(); this.byKey = new Map();
         this.store = { v: 2, items: {}, tidied: {}, files: {}, redirects: {}, dismissed: {}, registry: {} }; this.storeLoaded = false; this.loadedFor = null;
-        this.suggestions = []; this.scannedAt = 0; this.loading = null; this.loadingFor = null; this._scanGen = 0; this._loadPromise = null; this._loadFor = null; this._loadGen = 0; this._saveChain = Promise.resolve(); this._legacyLibChatState = {}; this.onChange = null; this.chatKey = ''; this.chatId = ''; this.legacyKey = '';
+        this.suggestions = []; this.scannedAt = 0; this.scannedFor = null; this.loading = null; this.loadingFor = null; this._scanGen = 0; this._loadPromise = null; this._loadFor = null; this._loadGen = 0; this._saveChain = Promise.resolve(); this._legacyLibChatState = {}; this.onChange = null; this.chatKey = ''; this.chatId = ''; this.legacyKey = '';
     }
     /** Read this chat's picture index and the library's (first time in a chat: carry over the old global corrections). */
     async loadStore() {
@@ -254,6 +254,7 @@ export class MediaLibrary {
         if (this.loading && this.loadingFor === chatId) return this.loading;
         const gen = ++this._scanGen;
         this.chatKey = chatKey; this.chatId = chatId; this.legacyKey = legacyKey;
+        if (this.scannedFor !== (chatId || '')) this.scannedFor = null;
         this.loadingFor = chatId;
         const job = (async () => {
             try {
@@ -301,6 +302,7 @@ export class MediaLibrary {
                 this.allSuggestions = this.suggestions;
                 this.filterSuggestions();
                 this.scannedAt = Date.now();
+                this.scannedFor = chatId || '';
             } catch (e) { console.warn('[Phone Sim] media scan', e); } finally { if (this.loading === job) { this.loading = null; this.loadingFor = null; } }
             return this.items;
         })();

@@ -3,6 +3,7 @@ import { esc } from './engine.js';
 import { FEELS, FEEL_BASE, feelOf, openThreads, webEdges, typeFamily } from './web.js';
 import { pin } from './watcher.js';
 import { threadParties, normalizeThread } from './arcs.js';
+import { captureUiState, restoreUiState } from './ui-helpers.js';
 
 const ctx = () => SillyTavern.getContext();
 const FAMILY_COLOR = { love: '#e0679b', family: '#e0a030', conflict: '#d9534f', work: '#4a90d9', friend: '#4caf7a', other: '#9a8fd0', none: '#888' };
@@ -15,7 +16,7 @@ const safeImgHref = u => { const s = String(u || '').trim(); if (!s || s.startsW
 export function psychSection(c, m, api, on) {
     const p = c.persona || {}; const bel = c.beliefs || [];
     const nm = id => { try { return api.E().charById(id).name || id; } catch (e) { return id; } };
-    return `<details class="phx-sec phx-psy"><summary><b>🧠 Psychology</b> <small>${on ? 'used by the narrator with your current style' : 'used with Epic plots, Unreliable narrators or Immersive worlds'}${bel.length ? ` · ${bel.length} belief${bel.length === 1 ? '' : 's'}` : ''}</small></summary>
+    return `<details class="phx-sec phx-psy" data-dkey="prof-psych:${esc(c.id || '')}"><summary><b>🧠 Psychology</b> <small>${on ? 'used by the narrator with your current style' : 'used with Epic plots, Unreliable narrators or Immersive worlds'}${bel.length ? ` · ${bel.length} belief${bel.length === 1 ? '' : 's'}` : ''}</small></summary>
       <label>Outer persona <small>(how they come across: what others see)</small><textarea class="text_pole" rows="2" data-psy="outer">${esc(p.outer || '')}</textarea></label>
       <label>Inner world <small>(beliefs, fears, motives they hide)</small><textarea class="text_pole" rows="3" data-psy="inner">${esc(p.inner || '')}</textarea></label>
       <label>🔒 Secrets <small>(kept out of prompts by default unless “Send raw secrets” is on; compile a safe brief below so the AI plays subtle restraint without knowing the spoiler.)</small><textarea class="text_pole" rows="3" data-psy="secrets">${esc(p.secrets || '')}</textarea></label>
@@ -49,6 +50,7 @@ export function renderWebTab(host, api, ui) {
     const ava = id => { try { return api.E().avatarUrl(api.E().charById(id)); } catch (e) { return ''; } };
     const save = () => { M.save(); api.rebuildEngine(); api.updateInjection(); };
     const draw = () => {
+        const snap = captureUiState(host);
         const m = M.mem; const cast = m.cast || {};
         let edges = webEdges(m);
         const isMain = id => kindOf(cast[id]) === 'character';
@@ -91,6 +93,7 @@ export function renderWebTab(host, api, ui) {
           ${ids.length ? `<svg class="phx-web-svg" viewBox="${vb}" preserveAspectRatio="xMidYMid meet">${netArcs}${lines}${nodes}</svg><div class="phx-web-legend">${legend}</div>` : '<p><small>No links yet. Relationships, feelings and open threads appear here as you set them on profiles or the story watcher finds them.</small></p>'}
           <div class="phx-web-panel">${pick && pick.edge ? edgePanel(m, pick.edge.split('|'), nm) : pick && pick.node && cast[pick.node] ? nodePanel(m, pick.node, nm, edges) : '<small>Click a line to see both sides of a relationship, or a person to see their links.</small>'}</div>
         </div>`;
+        restoreUiState(host, snap);
     };
     host.addEventListener('click', e => {
         const t = e.target; const m = M.mem;
@@ -122,9 +125,18 @@ export function renderWebTab(host, api, ui) {
             list.push(row); pin(c, 'know:' + b); save(); draw(); return;
         }
     });
+    const badNum = t => String(t.value ?? '').trim() === '' || !Number.isFinite(Number(t.value));
+    const restoreWset = t => { t.value = (api.S().web || {})[t.dataset.wsetting] ?? 150; };
+    host.addEventListener('focusout', e => {
+        const t = e && e.target;
+        if (t && t.dataset && t.dataset.wsetting && t.type === 'number' && badNum(t)) restoreWset(t);
+    });
     host.addEventListener('change', e => {
         const t = e.target; const m = M.mem;
-        if (t.dataset.wsetting) { const s = api.S(); s.web = Object.assign({}, s.web, { [t.dataset.wsetting]: t.type === 'checkbox' ? t.checked : Math.max(40, Math.min(1000, Number(t.value) || 150)) }); api.saveSettings(); api.updateInjection(); return; }
+        if (t.dataset.wsetting) {
+            if (t.type !== 'checkbox' && badNum(t)) { restoreWset(t); return; }
+            const s = api.S(); s.web = Object.assign({}, s.web, { [t.dataset.wsetting]: t.type === 'checkbox' ? t.checked : Math.max(40, Math.min(1000, Number(t.value) || 150)) }); api.saveSettings(); api.updateInjection(); return;
+        }
         if (t.dataset.wfeel) {
             const [a, b, k] = t.dataset.wfeel.split('|'); const c = m.cast[a]; if (!c) return;
             c.feel = c.feel || {}; c.feel[b] = Object.assign({}, FEEL_BASE, c.feel[b], { [k]: Math.max(0, Math.min(100, Number(t.value) || 0)) });
@@ -140,8 +152,8 @@ function dirBlock(m, a, b, nm) {
     return `<div class="phx-web-dir"><h4>${esc(nm(a))} → ${esc(nm(b))}</h4>
       <div><b>${esc((A.rel || {})[b] || 'no type yet')}</b>${(A.nick || {})[b] ? ` · saved as “${esc(A.nick[b])}”` : ''} · ${(A.num || {})[b] === false ? 'no number' : (A.num || {})[b] ? 'has the number' : 'number unknown'}</div>
       ${FEELS.map(k => { const v = f ? f[k] : FEEL_BASE[k]; return `<label class="phx-web-feel"><span>${k}</span><input type="range" min="0" max="100" value="${v}" data-wfeel="${esc(a)}|${esc(b)}|${k}"><b>${f ? v : '–'}</b></label>`; }).join('')}
-      <small>${f ? (pinned ? '📌 You set these by hand: the watcher asks before moving them.' : 'Moved by the story in steps of at most 15.') + ` <a href="#" data-wfeelclear="${esc(a)}|${esc(b)}" onclick="return false">clear</a>` : 'Not set yet: drag a slider or let the story watcher set them.'}</small>
-      <div><b>Knows about ${esc(nm(b))}:</b>${kn.length ? `<ul>${kn.map((k, i) => `<li>${esc(typeof k === 'string' ? k : (k && k.text) || '')}${(k && k.with || []).length ? ` <small>(also known to ${esc(k.with.map(nm).join(', '))})</small>` : ' <small>(only them)</small>'}${k && k.day ? ` <small>· Day ${esc(k.day)}</small>` : ''} <a href="#" data-wknowdel="${esc(a)}|${esc(b)}|${i}" onclick="return false" title="Remove">✕</a></li>`).join('')}</ul>` : ' <small class="phx-dim">Nothing recorded yet.</small>'}
+      <small>${f ? (pinned ? '📌 You set these by hand: the watcher asks before moving them.' : 'Moved by the story in steps of at most 15.') + ` <a href="#" data-wfeelclear="${esc(a)}|${esc(b)}">clear</a>` : 'Not set yet: drag a slider or let the story watcher set them.'}</small>
+      <div><b>Knows about ${esc(nm(b))}:</b>${kn.length ? `<ul>${kn.map((k, i) => `<li>${esc(typeof k === 'string' ? k : (k && k.text) || '')}${(k && k.with || []).length ? ` <small>(also known to ${esc(k.with.map(nm).join(', '))})</small>` : ' <small>(only them)</small>'}${k && k.day ? ` <small>· Day ${esc(k.day)}</small>` : ''} <a href="#" data-wknowdel="${esc(a)}|${esc(b)}|${i}" title="Remove">✕</a></li>`).join('')}</ul>` : ' <small class="phx-dim">Nothing recorded yet.</small>'}
         <div class="phx-row"><input class="text_pole" data-wknowtext placeholder="Add something ${esc(nm(a))} knows about ${esc(nm(b))}"><input class="text_pole" data-wknowwith placeholder="Also known by (optional, comma)" style="max-width:14em"><button class="menu_button phx-mini" data-wknowadd="${esc(a)}|${esc(b)}">＋</button></div></div>
       ${ls ? `<div><small>Last together: ${ls.day ? 'Day ' + esc(ls.day) : ''}${ls.place ? ' at ' + esc(ls.place) : ''}</small></div>` : ''}
       ${hist.length ? `<div><small>History: ${hist.map(h => `${h.prev ? esc(h.prev) + ' → ' : ''}${esc(h.type)}${h.day ? ' (Day ' + esc(h.day) + ')' : ''}`).join(' · ')}</small></div>` : ''}

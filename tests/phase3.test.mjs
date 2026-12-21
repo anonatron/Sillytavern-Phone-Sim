@@ -1016,7 +1016,11 @@ test('12. ui-arcs smoke/XSS/hideFromMe, ui-assist PRIVATE_FIELD, and GENERATION_
             IDX.state.memory.mem = m;
             IDX.state.memory.save = () => {};
         }
-        assert.ok(settingsHost.children[0] && settingsHost.children[0].innerHTML.includes('data-ui="offdayrun"'), 'expected offdayrun button in settings UI');
+        const drawerHtml = settingsHost.children[0] ? settingsHost.children[0].innerHTML : '';
+        assert.ok(drawerHtml.includes('data-ui="manage"'), 'expected Studio launcher in thin drawer');
+        assert.ok(!drawerHtml.includes('data-ui="offdayrun"'), 'expected offdayrun moved out of thin drawer');
+        const { automationsSettingsHtml } = await import('../src/ui-settings.js');
+        assert.ok(automationsSettingsHtml(IDX.S(), IDX.api).includes('data-ui="offdayrun"'), 'expected offdayrun button in Studio Automations panel');
     }
     assert.ok(events.has('generation_stopped'), 'expected GENERATION_STOPPED listener registered');
     await IDX.onBeforeGenerate('normal');
