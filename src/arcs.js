@@ -1440,28 +1440,53 @@ export function buildStoryTimeline(m, opts = {}) {
         }
     }
 
-    // 7. Trigger-armed visual-narrative photos (Phase 4C slot, shared TRIGGER_TYPES contract)
+    // 7. Trigger-armed visual-narrative photos (shared TRIGGER_TYPES contract)
     for (const ph of Array.isArray(armedPhotos) ? armedPhotos : []) {
         if (!ph || typeof ph !== 'object') continue;
         if (ph.revealState === 'released' && !includeDisabled) continue;
+        if (ph.triggerFired && ph.triggerOnce !== false && !includeDisabled) continue;
         const label = String(ph.title || ph.desc || ph.id || 'Armed photo').slice(0, 80);
+        const stageNum = Number.isInteger(ph.stage) && ph.stage >= 0 ? ph.stage : null;
+        const evIds = Array.isArray(ph.eventIds) ? ph.eventIds.filter(Boolean).map(String) : [];
+        const arc = ph.arcId && Array.isArray(m.quests) ? m.quests.find(q => q && q.id === ph.arcId) : null;
+        const arcStage = arc && Array.isArray(arc.stages)
+            ? (ph.stageId ? arc.stages.find(s => s && s.id === ph.stageId) : (stageNum != null ? arc.stages[stageNum] : null))
+            : null;
+        // ph.stage is 0-based (matching arc.stages[stageNum] and q.stage); display 1-based like Beat i + 1.
+        const arcLabel = ph.arcName || (arc ? arc.name : ph.arcId);
+        const arcSub = ph.arcId ? `${arcLabel}${stageNum != null ? ` · stage ${stageNum + 1}` : ''}` : '';
         const mk = (suffix, extraSub) => ({
-            layer: 'photo', k: 'photo', icon: '🖼', refKey: `ph:${ph.id || label}:${suffix}`,
+            layer: 'photo', k: 'photo', icon: '🖼', refKey: `ph:${ph.assetId || ph.id || label}:${suffix}`,
             title: label, t: `🖼 ${label}`,
-            sub: [ph.triggerAction || 'armed', extraSub, ph.revealState || ''].filter(Boolean).join(' · '),
-            status: ph.revealState || 'armed', photoId: ph.id || '', arcId: ph.arcId || '', stageId: ph.stageId || '',
+            sub: [ph.triggerAction || 'armed', extraSub, arcSub, ph.revealState || ''].filter(Boolean).join(' · '),
+            status: ph.triggerFired ? 'fired' : (ph.revealState || 'armed'),
+            photoId: ph.id || '', assetId: ph.assetId || '',
+            arcId: ph.arcId || '', stage: stageNum, stageId: ph.stageId || (arcStage && arcStage.id) || '',
+            eventIds: evIds,
         });
+        let hasDateSpec = false;
         const d0 = posIntOrNull(ph.day ?? ph.notBefore);
-        if (d0 != null) placeItem(d0, mk('day', `from Day ${d0}`), { allowPast: false });
-        if (ph.date) placeBySpec(ph.date, mk('date', `on ${ph.date}`), { allowPast: false });
-        for (const tr of Array.isArray(ph.triggers) ? ph.triggers : []) {
-            if (!tr) continue;
-            if (tr.type === 'date' && tr.when) placeBySpec(tr.when, mk(tr.id || tr.when, `on ${tr.when}`), { allowPast: false });
+        if (d0 != null) { hasDateSpec = true; placeItem(d0, mk('day', `from Day ${d0}`), { allowPast: false }); }
+        if (ph.date) { hasDateSpec = true; placeBySpec(ph.date, mk('date', `on ${ph.date}`), { allowPast: false }); }
+        const trs = Array.isArray(ph.triggers) ? ph.triggers.filter(Boolean) : [];
+        for (const tr of trs) {
+            if (tr.type === 'date' && tr.when) { hasDateSpec = true; placeBySpec(tr.when, mk(tr.id || tr.when, `on ${tr.when}`), { allowPast: false }); }
             else if (tr.type === 'storyDay' && posIntOrNull(tr.n) != null) {
+                hasDateSpec = true;
                 const n = posIntOrNull(tr.n);
                 const opText = tr.op === 'eq' ? `on Day ${n}` : tr.op === 'lte' ? `until Day ${n}` : `from Day ${n}`;
                 placeItem(n, mk(tr.id || (tr.op + n), opText), { allowPast: false });
             }
+        }
+        if (!hasDateSpec && arcStage) {
+            const std = posIntOrNull(arcStage.targetDay);
+            if (std != null) { hasDateSpec = true; placeItem(std, mk('arc', `beat Day ${std}`), { allowPast: false }); }
+            else if (arcStage.targetDate) { hasDateSpec = true; placeBySpec(arcStage.targetDate, mk('arc', `beat ${arcStage.targetDate}`), { allowPast: false }); }
+        }
+        if (!hasDateSpec && includeUnscheduled && trs.length) {
+            const condSummary = trs.map(t => t.type).slice(0, 3).join(ph.triggerMatch === 'any' ? ' or ' : ' + ');
+            unscheduled.push(mk('cond', condSummary));
+            counts.photo = (counts.photo || 0) + 1;
         }
     }
 

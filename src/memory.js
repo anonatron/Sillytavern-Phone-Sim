@@ -1,21 +1,26 @@
 // Phone memory: one JSON file per SillyTavern chat, saved in the user's data folder (user/files/phonesim-*.json).
 // It keeps every phone screen ever generated, each detected character's phone (profile, apps, app content, app state),
 // group chats, continuity notes and the phone actions the narrator has not heard about yet.
-import { hash32, slug, liftPhoto } from './engine.js';
+import { slug, liftPhoto } from './engine.js';
 import { secretOwner, isSecretName, containsSecretName, scrubAliases, revealedNames } from './names.js';
 const hasSecretName = (c, v) => isSecretName(c, v) || !!containsSecretName(c, v);
-const UNSAFE_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-/** Recursively strip prototype-pollution own keys from parsed JSON objects in place. */
-export function sanitizeJsonObject(o, seen = new WeakSet()) {
-    if (!o || typeof o !== 'object' || seen.has(o)) return o;
-    seen.add(o);
-    if (Array.isArray(o)) { for (const v of o) sanitizeJsonObject(v, seen); return o; }
-    for (const k of Object.keys(o)) {
-        if (UNSAFE_JSON_KEYS.has(k)) delete o[k];
-        else sanitizeJsonObject(o[k], seen);
-    }
-    return o;
-}
+import {
+    APPS_SCHEMA, sanitizeJsonObject, chatFiles, legacyMemoryFile,
+    splitMemoryApps, mergeMemoryApps, isValidAppsDoc,
+    isMeaningfulMemory, buildBackupSnapshotAsync, verifyBackupSnapshot,
+    isCharUid, ensureCastUids, usedCharUids, freshCharUid,
+    normalizePhotoState, normalizePhotoSuggestions, rewritePhotoStateChar, prunePhotoStateChar,
+} from './asset-manifest.js';
+import { writeJsonText, readJsonDetailed, isSafeAssetFileName, sha256TextAsync } from './vault.js';
+export { sanitizeJsonObject };
+const BACKUP_MIN_INTERVAL_MS = 5 * 60 * 1000;
+const BACKUP_EVERY_N_SAVES = 10;
+const MEMORY_FILE_RE = /^phonesim[_-].*\.json$/;
+const newSaveState = (metaRef = null) => ({
+    lastAppsSig: null, hadAppsFile: false,
+    lastBackupAt: 0, lastBackupSave: 0, lastBackupSig: '',
+    saveCount: 0, pointerSynced: false, metaRef,
+});
 const feedKey = it => { const o = it && typeof it === 'object' ? it : { title: it }; const t = String(o.title || o.text || o.q || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); return t ? (o.community ? slug(o.community) + '|' : '') + t.slice(0, 80) : ''; };
 import { normalizeProfile, REL_REVERSE, mirrorRel, kindOf } from './profiles.js';
 import { newRule } from './rules.js';
@@ -68,45 +73,50 @@ export function emptyMemory(chatId) {
         inventory: {},      // charId -> [{ name, n, emoji, from, at, day }] (shop orders)
         ruleLog: [],    // [{ at, turn, from, to:[ids], channels, summary, recordKeys }]
         deferred: [],   // persistent budget-deferred background AI jobs (see budget.js)
+        photoState: {}, // assetId|key|id -> per-chat { revealState, holders, never, offeredToAi, triggerFired, triggerFiredAt, viewedBy, onViewedBy, onViewedFired }
+        photoSuggestions: [], // suggest-in-inbox photo trigger items awaiting author review
     };
 }
 
+export const legacyFileNameFor = legacyMemoryFile;
 export function fileNameFor(chatId) {
-    const base = String(chatId || 'nochat').replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/_+/g, '_').slice(0, 80);
-    return `phonesim-${base}-${hash32(chatId)}.json`;
-}
-
-function toBase64(str) {
-    const bytes = new TextEncoder().encode(str); let bin = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    return btoa(bin);
+    return chatFiles(chatId).memory;
 }
 
 export class MemoryLoadError extends Error {
-    constructor(message, { status = 0, cause = null } = {}) { super(message); this.name = 'MemoryLoadError'; this.status = status; this.cause = cause; }
+    constructor(message, { status = 0, cause = null, corrupt = false } = {}) { super(message); this.name = 'MemoryLoadError'; this.status = status; this.cause = cause; this.corrupt = !!corrupt; }
 }
 
-export async function loadMemoryFile(name) {
+export async function loadMemoryFile(name, { expectedChatId = '' } = {}) {
+    if (!isSafeAssetFileName(name) || !MEMORY_FILE_RE.test(name)) {
+        throw new MemoryLoadError(`Refused invalid memory file name: ${String(name || '').slice(0, 120)}`, { status: 0 });
+    }
     let r;
     try {
         r = await fetch(`/user/files/${encodeURIComponent(name)}?t=${Date.now()}`, { cache: 'no-store', headers: ctx().getRequestHeaders() });
     } catch (e) {
         throw new MemoryLoadError(`Network error reading ${name}: ${e.message || e}`, { cause: e });
     }
+    if (!r) throw new MemoryLoadError(`No response reading ${name}`, { status: 0 });
     if (r.status === 404) return null;
     if (!r.ok) throw new MemoryLoadError(`Server returned ${r.status} reading ${name}`, { status: r.status });
     let j;
-    try { j = await r.json(); } catch (e) { throw new MemoryLoadError(`Invalid JSON in ${name}: ${e.message || e}`, { cause: e }); }
-    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new MemoryLoadError(`Unexpected data in ${name}`);
+    try { j = await r.json(); } catch (e) { throw new MemoryLoadError(`Invalid JSON in ${name}: ${e.message || e}`, { status: r.status || 200, cause: e, corrupt: true }); }
+    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new MemoryLoadError(`Unexpected data in ${name}`, { status: r.status || 200, corrupt: true });
+    if (j.schema === 'phonesim-backup/v1' && Object.prototype.hasOwnProperty.call(j, 'checksum') && Object.prototype.hasOwnProperty.call(j, 'memory')) {
+        const vr = verifyBackupSnapshot(j, expectedChatId);
+        if (!vr.ok) throw new MemoryLoadError(`Checksum failed in ${name}: ${vr.error}`, { status: r.status || 200, corrupt: true });
+        return vr.apps ? mergeMemoryApps(vr.memory, vr.apps) : vr.memory;
+    }
     return j;
 }
 
 async function uploadMemoryJson(name, jsonStr) {
-    const r = await fetch('/api/files/upload', {
-        method: 'POST', headers: ctx().getRequestHeaders(),
-        body: JSON.stringify({ name, data: toBase64(jsonStr) }),
-    });
-    if (!r.ok) throw new Error('Saving phone memory failed: ' + r.status + ' ' + (await r.text().catch(() => '')));
+    try {
+        await writeJsonText(name, jsonStr);
+    } catch (e) {
+        throw new Error('Saving phone memory failed: ' + (e && e.message ? e.message : e));
+    }
 }
 
 export async function saveMemoryFile(name, mem) {
@@ -531,52 +541,55 @@ export function rewriteCharId(m, oldId, newId, { merge = false, keepHadRel = nul
     if (Array.isArray(m.notDupes)) m.notDupes = [...new Set(m.notDupes.map(swPair))].filter(k => k.includes('+'));
     if (Array.isArray(m.blocked)) m.blocked = swArr(m.blocked);
     if (m.groupBeat) { if (m.groupBeat.lastKey) m.groupBeat.lastKey = swCkey(m.groupBeat.lastKey); swMap(m.groupBeat.seen, swCkey); }
+    rewritePhotoStateChar(m, oldId, newId);
 }
 
 /** Memory for the active chat. Handles renamed/branched chats by forking the file the metadata points to. */
 export class PhoneMemory {
-    constructor() { this.mem = null; this.chatId = null; this.file = null; this.loadError = null; this._t = null; this._saving = Promise.resolve(); this._openEpoch = 0; this.listeners = new Set(); this.sharedFeeds = new Set(['news', 'forum']); }
+    constructor() {
+        this.mem = null; this.chatId = null; this.file = null; this.files = null; this.loadError = null;
+        this.recoveredFromBackup = false; this.recoveryInfo = null; this.loadedFromLegacy = false;
+        this._t = null; this._saving = Promise.resolve(); this._openEpoch = 0;
+        this._saveState = newSaveState();
+        this.listeners = new Set(); this.sharedFeeds = new Set(['news', 'forum']);
+    }
 
-    async open() {
-        const epoch = ++this._openEpoch;
-        const c = ctx();
-        const chatId = c.getCurrentChatId ? c.getCurrentChatId() : c.chatId;
-        const flushing = this.flush();
-        this.mem = null; this.file = null; this.loadError = null; this.chatId = chatId || null;
-        await flushing;
-        if (epoch !== this._openEpoch) return null;
-        if (!chatId) return null;
-        const meta = c.chatMetadata || {};
-        const pointer = meta.phonesim || {};
-        const file = fileNameFor(chatId);
-        let mem = null;
+    _writeChatPointer(pointerObj, metaRef = null) {
         try {
-            mem = await loadMemoryFile(file);
-            if (epoch !== this._openEpoch) return null;
-            if (!mem && pointer.file && pointer.file !== file) { // branch or rename: start from the parent's memory
-                const parent = await loadMemoryFile(pointer.file);
-                if (epoch !== this._openEpoch) return null;
-                if (parent != null) {
-                    if (typeof parent !== 'object' || Array.isArray(parent)) throw new MemoryLoadError(`Invalid JSON root in ${pointer.file}`);
-                    const prevId = parent.chatId;
-                    mem = parent; mem.forkedFrom = pointer.file;
-                    mem.ancestorChatIds = [...new Set([...(Array.isArray(parent.ancestorChatIds) ? parent.ancestorChatIds : []), ...(prevId && prevId !== chatId ? [prevId] : [])])];
-                    mem.chatId = chatId;
-                }
-            }
-            if (mem != null && (typeof mem !== 'object' || Array.isArray(mem))) throw new MemoryLoadError(`Invalid JSON root in ${file}`);
-        } catch (err) {
-            if (epoch !== this._openEpoch) return null;
-            this.loadError = err; this.mem = null; this.file = null;
-            console.error('[Phone Sim] Could not load memory (leaving file untouched):', err);
-            try { toastr.error(`Could not read ${file} (${err.message}). Your saved file was NOT overwritten; reload or check the server.`, 'Phone Sim', { timeOut: 12000 }); } catch (e) { /* no toastr */ }
-            return null;
-        }
+            const c = ctx();
+            if (metaRef && c.chatMetadata !== metaRef) return false;
+            if (typeof c.updateChatMetadata === 'function') c.updateChatMetadata({ phonesim: pointerObj }, false);
+            else if (c.chatMetadata && typeof c.chatMetadata === 'object') c.chatMetadata.phonesim = pointerObj;
+            if (typeof c.saveMetadataDebounced === 'function') c.saveMetadataDebounced();
+            return true;
+        } catch (e) { return false; /* older ST */ }
+    }
+
+    async inspectBackup(chatIdArg = null) {
+        const cid = chatIdArg || this.chatId || '';
+        if (!cid) return { exists: false, valid: false, at: 0, v: 0, chatId: '', checksum: '', error: 'No active chat.', file: '' };
+        const file = chatFiles(cid).backup;
+        const r = await readJsonDetailed(file);
+        if (r.status === 404) return { exists: false, valid: false, at: 0, v: 0, chatId: cid, checksum: '', error: '', file };
+        if (!r.ok) return { exists: true, valid: false, at: 0, v: 0, chatId: cid, checksum: '', error: r.error || 'Unreadable backup.', file };
+        const vr = verifyBackupSnapshot(r.data, cid);
+        return { exists: true, valid: vr.ok, at: vr.at || 0, v: vr.v || 0, chatId: cid, checksum: vr.checksum || '', error: vr.error || '', file };
+    }
+
+    async _loadVerifiedBackup(backupFile, chatId) {
+        const r = await readJsonDetailed(backupFile);
+        if (!r.ok || !r.data) return { ok: false, error: r.error || 'Backup missing.' };
+        return verifyBackupSnapshot(r.data, chatId);
+    }
+
+    _hydrateMemory(rawMem, chatId) {
+        let mem = rawMem;
         if (!mem) mem = emptyMemory(chatId);
         else sanitizeJsonObject(mem);
         const relV0 = (mem && mem.relV) || 0;
         const notifV0 = (mem && mem.notifV) || 0;
         mem = Object.assign(emptyMemory(chatId), mem);
+        delete mem.appsSplit;
         if (Array.isArray(mem.pending) && mem.pending.length) { // v1 -> v2
             mem.pending.forEach(p => mem.queue.push(makeQueueItem({ text: p.text, at: p.at, kind: 'legacy' })));
             mem.pending = [];
@@ -594,42 +607,388 @@ export class PhoneMemory {
         if ((mem.relV || 0) < 3) { for (const c of Object.values(mem.cast || {})) { for (const [o, t] of Object.entries(c.rel || {})) if (Object.hasOwn(REL_REVERSE, t)) c.rel[o] = REL_REVERSE[t]; for (const v of Object.values(c.netRel || {})) if (v && Object.hasOwn(REL_REVERSE, v.type)) v.type = REL_REVERSE[v.type]; } mem.relV = 3; }
         mem.clock = Object.assign({ day: null, time: null, date: null, updated: null }, mem.clock || {});
         Object.values(mem.cast || {}).forEach(normalizeProfile);
+        ensureCastUids(mem);
         mem.rules = (mem.rules || []).map(r => newRule(r));
         mem.quests = (Array.isArray(mem.quests) ? mem.quests : []).map(q => normalizeArc(q));
         if (Array.isArray(mem.threads)) mem.threads = mem.threads.map(t => normalizeThread(t));
         mem.appHistory = normalizeAppHistory(mem.appHistory);
         mem.appActivity = normalizeAppActivity(mem.appActivity);
         mem.appFlags = normalizeAppFlags(mem.appFlags);
+        mem.photoState = normalizePhotoState(mem.photoState, mem);
+        mem.photoSuggestions = normalizePhotoSuggestions(mem.photoSuggestions);
         mem.worldDesign = mem.worldDesign && typeof mem.worldDesign === 'object' && !Array.isArray(mem.worldDesign) ? normalizeWorldDesign(mem.worldDesign) : null;
         migrateNotifications(mem, { forceLegacy: notifV0 < NOTIF_VERSION });
         mem.version = MEMORY_VERSION;
-        this.mem = mem; this.file = file;
+        return mem;
+    }
+
+    async open(chatIdArg = null) {
+        const c = ctx();
+        const chatId = (typeof chatIdArg === 'string' && chatIdArg) ? chatIdArg : (c.getCurrentChatId ? c.getCurrentChatId() : c.chatId);
+        const flushing = this.flush();
+        const epoch = ++this._openEpoch;
+        this.mem = null; this.file = null; this.files = null; this.loadError = null;
+        this.recoveredFromBackup = false; this.recoveryInfo = null; this.loadedFromLegacy = false;
+        const ss = newSaveState();
+        this._saveState = ss;
+        this.chatId = chatId || null;
+        await flushing;
+        if (epoch !== this._openEpoch) return null;
+        if (!chatId) return null;
+        const meta = c.chatMetadata || {};
+        ss.metaRef = c.chatMetadata || null;
+        const pointer = meta.phonesim || {};
+        const files = chatFiles(chatId);
+        const file = files.memory;
+        let mem = null;
+        let canonicalExists = false;
+        let loadedAppsFromOwnFile = false;
+        let recovered = false;
+        let recoveredHadApps = false;
+        let recoveryInfo = null;
+        let recoveredChecksum = '';
+        let fromLegacy = false;
+        const tryRecover = async reason => {
+            const vr = await this._loadVerifiedBackup(files.backup, chatId);
+            if (!vr.ok) return null;
+            const recMem = vr.apps ? mergeMemoryApps(vr.memory, vr.apps) : vr.memory;
+            recovered = true;
+            recoveredHadApps = !!vr.apps;
+            recoveredChecksum = vr.checksum;
+            recoveryInfo = { from: files.backup, at: vr.at, checksum: vr.checksum, reason: String(reason || '') };
+            return recMem;
+        };
+        const recoverAppsFromBackup = async (backupFile, expectedCid, reason) => {
+            if (!backupFile) return null;
+            const vr = await this._loadVerifiedBackup(backupFile, expectedCid);
+            if (epoch !== this._openEpoch) return null;
+            if (!vr.ok || !isValidAppsDoc(vr.apps)) return null;
+            return { apps: vr.apps, at: vr.at, checksum: vr.checksum, reason };
+        };
+        try {
+            try {
+                mem = await loadMemoryFile(file, { expectedChatId: chatId });
+                if (mem) canonicalExists = true;
+            } catch (err) {
+                if (epoch !== this._openEpoch) return null;
+                if (err && err.corrupt) {
+                    const rec = await tryRecover(err.message);
+                    if (epoch !== this._openEpoch) return null;
+                    if (!rec) throw err;
+                    mem = rec;
+                } else throw err;
+            }
+            if (epoch !== this._openEpoch) return null;
+            if (mem && !recovered && mem.appsSplit === 1) {
+                let appsDoc = null;
+                try {
+                    appsDoc = await loadMemoryFile(files.apps);
+                    if (appsDoc) loadedAppsFromOwnFile = true;
+                } catch (appsErr) {
+                    if (epoch !== this._openEpoch) return null;
+                    if (!(appsErr && appsErr.corrupt)) throw appsErr;
+                    const rec = await recoverAppsFromBackup(files.backup, chatId, `apps.json: ${appsErr.message}`);
+                    if (epoch !== this._openEpoch) return null;
+                    if (!rec) throw appsErr;
+                    appsDoc = rec.apps; recovered = true; recoveredHadApps = true; recoveredChecksum = rec.checksum;
+                    recoveryInfo = { from: files.backup, at: rec.at, checksum: rec.checksum, reason: rec.reason };
+                }
+                if (epoch !== this._openEpoch) return null;
+                if (appsDoc && !isValidAppsDoc(appsDoc)) {
+                    loadedAppsFromOwnFile = false;
+                    if (typeof appsDoc.schema === 'string' && appsDoc.schema !== APPS_SCHEMA) {
+                        throw new MemoryLoadError(`Unsupported apps schema "${appsDoc.schema}" in ${files.apps}`, { status: 200, corrupt: false });
+                    }
+                    const rec = await recoverAppsFromBackup(files.backup, chatId, 'apps.json invalid schema');
+                    if (epoch !== this._openEpoch) return null;
+                    if (!rec) throw new MemoryLoadError(`Invalid apps schema in ${files.apps}`, { status: 200, corrupt: true });
+                    appsDoc = rec.apps; recovered = true; recoveredHadApps = true; recoveredChecksum = rec.checksum;
+                    recoveryInfo = { from: files.backup, at: rec.at, checksum: rec.checksum, reason: rec.reason };
+                }
+                if (!appsDoc) {
+                    const rec = await recoverAppsFromBackup(files.backup, chatId, 'apps.json missing');
+                    if (epoch !== this._openEpoch) return null;
+                    if (!rec) throw new MemoryLoadError(`Missing split apps file ${files.apps} (no verified backup available).`, { status: 404, corrupt: true });
+                    appsDoc = rec.apps; recovered = true; recoveredHadApps = true; recoveredChecksum = rec.checksum;
+                    recoveryInfo = { from: files.backup, at: rec.at, checksum: rec.checksum, reason: rec.reason };
+                }
+                mergeMemoryApps(mem, appsDoc);
+            }
+            if (!mem) {
+                try {
+                    mem = await loadMemoryFile(files.legacyMemory, { expectedChatId: chatId });
+                    if (mem) fromLegacy = true;
+                } catch (err) {
+                    if (epoch !== this._openEpoch) return null;
+                    if (err && err.corrupt) {
+                        const rec = await tryRecover(err.message);
+                        if (epoch !== this._openEpoch) return null;
+                        if (!rec) throw err;
+                        mem = rec;
+                    } else throw err;
+                }
+            }
+            if (epoch !== this._openEpoch) return null;
+            const ptrFile = (typeof pointer.file === 'string' && pointer.file && pointer.file !== file && pointer.file !== files.legacyMemory) ? pointer.file : '';
+            const ptrLegacy = (typeof pointer.legacyFile === 'string' && pointer.legacyFile && pointer.legacyFile !== file && pointer.legacyFile !== files.legacyMemory && pointer.legacyFile !== ptrFile) ? pointer.legacyFile : '';
+            if (!mem && (ptrFile || ptrLegacy)) { // branch or rename: start from the parent's memory
+                let usedParent = ptrFile;
+                let parent = ptrFile ? await loadMemoryFile(ptrFile) : null;
+                if (epoch !== this._openEpoch) return null;
+                if (parent == null && ptrLegacy) {
+                    usedParent = ptrLegacy;
+                    parent = await loadMemoryFile(ptrLegacy);
+                    if (epoch !== this._openEpoch) return null;
+                }
+                if (parent != null) {
+                    if (typeof parent !== 'object' || Array.isArray(parent)) throw new MemoryLoadError(`Invalid JSON root in ${usedParent}`, { corrupt: true });
+                    if (parent.appsSplit === 1) {
+                        const parentAppsFile = (typeof pointer.appsFile === 'string' && pointer.appsFile)
+                            || (/__memory\.json$/.test(usedParent) ? usedParent.replace(/__memory\.json$/, '__apps.json') : '');
+                        const parentBackupFile = /__memory\.json$/.test(usedParent) ? usedParent.replace(/__memory\.json$/, '__backup.json') : '';
+                        const parentCid = String(parent.chatId || '');
+                        let parentApps = null;
+                        if (parentAppsFile) {
+                            try {
+                                parentApps = await loadMemoryFile(parentAppsFile);
+                            } catch (appsErr) {
+                                if (epoch !== this._openEpoch) return null;
+                                if (!(appsErr && appsErr.corrupt)) throw appsErr;
+                                const rec = await recoverAppsFromBackup(parentBackupFile, parentCid, `parent apps.json: ${appsErr.message}`);
+                                if (epoch !== this._openEpoch) return null;
+                                if (!rec) throw appsErr;
+                                parentApps = rec.apps;
+                            }
+                            if (epoch !== this._openEpoch) return null;
+                        }
+                        if (parentApps && !isValidAppsDoc(parentApps)) {
+                            if (typeof parentApps.schema === 'string' && parentApps.schema !== APPS_SCHEMA) {
+                                throw new MemoryLoadError(`Unsupported apps schema "${parentApps.schema}" in ${parentAppsFile}`, { status: 200, corrupt: false });
+                            }
+                            parentApps = null;
+                        }
+                        if (!parentApps && parentBackupFile) {
+                            const rec = await recoverAppsFromBackup(parentBackupFile, parentCid, 'parent apps.json missing');
+                            if (epoch !== this._openEpoch) return null;
+                            if (rec) parentApps = rec.apps;
+                        }
+                        if (!isValidAppsDoc(parentApps)) {
+                            throw new MemoryLoadError(`Missing or invalid parent split apps file ${parentAppsFile || '(none)'}.`, { status: 404, corrupt: true });
+                        }
+                        mergeMemoryApps(parent, parentApps);
+                    }
+                    const prevId = parent.chatId;
+                    mem = parent; mem.forkedFrom = usedParent;
+                    mem.ancestorChatIds = [...new Set([...(Array.isArray(parent.ancestorChatIds) ? parent.ancestorChatIds : []), ...(prevId && prevId !== chatId ? [prevId] : [])])];
+                    mem.chatId = chatId;
+                }
+            }
+            if (mem != null && (typeof mem !== 'object' || Array.isArray(mem))) throw new MemoryLoadError(`Invalid JSON root in ${file}`, { corrupt: true });
+        } catch (err) {
+            if (epoch !== this._openEpoch) return null;
+            this.loadError = err; this.mem = null; this.file = null; this.files = null;
+            this.recoveredFromBackup = false; this.recoveryInfo = null;
+            console.error('[Phone Sim] Could not load memory (leaving file untouched):', err);
+            try { toastr.error(`Could not read ${file} (${err.message}). Your saved file was NOT overwritten; reload or check the server.`, 'Phone Sim', { timeOut: 12000, escapeHtml: true }); } catch (e) { /* no toastr */ }
+            return null;
+        }
+        mem = this._hydrateMemory(mem, chatId);
+        let initialAppsSig = null;
+        if (loadedAppsFromOwnFile && !recovered) {
+            const sp = splitMemoryApps(mem, { computeSig: false });
+            initialAppsSig = sp.hasApps ? await sha256TextAsync(sp.appsJson) : '';
+            if (epoch !== this._openEpoch) return null;
+        }
+        this.mem = mem; this.file = file; this.files = files;
+        this.recoveredFromBackup = recovered; this.recoveryInfo = recoveryInfo; this.loadedFromLegacy = fromLegacy;
+        if (loadedAppsFromOwnFile && !recovered) {
+            ss.lastAppsSig = initialAppsSig;
+            ss.hadAppsFile = true;
+        } else if (recoveredHadApps) {
+            ss.hadAppsFile = true;
+        }
+        if (recoveredChecksum) {
+            ss.lastBackupSig = recoveredChecksum;
+            ss.lastBackupAt = Date.now();
+            ss.lastBackupSave = ss.saveCount;
+        }
+        if (recovered) {
+            try { toastr.warning(`Recovered phone memory from verified backup (${files.backup}). Review and save to repair the primary file.`, 'Phone Sim', { timeOut: 12000, escapeHtml: true }); } catch (e) { /* no toastr */ }
+        }
         // network group chats follow both sides: group members tick the network, network ticks fill the group
         mem.groups = mem.groups || [];
         for (const n of mem.networks || []) { this.netGroups(n); if (!n.noGroup && n.groups.length) this.networkToGroup(n.id); }
         const wasForked = !!mem.forkedFrom;
         if (wasForked) delete mem.forkedFrom;
-        if (pointer.file !== file) { try { c.updateChatMetadata({ phonesim: { file } }, false); c.saveMetadataDebounced(); } catch (e) { /* older ST */ } }
+        if (canonicalExists && !recovered) {
+            if (pointer.file !== file) this._writeChatPointer({ file, appsFile: files.apps }, ss.metaRef);
+            ss.pointerSynced = true;
+        } else if (fromLegacy) {
+            // Keep metadata pointing at the existing legacy file until canonical memory.json is written.
+            if (pointer.file !== files.legacyMemory || pointer.legacyFile !== files.legacyMemory) {
+                this._writeChatPointer({ file: files.legacyMemory, legacyFile: files.legacyMemory, appsFile: files.apps }, ss.metaRef);
+            }
+            ss.pointerSynced = false;
+        } else {
+            ss.pointerSynced = false;
+        }
         if (wasForked) this.save();
         return mem;
     }
 
-    _enqueueSave(file, mem) {
-        if (!file || !mem) return this._saving;
-        mem.updated = Date.now();
-        const payload = JSON.stringify(mem);
-        this._saving = (this._saving || Promise.resolve()).catch(() => {}).then(() => uploadMemoryJson(file, payload)).catch(e => {
-            console.error('[Phone Sim]', e);
-            try { toastr.error(String(e.message || e), 'Phone Sim'); } catch (x) { /* no toastr */ }
-        });
-        return this._saving;
+    /** Explicitly restore the active chat's memory from its checksum-verified rolling backup. */
+    async recoverFromBackup(chatIdArg = null, { save = false, isAlive = null } = {}) {
+        const c = ctx();
+        const openId = this.chatId || (this.mem && this.mem.chatId) || '';
+        const reqId = (typeof chatIdArg === 'string' && chatIdArg) ? chatIdArg : '';
+        if (reqId && openId && reqId !== openId) {
+            return { ok: false, error: 'Refused: cannot recover a different chat while another chat is open.' };
+        }
+        const chatId = reqId || openId || (c.getCurrentChatId ? c.getCurrentChatId() : c.chatId);
+        if (!chatId) return { ok: false, error: 'No active chat.' };
+        const prevHadApps = !!(this._saveState && this._saveState.hadAppsFile);
+        const hadPendingTimer = !!this._t;
+        if (this._t) { clearTimeout(this._t); this._t = null; }
+        const epoch = ++this._openEpoch;
+        const alive = () => epoch === this._openEpoch && (typeof isAlive !== 'function' || isAlive());
+        const files = chatFiles(chatId);
+        const vr = await this._loadVerifiedBackup(files.backup, chatId);
+        if (!alive()) return { ok: false, aborted: true, error: 'Chat changed.' };
+        if (!vr.ok) {
+            if (hadPendingTimer && this.mem && this.file && !this.loadError) this.save();
+            return { ok: false, error: vr.error || 'Backup verification failed.' };
+        }
+        if (this._t) { clearTimeout(this._t); this._t = null; }
+        const raw = vr.apps ? mergeMemoryApps(vr.memory, vr.apps) : vr.memory;
+        const mem = this._hydrateMemory(raw, chatId);
+        const ss = newSaveState(c.chatMetadata || null);
+        ss.lastAppsSig = null;
+        ss.hadAppsFile = prevHadApps || !!vr.apps;
+        ss.lastBackupSig = vr.checksum;
+        ss.lastBackupAt = Date.now();
+        ss.lastBackupSave = ss.saveCount;
+        this._saveState = ss;
+        this.chatId = chatId; this.mem = mem; this.file = files.memory; this.files = files;
+        this.loadError = null; this.recoveredFromBackup = true; this.loadedFromLegacy = false;
+        this.recoveryInfo = { from: files.backup, at: vr.at, checksum: vr.checksum, reason: 'manual' };
+        mem.groups = mem.groups || [];
+        for (const n of mem.networks || []) { this.netGroups(n); if (!n.noGroup && n.groups.length) this.networkToGroup(n.id); }
+        if (save) {
+            try {
+                await this.save(true, { throwOnError: true });
+            } catch (e) {
+                if (!alive()) return { ok: false, aborted: true, error: 'Chat changed.' };
+                return { ok: false, saved: false, restoredInMemory: true, error: String((e && e.message) || e), at: vr.at, checksum: vr.checksum, file: files.backup, mem };
+            }
+            if (!alive()) return { ok: false, aborted: true, error: 'Chat changed.' };
+        } else {
+            this.listeners.forEach(fn => { try { fn(); } catch (e) { /* ignore */ } });
+        }
+        return { ok: true, saved: !!save, at: vr.at, checksum: vr.checksum, file: files.backup, mem };
     }
-    save(now) {
-        if (!this.mem || !this.file || this.loadError) return;
+
+    /** Force a checksum-verified rolling backup of the current in-memory chat (never writes empty/corrupt data). */
+    writeBackup() {
+        const mem = this.mem;
+        if (!mem || this.loadError) return Promise.resolve({ ok: false, skipped: 'no-memory' });
+        const chatId = this.chatId || mem.chatId || '';
+        const files = this.files || (chatId ? chatFiles(chatId) : null);
+        if (!files || !isMeaningfulMemory(mem)) return Promise.resolve({ ok: false, skipped: 'empty' });
+        const sp = splitMemoryApps(mem, { computeSig: false });
+        const memoryJson = JSON.stringify(sp.slim);
+        const appsJson = sp.hasApps ? sp.appsJson : '';
+        const ss = this._saveState;
+        const at = Date.now();
+        const job = (this._saving || Promise.resolve()).catch(() => {}).then(async () => {
+            const snap = await buildBackupSnapshotAsync({ chatId, memoryJson, appsJson, v: MEMORY_VERSION, at });
+            await uploadMemoryJson(files.backup, JSON.stringify(snap));
+            ss.lastBackupAt = Date.now();
+            ss.lastBackupSave = ss.saveCount;
+            ss.lastBackupSig = snap.checksum;
+            return { ok: true, file: files.backup, checksum: snap.checksum, at: snap.at };
+        });
+        this._saving = job.catch(() => {});
+        return job;
+    }
+
+    _enqueueSave(file, mem, { forceBackup = false, throwOnError = false } = {}) {
+        if (!file || !mem) return throwOnError ? Promise.reject(new Error('No active memory file to save.')) : this._saving;
+        mem.updated = Date.now();
+        const files = (this.files && this.files.memory === file) ? this.files : null;
+        const wrapJob = job => {
+            const reported = job.catch(e => {
+                console.error('[Phone Sim]', e);
+                try { toastr.error(String(e.message || e), 'Phone Sim', { escapeHtml: true }); } catch (x) { /* no toastr */ }
+                throw e;
+            });
+            this._saving = reported.catch(() => {});
+            return throwOnError ? reported : this._saving;
+        };
+        if (!files) {
+            const payload = JSON.stringify(mem);
+            return wrapJob((this._saving || Promise.resolve()).catch(() => {}).then(() => uploadMemoryJson(file, payload)));
+        }
+        const chatId = this.chatId || mem.chatId || '';
+        const epoch = this._openEpoch;
+        const ss = this._saveState;
+        const sp = splitMemoryApps(mem, { computeSig: false });
+        const memoryJson = JSON.stringify(sp.slim);
+        const meaningful = isMeaningfulMemory(mem);
+        const saveNum = ++ss.saveCount;
+        const now = Date.now();
+        const job = (this._saving || Promise.resolve()).catch(() => {}).then(async () => {
+            const appsSig = sp.hasApps ? await sha256TextAsync(sp.appsJson) : '';
+            if (sp.hasApps) {
+                if (appsSig !== ss.lastAppsSig) {
+                    await uploadMemoryJson(files.apps, sp.appsJson);
+                    ss.lastAppsSig = appsSig;
+                    ss.hadAppsFile = true;
+                }
+                await uploadMemoryJson(files.memory, memoryJson);
+            } else {
+                // Upload slim memory.json (without appsSplit) before clearing apps.json so a failed write never orphans split memory.
+                await uploadMemoryJson(files.memory, memoryJson);
+                if (ss.hadAppsFile && ss.lastAppsSig !== '') {
+                    await uploadMemoryJson(files.apps, sp.appsJson);
+                    ss.lastAppsSig = '';
+                    ss.hadAppsFile = true;
+                }
+            }
+            if (!ss.pointerSynced && epoch === this._openEpoch) {
+                if (this._writeChatPointer({ file: files.memory, appsFile: files.apps }, ss.metaRef)) {
+                    ss.pointerSynced = true;
+                }
+            }
+            const wantBackup = meaningful && (
+                forceBackup
+                || ss.lastBackupAt === 0
+                || (saveNum - ss.lastBackupSave) >= BACKUP_EVERY_N_SAVES
+                || (now - ss.lastBackupAt) >= BACKUP_MIN_INTERVAL_MS
+            );
+            if (wantBackup) {
+                const snap = await buildBackupSnapshotAsync({ chatId, memoryJson, appsJson: sp.hasApps ? sp.appsJson : '', v: MEMORY_VERSION, at: now });
+                if (snap.checksum !== ss.lastBackupSig) {
+                    await uploadMemoryJson(files.backup, JSON.stringify(snap));
+                    ss.lastBackupAt = now;
+                    ss.lastBackupSave = saveNum;
+                    ss.lastBackupSig = snap.checksum;
+                }
+            }
+        });
+        return wrapJob(job);
+    }
+    save(now, opts = null) {
+        const throwOnError = !!(opts && opts.throwOnError);
+        if (!this.mem || !this.file || this.loadError) {
+            return throwOnError ? Promise.reject(this.loadError || new Error('No active memory to save.')) : (this._saving || Promise.resolve());
+        }
         clearTimeout(this._t); this._t = null;
-        const run = () => { this._t = null; this._enqueueSave(this.file, this.mem); };
-        if (now) run(); else this._t = setTimeout(run, 800);
+        const forceBackup = !!(opts && opts.backup);
+        let p;
+        const run = shouldThrow => { this._t = null; return this._enqueueSave(this.file, this.mem, { forceBackup, throwOnError: shouldThrow }); };
+        if (now) p = run(throwOnError); else this._t = setTimeout(() => run(false), 800);
         this.listeners.forEach(fn => { try { fn(); } catch (e) { /* ignore */ } });
+        return p || this._saving;
     }
     flush() {
         if (this._t) { clearTimeout(this._t); this._t = null; if (this.mem && this.file && !this.loadError) this._enqueueSave(this.file, this.mem); }
@@ -680,7 +1039,14 @@ export class PhoneMemory {
                 if (hasOwn(ch.feel, keep)) keepHadFeel.add(`${cid}|${keep}`);
             }
         }
-        const skip = new Set(['id', 'rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory', 'userSet', 'netRel', 'beliefs', 'persona', 'secret', 'mystery', 'memories', 'offscreen', 'aliases', 'networks', 'pending', 'firstSeen', 'source']);
+        const skip = new Set(['id', 'uid', 'mergedUids', 'rel', 'nick', 'num', 'feel', 'knows', 'lastSeen', 'relHistory', 'userSet', 'netRel', 'beliefs', 'persona', 'secret', 'mystery', 'memories', 'offscreen', 'aliases', 'networks', 'pending', 'firstSeen', 'source']);
+        ensureCastUids(m);
+        const keepUid = K.uid;
+        const dropUids = [D.uid, ...(Array.isArray(D.mergedUids) ? D.mergedUids : [])].filter(u => isCharUid(u) && u !== keepUid);
+        if (dropUids.length || (Array.isArray(K.mergedUids) && K.mergedUids.length)) {
+            const merged = [...new Set([...(Array.isArray(K.mergedUids) ? K.mergedUids.filter(u => isCharUid(u) && u !== keepUid) : []), ...dropUids])];
+            if (merged.length) K.mergedUids = merged;
+        }
         for (const [k, v] of Object.entries(D)) { if (skip.has(k)) continue; if ((K[k] == null || K[k] === '') && v != null && v !== '') K[k] = JSON.parse(JSON.stringify(v)); }
         for (const f of ['rel', 'nick', 'num', 'feel', 'lastSeen', 'userSet', 'netRel', 'networks']) if (D[f] || K[f]) K[f] = Object.assign({}, D[f] || {}, K[f] || {});
         if (D.knows) { K.knows = K.knows || {}; for (const [k, list] of Object.entries(D.knows)) K.knows[k] = [...(K.knows[k] || []), ...(list || [])].slice(-20); }
@@ -717,8 +1083,10 @@ export class PhoneMemory {
         const m = this.mem; if (!m || !m.cast[oldId]) return '';
         let id = slug(newId); if (!id) return ''; if (id === oldId) return oldId;
         if (m.cast[id]) { let i = 2; while (m.cast[id + i]) i++; id = id + i; }
-        const c = m.cast[oldId]; delete m.cast[oldId];
-        c.id = id; m.cast[id] = c;
+        const c = m.cast[oldId];
+        const prevUid = isCharUid(c.uid) ? c.uid : freshCharUid(usedCharUids(m, c));
+        delete m.cast[oldId];
+        c.id = id; c.uid = prevUid; m.cast[id] = c;
         rewriteCharId(m, oldId, id, { merge: false });
         c.aliases = (c.aliases || []).filter(a => slug(a) !== oldId);
         scrubAliases(c);
@@ -768,7 +1136,21 @@ export class PhoneMemory {
         }
         if (p.hasPhone != null && !(userOwned && cur.hasPhone != null)) cur.hasPhone = !!p.hasPhone;
         if (cur.hasPhone == null) cur.hasPhone = cur.kind !== 'entity' && cur.kind !== 'mystery';
+        const prevUid = existed && isCharUid(cur.uid) ? cur.uid : '';
         normalizeProfile(cur);
+        const used = usedCharUids(this.mem, cur);
+        if (prevUid) {
+            cur.uid = prevUid;
+        } else if (!isCharUid(cur.uid) || used.has(cur.uid)) {
+            cur.uid = (!existed && isCharUid(p.uid) && !used.has(p.uid)) ? p.uid : freshCharUid(used);
+        }
+        if (Array.isArray(cur.mergedUids)) {
+            const seenM = new Set([cur.uid]);
+            const cleanM = cur.mergedUids.filter(u => isCharUid(u) && !used.has(u) && !seenM.has(u) && (seenM.add(u), true));
+            if (cleanM.length) cur.mergedUids = cleanM; else delete cur.mergedUids;
+        } else if (cur.mergedUids !== undefined) {
+            delete cur.mergedUids;
+        }
         this.mem.cast[id] = cur;
         return cur;
     }
@@ -933,7 +1315,11 @@ export class PhoneMemory {
     }
     deleteChar(id, block) {
         const m = this.mem; if (!m || !id) return;
+        const dropped = m.cast && Object.prototype.hasOwnProperty.call(m.cast, id) ? m.cast[id] : null;
+        const droppedUid = dropped && isCharUid(dropped.uid) ? dropped.uid : '';
+        const droppedMerged = dropped && Array.isArray(dropped.mergedUids) ? dropped.mergedUids.filter(isCharUid) : [];
         delete m.cast[id]; delete m.phones[id]; delete m.minds[id];
+        prunePhotoStateChar(m, id, droppedUid, droppedMerged);
         pruneOrphanAppHistory(m, slug);
         for (const ph of Object.values(m.phones || {})) {
             if (!ph || typeof ph !== 'object' || !ph.lastScreen || typeof ph.lastScreen !== 'object') continue;

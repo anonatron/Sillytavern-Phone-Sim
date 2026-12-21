@@ -5,6 +5,8 @@ import { parseLockedThread } from './epistemic.js';
 import { HINT_LEVELS, defaultMystery } from './profiles.js';
 import { triggersBlock, bindTriggers, triggerOptions } from './ui-triggers.js';
 import { estBadge } from './ui-budget.js';
+import { arcHiddenMysteryIds } from './ui-studio.js';
+import { findMediaItem, isAssetOwnerHidden, hasHiddenSubject, photoAboutIds, hasStorageSpoiler } from './ui-images-meta.js';
 import {
     SEED_KINDS, OBVIOUSNESS, ARC_STATUSES, BEAT_KINDS, STAGE_PHASES, ADVANCE_MODES,
     PLANNED_SEED_SURFACES, TIMELINE_LAYERS, listSeedSurfaces,
@@ -157,6 +159,12 @@ export function renderQuestsTab(host, api, ui = {}) {
         if (ui && typeof ui.openProfile === 'function') ui.openProfile(id);
         else if (typeof api.openManager === 'function') api.openManager(id);
     };
+    const jumpToPhoto = ref => {
+        if (!ref) return;
+        if (ui && typeof ui.openTab === 'function') ui.openTab('images', null, { photo: ref });
+        else if (typeof api.openManager === 'function') api.openManager(null, { tab: 'images', photo: ref });
+    };
+    const photoJumpRefs = new Map();
 
     /* ------------------------------------------------------------ sub-tab: Arcs */
     const renderArcs = () => {
@@ -392,7 +400,36 @@ export function renderQuestsTab(host, api, ui = {}) {
         const [back, ahead] = String(tlState.range || '6:14').split(':').map(n => Number(n) || 0);
         const tl = api.storyTimeline({ back, ahead, includeDisabled: !!tlState.showDisabled, includeUnscheduled: true });
         const active = new Set(tlState.layers || []);
-        const jumpAttr = it => {
+        photoJumpRefs.clear();
+        let photoTokSeq = 0;
+        const REDACTED_PHOTO = '[Hidden — spoiler-safe mystery]';
+        const photoMetaOf = it => {
+            const ref = String(it.assetId || it.photoId || it.key || '');
+            const asset = (it.key && findMediaItem(api, String(it.key)))
+                || (it.assetId && findMediaItem(api, String(it.assetId)))
+                || (it.photoId && findMediaItem(api, String(it.photoId)))
+                || null;
+            const arcId = it.arcId || (asset && asset.arcId) || '';
+            const arc = arcId && Array.isArray(m.quests) ? m.quests.find(q => q && q.id === arcId) : null;
+            const about = [...new Set([...(asset ? photoAboutIds(m, asset) : []), ...(arc ? arcHiddenMysteryIds(m, arc) : [])])];
+            const hid = !!(asset && (isAssetOwnerHidden(m, asset) || hasHiddenSubject(m, asset)));
+            return { ref, about, hid };
+        };
+        const jumpAttr = (it, pm = null) => {
+            if (it.layer === 'photo') {
+                const info = pm || photoMetaOf(it);
+                if (info.ref) {
+                    if (info.hid || info.ref.startsWith('__p') || hasStorageSpoiler(m, info.ref, info.about)) {
+                        let tok = `__p${photoTokSeq++}`;
+                        while (photoJumpRefs.has(tok)) tok = `__p${photoTokSeq++}`;
+                        photoJumpRefs.set(tok, info.ref);
+                        return `photo:${tok}`;
+                    }
+                    photoJumpRefs.set(info.ref, info.ref);
+                    return `photo:${info.ref}`;
+                }
+                return '';
+            }
             if (it.layer === 'beat' && it.arcId) return `arc:${it.arcId}:${it.stageId || ''}`;
             if (it.eventId) {
                 const eid = String(it.eventId);
@@ -407,12 +444,19 @@ export function renderQuestsTab(host, api, ui = {}) {
             return '';
         };
         const itemHtml = (it, prefix = '') => {
-            const jmp = jumpAttr(it);
+            const isPhoto = it.layer === 'photo';
+            const pm = isPhoto ? photoMetaOf(it) : null;
+            const jmp = jumpAttr(it, pm);
+            const rawTitle = it.title || it.t || '';
+            const rawSub = it.sub || '';
+            const title = isPhoto && (pm.hid || hasStorageSpoiler(m, rawTitle, pm.about)) ? REDACTED_PHOTO : rawTitle;
+            const subTxt = isPhoto && rawSub && (pm.hid || hasStorageSpoiler(m, rawSub, pm.about)) ? REDACTED_PHOTO : rawSub;
+            const badge = isPhoto ? ` <span class="phx-badge ${it.status === 'fired' ? 'phx-badge-est' : 'phx-badge-app'}">${esc(it.status || 'armed')}</span>` : '';
             const cls = ['phx-tl-item', `l-${esc(it.layer || 'history')}`, jmp ? 'is-link' : '', it.disabled ? 'is-off' : '', it.status === 'overdue' ? 'is-overdue' : ''].filter(Boolean).join(' ');
             return `<div class="${cls}"${jmp ? ` data-tljump="${esc(jmp)}" title="Click to open"` : ''}>
               ${prefix ? `<small class="phx-dim">${esc(prefix)}</small>` : ''}
-              <span>${esc(it.icon || '')} <b>${esc(it.title || it.t || '')}</b></span>
-              ${it.sub ? `<small class="phx-dim">${esc(it.sub)}</small>` : ''}
+              <span>${esc(it.icon || '')} <b>${esc(title)}</b>${badge}</span>
+              ${subTxt ? `<small class="phx-dim">${esc(subTxt)}</small>` : ''}
             </div>`;
         };
         const dayRows = (tl.days || []).map(d => {
@@ -430,7 +474,8 @@ export function renderQuestsTab(host, api, ui = {}) {
             </div>`;
         }).filter(Boolean).join('');
         const beyond = (tl.beyond || []).filter(it => active.has(it.layer));
-        const unsched = active.has('beat') ? (tl.unscheduled || []) : [];
+        const unsched = (tl.unscheduled || []).filter(it => it && active.has(it.layer || 'beat'));
+        const unschedTitle = unsched.some(it => it.layer === 'photo') ? 'Unscheduled live beats &amp; armed photos' : 'Unscheduled live beats';
         return `
           <div class="phx-row">
             <label>Window <select class="text_pole" data-tl="range">${[['6:14', '−6 / +14 days'], ['6:30', '−6 / +30 days'], ['14:60', '−14 / +60 days']].map(([v, l]) => opt(v, tlState.range, l)).join('')}</select></label>
@@ -440,7 +485,7 @@ export function renderQuestsTab(host, api, ui = {}) {
           <div class="phx-tl-filters">${TIMELINE_LAYERS.map(([k, l]) => `<button type="button" class="menu_button phx-tl-chip ${active.has(k) ? 'is-on' : ''}" data-tllayer="${esc(k)}">${esc(l)} <small>(${esc((tl.counts && tl.counts[k]) || 0)})</small></button>`).join('')}</div>
           <div class="phx-tl-list">${dayRows || '<small class="phx-dim">No days match the current filters.</small>'}</div>
           ${beyond.length ? sec('tl:beyond', `<b>Later (beyond window)</b> <small>(${beyond.length})</small>`, `<div class="phx-tl-items">${beyond.map(it => itemHtml(it, it.day != null ? `Day ${it.day}${it.date ? ' · ' + it.date : ''}` : (it.date || ''))).join('')}</div>`, true) : ''}
-          ${unsched.length ? sec('tl:unsched', `<b>Unscheduled live beats</b> <small>(${unsched.length})</small>`, `<div class="phx-tl-items">${unsched.map(it => itemHtml(it)).join('')}</div>`, false) : ''}
+          ${unsched.length ? sec('tl:unsched', `<b>${unschedTitle}</b> <small>(${unsched.length})</small>`, `<div class="phx-tl-items">${unsched.map(it => itemHtml(it)).join('')}</div>`, false) : ''}
           ${(tl.recurring || []).length ? `<div class="phx-note"><small><b>🔁 Repeating events:</b> ${esc(tl.recurring.join(' · '))}</small></div>` : ''}
           ${tl.note ? `<div class="phx-note"><small>${esc(tl.note)}</small></div>` : ''}
           ${!((tl.counts && tl.counts.photo) > 0) ? '<small class="phx-dim">🖼 Armed photos slot: none scheduled yet. Pictures with a “not before” day or date/storyDay trigger appear here automatically.</small>' : ''}`;
@@ -564,6 +609,7 @@ export function renderQuestsTab(host, api, ui = {}) {
     /* ------------------------------------------------------------ draw & events */
     const draw = () => {
         if (!alive()) return;
+        photoJumpRefs.clear();
         const pendN = m.quests.filter(x => x && x.pendingAdvance && x.pendingAdvance.from === x.stage).length;
         const mystN = Object.values(m.cast || {}).filter(c => c && c.kind === 'mystery').length;
         const tabs = `<div class="phx-cost-tabs">
@@ -620,6 +666,7 @@ export function renderQuestsTab(host, api, ui = {}) {
             else if (raw.startsWith('rule:')) jumpToEvents(raw);
             else if (raw.startsWith('cad:')) jumpToEvents('__cadence');
             else if (raw.startsWith('prof:')) jumpToProfile(raw.slice(5));
+            else if (raw.startsWith('photo:')) { const tok = raw.slice(6); if (photoJumpRefs.has(tok)) jumpToPhoto(photoJumpRefs.get(tok)); }
             return;
         }
 

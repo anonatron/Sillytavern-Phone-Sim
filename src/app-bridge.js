@@ -17,6 +17,7 @@ import { newRule, RULE_ACTIONS, OFTEN_MODES, WEEKDAYS, ruleUsesAi } from './rule
 import { FEELS, FEEL_STEP, applyFeel, openThreads } from './web.js';
 import { toEntry } from './lore.js';
 import { LIB_FOLDER, CHAT_PREFIX, chatFolder, splitKey, isSafeChatId, keyOf } from './vault.js';
+import { resolveAssetOwner, effectiveHolderIds } from './asset-manifest.js';
 import { normalizeThread, threadVisibleTo } from './arcs.js';
 import { isPinned } from './watcher.js';
 
@@ -907,6 +908,10 @@ export function collectAllowedAppImages({
     memImages = null,
     storeItems = null,
     storeRedirects = null,
+    storeAliases = null,
+    photoState = null,
+    renamedIds = null,
+    mergedIds = null,
     storeChatKey = '',
     storeLegacyKey = '',
     mediaReady = true,
@@ -930,11 +935,32 @@ export function collectAllowedAppImages({
     const viewerId = typeof viewer === 'string' ? viewer.trim() : '';
     const gate = typeof pictureGate === 'function' ? pictureGate : (() => ({ ok: false, why: 'no gate' }));
     const castObj = cast && typeof cast === 'object' ? cast : {};
+    const memView = {
+        cast: castObj,
+        photoState: isPlain(photoState) ? photoState : null,
+        renamedIds: isPlain(renamedIds) ? renamedIds : null,
+        mergedIds: isPlain(mergedIds) ? mergedIds : null,
+    };
+    const revAliases = new Map();
+    if (isPlain(storeAliases)) {
+        for (const [alias, target] of Object.entries(storeAliases)) {
+            if (!alias || BAD_KEYS.has(alias) || typeof target !== 'string' || !target || BAD_KEYS.has(target)) continue;
+            let tk = target.trim();
+            const hops = new Set([alias]);
+            for (let i = 0; i < 4 && !hops.has(tk) && !BAD_KEYS.has(tk) && hasOwn(storeAliases, tk) && typeof storeAliases[tk] === 'string' && storeAliases[tk].trim(); i++) {
+                hops.add(tk);
+                tk = storeAliases[tk].trim();
+            }
+            const arr = revAliases.get(tk) || [];
+            arr.push(alias);
+            revAliases.set(tk, arr);
+        }
+    }
     const stripImg = s => String(s || '').replace(/^.*?\/user\/images\//i, '').replace(/^user\/images\//i, '');
-    const recordExamined = (rawUrl, rawKey, rawId) => {
-        for (const cand of [rawUrl, rawKey]) {
+    const recordExamined = (rawUrl, rawKey, rawId, rawAssetId = '', rawAliases = null) => {
+        const addPath = cand => {
             const c = String(cand || '').split('?')[0].split('#')[0].trim();
-            if (!c) continue;
+            if (!c) return;
             examinedKeys.add(c);
             const rel = stripImg(c);
             if (rel) examinedKeys.add(rel);
@@ -947,9 +973,24 @@ export function collectAllowedAppImages({
             }
             const a = toAbsUrl(c, origin);
             if (a) examinedUrls.add(a);
+        };
+        const addId = cand => {
+            const id = String(cand || '').trim();
+            if (id) { examinedIds.add(id); examinedIds.add(id.toLowerCase()); }
+        };
+        addPath(rawUrl);
+        addPath(rawKey);
+        addId(rawId);
+        addId(rawAssetId);
+        if (Array.isArray(rawAliases)) {
+            for (const al of rawAliases) {
+                if (typeof al !== 'string') continue;
+                const s = al.trim();
+                if (!s || BAD_KEYS.has(s)) continue;
+                addId(s);
+                if (s.includes('/')) addPath(s);
+            }
         }
-        const id = String(rawId || '').trim();
-        if (id) { examinedIds.add(id); examinedIds.add(id.toLowerCase()); }
     };
 
     const consider = it => {
@@ -957,18 +998,26 @@ export function collectAllowedAppImages({
         const rawUrl = String(it.url || it.key || '').trim();
         const rawKey = String(it.key || rawUrl).trim();
         const rawId = String(it.id || '').trim();
+        const rawAssetId = typeof it.assetId === 'string' ? cleanLine(it.assetId, 72) : '';
+        const extraAliases = [];
+        if (revAliases.size) {
+            for (const tk of [rawAssetId, rawKey, rawId, rawUrl]) {
+                if (tk && revAliases.has(tk)) extraAliases.push(...revAliases.get(tk));
+            }
+        }
+        const allAliases = [...(Array.isArray(it.aliases) ? it.aliases : []), ...extraAliases];
         const preAbs = rawUrl ? toAbsUrl(rawUrl.split('?')[0].split('#')[0], origin) : '';
         const wasExamined = !!(preAbs && examinedUrls.has(preAbs));
         // Record before any rejection so fallback records (e.g. memImages) cannot resurrect rejected items.
-        recordExamined(rawUrl, rawKey, rawId);
+        recordExamined(rawUrl, rawKey, rawId, rawAssetId, allAliases);
         if (wasExamined) return;
         if (it.dupOf || it.hidden || it.notHere || it.kind === 'ignore' || it.circuit === 'other') return;
         if (!rawUrl || !isAllowedMediaPath(rawUrl, chatId, origin)) return;
         const abs = toAbsUrl(rawUrl, origin);
         if (!abs || seenUrls.has(abs)) return;
 
-        // Owner/mystery check
-        const ownerId = String(it.owner || '').trim();
+        // Owner/mystery check (resolves immutable ownerUid dynamically across rekey/merge; fails closed on deleted UID)
+        const ownerId = resolveAssetOwner(it, memView);
         if (ownerId && ownerId !== 'shared' && hasOwn(castObj, ownerId) && isHiddenMystery(castObj[ownerId], viewerId)) {
             return;
         }
@@ -981,7 +1030,7 @@ export function collectAllowedAppImages({
         if (!gAi || !gAi.ok) return;
 
         // Private/friends scoping: fail closed when owner is missing on a private/friends record
-        const holds = !!(viewerId && (ownerId === viewerId || (Array.isArray(it.holders) && it.holders.some(h => (typeof h === 'string' ? h : h && h.id) === viewerId))));
+        const holds = !!(viewerId && (ownerId === viewerId || effectiveHolderIds(it, memView).has(viewerId)));
         if (it.share === 'private' && (!ownerId || (ownerId !== 'shared' && !holds))) return;
         if (it.share === 'friends' && ownerId !== 'shared' && !holds) {
             if (!ownerId || !viewerId || !viewerHasLink(castObj, viewerId, ownerId)) return;
@@ -998,7 +1047,7 @@ export function collectAllowedAppImages({
             const flat = s.replace(sepRe, ' ');
             return flat !== s && textLeaksToViewer(flat, castObj, viewerId, hasSpoiler);
         };
-        const pk = splitKey(rawUrl);
+        const pk = splitKey(stripImg(rawUrl)) || splitKey(rawUrl);
         const fileStem = pk ? pk.file.replace(RASTER_EXT_RE, '') : '';
         if (leaksToken(fileStem)) return;
         if (leaksToken(rawId)) return;
@@ -1013,12 +1062,17 @@ export function collectAllowedAppImages({
             .map(t => cleanLine(t, 48))
             .filter(t => t && !leaksToken(t))
             .slice(0, 12);
-        const aliases = (Array.isArray(it.aliases) ? it.aliases : [])
-            .map(a => cleanLine(a, 80))
-            .filter(a => a && !leaksToken(a))
-            .slice(0, 16);
-        const rawAssetId = typeof it.assetId === 'string' ? cleanLine(it.assetId, 64) : '';
         const assetId = (rawAssetId && !leaksToken(rawAssetId)) ? rawAssetId : '';
+        const aliases = [...new Set(allAliases
+            .map(a => cleanLine(a, 200))
+            .filter(a => {
+                if (!a || BAD_KEYS.has(a)) return false;
+                let dec = '';
+                try { dec = decodeURIComponent(a); } catch (e) { return false; }
+                if (leaksToken(a, /[_/.-]+/g)) return false;
+                return !leaksToken(dec.replace(RASTER_EXT_RE, ''), /[_/.-]+/g);
+            }))]
+            .slice(0, 32);
         const rawName = cleanLine(it.name || (pk ? pk.file : ''), 120);
         const name = (rawName && leaksToken(rawName.replace(RASTER_EXT_RE, '')))
             ? cleanLine(pk ? pk.file : '', 120)
@@ -1048,30 +1102,67 @@ export function collectAllowedAppImages({
     const canReadMemImages = isPlain(memImages) && (mediaReady || storeLoaded);
     if (canReadMemImages && out.length < MAX_ALLOW_IMGS) {
         const redirects = isPlain(storeRedirects) ? storeRedirects : null;
+        const aliasMap = isPlain(storeAliases) ? storeAliases : null;
         const stMap = isPlain(storeItems) ? storeItems : null;
+        const stByAssetId = new Map();
+        if (stMap) {
+            for (const [sk, sv] of Object.entries(stMap)) {
+                if (BAD_KEYS.has(sk) || !isPlain(sv) || typeof sv.assetId !== 'string' || !sv.assetId) continue;
+                const al = sv.assetId.trim().toLowerCase();
+                const spk = splitKey(stripImg(sk)) || splitKey(sk);
+                const isChatKey = !!(spk && spk.folder.startsWith(CHAT_PREFIX));
+                if (!stByAssetId.has(al) || isChatKey) stByAssetId.set(al, sk);
+            }
+        }
+        const pickMap = (map, cands, hops) => {
+            if (!map) return '';
+            for (const k of cands) {
+                if (!k || BAD_KEYS.has(k) || !hasOwn(map, k) || typeof map[k] !== 'string') continue;
+                const v = map[k].trim();
+                if (v && !BAD_KEYS.has(v) && (!hops || !hops.has(v))) return v;
+            }
+            return '';
+        };
         for (const [id, rec] of Object.entries(memImages)) {
             if (BAD_KEYS.has(id) || !isPlain(rec) || !rec.url) continue;
             let cleanUrl = String(rec.url).split('?')[0].split('#')[0].trim();
             let relKey = stripImg(cleanUrl);
             let pk = splitKey(relKey) || splitKey(cleanUrl);
             let canonKey = pk ? keyOf(pk.folder, pk.file) : '';
-            if (redirects) {
+            let resolvedAssetId = typeof rec.assetId === 'string' ? rec.assetId.trim() : '';
+            let curId = id.trim();
+            if (redirects || aliasMap) {
                 const hops = new Set();
-                for (let hop = 0; hop < 4; hop++) {
-                    const next = (hasOwn(redirects, cleanUrl) && redirects[cleanUrl])
-                        || (hasOwn(redirects, relKey) && redirects[relKey])
-                        || (canonKey && hasOwn(redirects, canonKey) && redirects[canonKey]);
-                    if (!next || typeof next !== 'string' || hops.has(next)) break;
+                for (let hop = 0; hop < 6; hop++) {
+                    const next = pickMap(redirects, [cleanUrl, relKey, canonKey], hops)
+                        || pickMap(aliasMap, [cleanUrl, relKey, canonKey, curId, curId.toLowerCase(), resolvedAssetId, resolvedAssetId.toLowerCase()], hops);
+                    if (!next || BAD_KEYS.has(next) || hops.has(next)) break;
                     hops.add(next);
-                    cleanUrl = next.split('?')[0].split('#')[0].trim();
-                    relKey = stripImg(cleanUrl);
-                    pk = splitKey(relKey) || splitKey(cleanUrl);
-                    canonKey = pk ? keyOf(pk.folder, pk.file) : '';
+                    const trimmed = next.split('?')[0].split('#')[0].trim();
+                    if (trimmed.includes('/')) {
+                        cleanUrl = trimmed;
+                        relKey = stripImg(cleanUrl);
+                        pk = splitKey(relKey) || splitKey(cleanUrl);
+                        canonKey = pk ? keyOf(pk.folder, pk.file) : '';
+                    } else {
+                        curId = trimmed;
+                        if (/^img_[0-9a-f]{8,64}$/i.test(trimmed)) resolvedAssetId = trimmed;
+                        const mappedKey = stByAssetId.get(trimmed.toLowerCase());
+                        if (mappedKey && !hops.has(mappedKey)) {
+                            hops.add(mappedKey);
+                            cleanUrl = mappedKey.split('?')[0].split('#')[0].trim();
+                            relKey = stripImg(cleanUrl);
+                            pk = splitKey(relKey) || splitKey(cleanUrl);
+                            canonKey = pk ? keyOf(pk.folder, pk.file) : '';
+                        }
+                    }
                 }
             }
             if (!isAllowedMediaPath(cleanUrl, chatId, origin)) continue;
             const abs = toAbsUrl(cleanUrl, origin);
-            if (!abs || examinedUrls.has(abs) || examinedKeys.has(cleanUrl) || (relKey && examinedKeys.has(relKey)) || (canonKey && examinedKeys.has(canonKey)) || examinedIds.has(id.toLowerCase())) continue;
+            if (!abs || examinedUrls.has(abs) || examinedKeys.has(cleanUrl) || (relKey && examinedKeys.has(relKey)) || (canonKey && examinedKeys.has(canonKey))
+                || examinedIds.has(id.toLowerCase()) || (curId && examinedIds.has(curId.toLowerCase()))
+                || (resolvedAssetId && examinedIds.has(resolvedAssetId.toLowerCase()))) continue;
             let dec = cleanUrl;
             try { dec = decodeURIComponent(cleanUrl); } catch (e) { continue; }
             let st = null;
@@ -1084,22 +1175,30 @@ export function collectAllowedAppImages({
                 const notInHere = Array.isArray(st.notIn) && ((storeChatKey && st.notIn.includes(storeChatKey)) || (storeLegacyKey && st.notIn.includes(storeLegacyKey)));
                 const wrongChat = !!(st.chat && st.chat !== storeChatKey && (!storeLegacyKey || st.chat !== storeLegacyKey));
                 if (st.kind === 'ignore' || st.hidden || st.notHere || st.dupOf || notInHere || wrongChat) {
-                    recordExamined(cleanUrl, canonKey || cleanUrl, st.id || id);
+                    recordExamined(cleanUrl, canonKey || cleanUrl, st.id || id, st.assetId || resolvedAssetId, st.aliases || rec.aliases || []);
                     continue;
                 }
                 if (st.id && examinedIds.has(String(st.id).trim().toLowerCase())) continue;
+                if (st.assetId && examinedIds.has(String(st.assetId).trim().toLowerCase())) continue;
             }
-            const evRole = pk && (/_events$/i.test(String(pk.folder || '')) || /(?:^|__)event(?:__|[-_])/i.test(String(pk.file || ''))) ? 'event' : '';
+            const evRole = pk && (/_events$/i.test(String(pk.folder || '')) || /(?:^|__)event(?:__|[-_])/i.test(String(pk.file || '')) || /^evt__/i.test(String(pk.file || ''))) ? 'event' : '';
+            const stHasOwner = !!(st && (st.owner != null || hasOwn(st, 'ownerUid')));
+            const effOwnerUid = String(stHasOwner ? (st.ownerUid || '') : (rec.ownerUid || '')).trim();
             const effOwner = String((st && st.owner != null ? st.owner : rec.owner) || '').trim();
             const effShare = String((st && st.share) || rec.share || 'private').trim();
             const effRole = String((st && st.role) || rec.role || evRole || '').trim();
+            const folder = pk ? pk.folder : '';
             consider({
                 id: (st && st.id) || id,
-                assetId: (st && st.assetId) || rec.assetId || '',
+                assetId: (st && st.assetId) || resolvedAssetId || '',
                 aliases: (st && Array.isArray(st.aliases)) ? st.aliases : (rec.aliases || []),
                 key: canonKey || cleanUrl,
                 url: cleanUrl,
+                folder,
+                circuit: folder === LIB_FOLDER ? 'library' : (folder.startsWith(CHAT_PREFIX) ? 'chat' : ''),
                 owner: effOwner,
+                ownerUid: effOwnerUid,
+                subjects: (st && Array.isArray(st.subjects)) ? st.subjects : (rec.subjects || []),
                 role: effRole,
                 kind: (st && st.kind) || rec.kind || (rec.use === 'posts' ? 'post' : rec.use === 'news' ? 'news' : 'photo'),
                 desc: (st && st.desc != null) ? st.desc : (rec.desc || ''),
@@ -1111,6 +1210,14 @@ export function collectAllowedAppImages({
                 notHere: !!(rec.notHere || (st && st.notHere)),
                 dupOf: (st && st.dupOf) || rec.dupOf || '',
                 eventId: (st && st.eventId != null) ? st.eventId : (rec.eventId || ''),
+                eventIds: (st && Array.isArray(st.eventIds)) ? st.eventIds : (rec.eventIds || []),
+                triggers: (st && Array.isArray(st.triggers)) ? st.triggers : (Array.isArray(rec.triggers) ? rec.triggers : []),
+                triggerMatch: (st && st.triggerMatch) || rec.triggerMatch || 'all',
+                triggerAction: (st && st.triggerAction) || rec.triggerAction || '',
+                offeredToAi: !!((st && st.offeredToAi) || rec.offeredToAi),
+                revealState: (st && st.revealState) || rec.revealState || '',
+                defaultRevealState: (st && st.defaultRevealState) || rec.defaultRevealState || '',
+                never: (st && Array.isArray(st.never)) ? st.never : (rec.never || []),
                 released: st && st.released !== undefined ? !!st.released : !!rec.released,
                 notBefore: (st && st.notBefore != null) ? st.notBefore : (rec.notBefore || null),
                 holders: (st && Array.isArray(st.holders)) ? st.holders : (rec.holders || []),

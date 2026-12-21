@@ -1,18 +1,19 @@
-// Picture storage (v4.26): one folder per chat, an opt-in library, every file stored once.
+// Picture storage: one folder per chat, an opt-in library, every file stored once.
 //
 // SillyTavern lets extensions make only ONE folder level in user/images, so the layout is:
 //   user/images/PhoneSim_chat_<chat id>/   everything one chat owns (closed: other chats never read it)
 //   user/images/PhoneSim_library/          only what you send there on purpose (read by every chat)
-// File names: <owner>__<TYPE>__<what it shows>.<ext>   owner = the character id, _shared (nobody's), _ui (interface art)
-// Each folder's index (user/files/phonesim-pictures-<chat id>.json, phonesim-pictures-library.json) records each file's
-// fingerprint (SHA-256), size, who holds it and when it may show. The same bytes are never written twice.
+//   user/images/PhoneSim_inbox/            drop-in folder awaiting review/import
+// Canonical file names: <bucket>__<kind>__<slug>__<hash8>.<ext> (legacy <owner>__<TYPE>__... still read).
+// Each folder's index (user/files/phonesim__<chat id>__media.json, phonesim__library__media.json;
+// legacy phonesim-pictures-*.json read as fallback) records SHA-256, size, metadata, and aliases.
 
 const ctx = () => SillyTavern.getContext();
 export const LIB_FOLDER = 'PhoneSim_library';
 export const INBOX_FOLDER = 'PhoneSim_inbox';
 export const CHAT_PREFIX = 'PhoneSim_chat_';
 export const CHAT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
-export const isSafeChatId = id => typeof id === 'string' && CHAT_ID_RE.test(id);
+export const isSafeChatId = id => typeof id === 'string' && CHAT_ID_RE.test(id) && id.toLowerCase() !== 'library';
 export const chatFolder = id => CHAT_PREFIX + id;
 export const isNewFolder = f => f === LIB_FOLDER || f === INBOX_FOLDER || String(f).startsWith(CHAT_PREFIX);
 export const isLegacyFolder = f => /^PhoneSim_/.test(f) && !isNewFolder(f);
@@ -20,24 +21,52 @@ export const ownerTag = o => { const x = String(o || '').toLowerCase(); if (!x |
 export const tagOwner = t => t === '_shared' || t === '_ui' ? 'shared' : t;
 export const keyOf = (folder, file) => `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`;
 export const pathOf = (folder, file) => `user/images/${folder}/${file}`;
+export const ST_FILE_RE = /^[a-zA-Z0-9_\-.]+$/;
+const UNSAFE_FILE_EXT_RE = /\.(?:html?|xhtml|svg|js|mjs|cjs|php|exe|sh|bat|cmd|ps1|dll|so|wasm)$/i;
+export function isSafeAssetFileName(name) {
+    if (typeof name !== 'string' || !name || name.length > 200) return false;
+    if (name.startsWith('.') || name.includes('..') || !ST_FILE_RE.test(name)) return false;
+    return !UNSAFE_FILE_EXT_RE.test(name);
+}
+export const LIB_INDEX = 'phonesim__library__media.json';
+export const LEGACY_LIB_INDEX = 'phonesim-pictures-library.json';
 export const indexFile = chatId => {
-    if (!chatId) return 'phonesim-pictures-library.json';
+    if (!chatId) return LIB_INDEX;
     if (!isSafeChatId(chatId)) throw new Error('Refused: invalid chat picture id.');
-    return `phonesim-pictures-${chatId}.json`;
+    const out = `phonesim__${chatId}__media.json`;
+    if (out.toLowerCase() === LIB_INDEX.toLowerCase()) throw new Error('Refused: reserved library picture id.');
+    return out;
 };
-export const LIB_INDEX = 'phonesim-pictures-library.json';
+export const legacyIndexFile = chatId => {
+    if (!chatId) return LEGACY_LIB_INDEX;
+    if (!isSafeChatId(chatId)) throw new Error('Refused: invalid chat picture id.');
+    const out = `phonesim-pictures-${chatId}.json`;
+    if (out.toLowerCase() === LEGACY_LIB_INDEX.toLowerCase()) throw new Error('Refused: reserved library picture id.');
+    return out;
+};
 export const IMG_EXT_RE = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
 export const UPLOAD_FMT_RE = /^(png|jpe?g|gif|webp|avif|bmp)$/i;
 const BAD_SEG_RE = /[/\\]|[\x00-\x1f\x7f]|\.\.|%/;
 
+export const DEFAULT_VERIFY_MAX_BYTES = 50 * 1024 * 1024;
+const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+const ENCODED_TRAV_RE = /%(?:2e|2f|5c|00)/i;
+
 /** folder + file from a key or path ("/user/images/a/b.png", "user/images/a/b.png", "a/b.png"). */
 export function splitKey(k) {
-    let s = String(k || '').split('?')[0].split('#')[0];
-    try { s = decodeURIComponent(s); } catch (e) { return null; }
-    if (/[\x00-\x1f\x7f]/.test(s)) return null;
-    s = s.replace(/^\/+/, '').replace(/^user\/images\//, '');
-    const i = s.indexOf('/'); if (i < 0) return null;
-    return { folder: s.slice(0, i), file: s.slice(i + 1) };
+    const raw = String(k || '').split('?')[0].split('#')[0].trim();
+    if (!raw || raw.startsWith('//') || raw.includes('\\') || SCHEME_RE.test(raw)) return null;
+    if (/[\x00-\x1f\x7f]/.test(raw) || ENCODED_TRAV_RE.test(raw) || raw.includes('..')) return null;
+    let s;
+    try { s = decodeURIComponent(raw); } catch (e) { return null; }
+    if (/[\x00-\x1f\x7f\\]/.test(s) || s.includes('//') || s.includes('..')) return null;
+    if (/^\/?proxy(?:\/|$)/i.test(s)) return null;
+    if (s.startsWith('/')) s = s.slice(1);
+    if (s.startsWith('user/images/')) s = s.slice('user/images/'.length);
+    const i = s.indexOf('/'); if (i <= 0 || i >= s.length - 1) return null;
+    const folder = s.slice(0, i), file = s.slice(i + 1);
+    if (folder === '.' || file === '.') return null;
+    return { folder, file };
 }
 /** Only files directly inside a PhoneSim folder may be written or deleted by the phone. */
 export function safePath(k) {
@@ -52,8 +81,11 @@ function sha256Fallback(buf) {
         _shaH = primes.slice(0, 8).map(p => (Math.sqrt(p) % 1 * 0x100000000) >>> 0);
         _shaK = primes.map(p => (Math.cbrt(p) % 1 * 0x100000000) >>> 0);
     }
-    const src = new Uint8Array(buf); const len = src.length;
-    const total = ((len + 9 + 63) >> 6) << 6;
+    const src = buf instanceof Uint8Array
+        ? buf
+        : (ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(buf));
+    const len = src.length;
+    const total = Math.ceil((len + 9) / 64) * 64;
     const bytes = new Uint8Array(total); bytes.set(src); bytes[len] = 0x80;
     const dv = new DataView(bytes.buffer);
     const bitsHi = Math.floor(len / 0x20000000), bitsLo = (len << 3) >>> 0;
@@ -82,15 +114,25 @@ function sha256Fallback(buf) {
     }
     return H.map(x => x.toString(16).padStart(8, '0')).join('');
 }
-export async function sha256(blob) {
-    const buf = await blob.arrayBuffer();
+export async function sha256(blobOrBuf) {
+    const buf = blobOrBuf && typeof blobOrBuf.arrayBuffer === 'function'
+        ? await blobOrBuf.arrayBuffer()
+        : (ArrayBuffer.isView(blobOrBuf) ? blobOrBuf : new Uint8Array(blobOrBuf || 0));
     if (globalThis.crypto && globalThis.crypto.subtle && typeof globalThis.crypto.subtle.digest === 'function') {
-        const d = await globalThis.crypto.subtle.digest('SHA-256', buf);
-        return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+        try {
+            const d = await globalThis.crypto.subtle.digest('SHA-256', buf);
+            return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+        } catch (e) { /* fall back to pure-JS SHA-256 (e.g. restricted/HTTP context) */ }
     }
     return sha256Fallback(buf);
 }
 export const sha256Bytes = sha256Fallback;
+export function sha256Text(str) {
+    return sha256Fallback(new TextEncoder().encode(String(str == null ? '' : str)));
+}
+export function sha256TextAsync(str) {
+    return sha256(new TextEncoder().encode(String(str == null ? '' : str)));
+}
 export const newChatId = story => `${String(story || 'chat').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'chat'}-${Math.random().toString(36).slice(2, 8)}`;
 
 /** The chat's picture id, kept in the chat's own metadata so renaming the chat changes nothing. Branches inherit it. */
@@ -115,14 +157,27 @@ export async function shrinkBlob(blob, max = 2048) {
     const out = await new Promise(res => cv.toBlob(res, alpha ? 'image/png' : 'image/jpeg', 0.9));
     return out && out.size < blob.size ? { blob: out, format: fmt, width: cv.width, height: cv.height } : null;
 }
-export async function blobToB64(blob) { return await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(blob); }); }
+export function bytesToB64(bytes) {
+    const u8 = bytes instanceof Uint8Array
+        ? bytes
+        : (ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes));
+    let bin = '';
+    for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(bin);
+}
+export async function blobToB64(blob) {
+    if (typeof FileReader === 'function') {
+        return await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(blob); });
+    }
+    return bytesToB64(await blob.arrayBuffer());
+}
 
 /** Upload bytes as user/images/<folder>/<name>.<format>. Returns the key. */
 export async function uploadBlob(blob, folder, name, format) {
     const fmt = String(format || '').toLowerCase();
     const nm = String(name || '');
     if (!/^PhoneSim_[^/\\]+$/.test(String(folder || '')) || BAD_SEG_RE.test(folder)) throw new Error('Pictures are only written to PhoneSim folders.');
-    if (!nm || BAD_SEG_RE.test(nm) || !UPLOAD_FMT_RE.test(fmt)) throw new Error('Refused: unsupported picture file name or format.');
+    if (!nm || nm.includes('.') || BAD_SEG_RE.test(nm) || !UPLOAD_FMT_RE.test(fmt)) throw new Error('Refused: unsupported picture file name or format.');
     const r = await fetch('/api/images/upload', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ image: await blobToB64(blob), format: fmt, ch_name: folder, filename: nm }) });
     if (!r.ok) throw new Error('Could not save the picture: ' + r.status);
     return keyOf(folder, nm + '.' + fmt);
@@ -144,15 +199,287 @@ export async function deleteFile(k) {
     if (!r.ok && r.status !== 404) throw new Error('Could not delete ' + p + ': ' + r.status);
     return true;
 }
-export async function readJson(name) {
-    try { const r = await fetch(`/user/files/${encodeURIComponent(name)}?t=${Date.now()}`, { cache: 'no-store', headers: ctx().getRequestHeaders() }); if (!r.ok) return null; return await r.json(); } catch (e) { return null; }
+const _fileQueues = new Map();
+/** Serialize async operations targeting the same user/files/ filename. */
+export function enqueueFileOp(name, fn) {
+    const key = String(name || '');
+    const prev = _fileQueues.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tracked = next.then(
+        () => { if (_fileQueues.get(key) === tracked) _fileQueues.delete(key); },
+        () => { if (_fileQueues.get(key) === tracked) _fileQueues.delete(key); },
+    );
+    _fileQueues.set(key, tracked);
+    return next;
 }
-export async function writeJson(name, obj) {
-    const bytes = new TextEncoder().encode(JSON.stringify(obj)); let bin = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    const r = await fetch('/api/files/upload', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ name, data: btoa(bin) }) });
-    if (!r.ok) throw new Error('Could not save ' + name + ': ' + r.status);
-    return true;
+export async function readJsonDetailed(name) {
+    if (!isSafeAssetFileName(name)) return { ok: false, status: 0, data: null, corrupt: false, error: 'Invalid file name.' };
+    let r;
+    try {
+        r = await fetch(`/user/files/${encodeURIComponent(name)}?t=${Date.now()}`, { cache: 'no-store', headers: ctx().getRequestHeaders() });
+    } catch (e) {
+        return { ok: false, status: 0, data: null, corrupt: false, error: String((e && e.message) || e) };
+    }
+    if (!r) return { ok: false, status: 0, data: null, corrupt: false, error: 'No response' };
+    if (r.status === 404) return { ok: false, status: 404, data: null, corrupt: false, error: '' };
+    if (!r.ok) return { ok: false, status: r.status || 0, data: null, corrupt: false, error: `HTTP ${r.status}` };
+    try {
+        const data = await r.json();
+        return { ok: true, status: r.status || 200, data, corrupt: false, error: '' };
+    } catch (e) {
+        return { ok: false, status: r.status || 200, data: null, corrupt: true, error: String((e && e.message) || e) };
+    }
+}
+export async function readJson(name) {
+    const res = await readJsonDetailed(name);
+    return res.ok ? res.data : null;
+}
+export class MediaIndexError extends Error {
+    constructor(message, { status = 0, corrupt = false, file = '', cause = null } = {}) {
+        super(message);
+        this.name = 'MediaIndexError';
+        this.status = status;
+        this.corrupt = !!corrupt;
+        this.file = String(file || '');
+        this.cause = cause;
+    }
+}
+function unwrapMediaIndex(res, file, legacy) {
+    if (res.ok) {
+        if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+            return { data: res.data, file, legacy };
+        }
+        throw new MediaIndexError(`Unexpected data in ${file}`, { status: res.status || 200, corrupt: true, file });
+    }
+    if (res.status === 404) return null;
+    throw new MediaIndexError(`Could not read ${file}: ${res.error || ('HTTP ' + (res.status || 0))}`, {
+        status: res.status || 0, corrupt: !!res.corrupt, file,
+    });
+}
+/** Read a canonical media index with non-destructive fallback to the legacy filename strictly on 404. */
+export async function readMediaIndex(chatId = '') {
+    const primary = indexFile(chatId);
+    const r1 = await readJsonDetailed(primary);
+    const hit1 = unwrapMediaIndex(r1, primary, false);
+    if (hit1) return hit1;
+    const legacy = legacyIndexFile(chatId);
+    const r2 = await readJsonDetailed(legacy);
+    return unwrapMediaIndex(r2, legacy, true);
+}
+export function writeJsonText(name, jsonStr) {
+    if (!isSafeAssetFileName(name) || !/\.json$/i.test(name)) return Promise.reject(new Error('Refused: invalid JSON file name ' + String(name || '')));
+    const payload = String(jsonStr);
+    return enqueueFileOp(name, async () => {
+        const data = bytesToB64(new TextEncoder().encode(payload));
+        const r = await fetch('/api/files/upload', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ name, data }) });
+        if (!r || !r.ok) {
+            const detail = r && typeof r.text === 'function' ? await r.text().catch(() => '') : '';
+            throw new Error(`Could not save ${name}: ${r ? r.status : 0}${detail ? ' ' + detail : ''}`);
+        }
+        return true;
+    });
+}
+export function writeJson(name, obj) {
+    return writeJsonText(name, JSON.stringify(obj));
+}
+
+function safeVerifyUrl(key) {
+    const raw = String(key || '').split('?')[0].split('#')[0].trim();
+    if (!raw) return { ok: false, error: 'Missing image key.' };
+    if (raw.length > 2048 || raw.startsWith('//') || raw.includes('\\') || /[\x00-\x1f\x7f]/.test(raw) || ENCODED_TRAV_RE.test(raw) || raw.includes('..')) {
+        return { ok: false, error: 'Refused unsafe image URL.' };
+    }
+    const locOrigin = (globalThis.location && typeof globalThis.location.origin === 'string' && /^https?:/i.test(globalThis.location.origin))
+        ? globalThis.location.origin : '';
+    const hasScheme = SCHEME_RE.test(raw);
+    if (hasScheme) {
+        if (!/^https?:/i.test(raw) || !locOrigin) return { ok: false, error: 'Refused non-local image URL scheme.' };
+    }
+    const base = locOrigin || 'http://localhost';
+    let u;
+    try { u = new URL(raw, base.endsWith('/') ? base : base + '/'); } catch (e) {
+        return { ok: false, error: 'Refused invalid image URL.' };
+    }
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.origin !== new URL(base).origin) {
+        return { ok: false, error: 'Refused cross-origin image URL.' };
+    }
+    if (!u.pathname.startsWith('/') || u.pathname.includes('//') || /^\/proxy(?:\/|$)/i.test(u.pathname)) {
+        return { ok: false, error: 'Refused unsafe image path.' };
+    }
+    let dec;
+    try { dec = decodeURIComponent(u.pathname); } catch (e) {
+        return { ok: false, error: 'Refused malformed image URL.' };
+    }
+    if (/[\x00-\x1f\x7f\\%]|\.\./.test(dec) || dec.includes('//') || /^\/proxy(?:\/|$)/i.test(dec)) {
+        return { ok: false, error: 'Refused unsafe image path.' };
+    }
+    return { ok: true, url: (!hasScheme && raw.startsWith('/')) ? raw : u.pathname, origin: locOrigin };
+}
+
+/** Fetch a same-origin image back with cache and redirects disabled and verify size and optional SHA-256. */
+export async function verifyImage(key, expectedHash = '', { maxBytes = DEFAULT_VERIFY_MAX_BYTES } = {}) {
+    const fail = (error, status = 0, extra = null) => Object.assign({ ok: false, status, key, hash: '', size: 0, blob: null, error }, extra || {});
+    const checked = safeVerifyUrl(key);
+    if (!checked.ok) return fail(checked.error, 0);
+    const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Math.floor(Number(maxBytes)) : DEFAULT_VERIFY_MAX_BYTES;
+    let r;
+    try {
+        r = await fetch(checked.url, { cache: 'no-store', redirect: 'error' });
+    } catch (e) {
+        return fail(`Fetch failed: ${(e && e.message) || e}`, 0);
+    }
+    if (!r) return fail('No response', 0);
+    if (r.redirected || r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) {
+        return fail('Refused redirected image response.', r.status || 0);
+    }
+    if (checked.origin && typeof r.url === 'string' && r.url) {
+        try {
+            const ru = new URL(r.url, checked.origin);
+            if (ru.origin !== checked.origin || /^\/proxy(?:\/|$)/i.test(ru.pathname)) return fail('Refused cross-origin image response.', r.status || 0);
+        } catch (e) { return fail('Refused invalid response URL.', r.status || 0); }
+    }
+    if (!r.ok) return fail(`HTTP ${r.status || 0}`, r.status || 0);
+    let hdrType = '';
+    if (r.headers && typeof r.headers.get === 'function') {
+        const clRaw = r.headers.get('content-length');
+        const cl = clRaw != null && clRaw !== '' ? Number(clRaw) : NaN;
+        if (Number.isFinite(cl) && cl > limit) return fail(`Image exceeds maxBytes limit (${limit}).`, r.status || 200, { size: cl });
+        hdrType = String(r.headers.get('content-type') || '').trim();
+    }
+    let blob;
+    try {
+        if (r.body && typeof r.body.getReader === 'function') {
+            const reader = r.body.getReader();
+            const chunks = [];
+            let total = 0;
+            while (true) {
+                const step = await reader.read();
+                if (!step || step.done) break;
+                const chunk = step.value instanceof Uint8Array ? step.value : new Uint8Array(step.value);
+                total += chunk.byteLength;
+                if (total > limit) {
+                    try { await reader.cancel(); } catch (e) { /* ignore */ }
+                    return fail(`Image exceeds maxBytes limit (${limit}).`, r.status || 200, { size: total });
+                }
+                chunks.push(chunk);
+            }
+            blob = new Blob(chunks, hdrType ? { type: hdrType } : undefined);
+        } else {
+            blob = await r.blob();
+        }
+    } catch (e) {
+        return fail(`Unreadable body: ${(e && e.message) || e}`, r.status || 200);
+    }
+    const size = blob && Number.isFinite(blob.size) ? blob.size : 0;
+    if (size <= 0) return fail('Empty image (0 bytes).', r.status || 200);
+    if (size > limit) return fail(`Image exceeds maxBytes limit (${limit}).`, r.status || 200, { size });
+    const hash = await sha256(blob);
+    const want = String(expectedHash || '').trim().toLowerCase();
+    if (want && hash !== want) {
+        return fail(`SHA-256 mismatch (expected ${want.slice(0, 12)}, got ${hash.slice(0, 12)}).`, r.status || 200, { hash, size });
+    }
+    return { ok: true, status: r.status || 200, key, hash, size, blob, error: '' };
+}
+
+/** Upload an image and verify it reads back non-empty with a matching SHA-256. */
+export async function writeVerifiedImage(blob, folder, name, format, { expectedHash = '' } = {}) {
+    if (!blob || !(blob.size > 0)) throw new Error('Refused: cannot upload an empty picture.');
+    const srcHash = await sha256(blob);
+    const want = String(expectedHash || '').trim().toLowerCase();
+    if (want && srcHash !== want) throw new Error('Source picture changed (SHA-256 mismatch).');
+    const key = await uploadBlob(blob, folder, name, format);
+    const check = await verifyImage(key, srcHash);
+    if (!check.ok) throw new Error(`Verify failed for ${key}: ${check.error}`);
+    return { key, hash: srcHash, size: check.size };
+}
+
+/**
+ * Write-verify-before-delete move or dedup merge.
+ * Order: verify source -> upload & verify target (or verify existingToKey) ->
+ * await onCommit (updates and saves manifest + aliases) -> delete old file only if allowed.
+ */
+export async function moveVerifiedImage({
+    fromKey, toFolder = '', toName = '', format = '', existingToKey = '',
+    blob = null, expectedHash = '', deleteOld = true,
+    allowDeleteLibrary = false, isSharedBranch = false,
+    onCommit = null, isAlive = null,
+} = {}) {
+    const alive = typeof isAlive === 'function' ? isAlive : () => true;
+    const fromPk = splitKey(fromKey);
+    if (!fromPk || BAD_SEG_RE.test(fromPk.folder) || BAD_SEG_RE.test(fromPk.file)) throw new Error('Invalid source image key.');
+    const fromCanon = keyOf(fromPk.folder, fromPk.file);
+    const destPk = existingToKey ? splitKey(existingToKey) : { folder: String(toFolder || ''), file: `${String(toName || '')}.${String(format || '').toLowerCase()}` };
+    if (!destPk || !destPk.folder || !destPk.file || BAD_SEG_RE.test(destPk.folder) || BAD_SEG_RE.test(destPk.file)) throw new Error('Invalid target image destination.');
+    if (existingToKey && fromPk.folder === LIB_FOLDER && destPk.folder !== LIB_FOLDER) {
+        throw new Error('Refused: never merge a library picture into a chat folder.');
+    }
+    let srcBlob = blob;
+    let srcHash = '';
+    let srcSize = 0;
+    if (srcBlob) {
+        if (!(srcBlob.size > 0)) throw new Error('Source picture is empty (0 bytes).');
+        srcHash = await sha256(srcBlob);
+        srcSize = srcBlob.size;
+        const want = String(expectedHash || '').trim().toLowerCase();
+        if (want && srcHash !== want) throw new Error('Source picture changed (SHA-256 mismatch).');
+    } else {
+        const src = await verifyImage(fromCanon, expectedHash);
+        if (!src.ok) throw new Error(`Could not verify source ${fromCanon}: ${src.error}`);
+        srcBlob = src.blob; srcHash = src.hash; srcSize = src.size;
+    }
+    if (!alive()) return { ok: false, aborted: true, fromKey: fromCanon, toKey: '', hash: srcHash, size: srcSize, deleted: false, deleteSkippedReason: 'aborted' };
+
+    let toKey = '';
+    let uploaded = false;
+    if (existingToKey) {
+        const destCanon = keyOf(destPk.folder, destPk.file);
+        toKey = destCanon;
+        if (destCanon !== fromCanon) {
+            const chk = await verifyImage(destCanon, srcHash);
+            if (!chk.ok) throw new Error(`Target verify failed for ${destCanon}: ${chk.error}`);
+        }
+    } else {
+        const fmt = String(format || '').toLowerCase();
+        const candidate = keyOf(toFolder, `${toName}.${fmt}`);
+        if (candidate === fromCanon) {
+            toKey = fromCanon;
+        } else {
+            const w = await writeVerifiedImage(srcBlob, toFolder, toName, fmt, { expectedHash: srcHash });
+            toKey = w.key;
+            srcSize = w.size;
+            uploaded = true;
+        }
+    }
+    const toPk = splitKey(toKey);
+    const toCanon = toPk ? keyOf(toPk.folder, toPk.file) : toKey;
+    if (!alive()) return { ok: false, aborted: true, fromKey: fromCanon, toKey: toCanon, hash: srcHash, size: srcSize, uploaded, deleted: false, deleteSkippedReason: 'aborted' };
+
+    let deleteSkippedReason = '';
+    if (!deleteOld) deleteSkippedReason = 'keep-requested';
+    else if (toCanon === fromCanon) deleteSkippedReason = 'same-key';
+    else if (toCanon.toLowerCase() === fromCanon.toLowerCase()) deleteSkippedReason = 'same-key-case';
+    else if (!safePath(fromCanon)) deleteSkippedReason = 'outside-phonesim';
+    else if (fromPk.folder === LIB_FOLDER && destPk.folder !== LIB_FOLDER) deleteSkippedReason = 'library-to-chat';
+    else if (fromPk.folder === LIB_FOLDER && !allowDeleteLibrary) deleteSkippedReason = 'library-shared';
+    else if (isSharedBranch && fromPk.folder.startsWith(CHAT_PREFIX)) deleteSkippedReason = 'shared-branch';
+    const willDelete = !deleteSkippedReason;
+
+    if (typeof onCommit === 'function') {
+        await onCommit({ fromKey: fromCanon, rawFromKey: fromKey, toKey: toCanon, hash: srcHash, size: srcSize, uploaded, willDelete, deleteSkippedReason });
+    }
+    if (!alive()) return { ok: false, aborted: true, fromKey: fromCanon, toKey: toCanon, hash: srcHash, size: srcSize, uploaded, deleted: false, deleteSkippedReason: 'aborted' };
+
+    let deleted = false;
+    if (willDelete) {
+        try {
+            const dr = await deleteFile(fromCanon);
+            deleted = dr !== false;
+        } catch (e) {
+            if (e && typeof e === 'object') { e.committed = true; e.fromKey = fromCanon; e.toKey = toCanon; }
+            throw e;
+        }
+    }
+    return { ok: true, aborted: false, fromKey: fromCanon, toKey: toCanon, hash: srcHash, size: srcSize, uploaded, deleted, deleteSkippedReason };
 }
 
 /**

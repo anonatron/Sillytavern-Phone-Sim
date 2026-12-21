@@ -2,8 +2,10 @@
 import { esc } from './engine.js';
 import { describe, watchState } from './watcher.js';
 import { isArcLive } from './arcs.js';
+import { resolveCharRef } from './asset-manifest.js';
 import { captureUiState, restoreUiState } from './ui-helpers.js';
-import { isHiddenMystery, containsHiddenSpoiler, redactForAuthor, hiddenMysteryIds, arcHiddenMysteryIds, confirmDialog } from './ui-studio.js';
+import { isHiddenMystery, containsHiddenSpoiler, redactForAuthor, redactPathForAuthor, hiddenMysteryIds, arcHiddenMysteryIds, confirmDialog, recoveredBackupBannerHtml } from './ui-studio.js';
+import { findMediaItem, isAssetOwnerHidden, hasHiddenSubject, photoAboutIds, hasStorageSpoiler } from './ui-images-meta.js';
 
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const REDACTED = '[Hidden — spoiler-safe mystery]';
@@ -66,6 +68,35 @@ function deferredAbout(m, it) {
     return hiddenMysteryIds(m, [it && it.charId, pl.charId, ...(Array.isArray(pl.ids) ? pl.ids : []), ...(Array.isArray(pl.knowers) ? pl.knowers : [])]);
 }
 
+function readPhotoSuggestions(api, m) {
+    let list = [];
+    try {
+        list = typeof api.photoSuggestions === 'function'
+            ? (api.photoSuggestions() || [])
+            : (Array.isArray(m && m.photoSuggestions) ? m.photoSuggestions : []);
+    } catch (_e) {
+        list = Array.isArray(m && m.photoSuggestions) ? m.photoSuggestions : [];
+    }
+    return Array.isArray(list) ? list.filter(x => x && typeof x === 'object') : [];
+}
+
+function photoSugView(api, m, sg) {
+    const jumpRef = (sg && (sg.assetId || sg.key || sg.photoId)) || '';
+    const it = (sg && ((sg.key && findMediaItem(api, sg.key)) || (sg.assetId && findMediaItem(api, sg.assetId)) || (sg.photoId && findMediaItem(api, sg.photoId)))) || null;
+    const tgtIds = (Array.isArray(sg && sg.triggerTargets) ? sg.triggerTargets : []).map(r => resolveCharRef(m, r) || r);
+    const arcId = (sg && sg.arcId) || (it && it.arcId) || '';
+    const arc = arcId && Array.isArray(m.quests) ? m.quests.find(q => q && q.id === arcId) : null;
+    const about = [...new Set([...(it ? photoAboutIds(m, it) : []), ...hiddenMysteryIds(m, tgtIds), ...(arc ? arcHiddenMysteryIds(m, arc) : [])])];
+    const hid = !!(it && (isAssetOwnerHidden(m, it) || hasHiddenSubject(m, it)));
+    const rawName = String((sg && (sg.name || sg.photoId || sg.assetId)) || 'Photo');
+    const rawDesc = String((sg && sg.desc) || '');
+    const rawReason = String((sg && sg.reason) || '');
+    const name = (hid || hasStorageSpoiler(m, rawName, about)) ? REDACTED : rawName;
+    const desc = rawDesc ? ((hid || hasStorageSpoiler(m, rawDesc, about)) ? REDACTED : rawDesc) : '';
+    const reason = rawReason ? ((hid || hasStorageSpoiler(m, rawReason, about)) ? REDACTED : rawReason) : '';
+    return { name, desc, reason, hasRef: !!jumpRef };
+}
+
 function safeName(api, m, id) {
     if (!id) return '';
     if (id === 'shared') return 'Shared';
@@ -107,6 +138,7 @@ export function overviewHtml(api) {
     const memInbox = Array.isArray(m.memoryInbox) ? m.memoryInbox : [];
     const arcPend = quests.filter(q => q && q.pendingAdvance && q.pendingAdvance.from === q.stage);
     const suggestions = Array.isArray(m.suggestions) ? m.suggestions : [];
+    const photoSugs = readPhotoSuggestions(api, m);
     const imageSlots = Array.isArray(m.imageSlots) ? m.imageSlots : [];
     let needed = [];
     try { if (typeof api.neededPhotos === 'function') needed = api.neededPhotos() || []; } catch (e) { /* */ }
@@ -206,6 +238,20 @@ export function overviewHtml(api) {
             ${sg.eventId ? `<button type="button" class="menu_button phx-mini" data-ix="open-ev" data-id="${esc(sg.eventId)}">Event</button>` : ''}</div>
             ${sg.prompt ? `<small class="phx-dim">${esc(redactForAuthor(m, String(sg.prompt)).slice(0, 180))}</small>` : ''}</div>`).join(''));
 
+    const photoSugSec = sec('photosugs', '🖼 Photo trigger suggestions', photoSugs.length,
+        `<span class="phx-row">${photoSugs.length > 1 ? '<button type="button" class="menu_button phx-mini" data-ix="psg-dropall">Dismiss all</button>' : ''}<button type="button" class="menu_button phx-mini" data-jump="apps:images">Open</button></span>`,
+        photoSugs.map(sg => {
+            const v = photoSugView(api, m, sg);
+            const showDesc = v.desc && v.desc !== v.name;
+            return `<div class="phx-witem" data-psg-id="${esc(sg.id)}"><div class="phx-row"><span style="flex:1"><b>${esc(v.name)}</b>${v.reason ? ` <small class="phx-dim">(${esc(v.reason)})</small>` : ''}</span>
+              <button type="button" class="menu_button phx-mini" data-ix="psg-unlock" data-id="${esc(sg.id)}">🔓 Unlock</button>
+              <button type="button" class="menu_button phx-mini" data-ix="psg-offer" data-id="${esc(sg.id)}">🤖 Offer to AI</button>
+              <button type="button" class="menu_button phx-mini" data-ix="psg-deliver" data-id="${esc(sg.id)}">📥 Deliver</button>
+              <button type="button" class="menu_button phx-mini" data-ix="psg-dismiss" data-id="${esc(sg.id)}">✕ Dismiss</button>
+              ${v.hasRef ? `<button type="button" class="menu_button phx-mini" data-ix="open-photo" data-id="${esc(sg.id)}">View</button>` : ''}</div>
+              ${showDesc ? `<small class="phx-dim">${esc(v.desc.slice(0, 200))}</small>` : ''}</div>`;
+        }).join(''));
+
     const picSec = sec('images', '📷 Waiting &amp; needed pictures', imageSlots.length + needed.length,
         `<span class="phx-row">${imageSlots.length > 1 ? '<button type="button" class="menu_button phx-mini" data-ix="img-dropall">Dismiss waiting</button>' : ''}<button type="button" class="menu_button phx-mini" data-jump="apps:images:generated">Pictures</button></span>`,
         [
@@ -238,6 +284,7 @@ export function overviewHtml(api) {
 
     const hasSetup = typeof api.openStorySetup === 'function';
     return `
+      ${recoveredBackupBannerHtml(api)}
       <div class="phx-status-grid">
         <div><b>${esc(clockStr)}</b><small>Story clock · turn ${esc(m.turn || 0)}</small></div>
         <div><b>${esc(povLabel)}</b><small>Active POV</small></div>
@@ -253,8 +300,8 @@ export function overviewHtml(api) {
         ${unread.total ? '<button type="button" class="menu_button phx-mini" data-ix="markread">✓ Mark all read</button>' : ''}
         <button type="button" class="menu_button phx-mini" data-ix="refresh">↻ Refresh</button>
       </div>
-      ${inboxCount === 0 && !wFlags.length && !needed.length && !deferred.length && !npcPromote.length ? '<div class="phx-note">✓ All review queues are clear.</div>' : ''}
-      ${castSec}${watchSec}${canonSec}${loreSec}${memSec}${arcSec}${sugSec}${picSec}${npcSec}${defSec}`;
+      ${inboxCount === 0 && !wFlags.length && !needed.length && !deferred.length && !npcPromote.length && !photoSugs.length ? '<div class="phx-note">✓ All review queues are clear.</div>' : ''}
+      ${castSec}${watchSec}${canonSec}${loreSec}${memSec}${arcSec}${sugSec}${photoSugSec}${picSec}${npcSec}${defSec}`;
 }
 
 export function renderOverviewTab(host, api, ui = {}) {
@@ -310,6 +357,62 @@ export function renderOverviewTab(host, api, ui = {}) {
             if (a === 'open-char' && ui.openProfile) { ui.openProfile(id); return; }
             if (a === 'open-arc' && ui.openTab) { ui.openTab('quests', 'arcs', { questId: id }); return; }
             if (a === 'open-ev' && ui.openTab) { ui.openTab('events', id); return; }
+            if (a === 'open-photo') {
+                const sg = readPhotoSuggestions(api, m).find(x => x.id === id);
+                const ref = sg && (sg.assetId || sg.key || sg.photoId);
+                if (!ref) return;
+                if (typeof ui.openTab === 'function') ui.openTab('images', null, { photo: ref });
+                else if (typeof api.openManager === 'function') api.openManager(null, { tab: 'images', photo: ref });
+                return;
+            }
+            if (a === 'psg-unlock' || a === 'psg-offer' || a === 'psg-deliver' || a === 'psg-dismiss') {
+                const act = a.slice(4);
+                const row = typeof b.closest === 'function' ? b.closest('[data-psg-id]') : null;
+                const sibs = row && typeof row.querySelectorAll === 'function'
+                    ? Array.from(row.querySelectorAll('button[data-ix]')).filter(x => x.dataset && String(x.dataset.ix || '').startsWith('psg-'))
+                    : [b];
+                if (!sibs.includes(b)) sibs.push(b);
+                for (const x of sibs) x.disabled = true;
+                let ok = false;
+                try {
+                    ok = await api.photoSuggestionAction(id, act);
+                } finally {
+                    for (const x of sibs) x.disabled = false;
+                }
+                if (!alive()) return;
+                if (!ok) {
+                    const msg = act === 'deliver'
+                        ? 'Could not deliver that photo (picture missing, in inbox/other chat, a sprite, or no allowed recipient).'
+                        : act === 'dismiss'
+                            ? 'Could not dismiss that photo suggestion.'
+                            : 'Could not apply that photo suggestion (picture missing or could not be saved).';
+                    toastr.warning(msg, 'Phone Sim', { escapeHtml: true });
+                }
+                draw(); return;
+            }
+            if (a === 'psg-dropall') {
+                const list = readPhotoSuggestions(api, m).slice();
+                if (!list.length) return;
+                const allBtns = typeof host.querySelectorAll === 'function'
+                    ? Array.from(host.querySelectorAll('button[data-ix]')).filter(x => x.dataset && String(x.dataset.ix || '').startsWith('psg-'))
+                    : [b];
+                if (!allBtns.includes(b)) allBtns.push(b);
+                for (const x of allBtns) x.disabled = true;
+                let failed = 0;
+                try {
+                    if (!(await confirmDialog(`Dismiss all ${list.length} photo trigger suggestion${list.length === 1 ? '' : 's'}?`)) || !alive()) return;
+                    for (const sg of list) {
+                        if (!alive()) return;
+                        const ok = await api.photoSuggestionAction(sg.id, 'dismiss');
+                        if (!ok) failed++;
+                    }
+                } finally {
+                    for (const x of allBtns) x.disabled = false;
+                }
+                if (!alive()) return;
+                if (failed) toastr.warning(`Could not dismiss ${failed} photo suggestion${failed === 1 ? '' : 's'}.`, 'Phone Sim', { escapeHtml: true });
+                draw(); return;
+            }
             if (a === 'cast-keep') { api.acceptCast([id]); draw(); return; }
             if (a === 'cast-drop') { api.dismissCast([id]); draw(); return; }
             if (a === 'cast-all') { api.acceptCast(api.pendingCast().map(c => c.id)); draw(); return; }
@@ -420,7 +523,7 @@ export function renderOverviewTab(host, api, ui = {}) {
             if (a === 'npc-keep') { api.npcAction('nopromote', id); draw(); return; }
         } catch (err) {
             b.disabled = false;
-            if (alive()) toastr.error(String((err && err.message) || err), 'Phone Sim', { escapeHtml: true });
+            if (alive()) toastr.error(redactPathForAuthor(m, String((err && err.message) || err)), 'Phone Sim', { escapeHtml: true });
             draw();
         }
     };

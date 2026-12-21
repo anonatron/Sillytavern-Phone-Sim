@@ -1417,6 +1417,7 @@ export function pendingInboxCount(m) {
     if (Array.isArray(m.loreInbox)) n += m.loreInbox.length;
     if (Array.isArray(m.memoryInbox)) n += m.memoryInbox.length;
     if (Array.isArray(m.suggestions)) n += m.suggestions.length;
+    if (Array.isArray(m.photoSuggestions)) n += m.photoSuggestions.length;
     if (Array.isArray(m.conflicts)) for (const cf of m.conflicts) if (isPlain(cf) && (!cf.status || cf.status === 'open')) n++;
     if (isPlain(m.watcher)) {
         if (Array.isArray(m.watcher.pending)) n += m.watcher.pending.length;

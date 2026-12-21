@@ -43,10 +43,53 @@ import * as NOTIF from './src/notifications.js';
 import * as AP from './src/app-patch.js';
 import * as WDES from './src/world-design.js';
 import * as AB from './src/app-bridge.js';
-import { containsHiddenSpoiler } from './src/ui-studio.js';
+import * as AM from './src/asset-manifest.js';
+import { containsHiddenSpoiler, redactForAuthor, hiddenMysteryIds, arcHiddenMysteryIds } from './src/ui-studio.js';
 export const { BACKGROUND_KINDS, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META } = BUD;
 export const APP_BRIDGE = AB;
+export const ASSET_MANIFEST = AM;
 export const { registerAppCapability, unregisterAppCapability } = AB;
+export const {
+    readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme,
+    cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile,
+    filterAssets, buildStoreZip,
+} = AM;
+function assetAboutIds(m, it, extra = null) {
+    if (!m || !isPlain(m.cast)) return [];
+    const raw = [];
+    const push = v => { if (!v) return; const r = AM.resolveCharRef(m, v) || String(v).trim(); if (r) raw.push(r); };
+    if (isPlain(it)) {
+        push(AM.resolveAssetOwner(it, m));
+        for (const s of Array.isArray(it.subjects) ? it.subjects : []) push(s);
+        for (const s of Array.isArray(it.subjectIds) ? it.subjectIds : []) push(s);
+        for (const t of Array.isArray(it.triggerTargets) ? it.triggerTargets : []) push(t);
+        if (isPlain(it.onViewed)) push(it.onViewed.knowsAbout);
+    }
+    if (Array.isArray(extra)) extra.forEach(push); else push(extra);
+    const out = new Set(hiddenMysteryIds(m, raw));
+    if (isPlain(it) && it.arcId && Array.isArray(m.quests)) {
+        const arc = m.quests.find(q => q && q.id === it.arcId);
+        if (arc) for (const id of arcHiddenMysteryIds(m, arc)) out.add(id);
+    }
+    return [...out];
+}
+function redactAssetText(m, txt, it = null, extraAbout = null) {
+    const raw = String(txt == null ? '' : txt);
+    if (!m || !raw) return raw;
+    return redactForAuthor(m, raw, { aboutIds: assetAboutIds(m, it, extraAbout), includeSecretNames: true });
+}
+export function buildVirtualTree(items, opts = {}) {
+    const o = isPlain(opts) ? opts : {};
+    const mm = o.m !== undefined ? o.m : null;
+    if (typeof o.redact === 'function' || !mm) return AM.buildVirtualTree(items, o);
+    return AM.buildVirtualTree(items, Object.assign({}, o, {
+        redact: (txt, info) => {
+            const pp = (info && info.parentPath) || '';
+            const arcId = pp === 'arcs' ? info.seg : (pp.startsWith('arcs/') ? pp.split('/')[1] : '');
+            return redactAssetText(mm, txt, arcId ? { arcId } : null, info && info.aboutId);
+        },
+    }));
+}
 
 const MODULE = 'phone_sim';
 const MODULE_STATIC = 'phone_sim_static';
@@ -204,7 +247,7 @@ state.memory.onResetChar = (id, mode) => {
 };
 
 /* ------------------------------------------------------------------ phone AI calls: usage meter + undo snapshots */
-const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'appSchedule', 'networks', 'worldSheet', 'worldDesign', 'quests', 'clock', 'weather', 'loreInbox', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'lockedThreads', 'conflicts', 'watcher'];
+const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'appSchedule', 'networks', 'worldSheet', 'worldDesign', 'quests', 'clock', 'weather', 'loreInbox', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'lockedThreads', 'conflicts', 'watcher', 'photoState', 'photoSuggestions'];
 const UNDO_JSON_FIELDS = UNDO_FIELDS.filter(k => k !== 'appHistory');
 function shallowCopyAppHistory(hist) {
     if (hist === null) return null;
@@ -353,7 +396,7 @@ async function callPhoneAI(p, s, o = {}) {
     if (PHOTO_CALLS.has(kind)) {
         if (!o.noPsyche && !isPub) { try { const extra = psycheSheet(p.user, o.psycheIds || o.ids, !!(o.isolated || o.psycheOnly), psycheMeta); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] psyche', e); } }
         if (!o.noPhotos && !o.isolated && !o.noNpcs && !isPub) { try { const extra = npcSheet(o.pov); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] npc list', e); } }
-        if (!o.noPhotos) { try { const extra = photoSheet({ eventId: o.eventId, eventIds: o.eventIds, text: p.user, ids: o.ids, viewer: o.viewer || o.pov, audience: o.audience, isolated: !!o.isolated, isPublic: isPub }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
+        if (!o.noPhotos) { try { const extra = photoSheet({ eventId: o.eventId, eventIds: o.eventIds, text: p.user, ids: o.ids, viewer: o.viewer || o.pov, audience: o.audience, isolated: !!o.isolated, isPublic: isPub, mayPublish: !!o.mayPublish }); if (extra) p = Object.assign({}, p, { user: p.user + extra }); } catch (e) { console.warn('[Phone Sim] photo list', e); } }
     }
     if (!o.noNames) {
         try {
@@ -722,13 +765,14 @@ export const library = () => { const s = S(); return s.library === 'custom' && s
 const clean = o => Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v !== '' && v != null && !(Array.isArray(v) && !v.length)));
 export function buildStory() {
     const lib = library(), mem = state.memory.mem;
-    const byId = new Map((lib.characters || []).map(c => [c.id, JSON.parse(JSON.stringify(c))]));
+    const byId = new Map((lib.characters || []).map(c => { const copy = JSON.parse(JSON.stringify(c)); delete copy.uid; delete copy.mergedUids; return [c.id, copy]; }));
     // renamed ids (v4.30.1): the library entry under the old id belongs to the renamed person, not to a second character
     const renamed = (mem && mem.renamedIds) || {}; const oldOf = {};
     for (const [o, n] of Object.entries(renamed)) { if (byId.has(o) && !(mem.cast || {})[o]) { const b = byId.get(o); byId.delete(o); b.aliases = (b.aliases || []).filter(a => String(a).toLowerCase().replace(/[^a-z0-9]+/g, '') !== o); if (!byId.has(n)) oldOf[n] = Object.assign(b, { id: n }); } }
     for (const c of Object.values((mem && mem.cast) || {})) {
         const base = byId.get(c.id) || oldOf[c.id] || {};
-        const cc = clean(c); if (!(S().integrations.bunnymo.enabled && S().integrations.bunnymo.useInPrompts)) delete cc.tags;
+        delete base.uid; delete base.mergedUids;
+        const cc = clean(c); delete cc.uid; delete cc.mergedUids; if (!(S().integrations.bunnymo.enabled && S().integrations.bunnymo.useInPrompts)) delete cc.tags;
         byId.set(c.id, Object.assign({}, base, cc, {
             aliases: [...new Set([...(base.aliases || []), ...(c.aliases || []), ...NAMES.revealedNames(c)])].filter(a => !NAMES.isSecretName(c, a) && !NAMES.containsSecretName(c, a)),
             ...(() => { const L = effectiveLinks(c, mem.cast); return { rel: Object.assign({}, base.rel || {}, L.rel), num: L.num, relVia: L.via, relNets: Object.entries(c.netRel || {}).map(([nid, v]) => ({ name: ((mem.networks || []).find(n => n.id === nid) || {}).name || nid, type: v.type, number: v.number })) }; })(),
@@ -856,28 +900,79 @@ function addAlias(key, nameExt) {
     const f = (state.media.store.files || {})[key]; if (!f) return;
     f.aliases = [...new Set([...(f.aliases || []), nameExt])]; state.store.setAliases(state.media.store.files);
 }
-export async function writePicture(blob, { folder, name, format, meta = null, keepOriginal = false, replace = false, skipKey = '' } = {}) {
-    const lib = state.media; await lib.loadStore(); const s = S();
-    let fmt = String(format || (blob.type.split('/')[1]) || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg').toLowerCase();
-    if (!keepOriginal && s.photos.shrink !== false) { const sh = await V.shrinkBlob(blob, Number(s.photos.shrinkMax) || 2048).catch(() => null); if (sh) { blob = sh.blob; fmt = sh.format; } }
-    const hash = await V.sha256(blob);
+export async function writePicture(blob, { folder, name = '', format, meta = null, keepOriginal = false, replace = false, skipKey = '', canonical = null, roleAlias = '' } = {}) {
+    const epoch = state.chatEpoch; const m0 = mem();
+    const lib = state.media; const cid = lib.chatId || '';
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && lib.storeLoaded && lib.loadedFor === cid && (lib.chatId || '') === cid;
+    const assertAlive = () => { if (!alive()) throw Object.assign(new Error('Chat changed while saving picture.'), { aborted: true, chatChanged: true }); };
+    await lib.loadStore(); assertAlive();
+    const s = S(); const m = m0;
+    let fmt = String(format || (blob.type && blob.type.split('/')[1]) || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg').toLowerCase();
+    if (!keepOriginal && s.photos.shrink !== false) { const sh = await V.shrinkBlob(blob, Number(s.photos.shrinkMax) || 2048).catch(() => null); assertAlive(); if (sh) { blob = sh.blob; fmt = sh.format; } }
+    const hash = await V.sha256(blob); assertAlive();
     const files = lib.store.files || (lib.store.files = {});
-    if (!replace) for (const [k, f] of Object.entries(files)) {
-        if (!f || f.hash !== hash || k === skipKey) continue; const c = lib.circuitOf(k); if (c !== 'chat' && c !== 'library') continue;
-        if (folder === V.LIB_FOLDER && c !== 'library') continue;
-        const pk = V.splitKey(k); if (pk && state.store.ready && !state.store.has(pk.folder, pk.file)) { delete files[k]; continue; }
-        if (meta) await lib.setOverride(k, Object.assign({}, meta, lib.store.items[k] || {}));
-        addAlias(k, name + '.' + fmt); await lib.saveStore();
-        return { key: k, dedup: true };
+    const idIdx = AM.assetIdIndex(lib.store);
+    const aliasScope = (folder === V.LIB_FOLDER || folder === V.INBOX_FOLDER) ? 'library' : 'chat';
+    const refTag = folder === V.LIB_FOLDER ? 'library' : ((m && m.chatId) || cid || 'chat');
+    const cleanMeta = isPlain(meta) ? AM.cloneSanitized(meta) : null;
+    if (cleanMeta && cleanMeta.owner && cleanMeta.owner !== 'shared' && !AM.isCharUid(cleanMeta.ownerUid) && m) {
+        const u = AM.uidForChar(m, cleanMeta.owner);
+        if (u) cleanMeta.ownerUid = u;
     }
-    // a different picture already has this name: add a short tag to the last level instead of overwriting it
-    let nm = name; if (!replace && state.store.has(folder, nm + '.' + fmt)) nm = `${name}-${hash.slice(0, 6)}`;
-    const key = await V.uploadBlob(blob, folder, nm, fmt);
+    const clearRoleAlias = (aliasName, keepKey) => {
+        if (!aliasName) return;
+        const wantStem = String(aliasName).replace(V.IMG_EXT_RE, '').toLowerCase();
+        for (const [fk, fv] of Object.entries(files)) {
+            if (fk === keepKey || !fv || !Array.isArray(fv.aliases)) continue;
+            const fp = V.splitKey(fk);
+            if (fp && fp.folder === folder) fv.aliases = fv.aliases.filter(a => String(a).replace(V.IMG_EXT_RE, '').toLowerCase() !== wantStem);
+        }
+    };
+    // Strictly same-folder content-addressable dedup (never merges library -> chat or mutates library on chat upload).
+    if (!replace) for (const [k, f] of Object.entries(files)) {
+        if (!f || f.hash !== hash || k === skipKey) continue;
+        const pk = V.splitKey(k); if (!pk || pk.folder !== folder) continue;
+        if (state.store.ready && !state.store.has(pk.folder, pk.file)) { delete files[k]; continue; }
+        const curItem = (lib.store.items && lib.store.items[k]) || {};
+        const assetId = (AM.isAssetId(curItem.assetId) && curItem.assetId) || (AM.isAssetId(f.assetId) && f.assetId) || AM.assetIdFromHash(hash, idIdx);
+        const merged = AM.mergeDedupMeta(curItem, Object.assign({ assetId, sha256: hash, bytes: blob.size }, cleanMeta || {}));
+        merged.at = Date.now();
+        lib.store.items[k] = merged;
+        f.assetId = assetId;
+        f.refs = [...new Set([...(Array.isArray(f.refs) ? f.refs : []), refTag])].slice(0, 64);
+        if (roleAlias) addAlias(k, roleAlias);
+        else if (name) addAlias(k, name + '.' + fmt);
+        const newAliases = [...(cleanMeta && Array.isArray(cleanMeta.aliases) ? cleanMeta.aliases : []), ...(cleanMeta && cleanMeta.id && curItem.id && cleanMeta.id !== curItem.id ? [cleanMeta.id] : [])];
+        if (newAliases.length && assetId) AM.recordAliases(lib.store, newAliases, assetId, { scope: aliasScope });
+        await lib.saveStore({ throwIfUnloaded: true }); assertAlive();
+        lib.rebuild();
+        return { key: k, dedup: true, assetId, hash, size: blob.size };
+    }
+    const assetId = AM.assetIdFromHash(hash, idIdx);
+    let nm = name;
+    if (isPlain(canonical)) {
+        const hashLen = Math.max(8, (assetId || '').replace(/^img_/, '').length || 8);
+        const lens = [...new Set([...AM.HASH_LENGTHS.filter(n => n >= hashLen), 64])];
+        let cf = '';
+        for (const len of lens) {
+            cf = AM.canonicalFileName(Object.assign({}, canonical, { hash, ext: fmt, m, hashLen: len }));
+            if (replace || !state.store.has(folder, cf)) break;
+        }
+        nm = cf.slice(0, -(fmt.length + 1));
+    } else if (!replace && state.store.has(folder, nm + '.' + fmt)) {
+        nm = `${name}-${hash.slice(0, 6)}`;
+    }
+    const key = await V.uploadBlob(blob, folder, nm, fmt); assertAlive();
     state.store.add(folder, nm + '.' + fmt);
-    files[key] = { hash, size: blob.size, at: Date.now() };
-    if (meta) lib.store.items[key] = Object.assign({}, lib.store.items[key] || {}, meta, { at: Date.now() });
-    await lib.saveStore();
-    return { key, dedup: false };
+    const prevFile = files[key] || {};
+    files[key] = Object.assign({}, prevFile, { hash, size: blob.size, assetId, at: Date.now(), refs: [...new Set([...(Array.isArray(prevFile.refs) ? prevFile.refs : []), refTag])].slice(0, 64) });
+    if (roleAlias) { if (replace) clearRoleAlias(roleAlias, key); addAlias(key, roleAlias); }
+    const nextItem = Object.assign({}, lib.store.items[key] || {}, cleanMeta || {}, { assetId, sha256: hash, bytes: blob.size, at: Date.now() });
+    if (isPlain(canonical) && !nextItem.bucket) nextItem.bucket = AM.inferBucket(Object.assign({}, canonical, nextItem));
+    lib.store.items[key] = nextItem;
+    if (cleanMeta && Array.isArray(cleanMeta.aliases) && cleanMeta.aliases.length && assetId) AM.recordAliases(lib.store, cleanMeta.aliases, assetId, { scope: aliasScope });
+    await lib.saveStore({ throwIfUnloaded: true }); assertAlive();
+    return { key, dedup: false, assetId, hash, size: blob.size };
 }
 function stChatBackground() {
     try {
@@ -893,7 +988,22 @@ export function rebuildEngine() {
         stAvatar: c => stAvatarFor(c, base, s), stBackground: stChatBackground(),
         find: (owner, need, tokens, viewer) => { const k = state.store.find(owner, need, [...tokens, ...storyTokens()]) || state.media.find(owner, need); if (!k) return ''; return pictureVisible(k, viewer) ? k : IMG_BLOCKED; },
         canSee: (keyOrUrl, viewer) => pictureVisible(keyOrUrl, viewer),
-        redirect: p => { const red = state.media.store.redirects || {}; if (!Object.keys(red).length) return p; const pk = V.splitKey(p); if (!pk) return p; const to = red[V.keyOf(pk.folder, pk.file)]; return to || p; },
+        redirect: p => {
+            const st = state.media.store || {};
+            const red = st.redirects || {};
+            const pk = V.splitKey(p);
+            const ck = pk ? V.keyOf(pk.folder, pk.file) : '';
+            if (ck && Object.prototype.hasOwnProperty.call(red, ck) && red[ck]) return red[ck];
+            const al = st.aliases || {};
+            const raw = String(p || '').split('?')[0].split('#')[0].trim();
+            const hasCk = !!(ck && Object.prototype.hasOwnProperty.call(al, ck));
+            const hasRaw = !!(raw && Object.prototype.hasOwnProperty.call(al, raw));
+            if (hasCk || hasRaw) {
+                const hit = state.media.resolve(hasCk ? ck : raw, { includeHidden: true });
+                if (hit && hit.url) return hit.url;
+            }
+            return p;
+        },
         settings: { phoneLinesVisible: s.phoneLinesVisible, historyLines: s.historyLines, liveReveal: s.liveReveal, autoWeather: s.autoWeather, autoHackFx: s.autoHackFx, flavorChats: s.flavorChats, fillerMode: s.fillerMode, readReceipts: s.readReceipts },
     });
     state.scriptCache.clear();
@@ -1667,11 +1777,21 @@ export function migrateImportedMemory(imported, target = mem(), opts = {}) {
     if (!Object.prototype.hasOwnProperty.call(imported, 'appActivity')) target.appActivity = [];
     if (!Object.prototype.hasOwnProperty.call(imported, 'appFlags')) target.appFlags = {};
     if (!Object.prototype.hasOwnProperty.call(imported, 'worldDesign')) target.worldDesign = null;
+    if (!Object.prototype.hasOwnProperty.call(imported, 'photoState')) target.photoState = {};
+    if (!Object.prototype.hasOwnProperty.call(imported, 'photoSuggestions')) target.photoSuggestions = [];
+    const wasSlimSplit = imported.appsSplit === 1;
     Object.assign(target, imported);
+    delete target.appsSplit;
+    if (wasSlimSplit) {
+        toastr.warning('This imported memory file was split without its companion apps.json; custom app code and revision history were not included. Import a full export or backup snapshot to restore them.', 'Phone Sim', { timeOut: 10000, escapeHtml: true });
+    }
     target.chatId = chatId;
+    AM.ensureCastUids(target);
     target.appHistory = AP.normalizeAppHistory(target.appHistory);
     target.appActivity = AB.normalizeAppActivity(target.appActivity);
     target.appFlags = AB.normalizeAppFlags(target.appFlags);
+    target.photoState = AM.normalizePhotoState(target.photoState, target);
+    target.photoSuggestions = AM.normalizePhotoSuggestions(target.photoSuggestions);
     if (isPlain(target.appProfiles)) {
         const impPolicy = capPolicySets({ imported: true });
         for (const p of Object.values(target.appProfiles)) {
@@ -2536,7 +2656,7 @@ export function renderPopout(opts = {}) {
         uInfo = (summary.byPhone && Object.prototype.hasOwnProperty.call(summary.byPhone, povKey)) ? summary.byPhone[povKey] : phoneUnreadDetail(pov, { persist: false, mutate: true, apps: appList, batch });
         if (summary.dirty || uInfo.dirty) needSave = true;
     }
-    if (needSave) state.memory.save();
+    if (needSave && !(opts && opts.persist === false)) state.memory.save();
     refreshSwitcher({ model: switcherModel({ activePov: pov, summary, batch }), summary });
     const history = sums.filter(su => su.ckey !== th.ckey).reverse();
     const ph = phoneOf(pov);
@@ -2560,7 +2680,7 @@ export function renderPopout(opts = {}) {
 }
 export function refreshPopout(opts = {}) {
     if (isPopoutOpen()) renderPopout(opts);
-    else updateBadge({ persist: true, batch: (opts && opts.batch) || null, summary: (opts && opts.summary) || null });
+    else updateBadge({ persist: !(opts && opts.persist === false), batch: (opts && opts.batch) || null, summary: (opts && opts.summary) || null });
 }
 export function openPopout(opt = {}) {
     let host = document.getElementById('phx-popout');
@@ -3272,6 +3392,8 @@ export async function runAfterReplyAutomations({ onDrained = null } = {}) {
         try { await runMemories(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] memories', e); }
         if (!alive()) return;
         try { await runSharedFeeds(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] shared feeds', e); }
+        if (!alive()) return;
+        try { await evaluatePhotoTriggers(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] photo triggers', e); }
         if (alive()) { try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ } }
     } finally { if (epoch === state.chatEpoch) state.afterReplyBusy = false; }
 }
@@ -3295,6 +3417,8 @@ async function runAutomations() {
     } finally { if (epoch === state.chatEpoch) state.batch = null; }
     if (!alive()) return;
     try { runQuestTriggers(); } catch (e) { console.warn('[Phone Sim] quest triggers', e); }
+    try { await evaluatePhotoTriggers(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] photo triggers', e); }
+    if (!alive()) return;
     if (afterReply) {
         try { sceneSeenTick(); } catch (e) { /* */ }
         state.pendingAfterReply = true;
@@ -4033,25 +4157,41 @@ export function arcAdvanceAction(arcId, act, { unlock = false } = {}) {
     return ok;
 }
 function collectArmedPhotos() {
-    const lib = state.media;
-    if (!lib || !lib.byId || !lib.byId.size) return [];
+    const lib = state.media; const m = mem();
+    const list = AM.collectUniqueMediaItems(lib);
+    if (!list.length) return [];
     const out = [];
-    for (const it of lib.byId.values()) {
-        if (!it || it.hidden || it.ignore || it.kind === 'ignore' || it.role === 'ignore' || it.role === 'hidden') continue;
+    for (const it of list) {
+        if (!it || it.hidden || it.dupOf || it.notHere || it.ignore || it.kind === 'ignore' || it.role === 'ignore' || it.role === 'hidden' || it.circuit === 'other' || it.src === 'sprite') continue;
         const hasTr = Array.isArray(it.triggers) && it.triggers.length > 0;
         const nb = Number(it.notBefore) || 0;
         const hasDate = !!String(it.date || '').trim();
         if (!hasTr && !(nb > 0) && !hasDate) continue;
+        const ps = AM.getPhotoState(m, it);
+        const rawTitle = it.title || it.desc || it.id || it.assetId || 'Armed photo';
+        const rawDesc = it.desc || '';
+        const arcObj = (m && it.arcId && Array.isArray(m.quests)) ? m.quests.find(q => q && q.id === it.arcId) : null;
+        const revealState = (ps && AM.REVEAL_STATES.includes(ps.revealState))
+            ? ps.revealState
+            : (AM.REVEAL_STATES.includes(it.revealState) ? it.revealState : (it.released ? 'released' : (it.defaultRevealState || (hasTr ? 'held' : 'armed'))));
         out.push({
-            id: it.id || it.key,
-            title: it.title || it.desc || it.id || 'Armed photo',
-            desc: it.desc || '',
+            id: it.id || it.assetId || it.key,
+            assetId: it.assetId || '',
+            key: it.key || '',
+            title: redactAssetText(m, rawTitle, it),
+            desc: redactAssetText(m, rawDesc, it),
             notBefore: nb > 0 ? nb : null,
             date: it.date || '',
             triggers: hasTr ? it.triggers : [],
-            revealState: it.revealState || (it.released ? 'released' : 'armed'),
+            triggerMatch: it.triggerMatch === 'any' ? 'any' : 'all',
+            revealState,
             triggerAction: it.triggerAction || (it.role === 'event' ? 'event photo' : 'armed'),
+            triggerFired: !!(ps && ps.triggerFired),
+            triggerOnce: it.triggerOnce !== false,
+            eventIds: Array.isArray(it.eventIds) ? it.eventIds.slice() : (it.eventId ? [it.eventId] : []),
             arcId: it.arcId || '',
+            arcName: arcObj && arcObj.name ? redactAssetText(m, arcObj.name, it) : '',
+            stage: Number.isInteger(it.stage) ? it.stage : null,
             stageId: it.stageId || '',
         });
     }
@@ -4223,7 +4363,7 @@ export async function imagesPass({ scripts = [], j = {}, event = null } = {}) {
         (j.apps || []).forEach(a => { if (a && a.owner && Array.isArray(a.items)) { const o = feeds[slug(a.owner)] || (feeds[slug(a.owner)] = {}); o[a.app] = [...(o[a.app] || []), ...a.items]; } });
         (j.public || []).forEach(pf => { if (pf && Array.isArray(pf.items)) { const o = feeds.public || (feeds.public = {}); const k = pf.app === 'alert' ? 'news' : pf.app || 'news'; o[k] = [...(o[k] || []), ...pf.items]; } });
         const waiting = new Set((m.imageSlots || []).map(x => x.id));
-        const exists = (k, owner) => { const ow = owner === 'public' ? 'shared' : (owner || 'shared'); const toks = storyTokens(); return !!(state.media && state.media.byId && state.media.byId.has(k)) || !!(state.store && state.store.find && (state.store.find(ow, ['photo', k], toks) || state.store.find('shared', ['photo', k], toks))); };
+        const exists = (k, owner) => { const ow = owner === 'public' ? 'shared' : (owner || 'shared'); const toks = storyTokens(); return !!(state.media && ((state.media.byId && state.media.byId.has(k)) || (state.media.resolve && state.media.resolve(k)))) || !!(state.store && state.store.find && (state.store.find(ow, ['photo', k], toks) || state.store.find('shared', ['photo', k], toks))); };
         const slots = findSlots({ threads, feeds, images: m.images, uses: im.uses, exists }).filter(x => !waiting.has(x.id)).map(x => event ? Object.assign(x, event) : x);
         if (!slots.length) return [];
         const env = { turn: m.turn, day: (m.clock && m.clock.day) || 0 };
@@ -4295,9 +4435,26 @@ export function imageTarget(slot) {
 async function saveImageB64(b64, format, slot) {
     const t = imageTarget(slot);
     const blob = await (await fetch(`data:image/${format === 'jpg' ? 'jpeg' : format};base64,${b64}`)).blob();
-    // portraits and wallpapers replace the old file; anything else gets its own name
-    const w = await writePicture(blob, { folder: t.folder, name: t.name, format, replace: slot.use === 'portraits' || slot.use === 'wallpapers' });
-    slot._key = w.key;
+    const m0 = mem();
+    const owner = slot.owner && slot.owner !== 'public' && m0 && m0.cast && m0.cast[slot.owner] ? slot.owner : 'shared';
+    const isRole = slot.use === 'portraits' || slot.use === 'wallpapers';
+    const kind = (slot.nameParts && slot.nameParts.kind) || ({ photos: 'photo', posts: 'post', news: 'news', portraits: 'profile', wallpapers: 'wallpaper' }[slot.use] || 'photo');
+    const baseMeta = clean(Object.assign({
+        owner, kind, desc: slot.desc || undefined,
+        eventId: slot.event || undefined, eventIds: slot.event ? [slot.event] : undefined,
+        role: slot.event ? 'event' : undefined,
+        id: slot.id || undefined,
+    }, isPlain(slot.meta) ? AM.cloneSanitized(slot.meta) : {}));
+    const canonical = isPlain(slot.canonical) ? slot.canonical : {
+        bucket: AM.inferBucket(baseMeta),
+        kind,
+        desc: (slot.nameParts && slot.nameParts.desc) || slot.desc || slot.id || (slot.use === 'portraits' ? 'avatar' : slot.use === 'wallpapers' ? 'wallpaper-day' : 'image'),
+    };
+    const fmt = String(format || 'png').replace('jpeg', 'jpg').toLowerCase();
+    const roleAlias = isRole ? `${imageName(owner, slot.use === 'portraits' ? 'profile__avatar' : 'profile__wallpaper-day')}.${fmt}` : '';
+    // portraits and wallpapers replace the old role alias; anything else gets its own canonical name
+    const w = await writePicture(blob, { folder: t.folder, name: t.name, format, replace: isRole, canonical, roleAlias, meta: baseMeta });
+    slot._key = w.key; slot._dedup = !!w.dedup; slot._assetId = w.assetId || '';
     // same file name on a redo: add a version so phones don't show the cached old picture
     return w.key + '?v=' + Date.now().toString(36);
 }
@@ -4391,7 +4548,7 @@ export async function generateImages(slots, { ask = false, force = false, prompt
             }
             const url = await renderImage(prompt, sl.negative, sl);
             if (epoch !== state.chatEpoch || mem() !== m) return done;
-            if (sl._key) { try { await state.media.setOverride(sl._key, { id: sl.id, generated: true }); } catch (e) { /* ignore */ } }
+            if (sl._key && !sl._dedup) { try { await state.media.setOverride(sl._key, { id: sl.id, generated: true }); } catch (e) { /* ignore */ } }
             if (epoch !== state.chatEpoch || mem() !== m) return done;
             m.images[sl.id] = { url, prompt, negative: sl.negative || '', use: sl.use, owner: sl.owner, desc: sl.desc, at: Date.now(), day: (m.clock && m.clock.day) || 0, turn: m.turn };
             m.imageSlots = (m.imageSlots || []).filter(x => x.id !== sl.id);
@@ -4417,48 +4574,135 @@ export async function generateImages(slots, { ask = false, force = false, prompt
  *  so texts that show it keep working. Pictures already in PhoneSim folders are moved (one copy); your own folders' files are
  *  copied and remembered as tidied; the originals are never deleted. */
 export async function applySchemaName(key, { scope = null, force = false } = {}) {
-    const lib = state.media; const cid = lib.chatId || ''; await lib.loadStore(); if (!lib.storeLoaded || lib.loadedFor !== cid || (lib.chatId || '') !== cid) return '';
+    const epoch = state.chatEpoch; const m0 = mem();
+    const lib = state.media; const cid = lib.chatId || '';
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && lib.storeLoaded && lib.loadedFor === cid && (lib.chatId || '') === cid;
+    await lib.loadStore(); if (!alive()) return '';
     const it = lib.byKey.get(key); const inInbox = !!(it && it.folder === V.INBOX_FOLDER);
-    if (!it || (it.named && !force && it.src === 'phonesim' && it.circuit !== 'legacy' && !inInbox) || (it.needsDesc && !(force && it.src === 'phonesim'))) return '';
-    // PhoneSim files keep their name when they only change folder (profile__avatar, meme__…, undescribed photos)
-    const rest0 = it.src === 'phonesim' ? (V.isNewFolder(it.folder) && !inInbox ? String(it.file).split('__').slice(1).join('__') : String(it.file)).replace(V.IMG_EXT_RE, '') : '';
-    const keepName = it.src === 'phonesim' && (it.needsDesc || ['profile', 'wallpaper', 'overlay', 'ignore'].includes(it.kind) || /^(profile|ui|meme|overlay|event)__/i.test(rest0));
-    const ext = String(it.file).split('.').pop().toLowerCase();
+    if (!it || it.circuit === 'other' || lib.circuitOf(key) === 'other') return '';
+    if ((it.canonical && !force && it.src === 'phonesim' && it.circuit !== 'legacy' && !inInbox) || (it.needsDesc && !(force && it.src === 'phonesim'))) return '';
+    const ext = AM.normalizeRasterExt(String(it.file).split('.').pop());
+    if (!ext) throw new Error(`Unsupported picture format for ${key}.`);
+    const fromPk = V.splitKey(key) || V.splitKey(it.url);
+    const fromCanon = fromPk ? V.keyOf(fromPk.folder, fromPk.file) : key;
     const role = it.role === 'event' || (it.eventId && it.src !== 'phonesim') ? 'event' : 'saved';
     const sc = scope || (!inInbox && it.circuit === 'library' ? 'library' : 'chat');
     const owner = it.owner && it.owner !== 'shared' ? it.owner : 'shared';
-    const folder = imageFolder(owner, sc); const name = imageName(owner, keepName ? rest0 : it.schemaName);
-    const newKey0 = V.keyOf(folder, name + '.' + ext);
-    if (newKey0 === key) return '';
-    const resp = await fetch(it.url);
-    if (!resp.ok) throw new Error(`Could not read ${key} (${resp.status})`);
-    const blob = await resp.blob();
-    const srcHash = await V.sha256(blob);
-    const old = lib.store.items[key] || {};
-    const used = photoUses().has(it.id);
-    const w = await writePicture(blob, { folder, name, format: ext, keepOriginal: true, skipKey: key });
-    const newKey = w.key; if (newKey === key) return '';
-    const fp = await fingerprint(newKey);
-    if (fp.hash !== srcHash) throw new Error(`Copy check failed for ${newKey}; original kept.`);
+    const folder = imageFolder(owner, sc);
+    const src = await V.verifyImage(fromPk ? fromCanon : (it.url || key));
+    if (!src.ok) throw new Error(`Could not read ${key} (${src.error})`);
+    if (!alive()) return '';
     const files = lib.store.files || (lib.store.files = {});
-    const oldAliases = (files[key] && Array.isArray(files[key].aliases)) ? files[key].aliases : [];
-    if (oldAliases.length) {
-        const nf = files[newKey] || (files[newKey] = { hash: fp.hash, size: fp.size, at: Date.now() });
-        nf.aliases = [...new Set([...(nf.aliases || []), ...oldAliases])];
-        state.store.setAliases(files);
-    }
-    lib.store.items[newKey] = clean(Object.assign({}, lib.store.items[newKey] || {}, { kind: it.kind, desc: old.desc, share: old.share, eventId: it.eventId || undefined, situation: old.situation, owner: old.owner, holders: old.holders, released: old.released, notBefore: old.notBefore, notIn: old.notIn, role: role === 'event' ? 'event' : undefined, id: used || old.id ? it.id : undefined, from: it.src === 'phonesim' ? old.from : (it.path || key), at: Date.now() }));
-    if (it.src === 'phonesim' && V.safePath(key)) { // our own folder: a move, never a second copy
-        let removed = false;
-        try { const dr = await V.deleteFile(key); removed = dr !== false; } catch (e) { console.warn('[Phone Sim] could not delete original after move', key, e); }
-        if (removed) {
-            const pk = V.splitKey(key); if (pk) state.store.remove(pk.folder, pk.file);
-            delete lib.store.items[key]; delete files[key]; lib.store.redirects[key] = newKey;
+    const old = (Object.prototype.hasOwnProperty.call(lib.store.items, key) && lib.store.items[key])
+        || (Object.prototype.hasOwnProperty.call(lib.store.items, fromCanon) && lib.store.items[fromCanon]) || {};
+    const dpRaw = it.file ? AM.parseDropInFileName(it.file, { cast: castForMedia(), eventIds: ((m0 && m0.events) || []).map(e => e.id), m: m0 }) : null;
+    const dp = (dpRaw && dpRaw.format === 'dropin') ? dpRaw : {};
+    const idIdx = AM.assetIdIndex(lib.store);
+    const assetId = (AM.isAssetId(old.assetId) && old.assetId) || (AM.isAssetId(it.assetId) && it.assetId) || AM.assetIdFromHash(src.hash, idIdx);
+    const hashLen = Math.max(8, assetId.replace(/^img_/, '').length || 8);
+    const bucket = AM.inferBucket(Object.assign({}, dp, it, old, { role, owner }));
+    const rawDesc = String(old.desc || it.desc || dp.desc || '').replace(/^[^:]{1,40}:\s*/, '') || String(it.file || '').replace(V.IMG_EXT_RE, '');
+    const picked = await AM.pickCanonicalFileName({ bucket, kind: it.kind || dp.kind || 'photo', desc: rawDesc, hash: src.hash, ext, m: m0, folder, fromKey: fromCanon, startLen: hashLen, files, checkDisk: true });
+    if (!alive() || !picked) return '';
+    if (picked.key === fromCanon) return '';
+    const toName = picked.file.slice(0, -(ext.length + 1));
+    const isLibToChat = it.circuit === 'library' && folder !== V.LIB_FOLDER;
+    // Reuse an existing identical-hash file in the SAME target folder (never library -> chat merge).
+    let existingToKey = (picked.existingSameHash && !isLibToChat) ? picked.key : '';
+    if (!existingToKey && !isLibToChat) {
+        for (const [fk, fv] of Object.entries(files)) {
+            if (!fv || fv.hash !== src.hash) continue;
+            const fp = V.splitKey(fk);
+            if (!fp || V.keyOf(fp.folder, fp.file) === fromCanon) continue;
+            if (fp.folder === folder && (!state.store.ready || state.store.has(fp.folder, fp.file))) { existingToKey = V.keyOf(fp.folder, fp.file); break; }
         }
-    } else lib.store.tidied[key] = newKey;
-    await lib.saveStore();
-    if (rewriteRefs(new Map([[key, newKey]]))) state.memory.save();
-    return newKey;
+    }
+    const isShared = AM.isSharedBranchStore(lib.store, cid);
+    const mv = await V.moveVerifiedImage({
+        fromKey: fromCanon,
+        blob: src.blob,
+        expectedHash: src.hash,
+        existingToKey,
+        toFolder: existingToKey ? '' : folder,
+        toName: existingToKey ? '' : toName,
+        format: ext,
+        deleteOld: it.src === 'phonesim' && !isLibToChat,
+        allowDeleteLibrary: false,
+        isSharedBranch: isShared,
+        isAlive: alive,
+        onCommit: async ({ toKey, hash, size, willDelete }) => {
+            const ownerUid = owner === 'shared' ? '' : (AM.isCharUid(old.ownerUid) ? old.ownerUid : (AM.isCharUid(it.ownerUid) ? it.ownerUid : AM.uidForChar(m0, owner)));
+            const toLib = folder === V.LIB_FOLDER;
+            const chatToLib = toLib && it.circuit === 'chat';
+            const existing = (Object.prototype.hasOwnProperty.call(lib.store.items, toKey) && isPlain(lib.store.items[toKey])) ? lib.store.items[toKey] : {};
+            const keepLibExisting = chatToLib && Object.keys(existing).length > 0;
+            const aliasList = [...new Set([key, fromCanon, it.url, it.id, old.id, ...(Array.isArray(old.aliases) ? old.aliases : [])].filter(x => x && x !== toKey && x !== assetId))];
+            const pickArr = (...xs) => xs.find(a => Array.isArray(a) && a.length);
+            const ps = m0 ? AM.getPhotoState(m0, it) : null;
+            const effReveal = [ps && ps.revealState, old.revealState, it.revealState, old.defaultRevealState, it.defaultRevealState, dp.revealState].find(x => AM.REVEAL_STATES.includes(x)) || '';
+            const effStage = old.stage != null ? old.stage : (it.stage != null ? it.stage : dp.stage);
+            if (keepLibExisting) {
+                lib.store.items[toKey] = Object.assign({}, existing, { assetId: existing.assetId || assetId, sha256: existing.sha256 || hash, bytes: existing.bytes || size });
+            } else {
+                const seed = clean(Object.assign({}, old, {
+                    assetId, sha256: hash, bytes: size, bucket, kind: it.kind || dp.kind,
+                    owner,
+                    desc: old.desc || dp.desc || (it.desc && !it.needsDesc ? it.desc : undefined),
+                    narrativeNote: old.narrativeNote || it.narrativeNote || undefined,
+                    share: old.share || dp.share || it.share || undefined,
+                    tags: pickArr(old.tags, it.tags, dp.tags),
+                    arcId: old.arcId || it.arcId || dp.arcId || undefined,
+                    stage: Number.isInteger(effStage) ? effStage : undefined,
+                    appId: old.appId || it.appId || dp.appId || undefined,
+                    triggers: pickArr(old.triggers, it.triggers, dp.triggers),
+                    triggerMatch: old.triggerMatch || it.triggerMatch || dp.triggerMatch || undefined,
+                    triggerAction: old.triggerAction || it.triggerAction || dp.triggerAction || undefined,
+                    triggerEventId: old.triggerEventId || it.triggerEventId || dp.triggerEventId || undefined,
+                    triggerTargets: pickArr(old.triggerTargets, it.triggerTargets, dp.triggerTargets),
+                    triggerOnce: (old.triggerOnce === false || it.triggerOnce === false) ? false : undefined,
+                    onViewed: old.onViewed || it.onViewed || undefined,
+                    revealState: (!toLib && effReveal) ? effReveal : undefined,
+                    defaultRevealState: (toLib && (effReveal === 'locked' || effReveal === 'held')) ? effReveal : (old.defaultRevealState || undefined),
+                    eventId: it.eventId || dp.eventId || undefined,
+                    eventIds: pickArr(it.eventIds, old.eventIds, dp.eventIds),
+                    subjects: pickArr(it.subjects, old.subjects, dp.subjects),
+                    role: role === 'event' ? 'event' : undefined,
+                    id: old.id || it.id || dp.id || undefined,
+                    from: it.src === 'phonesim' ? old.from : (it.path || key),
+                    aliases: (isLibToChat || chatToLib) ? (isLibToChat ? old.aliases : undefined) : aliasList,
+                    at: Date.now(),
+                }));
+                seed.ownerUid = ownerUid;
+                if (toLib) delete seed.revealState;
+                lib.store.items[toKey] = AM.mergeDedupMeta(existing, seed);
+            }
+            const oldFile = files[key] || files[fromCanon] || {};
+            const nf = files[toKey] || {};
+            const fAliases = chatToLib
+                ? [...new Set(nf.aliases || [])]
+                : [...new Set([...(nf.aliases || []), ...(oldFile.aliases || []), ...(fromPk && fromPk.folder === folder ? [fromPk.file] : [])])];
+            files[toKey] = Object.assign({}, nf, { hash, size, assetId, at: Date.now() }, fAliases.length ? { aliases: fAliases } : {});
+            state.store.setAliases(files);
+            if (!isLibToChat) {
+                AM.recordAliases(lib.store, aliasList, assetId, { scope: (toLib && !chatToLib) ? 'library' : 'chat' });
+                if (it.src === 'phonesim' && V.safePath(fromCanon)) {
+                    for (const [rk, rv] of Object.entries(lib.store.redirects || {})) if ((rv === key || rv === fromCanon) && rk !== toKey) lib.store.redirects[rk] = toKey;
+                    lib.store.redirects[fromCanon] = toKey;
+                    if (key !== fromCanon) lib.store.redirects[key] = toKey;
+                    if (willDelete) { delete lib.store.items[key]; delete lib.store.items[fromCanon]; delete files[key]; delete files[fromCanon]; }
+                } else {
+                    lib.store.tidied[key] = toKey;
+                }
+            }
+            await lib.saveStore({ throwIfUnloaded: true });
+        },
+    });
+    if (!alive() || !mv.ok || !mv.toKey || mv.toKey === fromCanon) return '';
+    const toPk = V.splitKey(mv.toKey);
+    if (toPk && mv.uploaded) state.store.add(toPk.folder, toPk.file);
+    if (mv.deleted && fromPk) state.store.remove(fromPk.folder, fromPk.file);
+    if (!isLibToChat && rewriteRefs(new Map([[fromCanon, mv.toKey]]))) state.memory.save();
+    return mv.toKey;
 }
 /** Small JPEG copy of a picture for the picture reader (GIFs: first frame). */
 async function thumbB64(url, max = 512) {
@@ -4568,14 +4812,22 @@ export async function aiNameMedia(keys = null) {
 }
 /** ✨ Name with AI, step 2: apply the proposals you kept (owner, kind, description...), then copy each into its PhoneSim folder under the new name. */
 export async function applyNameProposals(rows) {
-    const lib = state.media; await lib.loadStore(); let n = 0;
+    const epoch = state.chatEpoch; const m0 = mem(); const lib = state.media; const cid = lib.chatId || '';
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && lib.storeLoaded && lib.loadedFor === cid && (lib.chatId || '') === cid;
+    await lib.loadStore(); if (!alive()) return 0;
+    let n = 0;
     for (const r of rows || []) {
-        if (!r || !r.key || !String(r.desc || '').trim()) continue;
-        lib.store.items[r.key] = Object.assign({}, lib.store.items[r.key] || {}, clean({ owner: r.owner || undefined, kind: r.kind || undefined, desc: String(r.desc).trim(), situation: (r.situation || []).length ? r.situation : undefined, eventId: r.eventId || undefined, share: ['private', 'friends', 'public'].includes(r.share) ? r.share : undefined, tags: (r.tags || []).length ? r.tags : undefined, role: r.role === 'event' ? 'event' : undefined, described: r.seen ? 'vision' : 'you' }));
+        if (!r || !r.key || BAD_KEYS.has(r.key) || !String(r.desc || '').trim()) continue;
+        const ownerPatch = r.owner ? { ownerUid: r.owner === 'shared' ? '' : (m0 ? AM.uidForChar(m0, r.owner) : '') } : null;
+        lib.store.items[r.key] = Object.assign({}, lib.store.items[r.key] || {}, clean({ owner: r.owner || undefined, kind: r.kind || undefined, desc: String(r.desc).trim(), situation: (r.situation || []).length ? r.situation : undefined, eventId: r.eventId || undefined, share: ['private', 'friends', 'public'].includes(r.share) ? r.share : undefined, tags: (r.tags || []).length ? r.tags : undefined, role: r.role === 'event' ? 'event' : undefined, described: r.seen ? 'vision' : 'you' }), ownerPatch || {});
     }
-    await lib.saveStore(); lib.rebuild();
-    for (const r of rows || []) { try { if (String(r.desc || '').trim() && await applySchemaName(r.key)) n++; } catch (e) { console.warn('[Phone Sim] rename', e); } }
-    await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
+    await lib.saveStore({ throwIfUnloaded: true }); if (!alive()) return 0;
+    lib.rebuild();
+    for (const r of rows || []) { if (!alive()) return n; try { if (String(r.desc || '').trim() && await applySchemaName(r.key)) n++; } catch (e) { console.warn('[Phone Sim] rename', e); } }
+    if (!alive()) return n;
+    await state.store.refresh(); if (!alive()) return n;
+    await scanMedia(); if (!alive()) return n;
+    rebuildEngine(); refreshPopout();
     return n;
 }
 /** Pictures tied to an event that still sit in camera-roll folders (from before v4.19). */
@@ -4614,21 +4866,24 @@ async function paintMedia(j, { request = '', owner = '', kind = '', eventId = ''
     const who = owner || (j.owner === 'shared' ? 'shared' : m.cast[slug(j.owner || '')] ? slug(j.owner) : 'shared');
     const k = kind || SCHEMA_TYPES[String(j.type || '').toLowerCase()] || 'photo';
     const ev = eventId || ((m.events || []).some(e => e.id === j.event) ? j.event : '');
-    const slot = { id: '', use: 'photos', owner: who, desc: j.desc || request, role: ev ? 'event' : '', scope: scope || (ev ? s.photos.eventScope || 'chat' : s.photos.scope || 'story'), fileName: schemaName({ kind: k, eventId: ev, situation: j.situation || [], owner: who, desc: j.desc || request }) };
+    const extraMeta = isPlain(meta) ? clean({
+        appId: typeof meta.appId === 'string' ? meta.appId : undefined,
+        source: isPlain(meta.source) ? { appId: String(meta.source.appId || ''), owner: String(meta.source.owner || '') } : undefined,
+        tags: Array.isArray(meta.tags) ? meta.tags.map(String).slice(0, 24) : undefined,
+        desc: typeof meta.desc === 'string' && meta.desc.trim() ? meta.desc.trim().slice(0, 200) : undefined,
+    }) : {};
+    const whoUid = who !== 'shared' ? AM.uidForChar(m, who) : '';
+    const baseMeta = Object.assign(clean({ owner: who, ownerUid: whoUid || undefined, kind: k, share: ['private', 'friends', 'public'].includes(j.share) ? j.share : undefined, eventId: ev || undefined, eventIds: ev ? [ev] : undefined, role: ev ? 'event' : undefined, desc: j.desc || request || undefined, generated: true, prompt: j.prompt }), extraMeta);
+    const bucket = AM.inferBucket(baseMeta);
+    const slot = { id: '', use: 'photos', owner: who, desc: j.desc || request, role: ev ? 'event' : '', scope: scope || (ev ? s.photos.eventScope || 'chat' : s.photos.scope || 'story'), fileName: schemaName({ kind: k, eventId: ev, situation: j.situation || [], owner: who, desc: j.desc || request }), canonical: { bucket, kind: k, desc: extraMeta.desc || j.desc || request }, meta: baseMeta };
     const t = toastr.info(`Painting “${slot.desc}”…`, '🎨 Phone Sim', { timeOut: 0, escapeHtml: true });
     try { await renderImage([im.style, j.prompt].filter(Boolean).join(', '), uniqTerms([im.negative, j.negative]), slot); } finally { toastr.clear(t); }
     if (epoch !== state.chatEpoch || mem() !== m) return '';
     BUD.recordUsage(m, { kind: 'pictures', images: 1, countCall: false, isBackground: false });
     logCall({ kind: 'pictures', label: `image: ${slot.desc || 'picture'}`, image: true, in: 0, out: 0 });
     state.memory.save();
-    if (slot._key) {
-        const extraMeta = isPlain(meta) ? clean({
-            appId: typeof meta.appId === 'string' ? meta.appId : undefined,
-            source: isPlain(meta.source) ? { appId: String(meta.source.appId || ''), owner: String(meta.source.owner || '') } : undefined,
-            tags: Array.isArray(meta.tags) ? meta.tags.map(String).slice(0, 10) : undefined,
-            desc: typeof meta.desc === 'string' && meta.desc.trim() ? meta.desc.trim().slice(0, 200) : undefined,
-        }) : {};
-        await state.media.setOverride(slot._key, Object.assign(clean({ kind: k, share: ['private', 'friends', 'public'].includes(j.share) ? j.share : undefined, eventId: ev || undefined, generated: true, prompt: j.prompt }), extraMeta));
+    if (slot._key && !slot._dedup) {
+        await state.media.setOverride(slot._key, baseMeta);
         if (epoch !== state.chatEpoch || mem() !== m) return '';
     }
     await state.store.refresh();
@@ -4668,7 +4923,12 @@ async function remapCharMediaAndState(oldId, newId, label) {
         let n = 0;
         for (const [k, o] of Object.entries(lib.store.items || {})) {
             if (!o) continue;
-            if (o.owner === oldId && lib.circuitOf(k) !== 'library') { o.owner = newId; n++; }
+            if (o.owner === oldId && !AM.isCharUid(o.ownerUid) && lib.circuitOf(k) !== 'library') {
+                o.owner = newId;
+                const nu = mem() ? AM.uidForChar(mem(), newId) : '';
+                if (nu) o.ownerUid = nu;
+                n++;
+            }
             if (o.source && typeof o.source === 'object' && o.source.owner === oldId && lib.circuitOf(k) !== 'library') { o.source.owner = newId; n++; }
             if (Array.isArray(o.holders)) {
                 const seen = new Set(); const next = []; let changed = false;
@@ -5003,6 +5263,12 @@ async function onPhoneMessage(d) {
         }
         if (d.phx === 'homelayout') { const m = mem(); if (m) { m.homeLayout = d.layout; state.memory.save(); rebuildEngine(); } return; }
         if (d.phx === 'snap') return takePhoto(state.pop.pov, d.hint);
+        if (d.phx === 'photoview') {
+            if (!ownerMatches()) return;
+            const target = [d.id, d.key, d.src].find(x => typeof x === 'string' && x.trim())?.trim() || '';
+            if (!target || BAD_KEYS.has(target)) return;
+            return await recordPhotoViewed(target, state.pop.pov);
+        }
         if (d.phx === 'note') {
             if (!NOTIF.isSafeKey(String(d.app || ''))) return;
             const k = slug(d.app); if (!NOTIF.isSafeKey(k)) return;
@@ -5535,7 +5801,16 @@ function storyNameNow() { const c = ctx(); try { if (c.groupId) { const g = (c.g
 async function registerChat() {
     const epoch = state.chatEpoch; const c = ctx(); const id = state.store.chatId; if (!id) return;
     const row = { file: c.getCurrentChatId(), avatar: c.groupId ? '' : ((c.characters || [])[c.characterId] || {}).avatar || '', group: c.groupId || '', name: storyNameNow() };
-    const lib = state.media; lib.chatId = id; lib.legacyKey = state.store.chatKey; await lib.loadStore();
+    const lib = state.media; lib.chatId = id; lib.legacyKey = state.store.chatKey;
+    try {
+        await lib.loadStore();
+    } catch (e) {
+        console.warn('[Phone Sim] media index load failed', e);
+        if (e && e.corrupt && epoch === state.chatEpoch) {
+            toastr.warning(`Could not read media index (${e.file || 'corrupt JSON'}). Phone Sim kept it untouched to avoid overwriting your data.`, 'Phone Sim', { timeOut: 10000, escapeHtml: true });
+        }
+        return;
+    }
     if (epoch !== state.chatEpoch || !lib.storeLoaded || lib.loadedFor !== id || (lib.chatId || '') !== id) return;
     const reg = lib.store.registry || (lib.store.registry = {}); const cur = reg[id] || {};
     const prevFiles = Array.isArray(cur.files) ? cur.files : (cur.file ? [cur.file] : []);
@@ -5563,7 +5838,7 @@ export function resetChatTransientState({ resetScope = true, keepOtherChatUndo =
     state.injection = null; state.injectionText = ''; state._injKey = null; state.npcHint = null; state.genMode = 'normal'; state.offscreenShown = []; state.inflightOffscreen = null; state.forceOffscreen = null;
     state.generating.clear(); state.attempted.clear(); state.scriptCache.clear(); INLINE_OPEN.clear();
     state.watching = false; state.backlogBusy = {}; state.newsBusy = false; state.forumBusy = false;
-    state.offscreenBusy = false; state.conflictBusy = false;
+    state.offscreenBusy = false; state.conflictBusy = false; state.photoTrigBusy = false; state.lastMigrationPlan = null;
     for (const k of Object.keys(state)) if (k.startsWith('feedBusy_')) state[k] = false;
     state.pop = { pov: null, ckey: null, key: null, screen: null, activeScreen: null, fresh: null, openPhoto: null, lockOnce: false, event: false };
     state.popScreens = Object.create(null);
@@ -6591,6 +6866,29 @@ const netMembers = id => id ? Object.values(mem().cast).filter(c => c.networks &
  * Checks, in order: circuit, hidden / not in this chat, held for an event, never-show list, not before a day, owner / holder / share level.
  */
 const normEv = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+let _inOfferedCheck = false;
+function offeredPhotoShownTo(it, viewers, holderIds, m, o) {
+    if (_inOfferedCheck || !m || !it) return false;
+    _inOfferedCheck = true;
+    try {
+        const recs = validRecords().filter(r => r && r.kind !== 'app');
+        const uses = photoUses(null, recs);
+        const list = [];
+        for (const k of [it.id, it.assetId, it.key, ...(Array.isArray(it.aliases) ? it.aliases : [])]) {
+            if (!k) continue;
+            const hit = uses.get(String(k).toLowerCase());
+            if (hit) for (const u of hit) if (u && u.how !== 'app') list.push(u);
+        }
+        if (!list.length) return false;
+        if (it.share === 'public' && list.some(u => u.pub)) return true;
+        if (o && o.isPublic) return false;
+        return viewers.length > 0 && viewers.every(v => holderIds.has(v) || list.some(u => !u.pub && (u.by === v || (u.members || []).includes(v))));
+    } catch (e) {
+        return false;
+    } finally {
+        _inOfferedCheck = false;
+    }
+}
 export function pictureGate(it, viewer = null, purpose = 'render', o = {}) {
     const no = why => ({ ok: false, why }); if (!it) return no('not found');
     const m = mem() || {};
@@ -6598,30 +6896,69 @@ export function pictureGate(it, viewer = null, purpose = 'render', o = {}) {
     if (it.notHere) return no('turned off in this chat');
     if (it.kind === 'ignore') return no('ignored');
     if (it.hidden) return no('hidden');
-    const ev = normEv(it.eventId);
+    const ps = AM.getPhotoState(m, it);
+    const ownerId = AM.resolveAssetOwner(it, m);
+    const holderIds = AM.effectiveHolderIds(it, m, ps);
+    const viewers = (Array.isArray(viewer) ? viewer : viewer ? [viewer] : []).map(v => AM.resolveCharRef(m, v) || v).filter(Boolean);
+    const audience = (Array.isArray(o.audience) ? o.audience : o.audience ? [o.audience] : []).map(v => AM.resolveCharRef(m, v) || v).filter(Boolean);
+    const recipients = [...new Set([...viewers, ...audience])];
+    const authorOverride = !!(o && o.authorOverride === true);
+    const explicitState = (ps && AM.REVEAL_STATES.includes(ps.revealState))
+        ? ps.revealState
+        : (AM.REVEAL_STATES.includes(it.revealState) ? it.revealState : (AM.REVEAL_STATES.includes(it.defaultRevealState) ? it.defaultRevealState : ''));
+    if (explicitState === 'locked' && !authorOverride) return no('locked');
+    const psExplicitHeld = !!(ps && ps.revealState === 'held');
+    const hasTriggers = Array.isArray(it.triggers) && it.triggers.length > 0;
+    const isReleased = explicitState === 'released' || (!explicitState && !!it.released);
+    const offeredToAi = !!((ps && ps.offeredToAi) || it.offeredToAi);
+    const evList = [...new Set([...(Array.isArray(it.eventIds) ? it.eventIds : []), it.eventId].map(normEv).filter(Boolean))];
     const nowSet = new Set([o.eventId, ...(Array.isArray(o.eventIds) ? o.eventIds : [])].map(normEv).filter(Boolean));
-    const isNow = !!(ev && nowSet.has(ev));
-    if (ev && !isNow && !it.released) {
-        const fired = (m.eventLog || []).some(l => normEv(l.eventId) === ev || (l.eventIds || []).some(x => normEv(x) === ev));
-        if (!fired) { const e = (m.events || []).find(x => normEv(x.id) === ev); return no(`held until “${e ? e.name : it.eventId}” happens`); }
-    } else if (it.role === 'event' && !it.released && !isNow) return no('held for a photo rule');
-    const viewers = (Array.isArray(viewer) ? viewer : viewer ? [viewer] : []).filter(Boolean);
-    const recipients = [...new Set([...viewers, ...(Array.isArray(o.audience) ? o.audience : o.audience ? [o.audience] : [])].filter(Boolean))];
+    const isNow = evList.some(ev => nowSet.has(ev));
+    const allViewersHold = viewers.length > 0 && viewers.every(v => holderIds.has(v));
+    const aiOfferedOk = purpose === 'ai' && offeredToAi;
+    const holderViewOk = (purpose === 'render' || purpose === 'roll') && allViewersHold;
+    let _offeredOk;
+    const canBypassHold = () => {
+        if (aiOfferedOk || holderViewOk) return true;
+        if (_offeredOk === undefined) _offeredOk = purpose === 'render' && offeredToAi && o.allowOfferedRender !== false && offeredPhotoShownTo(it, viewers, holderIds, m, o);
+        return _offeredOk;
+    };
+    if (!isReleased && !authorOverride) {
+        if (evList.length && !isNow) {
+            const fired = evList.some(ev => (m.eventLog || []).some(l => normEv(l.eventId) === ev || (l.eventIds || []).some(x => normEv(x) === ev)));
+            if (!fired && !canBypassHold()) {
+                const firstEv = it.eventId || (it.eventIds && it.eventIds[0]) || evList[0];
+                const e = (m.events || []).find(x => normEv(x.id) === evList[0]);
+                return no(`held until “${e ? e.name : firstEv}” happens`);
+            }
+            if ((psExplicitHeld || (!explicitState && hasTriggers && !(ps && ps.triggerFired))) && !canBypassHold()) return no('held');
+        } else if (it.role === 'event' && !isNow) {
+            if (!canBypassHold()) return no('held for a photo rule');
+        } else if ((explicitState === 'held' || (!explicitState && hasTriggers)) && !isNow && !evList.length) {
+            if (!canBypassHold()) return no('held');
+        }
+    }
     const nm = o.neverMap || photoNeverMap();
-    const nv = [...new Set([...(nm[String(it.id || '').toLowerCase()] || []), ...(it.key ? (nm[String(it.key).toLowerCase()] || []) : [])])];
+    const nvKeys = [...new Set([it.id, it.key, it.assetId, AM.photoStateKey(it), ...(Array.isArray(it.aliases) ? it.aliases : [])].filter(Boolean).map(x => String(x).toLowerCase()))];
+    const nv = [...new Set([
+        ...nvKeys.flatMap(k => (Object.prototype.hasOwnProperty.call(nm, k) && Array.isArray(nm[k])) ? nm[k] : []),
+        ...AM.effectiveNeverRefs(it, m, ps),
+    ].map(x => AM.resolveCharRef(m, x) || x).filter(Boolean))];
     if (o.isPublic && nv.length) return no('has never-show list');
     const blocked = recipients.filter(v => nv.includes(v)); if (blocked.length) return no(`never shown to ${blocked.map(nameOf).join(', ')}`);
     const nb = Number(it.notBefore) || 0; const day = Number((m.clock || {}).day) || 0;
-    if (nb > 0 && !(day >= nb)) return no(`not before Day ${nb}`);
-    const holds = id => id && (id === it.owner || (it.holders || []).some(h => h && (typeof h === 'string' ? h : h.id) === id));
-    if (purpose === 'roll') return viewers.some(holds) ? { ok: true, why: it.owner === viewers[0] ? 'theirs' : 'shared with them' } : no('not theirs');
+    if (nb > 0 && !(day >= nb) && !authorOverride) return no(`not before Day ${nb}`);
+    const holds = id => id && (id === ownerId || holderIds.has(id));
+    if (purpose === 'roll') return viewers.some(holds) ? { ok: true, why: ownerId === viewers[0] ? 'theirs' : 'shared with them' } : no('not theirs');
     if (purpose === 'ai' && o.isPublic && it.share !== 'public') return no('not public');
-    if (purpose === 'ai' && it.share === 'private' && it.owner !== 'shared' && (!viewers.length || !viewers.some(holds))) return no('private to ' + nameOf(it.owner));
+    if (purpose === 'ai' && it.share === 'private' && ownerId !== 'shared' && (!viewers.length || !viewers.some(holds))) return no('private to ' + (ownerId ? nameOf(ownerId) : 'owner'));
     return { ok: true, why: '' };
 }
 /** For the phone engine: may this file/id/URL show to viewer right now (fail-closed on held/ignored/event files)? */
 export function pictureVisible(key, viewer = null) {
-    const raw0 = String(key || '').split('?')[0].split('#')[0].trim();
+    const hasOwn = (o, k) => !!(o && k && Object.prototype.hasOwnProperty.call(o, k));
+    const rawNoHash = String(key || '').split('#')[0].trim();
+    const raw0 = /^\/?thumbnail\?/i.test(rawNoHash) ? rawNoHash : rawNoHash.split('?')[0].trim();
     if (!raw0) return true;
     const stripImg = s => s.replace(/^.*?\/user\/images\//i, '').replace(/^user\/images\//i, '');
     const lib = state.media;
@@ -6632,10 +6969,11 @@ export function pictureVisible(key, viewer = null) {
     if (redirects) {
         const seen = new Set();
         for (let hop = 0; hop < 4; hop++) {
-            const next = redirects[cur] || redirects[curRel] || (canonKey && redirects[canonKey]);
+            const next = (hasOwn(redirects, cur) && redirects[cur]) || (hasOwn(redirects, curRel) && redirects[curRel]) || (canonKey && hasOwn(redirects, canonKey) && redirects[canonKey]);
             if (!next || typeof next !== 'string' || seen.has(next)) break;
             seen.add(next);
-            cur = next.split('?')[0].split('#')[0].trim();
+            const nextNoHash = next.split('#')[0].trim();
+            cur = /^\/?thumbnail\?/i.test(nextNoHash) ? nextNoHash : nextNoHash.split('?')[0].trim();
             curRel = stripImg(cur);
             pk = V.splitKey(curRel) || V.splitKey(cur);
             canonKey = pk ? V.keyOf(pk.folder, pk.file) : '';
@@ -6648,9 +6986,10 @@ export function pictureVisible(key, viewer = null) {
     let it = null;
     if (lib && lib.byKey) for (const k of cands) { it = lib.byKey.get(k); if (it) break; }
     if (!it && lib && lib.byId) it = lib.byId.get(cur) || lib.byId.get(cur.toLowerCase()) || lib.byId.get(dec) || lib.byId.get(dec.toLowerCase());
+    if (!it && lib && typeof lib.resolve === 'function') it = lib.resolve(cur, { includeHidden: true }) || (dec !== cur ? lib.resolve(dec, { includeHidden: true }) : null);
     if (!it && lib && lib.store && lib.store.items) {
         let st = null;
-        for (const k of cands) { if (lib.store.items[k]) { st = lib.store.items[k]; break; } }
+        for (const k of cands) { if (hasOwn(lib.store.items, k) && lib.store.items[k]) { st = lib.store.items[k]; break; } }
         if (st) {
             const ck = lib.chatKey || '', lk = lib.legacyKey || '';
             const notInHere = Array.isArray(st.notIn) && ((ck && st.notIn.includes(ck)) || (lk && st.notIn.includes(lk)));
@@ -6662,17 +7001,35 @@ export function pictureVisible(key, viewer = null) {
         }
     }
     if (!it) {
+        const m = mem() || {};
         const folder = pk ? String(pk.folder || '') : ((/(?:^|\/)(PhoneSim[^/]*)\//i.exec(dec) || [])[1] || '');
-        if (/^phonesim/i.test(folder)) {
-            if (/_events$/i.test(folder)) return false;
-            if (folder.startsWith(V.CHAT_PREFIX) && lib && lib.chatId && folder !== V.chatFolder(lib.chatId)) return false;
-            const fname = pk ? String(pk.file || '') : dec.split('/').pop();
-            if (/(?:^|__)event(?:__|[-_])/i.test(fname)) return false;
+        const fname = pk ? String(pk.file || '') : dec.split('/').pop();
+        const cp = fname ? AM.parseCanonicalFileName(fname) : null;
+        const probeAssetId = (cp && cp.assetId) || (AM.isAssetId(cur) ? cur : '');
+        const probeKey = canonKey || curRel || cur;
+        const probe = { key: probeKey, id: cur, assetId: probeAssetId, folder, circuit: (lib && typeof lib.circuitOf === 'function') ? lib.circuitOf(probeKey) : undefined, aliases: cands };
+        const ps = AM.getPhotoState(m, probe);
+        const viewers = (Array.isArray(viewer) ? viewer : viewer ? [viewer] : []).map(v => AM.resolveCharRef(m, v) || v).filter(Boolean);
+        if (ps && ps.revealState === 'locked') return false;
+        if (ps && ps.revealState === 'held') {
+            const hIds = AM.effectiveHolderIds(probe, m, ps);
+            if (!(viewers.length > 0 && viewers.every(v => hIds.has(v)))) return false;
         }
-        const viewers = (Array.isArray(viewer) ? viewer : viewer ? [viewer] : []).filter(Boolean);
+        const psReleased = !!(ps && ps.revealState === 'released');
+        if (/^phonesim/i.test(folder)) {
+            if (folder.startsWith(V.CHAT_PREFIX) && lib && lib.chatId && folder !== V.chatFolder(lib.chatId)) return false;
+            if (!psReleased) {
+                if (/_events$/i.test(folder)) return false;
+                if (/(?:^|__)event(?:__|[-_])/i.test(fname) || /^evt__/i.test(fname) || /(?:^|__)(?:state-(?:locked|held)|when-|evt-)/i.test(fname)) return false;
+            }
+        }
         if (viewers.length) {
             const nm = photoNeverMap();
-            const nv = new Set(cands.flatMap(k => nm[k.toLowerCase()] || []));
+            const probeKeys = [...new Set([...cands, probeAssetId, AM.photoStateKey(probe)].filter(Boolean).map(k => k.toLowerCase()))];
+            const nv = new Set([
+                ...probeKeys.flatMap(k => (hasOwn(nm, k) && Array.isArray(nm[k])) ? nm[k] : []),
+                ...((ps && Array.isArray(ps.never)) ? ps.never : []),
+            ].map(x => AM.resolveCharRef(m, x) || x).filter(Boolean));
             if (viewers.some(v => nv.has(v))) return false;
         }
         return true;
@@ -6689,35 +7046,136 @@ export function pictureAccess(key) {
 /** Everyone a photo rule says must never get the photo, by photo id (lower case). Read by the phone engine and the photo list. */
 export function photoNeverMap() {
     const m = mem(); const out = {}; if (!m) return out;
+    const add = (raw, ids) => {
+        const k = String(raw || '').toLowerCase();
+        if (!k || BAD_KEYS.has(k) || !ids.length) return;
+        const resolved = ids.map(x => AM.resolveCharRef(m, x) || x).filter(Boolean);
+        if (resolved.length) out[k] = [...new Set([...(Object.prototype.hasOwnProperty.call(out, k) ? out[k] : []), ...resolved])];
+    };
+    const addItem = (it, ids) => {
+        if (!it) return;
+        add(it.id, ids); add(it.key, ids); add(it.assetId, ids);
+        if (Array.isArray(it.aliases)) for (const a of it.aliases) add(a, ids);
+    };
     for (const r of m.rules || []) {
         const t = r.then || {}; if (t.action !== 'photo' || !t.photo) continue;
         const ids = [...new Set([...(t.never || []), ...netMembers(t.neverNet)])]; if (!ids.length) continue;
-        const add = raw => { const k = String(raw || '').toLowerCase(); if (k) out[k] = [...new Set([...(out[k] || []), ...ids])]; };
-        add(t.photo);
-        const it = state.media.byKey.get(t.photo) || state.media.byId.get(t.photo);
-        if (it) { add(it.id); add(it.key); }
+        add(t.photo, ids);
+        const it = state.media.resolve ? state.media.resolve(t.photo, { includeHidden: true }) : (state.media.byKey.get(t.photo) || state.media.byId.get(t.photo));
+        addItem(it, ids);
+    }
+    if (isPlain(m.photoState)) {
+        const allItems = (state.media && Array.isArray(state.media.items)) ? state.media.items : [];
+        const scopeOf = x => {
+            const c = (x && x.circuit) || (x && x.folder === V.LIB_FOLDER ? 'library' : x && x.folder === V.INBOX_FOLDER ? 'inbox' : '');
+            return (c === 'library' || c === 'inbox') ? c : 'chat';
+        };
+        const hasOtherScope = (aid, sc) => {
+            if (!aid || !sc) return false;
+            if (sc !== 'library' && Object.prototype.hasOwnProperty.call(m.photoState, 'lib:' + aid)) return true;
+            if (sc !== 'inbox' && Object.prototype.hasOwnProperty.call(m.photoState, 'inbox:' + aid)) return true;
+            if (sc !== 'chat' && Object.prototype.hasOwnProperty.call(m.photoState, aid)) {
+                const ep = m.photoState[aid];
+                if (isPlain(ep) && (!ep.scope || ep.scope === 'chat')) return true;
+            }
+            return allItems.some(x => x && x.assetId === aid && x.circuit !== 'other' && scopeOf(x) !== sc);
+        };
+        for (const [sk, ps] of Object.entries(m.photoState)) {
+            if (!isPlain(ps) || !Array.isArray(ps.never) || !ps.never.length) continue;
+            const sc = sk.startsWith('lib:') ? 'library' : sk.startsWith('inbox:') ? 'inbox' : (ps.scope || '');
+            const bare = sk.startsWith('lib:') ? sk.slice(4) : sk.startsWith('inbox:') ? sk.slice(6) : sk;
+            const shared = !!(sc && AM.isAssetId(bare) && hasOtherScope(bare, sc));
+            if (sk.startsWith('lib:') || sk.startsWith('inbox:')) {
+                add(sk, ps.never);
+                if (!shared) add(bare, ps.never);
+            } else if (!shared) {
+                add(sk, ps.never);
+            }
+            const it = sc
+                ? (allItems.find(x => x && x.circuit !== 'other' && scopeOf(x) === sc && (x.assetId === bare || x.key === bare || x.id === bare)) || null)
+                : (state.media.resolve ? state.media.resolve(sk, { includeHidden: true }) : null);
+            if (!it) continue;
+            if (!shared) { addItem(it, ps.never); continue; }
+            add(it.key, ps.never);
+            const otherItems = allItems.filter(x => x && x.circuit !== 'other' && scopeOf(x) !== sc);
+            if (it.id && !otherItems.some(x => x.id === it.id)) add(it.id, ps.never);
+            for (const a of Array.isArray(it.aliases) ? it.aliases : []) {
+                if (!otherItems.some(x => x.id === a || (Array.isArray(x.aliases) && x.aliases.includes(a)))) add(a, ps.never);
+            }
+        }
     }
     return out;
 }
 /** A photo rule shared an event photo: the sender now holds it (it shows in their Photos app). No file is copied. */
 async function addHolder(it, owner, mesId = null, { release = true } = {}) {
     if (!it || !owner || owner === 'shared') return '';
-    const lib = state.media; await lib.loadStore(); const o = lib.store.items[it.key] || {};
-    const holders = (o.holders || []).filter(h => h.id !== owner); holders.push(clean({ id: owner, at: Date.now(), day: (mem().clock || {}).day || undefined, mes: Number.isFinite(mesId) ? mesId : undefined }));
-    await lib.setOverride(it.key, release ? { holders, released: true } : { holders });
+    const epoch = state.chatEpoch; const m0 = mem();
+    const lib = state.media; const cid = lib.chatId || '';
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && lib.storeLoaded && lib.loadedFor === cid && (lib.chatId || '') === cid;
+    await lib.loadStore();
+    if (!alive()) return '';
+    const o = lib.store.items[it.key] || {};
+    const uid = m0 ? AM.uidForChar(m0, owner) : '';
+    const sameHolder = h => {
+        if (typeof h === 'string') return h === owner || (!!uid && h === uid);
+        return !!(h && (h.id === owner || (uid && h.uid === uid)));
+    };
+    const row = clean({ id: owner, uid: uid || undefined, at: Date.now(), day: (m0 && m0.clock || {}).day || undefined, mes: Number.isFinite(mesId) ? mesId : undefined });
+    const baseHolders = Array.isArray(o.holders) ? o.holders : (Array.isArray(it.holders) ? it.holders : []);
+    const holders = baseHolders.filter(h => !sameHolder(h)); holders.push(row);
+    if (m0) {
+        const ps = AM.ensurePhotoState(m0, it);
+        if (ps) {
+            const seed = Array.isArray(ps.holders) ? ps.holders : baseHolders.map(h => (isPlain(h) ? Object.assign({}, h) : { id: String(h) }));
+            ps.holders = [...seed.filter(h => !sameHolder(h)), Object.assign({}, row)];
+            if (release) ps.revealState = 'released';
+            state.memory.save();
+        }
+    }
+    if (!AM.isSharedBranchStore(lib.store, cid)) {
+        await lib.setOverride(it.key, release ? { holders, released: true } : { holders });
+    }
     return it.key;
 }
 async function removeHolder(key, owner) {
-    const lib = state.media; await lib.loadStore(); const o = lib.store.items[key]; if (!o) return;
-    o.holders = (o.holders || []).filter(h => h.id !== owner); if (!o.holders.length) { delete o.holders; delete o.released; }
-    await lib.saveStore(); lib.rebuild();
+    const epoch = state.chatEpoch; const m0 = mem();
+    const lib = state.media; const cid = lib.chatId || '';
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && lib.storeLoaded && lib.loadedFor === cid && (lib.chatId || '') === cid;
+    await lib.loadStore();
+    if (!alive()) return;
+    const uid = m0 ? AM.uidForChar(m0, owner) : '';
+    const sameHolder = h => {
+        if (typeof h === 'string') return h === owner || (!!uid && h === uid);
+        return !!(h && (h.id === owner || (uid && h.uid === uid)));
+    };
+    const o = lib.store.items[key];
+    const it = (lib.resolve && lib.resolve(key, { includeHidden: true })) || { key };
+    const baseHolders = (o && Array.isArray(o.holders)) ? o.holders : (Array.isArray(it.holders) ? it.holders : []);
+    if (m0) {
+        const ps0 = AM.getPhotoState(m0, it);
+        const hasBase = baseHolders.some(sameHolder);
+        if ((ps0 && Array.isArray(ps0.holders)) || hasBase) {
+            const ps = ps0 || AM.ensurePhotoState(m0, it);
+            if (ps) {
+                const seed = Array.isArray(ps.holders) ? ps.holders : baseHolders.map(h => (isPlain(h) ? Object.assign({}, h) : { id: String(h) }));
+                ps.holders = seed.filter(h => !sameHolder(h));
+                if (!ps.holders.length && ps.revealState === 'released') delete ps.revealState;
+                state.memory.save();
+            }
+        }
+    }
+    if (AM.isSharedBranchStore(lib.store, cid) || !o) return;
+    o.holders = (o.holders || []).filter(h => !sameHolder(h));
+    if (!o.holders.length) { delete o.holders; delete o.released; delete o.revealState; }
+    await lib.saveStore({ throwIfUnloaded: true });
+    if (alive()) lib.rebuild();
 }
 async function runPhotoRule(r, env, force, { manual = false, deferredCount = 0, approvedPrompt = null, skipApprove = false, noBatch = false } = {}) {
     const epoch = state.chatEpoch; const m = mem(); const s = S(); const t = r.then; const lib = state.media;
     const appId = AB.appSourceIdOf(r);
     const appOwner = appId && r.source && r.source.owner ? slug(String(r.source.owner)) : '';
     if (appId && AB.resolveAppPermissions(m, appId).images !== 'allow') return 'skip';
-    const it = lib.byKey.get(t.photo) || lib.byId.get(t.photo);
+    const it = (lib.resolve && lib.resolve(t.photo, { includeHidden: true })) || lib.byKey.get(t.photo) || lib.byId.get(t.photo);
     if (!it) { if (force) toastr.warning(`Rule “${r.name}”: pick a photo.`, 'Phone Sim', { escapeHtml: true }); return 'skip'; }
     const never = new Set([...(t.never || []), ...netMembers(t.neverNet)]);
     const pov = defaultPov();
@@ -8163,6 +8621,8 @@ export function allowedAppImagesFor(viewer = '', opts = {}) {
         memImages: m && isPlain(m.images) ? m.images : null,
         storeItems: st && isPlain(st.items) ? st.items : null,
         storeRedirects: st && isPlain(st.redirects) ? st.redirects : null,
+        storeAliases: st && isPlain(st.aliases) ? st.aliases : null,
+        photoState: m && isPlain(m.photoState) ? m.photoState : null,
         storeChatKey: (lib && lib.chatKey) || '',
         storeLegacyKey: (lib && lib.legacyKey) || '',
         storeLoaded: storeReady,
@@ -8171,6 +8631,8 @@ export function allowedAppImagesFor(viewer = '', opts = {}) {
         appId: o.appId ? String(o.appId) : '',
         chatId: o.chatId !== undefined ? String(o.chatId || '') : currentMediaChatId(),
         cast: m && isPlain(m.cast) ? m.cast : {},
+        renamedIds: m && isPlain(m.renamedIds) ? m.renamedIds : null,
+        mergedIds: m && isPlain(m.mergedIds) ? m.mergedIds : null,
         pictureGate,
         hasSpoiler: text => !!(m && containsHiddenSpoiler(m, text, { includeSecretNames: false })),
         neverMap: o.neverMap || null,
@@ -9181,8 +9643,18 @@ export function integrationStatus() {
 
 /* ------------------------------------------------------------------ media library: your existing pictures, photos in context */
 function castForMedia() {
+    const m = mem(); const mCast = (m && m.cast) || {};
     const chars = (buildStory().characters || []).filter(c => c && c.id && c.kind !== 'mystery' && !E().SYSTEM_IDS.has(c.id));
-    return chars.map(c => { const sec = NAMES.secretOf(c); return { id: c.id, name: c.name, handle: c.handle, aliases: c.aliases || [], hidden: sec ? sec.names : [], nicks: chars.map(o => (o.nick || {})[c.id]).filter(Boolean) }; });
+    return chars.map(c => {
+        const sec = NAMES.secretOf(c);
+        const mc = Object.prototype.hasOwnProperty.call(mCast, c.id) ? mCast[c.id] : null;
+        return {
+            id: c.id, name: c.name, handle: c.handle, aliases: c.aliases || [], hidden: sec ? sec.names : [],
+            nicks: chars.map(o => (o.nick || {})[c.id]).filter(Boolean),
+            uid: mc && AM.isCharUid(mc.uid) ? mc.uid : '',
+            mergedUids: mc && Array.isArray(mc.mergedUids) ? mc.mergedUids.slice() : undefined,
+        };
+    });
 }
 const castSig = () => Object.keys((mem() && mem().cast) || {}).sort().join(',');
 let _mediaSig = '';
@@ -9191,6 +9663,7 @@ export async function scanMedia() {
     const epoch = state.chatEpoch;
     const chatId = state.store.chatId || '';
     state.media.renamed = (mem() && mem().renamedIds) || {};
+    state.media.uidCast = (mem() && mem().cast) || null;
     state.media.eventIds = ((mem() && mem().events) || []).map(e => e.id);
     await state.media.scan(castForMedia(), { chatKey: state.store.chatId || state.store.chatKey, chatId: state.store.chatId, legacyKey: state.store.chatKey });
     if (epoch !== state.chatEpoch) return state.media.items;
@@ -9203,6 +9676,7 @@ export async function scanMedia() {
 function rematchMedia() {
     if (!state.media.raw) return; const sig = castSig(); if (sig === _mediaSig) return; _mediaSig = sig;
     state.media.renamed = (mem() && mem().renamedIds) || {};
+    state.media.uidCast = (mem() && mem().cast) || null;
     state.media.cast = castForMedia(); state.media.castIds = new Set(state.media.cast.map(c => c.id)); state.media.rebuild(); rebuildEngine();
 }
 /** Every photo shown on a phone so far: id -> [{ by, where, members, stamp, day, order, how }] (pov: skip chats deleted on that phone). */
@@ -9250,15 +9724,18 @@ export function photoRoll(pov, opts = null) {
         if ((nm[id] || []).includes(pov)) continue;
         const first = mine.slice().sort((a, b) => a.order - b.order)[0];
         const tag = mine.some(u => u.by === pov && u.how === 'posted') ? 'Posted' : mine.some(u => u.by === pov) ? 'Taken' : 'Received';
-        const it = state.media.byId.get(id);
+        const it = (state.media.resolve && state.media.resolve(id, { includeHidden: true })) || state.media.byId.get(id);
         if (it ? !pictureGate(it, pov, 'render', { neverMap: nm }).ok : !pictureVisible(id, pov)) continue;
         out.push({ img: id, by: first.by, caption: it ? it.desc : idToWords(id), stamp: first.stamp, order: first.order, tag, where: [...new Set(mine.filter(u => u.how !== 'taken').map(u => whereText(u, pov)))] });
-        seen.add(id);
+        seen.add(id); if (it && it.id) seen.add(it.id);
     }
     out.sort((a, b) => b.order - a.order);
     if (S().photos.rollLibrary) {
-        [...state.media.of(pov, ['photo', 'selfie', 'post', 'scene']), ...state.media.heldBy(pov)].filter(it => !seen.has(it.id) && pictureGate(it, pov, 'roll', { neverMap: nm }).ok).slice(0, 40)
-            .forEach(it => { seen.add(it.id); out.push({ img: it.id, by: it.owner, caption: it.desc, stamp: '', order: -1, tag: it.owner === pov ? 'Saved' : 'Shared with them', where: [] }); });
+        const m = mem();
+        const extraHeld = (state.media.items || []).filter(it => it && !it.hidden && !it.dupOf && (AM.resolveAssetOwner(it, m) === pov ? ['photo', 'selfie', 'post', 'scene'].includes(it.kind) : AM.effectiveHolderIds(it, m).has(pov)));
+        const pool = [...new Set([...state.media.of(pov, ['photo', 'selfie', 'post', 'scene']), ...state.media.heldBy(pov), ...extraHeld])];
+        pool.filter(it => !seen.has(it.id) && pictureGate(it, pov, 'roll', { neverMap: nm }).ok).slice(0, 40)
+            .forEach(it => { const ow = AM.resolveAssetOwner(it, m); seen.add(it.id); out.push({ img: it.id, by: ow, caption: it.desc, stamp: '', order: -1, tag: ow === pov ? 'Saved' : 'Shared with them', where: [] }); });
     }
     return out;
 }
@@ -9267,7 +9744,7 @@ export function neededPhotos() {
     const m = mem(); if (!m) return [];
     const out = [];
     for (const [id, list] of photoUses()) {
-        if (/[/.]/.test(id) || (m.images || {})[id] || state.media.byId.has(id)) continue;
+        if (/[/.]/.test(id) || (m.images || {})[id] || state.media.byId.has(id) || (state.media.resolve && state.media.resolve(id))) continue;
         const by = list[0].by; const owner = by && m.cast[by] ? by : 'shared';
         if (state.store.find(owner, ['photo', id], storyTokens()) || state.store.find('shared', ['photo', id], storyTokens())) continue;
         const u0 = list[0];
@@ -9290,37 +9767,154 @@ function photoSheet(o = {}) {
     const sceneWords = new Set([text.slice(-3000), clockText(), (!o.isolated && state.des && [state.des.location, state.des.weather].join(' ')) || ''].join(' ').toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2));
     const named = o.isolated ? [] : (state.media.cast || []).filter(c => [c.name, c.handle, c.id, ...(c.aliases || [])].some(n => n && String(n).length > 2 && text.includes(String(n).toLowerCase()))).map(c => c.id);
     const near = o.isolated ? new Set((o.ids || []).filter(Boolean)) : new Set([...(o.ids || []), ...top, ...named, ...Object.keys(m.cast).filter(id => !m.cast[id].pending)].slice(0, 16));
+    const isOffered = it => { const ps = AM.getPhotoState(m, it); return !!((ps && ps.offeredToAi) || it.offeredToAi); };
     const list = [...lib.byId.values()].filter(it => {
-        if (!SHAREABLE.has(it.kind) || it.hidden || !it.owner) return false;
+        const ow = AM.resolveAssetOwner(it, m);
+        if (!SHAREABLE.has(it.kind) || it.hidden || !ow) return false;
         if (o.isPublic && it.share !== 'public') return false;
-        const forEv = !!(it.eventId && evSet.has(normEv(it.eventId)));
-        return near.has(it.owner) || it.owner === 'shared' || (o.isolated ? forEv : !!it.eventId);
+        const evs = [...(Array.isArray(it.eventIds) ? it.eventIds : []), it.eventId].filter(Boolean);
+        const forEv = evs.some(e => evSet.has(normEv(e)));
+        return near.has(ow) || ow === 'shared' || (!o.isolated && isOffered(it)) || (o.isolated ? forEv : evs.length > 0);
     })
         .filter(it => pictureGate(it, viewer, 'ai', { eventId: o.eventId, eventIds: evIds, neverMap, audience: o.audience, isPublic: !!o.isPublic }).ok)
-        .map(it => ({ it, used: (uses.get(it.id) || []).length, ev: it.eventId && evSet.has(normEv(it.eventId)) ? 1 : 0, rank: top.indexOf(it.owner) < 0 ? 99 : top.indexOf(it.owner), fit: (it.tags || []).filter(t => t.length > 2 && sceneWords.has(t)).length }))
-        .sort((a, b) => (b.ev - a.ev) || ((a.it.share === 'private') - (b.it.share === 'private')) || (b.fit - a.fit) || (a.used - b.used) || (a.rank - b.rank));
-    const lines = list.slice(0, Math.max(0, numOr(s.photos.maxOffered, 15))).map(({ it, used, ev }) => `- ${it.id} | ${it.owner === 'shared' ? 'anyone' : nameOf(it.owner)} | ${it.kind} | ${it.desc}${it.situation && it.situation.length ? ' | when/where: ' + it.situation.join(', ') : ''} | ${it.share}${used ? ` | used ${used}x` : ''}${ev ? ' | FOR THIS EVENT' : it.eventId ? ` | from event ${it.eventId}` : ''}`);
+        .map(it => { const ow = AM.resolveAssetOwner(it, m); const evs = [...(Array.isArray(it.eventIds) ? it.eventIds : []), it.eventId].filter(Boolean); return { it, ow, offered: isOffered(it) ? 1 : 0, used: (uses.get(it.id) || []).length, ev: evs.some(e => evSet.has(normEv(e))) ? 1 : 0, rank: top.indexOf(ow) < 0 ? 99 : top.indexOf(ow), fit: (it.tags || []).filter(t => t.length > 2 && sceneWords.has(t)).length }; })
+        .sort((a, b) => (b.ev - a.ev) || (b.offered - a.offered) || ((a.it.share === 'private') - (b.it.share === 'private')) || (b.fit - a.fit) || (a.used - b.used) || (a.rank - b.rank));
+    const safeNote = it => {
+        if (o.isPublic || o.isolated || o.mayPublish || !it.narrativeNote) return '';
+        const rawNote = String(it.narrativeNote);
+        const toArr = v => (Array.isArray(v) ? v : (v ? [v] : []));
+        const aud = [...new Set([...toArr(viewer), ...toArr(o.audience)].map(x => AM.resolveCharRef(m, x) || x).filter(Boolean))];
+        const stripped = EPI.stripHiddenText(rawNote).replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!stripped) return '';
+        const flatRaw = rawNote.replace(/<\/?(?:think|filter)\b[^>]*>/gi, ' ').replace(/[<>]/g, ' ').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+        const aboutIds = assetAboutIds(m, it);
+        for (const sample of (flatRaw && flatRaw !== stripped ? [stripped, flatRaw] : [stripped])) {
+            if (EPI.detectSecretLeaks(sample, m.cast || {}, { audience: aud, isPublic: false }).length) return '';
+            if (containsHiddenSpoiler(m, sample, { aboutIds, includeSecretNames: false })) return '';
+        }
+        return ` | clue: ${stripped.slice(0, 200)}`;
+    };
+    const lines = list.slice(0, Math.max(0, numOr(s.photos.maxOffered, 15))).map(({ it, ow, offered, used, ev }) => `- ${it.id} | ${ow === 'shared' ? 'anyone' : nameOf(ow)} | ${it.kind} | ${it.desc}${it.situation && it.situation.length ? ' | when/where: ' + it.situation.join(', ') : ''}${safeNote(it)} | ${it.share}${used ? ` | used ${used}x` : ''}${ev ? ' | FOR THIS EVENT' : offered ? ' | OFFERED' : it.eventId ? ` | from event ${it.eventId}` : ''}`);
     if (!lines.length) return '';
     return `\n\nPHOTOS THAT ALREADY EXIST (id | whose | kind | what it shows | who may see it). When someone sends, posts or saves a photo that fits the moment, use its id exactly: [SOCIAL:id] as its own line in texts, "img":"id" on posts and news items (never write [SOCIAL:…] inside a post's text). Prefer ones not used yet. "private" = stays in the owner's camera roll unless the story shows them sending it; "friends" = DMs and close group chats only, never public posts. Pictures marked FOR THIS EVENT belong in this event's news or messages. If nothing fits, invent a new short descriptive id as usual.\n${lines.join('\n')}`;
 }
 /** Save an uploaded file into the phone layout (this chat's folder unless scope is 'library'). name: file name without owner or extension. */
-export async function uploadPicture(file, { owner = 'shared', name = '', scope = '', desc = '', kind = '', role = '', eventId = '', situation = [], share = '', released = false, keepOriginal = false, replace = false } = {}) {
+export async function uploadPicture(file, opts = {}) {
+    const {
+        owner = 'shared', name = '', scope = '', desc = '', kind = '', role: roleIn = '',
+        eventId = '', eventIds = null, situation = [], share = '', released = false,
+        keepOriginal = false, replace = false, subjects = null, arcId = '', stage = null,
+        appId = '', bucket = '', virtualPath = '', narrativeNote = '', tags = null,
+        triggers = null, triggerMatch = '', triggerAction = '', triggerEventId = '',
+        triggerTargets = null, triggerOnce = true, onViewed = null, revealState = '',
+        never = null, id = '', aliases = null,
+    } = opts || {};
+    const epoch = state.chatEpoch; const m = mem();
+    if (m && AM.ensureCastUids(m).changed) state.memory.save();
     const fmt = (String(file.type || '').split('/')[1] || String(file.name || '').split('.').pop() || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg').toLowerCase();
-    role = role === 'event' || eventId ? 'event' : '';
-    const words = String(desc || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-    const base = name || (words.length ? schemaName({ kind: kind || 'photo', eventId, situation, owner, desc: words }) : `photo__${fileSafe(String(file.name || 'picture').replace(/\.[a-z0-9]+$/i, '')).toLowerCase()}`);
-    const meta = clean({ desc: desc || undefined, kind: kind || undefined, eventId: eventId || undefined, situation: (situation || []).length ? situation : undefined, role: role || undefined, share: share || undefined, released: released ? true : undefined, keepOriginal: keepOriginal || undefined });
-    let key;
-    if (owner === '') { // the inbox: your own upload folder, inside PhoneSim_inbox
-        key = await V.uploadBlob(file, V.INBOX_FOLDER, base, fmt);
-        if (Object.keys(meta).length) await state.media.setOverride(key, meta);
+    const dp = file && file.name ? AM.parseDropInFileName(file.name, { cast: castForMedia(), eventIds: ((m && m.events) || []).map(e => e.id), m }) : null;
+    const isDrop = !!(dp && dp.format === 'dropin');
+    const effKind = kind || (/^profile__wallpaper/i.test(name) ? 'wallpaper' : /^profile__avatar/i.test(name) ? 'profile' : (isDrop ? dp.kind : '')) || 'photo';
+    const effEvIds = [...new Set([...(Array.isArray(eventIds) ? eventIds : []), eventId, ...(isDrop ? dp.eventIds : [])].filter(Boolean))];
+    const effEv = effEvIds[0] || '';
+    const role = roleIn === 'event' || effEv ? 'event' : '';
+    const effDesc = desc || (isDrop ? dp.desc : '');
+    const effTags = [...new Set([...(Array.isArray(tags) ? tags : []), ...(isDrop ? dp.tags : []), ...(/wallpaper-night/i.test(name) ? ['night'] : [])].filter(Boolean))];
+    const effSubjects = [...new Set([...(Array.isArray(subjects) ? subjects : []), ...(isDrop ? dp.subjects : [])].map(s => AM.isCharUid(s) ? s : (AM.uidForChar(m, s) || s)).filter(Boolean))];
+    const effTriggers = Array.isArray(triggers) ? AM.normalizeTriggers(triggers) : (isDrop && dp.triggers.length ? dp.triggers : []);
+    const effId = id || (/^photo__(.+)$/i.test(name) ? name.replace(/^photo__/i, '') : '');
+    const effReveal = AM.REVEAL_STATES.includes(revealState) ? revealState : (released ? 'released' : (isDrop && dp.revealState ? dp.revealState : ''));
+    const meta = clean({
+        desc: effDesc || undefined, kind: effKind, eventId: effEv || undefined, eventIds: effEvIds.length ? effEvIds : undefined,
+        situation: (situation || []).length ? situation : undefined, role: role || undefined,
+        share: share || (isDrop ? dp.share : '') || undefined, keepOriginal: keepOriginal || undefined,
+        subjects: effSubjects.length ? effSubjects : undefined,
+        arcId: arcId || (isDrop ? dp.arcId : '') || undefined,
+        stage: stage != null && stage !== '' ? Number(stage) : (isDrop && dp.stage != null ? dp.stage : undefined),
+        appId: appId || (isDrop ? dp.appId : '') || undefined,
+        bucket: bucket || (isDrop ? dp.bucket : '') || undefined,
+        virtualPath: virtualPath ? AM.sanitizeVirtualPath(virtualPath) : undefined,
+        narrativeNote: narrativeNote || undefined,
+        tags: effTags.length ? effTags : undefined,
+        triggers: effTriggers.length ? effTriggers : undefined,
+        triggerMatch: triggerMatch === 'any' ? 'any' : undefined,
+        triggerAction: AM.TRIGGER_ACTIONS.includes(triggerAction) ? triggerAction : undefined,
+        triggerEventId: triggerEventId || undefined,
+        triggerTargets: Array.isArray(triggerTargets) && triggerTargets.length ? triggerTargets : undefined,
+        triggerOnce: triggerOnce === false ? false : undefined,
+        onViewed: onViewed ? AM.normalizeOnViewed(onViewed) : undefined,
+        id: effId || undefined,
+        aliases: Array.isArray(aliases) && aliases.length ? aliases : undefined,
+    });
+    let key; let w; let targetCircuit = 'chat';
+    if (owner === '') { // the inbox: keep readable drop-in stem (no dots, secret-scrubbed, reserved-name safe), dedup within PhoneSim_inbox
+        targetCircuit = 'inbox';
+        const rawStem = String(name || String(file.name || 'picture').replace(V.IMG_EXT_RE, ''));
+        const safeStem = AM.sanitizeInboxStem(rawStem, { m });
+        if (effReveal === 'locked' || effReveal === 'held') meta.defaultRevealState = effReveal;
+        w = await writePicture(file, { folder: V.INBOX_FOLDER, name: safeStem, format: fmt, meta, keepOriginal: true, replace });
+        key = w.key;
     } else {
+        const effOwner = (owner === 'shared' && isDrop && dp.owner) ? dp.owner : (owner || 'shared');
         const prefScope = role === 'event' ? S().photos.eventScope : S().photos.scope;
         const resolvedScope = (scope === 'story' || scope === 'library') ? 'library' : scope === 'chat' ? 'chat' : ((prefScope === 'story' || prefScope === 'library') ? 'library' : 'chat');
-        const w = await writePicture(file, { folder: imageFolder(owner || 'shared', resolvedScope), name: imageName(owner || 'shared', base), format: fmt, meta: Object.keys(meta).length ? meta : null, keepOriginal, replace });
-        key = w.key; if (w.dedup) toastr.info('That picture is already saved, so it was reused instead of stored twice.', 'Phone Sim', { timeOut: 3000 });
+        const isLib = resolvedScope === 'library' || !state.store.chatFolder;
+        targetCircuit = isLib ? 'library' : 'chat';
+        let sharedBranch = false;
+        if (!isLib) {
+            await state.media.loadStore();
+            if (epoch !== state.chatEpoch || mem() !== m) throw Object.assign(new Error('Chat changed while saving picture.'), { aborted: true, chatChanged: true });
+            sharedBranch = AM.isSharedBranchStore(state.media.store, state.media.chatId || '');
+        }
+        meta.owner = effOwner;
+        if (effOwner !== 'shared' && m) { const u = AM.uidForChar(m, effOwner); if (u) meta.ownerUid = u; }
+        if (!isLib && !sharedBranch) {
+            if (effReveal) meta.revealState = effReveal;
+            if (effReveal === 'released') meta.released = true;
+            if (Array.isArray(never) && never.length) meta.never = never.slice();
+        } else if (effReveal === 'locked' || effReveal === 'held') {
+            meta.defaultRevealState = effReveal;
+        }
+        const slugSrc = effDesc || (effId || String(name || file.name || 'picture').replace(V.IMG_EXT_RE, '').replace(/^(profile|photo|post|news|meme|overlay)__/i, ''));
+        const roleAlias = name && /^(profile|photo|meme|overlay|ui)__/i.test(name) ? `${imageName(effOwner, name)}.${fmt}` : '';
+        w = await writePicture(file, {
+            folder: imageFolder(effOwner, resolvedScope),
+            format: fmt, meta, keepOriginal, replace, roleAlias,
+            canonical: { bucket: AM.inferBucket(meta), kind: effKind, desc: slugSrc },
+        });
+        key = w.key;
     }
-    await scanMedia(); rebuildEngine(); refreshPopout();
+    if (epoch !== state.chatEpoch || mem() !== m) return key;
+    if (m && (effReveal || (Array.isArray(never) && never.length))) {
+        const stItems = (state.media.store && state.media.store.items) || {};
+        const curItem = Object.prototype.hasOwnProperty.call(stItems, key) && isPlain(stItems[key]) ? stItems[key] : null;
+        const ps = AM.ensurePhotoState(m, { assetId: w.assetId, key, id: effId, circuit: targetCircuit });
+        if (ps) {
+            let changed = false;
+            if (effReveal) {
+                const curReveal = AM.REVEAL_STATES.includes(ps.revealState)
+                    ? ps.revealState
+                    : ((curItem && AM.REVEAL_STATES.includes(curItem.revealState)) ? curItem.revealState : ((curItem && AM.REVEAL_STATES.includes(curItem.defaultRevealState)) ? curItem.defaultRevealState : ''));
+                if (!(w.dedup && curReveal === 'locked' && effReveal !== 'locked')) {
+                    ps.revealState = effReveal;
+                    changed = true;
+                }
+            }
+            if (Array.isArray(never) && never.length) {
+                const incNever = never.map(String).filter(x => x && !BAD_KEYS.has(x));
+                const baseNever = w.dedup
+                    ? (Array.isArray(ps.never) ? ps.never : ((curItem && Array.isArray(curItem.never)) ? curItem.never : []))
+                    : [];
+                ps.never = [...new Set([...baseNever, ...incNever])];
+                changed = true;
+            }
+            if (changed) state.memory.save();
+        }
+    }
+    if (owner !== '' && w.dedup) toastr.info('That picture is already saved, so it was reused instead of stored twice.', 'Phone Sim', { timeOut: 3000 });
+    await scanMedia();
+    if (epoch !== state.chatEpoch || mem() !== m) return key;
+    rebuildEngine(); refreshPopout();
     return key;
 }
 /** Delete a picture file from user/images for good, and forget it in the library and in photo rules. */
@@ -9341,28 +9935,39 @@ export async function deleteMediaFile(key) {
 }
 /** Copy matched pictures from your own folders into this chat's folder with phone names. The originals always stay. */
 export async function tidyMedia({ dry = false, scope = 'chat' } = {}) {
-    const lib = state.media; await lib.loadStore();
+    const epoch = state.chatEpoch; const m0 = mem(); const lib = state.media; const cid = lib.chatId || '';
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && lib.storeLoaded && lib.loadedFor === cid && (lib.chatId || '') === cid;
+    await lib.loadStore();
+    if (!alive()) return dry ? [] : 0;
     const todo = lib.items.filter(it => it.src === 'folder' && it.owner && !it.hidden && !it.dupOf && !it.tidiedTo && it.kind !== 'expression');
     if (dry) return todo;
     let n = 0; const hasProfile = new Set(), hasWall = new Set();
     lib.items.filter(it => it.src === 'phonesim' && it.circuit !== 'legacy').forEach(it => { if (it.kind === 'profile') hasProfile.add(it.owner); if (it.kind === 'wallpaper') hasWall.add(it.owner); });
     for (const it of todo) {
+        if (!alive()) return n;
         try {
-            let name;
-            if (it.kind === 'profile' && !hasProfile.has(it.owner)) { name = 'profile__avatar'; hasProfile.add(it.owner); }
-            else if (it.kind === 'wallpaper' && !hasWall.has(it.owner)) { name = it.tags.includes('night') ? 'profile__wallpaper-night' : 'profile__wallpaper-day'; hasWall.add(it.owner); }
-            else name = it.needsDesc ? `${{ news: 'news', meme: 'meme', overlay: 'overlay', post: 'post' }[it.kind] || 'photo'}__${it.id}` : it.schemaName;
-            const resp = await fetch(it.url);
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            const blob = await resp.blob();
-            const ext = String(it.file).split('.').pop().toLowerCase();
-            const w = await writePicture(blob, { folder: imageFolder(it.owner, scope), name: imageName(it.owner, name), format: ext });
+            const ext = AM.normalizeRasterExt(String(it.file).split('.').pop());
+            if (!ext) throw new Error(`Unsupported picture format for ${it.file}`);
+            let roleName = '';
+            if (it.kind === 'profile' && !hasProfile.has(it.owner)) { roleName = 'profile__avatar'; hasProfile.add(it.owner); }
+            else if (it.kind === 'wallpaper' && !hasWall.has(it.owner)) { roleName = (it.tags || []).includes('night') ? 'profile__wallpaper-night' : 'profile__wallpaper-day'; hasWall.add(it.owner); }
+            const vr = await V.verifyImage(it.url);
+            if (!alive()) return n;
+            if (!vr.ok) throw new Error(vr.error || 'unreadable');
+            const meta = clean({ owner: it.owner, kind: it.kind, desc: it.desc, tags: it.tags, share: it.share, eventId: it.eventId || undefined, eventIds: it.eventId ? [it.eventId] : undefined, role: it.eventId ? 'event' : undefined, id: it.id, from: it.path });
+            const canonical = { bucket: AM.inferBucket(meta), kind: it.kind || 'photo', desc: it.desc || it.id || String(it.file || '').replace(V.IMG_EXT_RE, '') };
+            const roleAlias = roleName ? `${imageName(it.owner, roleName)}.${ext}` : '';
+            const w = await writePicture(vr.blob, { folder: imageFolder(it.owner, scope), format: ext, canonical, roleAlias, meta });
+            if (!alive()) return n;
             lib.store.tidied[it.key] = w.key;
-            lib.store.items[w.key] = Object.assign({}, lib.store.items[w.key] || {}, clean({ kind: it.kind, desc: it.desc, tags: it.tags, share: it.share, eventId: it.eventId || undefined, id: it.id, from: it.path, at: Date.now() }));
             n++;
-        } catch (e) { console.warn('[Phone Sim] tidy', it.path, e); }
+        } catch (e) { if (isChatAbort(e) || !alive()) return n; console.warn('[Phone Sim] tidy', it.path, e); }
     }
-    await lib.saveStore(); await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
+    if (!alive()) return n;
+    await lib.saveStore({ throwIfUnloaded: true }); if (!alive()) return n;
+    await state.store.refresh(); if (!alive()) return n;
+    await scanMedia(); if (!alive()) return n;
+    rebuildEngine(); refreshPopout();
     return n;
 }
 /** Older versions deleted the originals after Tidy. Files outside PhoneSim folders are never deleted now: the originals stay
@@ -9401,7 +10006,7 @@ async function reencode(blob, type) {
 }
 /* ---------- v4.26 picture storage: Reorganize, storage meter, clean-up, split */
 async function pool(list, n, fn) { const out = []; let i = 0; await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => { while (i < list.length) { const k = i++; try { out[k] = await fn(list[k], k); } catch (e) { out[k] = { error: String(e.message || e) }; } } })); return out; }
-async function fingerprint(key) { const r = await fetch(key.split('?')[0], { cache: 'no-store' }); if (!r.ok) throw new Error(r.status + ' ' + key); const b = await r.blob(); return { blob: b, hash: await V.sha256(b), size: b.size }; }
+async function fingerprint(key) { const vr = await V.verifyImage(key); if (!vr.ok) throw new Error(`${vr.error || 'unreadable'} ${key}`); return { blob: vr.blob, hash: vr.hash, size: vr.size }; }
 const fmtBytes = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : (n || 0) + ' B';
 /** Make sure every file in this chat's folder and the library has a fingerprint in the index. */
 async function trackNewFolders() {
@@ -9429,7 +10034,7 @@ export async function reorganizePlan() {
         for (const file of list) {
             if (!V.IMG_EXT_RE.test(file)) continue;
             const ext = file.split('.').pop().toLowerCase();
-            moves.push({ from: V.keyOf(folder, file), folder, file, toFolder, toName: V.legacyName(owner, file).replace(V.IMG_EXT_RE, ''), ext, role: t.role, owner, scope: t.scope });
+            moves.push({ from: V.keyOf(folder, file), folder, file, toFolder, toName: V.legacyName(owner, file).replace(V.IMG_EXT_RE, '').replace(/\./g, '-'), ext, role: t.role, owner, scope: t.scope });
         }
     }
     // fingerprints: the same bytes are kept once (a library copy wins, because every chat reads it)
@@ -9492,54 +10097,166 @@ function rewriteRefs(map) {
 }
 /** Run the plan: write each file into the new layout, read it back, then remove the old copy. Duplicates become one file. */
 export async function reorganizeApply(plan, onStep = null) {
-    const lib = state.media; await lib.loadStore(); const st = lib.store; const files = st.files || (st.files = {});
+    const epoch = state.chatEpoch; const m0 = mem();
+    const lib = state.media; const cid = lib.chatId || '';
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && lib.storeLoaded && lib.loadedFor === cid && (lib.chatId || '') === cid;
     const map = new Map(); const errors = []; let moved = 0, merged = 0, freed = 0;
+    const abortRes = () => ({ at: Date.now(), moved, merged, freed, errors: errors.slice(0, 50), aborted: true });
+    await lib.loadStore();
+    if (!alive()) return abortRes();
+    const st = lib.store; const files = st.files || (st.files = {});
     const live = new Map(); // first move of a hash -> its new key
-    const finish = async (mv, to) => {
-        const old = st.items[mv.from] || {}; const it = lib.byKey.get(mv.from);
-        const existing = st.items[to] || {};
-        const keepExisting = lib.circuitOf(to) === 'library' && Object.keys(existing).length > 0;
-        const nextMeta = keepExisting
-            ? clean(Object.assign({}, old, existing, { id: existing.id || old.id || (it && it.id) || undefined, role: existing.role || old.role || (mv.role === 'event' ? 'event' : undefined), at: Date.now() }))
-            : clean(Object.assign({}, existing, old, { id: old.id || existing.id || (it && it.id) || undefined, role: old.role || existing.role || (mv.role === 'event' ? 'event' : undefined), at: Date.now() }));
-        const oldAliases = (files[mv.from] && Array.isArray(files[mv.from].aliases)) ? files[mv.from].aliases : [];
-        await V.deleteFile(mv.from);
-        state.store.remove(mv.folder, mv.file);
-        st.items[to] = nextMeta;
+    const isShared = AM.isSharedBranchStore(st, cid);
+    const makeCommit = (mv, fromCanon, fromCirc, toCirc, aliasFile) => async ({ toKey, hash, size, willDelete }) => {
+        if (!alive()) throw Object.assign(new Error('Chat changed during reorganize.'), { aborted: true, chatChanged: true });
+        const hasOwn = (o, k) => !!(o && k && Object.prototype.hasOwnProperty.call(o, k));
+        const old = (hasOwn(st.items, fromCanon) && st.items[fromCanon]) || (hasOwn(st.items, mv.from) && st.items[mv.from]) || {};
+        const it = lib.byKey.get(fromCanon) || lib.byKey.get(mv.from);
+        const existing = (hasOwn(st.items, toKey) && isPlain(st.items[toKey])) ? st.items[toKey] : {};
+        const assetId = (AM.isAssetId(existing.assetId) && existing.assetId) || (AM.isAssetId(old.assetId) && old.assetId) || AM.assetIdFromHash(hash, AM.assetIdIndex(st));
+        const chatToLib = toCirc === 'library' && (fromCirc === 'chat' || mv.scope === 'chat');
+        const keepExisting = toCirc === 'library' && Object.keys(existing).length > 0;
+        let nextMeta;
+        if (chatToLib && keepExisting) {
+            nextMeta = Object.assign({}, existing, { assetId, sha256: existing.sha256 || hash, bytes: existing.bytes || size || undefined });
+        } else if (keepExisting) {
+            nextMeta = clean(Object.assign({}, AM.mergeDedupMeta(existing, old), { assetId, sha256: hash, bytes: size || undefined, id: existing.id || old.id || (it && it.id) || undefined, role: existing.role || old.role || (mv.role === 'event' ? 'event' : undefined), at: Date.now() }));
+        } else {
+            const base = AM.mergeDedupMeta(old, existing);
+            if (toCirc === 'library') {
+                const effRev = [old.revealState, old.defaultRevealState, it && it.revealState, it && it.defaultRevealState].find(x => x === 'locked' || x === 'held');
+                if (effRev && !base.defaultRevealState) base.defaultRevealState = effRev;
+                if (chatToLib) for (const ck of AM.CHAT_ONLY_ITEM_KEYS) delete base[ck];
+            }
+            nextMeta = clean(Object.assign({}, base, { assetId, sha256: hash, bytes: size || undefined, id: old.id || existing.id || (it && it.id) || undefined, role: old.role || existing.role || (mv.role === 'event' ? 'event' : undefined), at: Date.now() }));
+        }
+        const oldFile = (hasOwn(files, fromCanon) && files[fromCanon]) || (hasOwn(files, mv.from) && files[mv.from]) || null;
+        const oldAliases = (!chatToLib && oldFile && Array.isArray(oldFile.aliases)) ? oldFile.aliases : [];
+        st.items[toKey] = nextMeta;
+        const tf = (hasOwn(files, toKey) && isPlain(files[toKey])) ? files[toKey] : (files[toKey] = { hash, size: size || 0, at: Date.now() });
+        tf.hash = hash; tf.size = size || tf.size || 0; tf.assetId = assetId;
         if (oldAliases.length) {
-            const tf = files[to] || (files[to] = { hash: mv.hash, size: mv.size || 0, at: Date.now() });
             tf.aliases = [...new Set([...(tf.aliases || []), ...oldAliases])];
             state.store.setAliases(files);
         }
-        delete st.items[mv.from]; delete files[mv.from];
-        for (const [k, v] of Object.entries(st.tidied || {})) if (v === mv.from) st.tidied[k] = to;
-        st.redirects[mv.from] = to; map.set(mv.from, to);
+        if (aliasFile && !chatToLib) addAlias(toKey, aliasFile);
+        const aliasScope = (toCirc === 'library' && !chatToLib) ? 'library' : 'chat';
+        if (assetId) AM.recordAliases(st, [fromCanon, mv.from, old.id, it && it.id].filter(Boolean), assetId, { scope: aliasScope });
+        for (const [k, v] of Object.entries(st.tidied || {})) if (v === fromCanon || v === mv.from) st.tidied[k] = toKey;
+        if (fromCanon !== toKey) {
+            st.redirects[fromCanon] = toKey;
+            if (mv.from !== fromCanon && !BAD_KEYS.has(mv.from)) st.redirects[mv.from] = toKey;
+        }
+        if (willDelete) {
+            delete st.items[fromCanon]; delete files[fromCanon];
+            if (mv.from !== fromCanon) { delete st.items[mv.from]; delete files[mv.from]; }
+        }
+        await lib.saveStore({ throwIfUnloaded: true });
     };
-    for (let i = 0; i < plan.moves.length; i++) {
-        const mv = plan.moves[i]; if (onStep) onStep(i + 1, plan.moves.length);
+    const moves = (plan && Array.isArray(plan.moves)) ? plan.moves : [];
+    for (let i = 0; i < moves.length; i++) {
+        if (!alive()) return abortRes();
+        const mv = moves[i]; if (onStep) onStep(i + 1, moves.length);
+        let fromCanon = '';
         try {
+            const fromPk = V.splitKey(mv && mv.from);
+            if (!fromPk) throw new Error('invalid source image key');
+            fromCanon = V.keyOf(fromPk.folder, fromPk.file);
+            const fromCirc = lib.circuitOf(fromCanon);
+            if (fromCirc === 'other') throw new Error('Refused: source belongs to another chat.');
             const into = mv.mergeInto || (mv.mergeWith && live.get(mv.hash));
+            const sharedForMove = isShared && fromPk.folder.startsWith(V.CHAT_PREFIX);
             if (into) {
-                if (mv.from === into) throw new Error('cannot merge a picture into itself');
-                const srcFp = await fingerprint(mv.from); if (srcFp.hash !== mv.hash) throw new Error('changed since the preview');
-                const check = await fingerprint(into); if (check.hash !== mv.hash) throw new Error('target duplicate did not match expected hash');
-                if (mv.toName) addAlias(into, mv.toName + '.' + mv.ext);
-                await finish(mv, into); merged++; freed += mv.size || 0; continue;
+                const intoPk = V.splitKey(into);
+                if (!intoPk) throw new Error('invalid target image key');
+                const intoCanon = V.keyOf(intoPk.folder, intoPk.file);
+                if (fromCanon === intoCanon) throw new Error('cannot merge a picture into itself');
+                const toCirc = lib.circuitOf(intoCanon);
+                if (toCirc === 'other') throw new Error('Refused: target belongs to another chat.');
+                if (fromCirc === 'library' && toCirc !== 'library') throw new Error('Refused: never merge a library picture into a chat folder.');
+                const aliasFile = mv.toName && mv.ext ? `${String(mv.toName).replace(/\./g, '-')}.${String(mv.ext).toLowerCase()}` : '';
+                const res = await V.moveVerifiedImage({
+                    fromKey: fromCanon,
+                    existingToKey: intoCanon,
+                    expectedHash: mv.hash,
+                    deleteOld: true,
+                    allowDeleteLibrary: false,
+                    isSharedBranch: sharedForMove,
+                    isAlive: alive,
+                    onCommit: makeCommit(mv, fromCanon, fromCirc, toCirc, aliasFile),
+                });
+                if (res.aborted || !alive()) return abortRes();
+                if (res.deleted) {
+                    state.store.remove(fromPk.folder, fromPk.file);
+                    freed += res.size || mv.size || 0;
+                }
+                map.set(fromCanon, res.toKey);
+                merged++;
+                continue;
             }
-            const fp = await fingerprint(mv.from); if (fp.hash !== mv.hash) throw new Error('changed since the preview');
-            let name = mv.toName; const tf = name + '.' + mv.ext;
-            if (state.store.has(mv.toFolder, tf)) { const k0 = V.keyOf(mv.toFolder, tf); if ((files[k0] || {}).hash !== mv.hash) name = `${mv.toName}-${mv.hash.slice(0, 6)}`; }
-            const to = await V.uploadBlob(fp.blob, mv.toFolder, name, mv.ext);
-            const check = await fingerprint(to); if (check.hash !== mv.hash) throw new Error('the new copy did not read back the same');
-            state.store.add(mv.toFolder, name + '.' + mv.ext); files[to] = { hash: mv.hash, size: mv.size, at: Date.now() }; live.set(mv.hash, to);
-            await finish(mv, to); moved++;
-        } catch (e) { errors.push(`${mv.folder}/${mv.file}: ${e.message || e}`); }
+            const ext = String(mv.ext || fromPk.file.split('.').pop() || '').toLowerCase();
+            let name = String(mv.toName || '').replace(/\./g, '-').replace(/^-+|-+$/g, '') || 'picture';
+            const tf = `${name}.${ext}`;
+            let candKey = V.keyOf(mv.toFolder, tf);
+            if (candKey !== fromCanon && state.store.has(mv.toFolder, tf) && (files[candKey] || {}).hash !== mv.hash) {
+                name = `${name}-${String(mv.hash || '').slice(0, 6)}`;
+                candKey = V.keyOf(mv.toFolder, `${name}.${ext}`);
+            }
+            const toCirc = lib.circuitOf(candKey);
+            if (toCirc === 'other') throw new Error('Refused: target belongs to another chat.');
+            if (fromCirc === 'library' && toCirc !== 'library') throw new Error('Refused: never merge a library picture into a chat folder.');
+            if (candKey === fromCanon) {
+                const srcFp = await fingerprint(fromCanon);
+                if (!alive()) return abortRes();
+                if (mv.hash && srcFp.hash !== mv.hash) throw new Error('changed since the preview');
+                live.set(srcFp.hash, fromCanon);
+                continue;
+            }
+            const res = await V.moveVerifiedImage({
+                fromKey: fromCanon,
+                toFolder: mv.toFolder,
+                toName: name,
+                format: ext,
+                expectedHash: mv.hash,
+                deleteOld: true,
+                allowDeleteLibrary: false,
+                isSharedBranch: sharedForMove,
+                isAlive: alive,
+                onCommit: makeCommit(mv, fromCanon, fromCirc, toCirc, ''),
+            });
+            if (res.aborted || !alive()) return abortRes();
+            const toPk = V.splitKey(res.toKey);
+            if (toPk && res.uploaded) state.store.add(toPk.folder, toPk.file);
+            if (res.deleted) state.store.remove(fromPk.folder, fromPk.file);
+            live.set(res.hash, res.toKey);
+            map.set(fromCanon, res.toKey);
+            moved++;
+        } catch (e) {
+            if (isChatAbort(e) || !alive()) return abortRes();
+            if (e && e.committed && fromCanon && e.toKey) map.set(fromCanon, e.toKey);
+            errors.push(`${(mv && mv.folder) || ''}/${(mv && mv.file) || ''}: ${(e && e.message) || e}`);
+        }
     }
-    rewriteRefs(map); state.memory.save();
+    if (!alive()) return abortRes();
+    if (rewriteRefs(map)) state.memory.save();
     const entry = { at: Date.now(), moved, merged, freed, errors: errors.slice(0, 50) };
-    (st.log = st.log || []).push(entry); await lib.saveStore();
-    try { const name = `phonesim-reorganize-${state.store.chatId}.json`; const prev = (await V.readJson(name)) || { runs: [] }; prev.runs.push(Object.assign({ map: [...map] }, entry)); await V.writeJson(name, prev); } catch (e) { /* the index keeps the summary */ }
-    await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout(); decorateAll();
+    (st.log = st.log || []).push(entry);
+    await lib.saveStore({ throwIfUnloaded: true });
+    if (!alive()) return abortRes();
+    if (cid && V.isSafeChatId(cid)) {
+        try {
+            const name = `phonesim-reorganize-${cid}.json`;
+            const prev = (await V.readJson(name)) || { runs: [] };
+            if (!alive()) return abortRes();
+            prev.runs = Array.isArray(prev.runs) ? prev.runs : [];
+            prev.runs.push(Object.assign({ map: [...map] }, entry));
+            await V.writeJson(name, prev);
+        } catch (e) { /* the index keeps the summary */ }
+    }
+    if (!alive()) return abortRes();
+    await state.store.refresh(); if (!alive()) return abortRes();
+    await scanMedia(); if (!alive()) return abortRes();
+    rebuildEngine(); refreshPopout(); decorateAll();
     return entry;
 }
 async function chatExists(row) {
@@ -9598,29 +10315,82 @@ export async function mergeDuplicates() {
 }
 /** Delete the picture folder (and index) of a chat that no longer exists. Never the open chat's. */
 export async function deleteChatFolder(folder) {
-    if (!String(folder).startsWith(V.CHAT_PREFIX) || folder === state.store.chatFolder) throw new Error('Only another chat\'s folder can be removed here.');
-    const id = String(folder).slice(V.CHAT_PREFIX.length);
-    if (!V.isSafeChatId(id)) throw new Error('Invalid chat folder id.');
-    const list = state.store.files.get(folder) || []; let n = 0;
-    for (const f of list) { try { await V.deleteFile(V.keyOf(folder, f)); n++; } catch (e) { console.warn('[Phone Sim] delete', f, e); } }
-    try { await fetch('/api/files/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path: `user/files/${V.indexFile(id)}` }) }); } catch (e) { /* ignore */ }
-    const lib = state.media; await lib.loadStore(); if (lib.store.registry) delete lib.store.registry[id]; await lib.saveStore();
+    const epoch = state.chatEpoch; const m0 = mem();
+    const folderStr = String(folder || '');
+    if (!folderStr.startsWith(V.CHAT_PREFIX) || folderStr === state.store.chatFolder) throw new Error('Only another chat\'s folder can be removed here.');
+    const id = folderStr.slice(V.CHAT_PREFIX.length);
+    if (id.toLowerCase() === 'library' || !V.isSafeChatId(id)) throw new Error('Invalid chat folder id.');
+    const idxFiles = [V.indexFile(id), V.legacyIndexFile(id)];
+    if (idxFiles.some(fn => fn === V.LIB_INDEX || fn === V.LEGACY_LIB_INDEX)) throw new Error('Refused: cannot delete shared library index.');
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && folderStr !== state.store.chatFolder;
+    const list = (state.store.files.get(folderStr) || []).slice(); let n = 0;
+    for (const f of list) {
+        if (!alive()) return n;
+        try { await V.deleteFile(V.keyOf(folderStr, f)); n++; } catch (e) { console.warn('[Phone Sim] delete', f, e); }
+    }
+    for (const fn of idxFiles) {
+        if (!alive()) return n;
+        try { await fetch('/api/files/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path: `user/files/${fn}` }) }); } catch (e) { /* ignore */ }
+    }
+    if (!alive()) return n;
+    const lib = state.media; const cid = lib.chatId || '';
+    await lib.loadStore();
+    if (!alive() || !lib.storeLoaded || lib.loadedFor !== cid || (lib.chatId || '') !== cid) return n;
+    if (lib.store.registry) delete lib.store.registry[id];
+    await lib.saveStore({ throwIfUnloaded: true });
+    if (!alive()) return n;
     await state.store.refresh(); return n;
 }
 /** Give this chat (usually a branch) its own copy of the pictures it shares with the chat it was branched from. */
 export async function splitPictures() {
-    const c = ctx(); const from = state.store.chatFolder; if (!from) throw new Error('Open a chat first.');
-    await state.store.refresh();
-    const oldId = state.store.chatId; const newId = V.newChatId(storyNameNow()); const to = V.chatFolder(newId);
+    const epoch = state.chatEpoch; const m0 = mem();
+    const c = ctx(); const from = state.store.chatFolder; const oldId = state.store.chatId;
+    if (!from || !oldId) throw new Error('Open a chat first.');
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && state.store.chatFolder === from && state.store.chatId === oldId;
+    const alivePost = () => epoch === state.chatEpoch && mem() === m0;
+    const assertAlive = (fn = alive) => { if (!fn()) throw Object.assign(new Error('Chat changed while splitting pictures.'), { aborted: true, chatChanged: true }); };
+    await state.store.refresh(); assertAlive();
+    const lib = state.media;
+    await lib.loadStore(); assertAlive();
+    const idxRes = await V.readMediaIndex(oldId); assertAlive();
+    const idx = (idxRes && idxRes.data) || {};
+    const newId = V.newChatId(storyNameNow()); const to = V.chatFolder(newId);
     const allImgs = (state.store.files.get(from) || []).filter(f => V.IMG_EXT_RE.test(f));
     const list = [], skipped = [];
     for (const f of allImgs) { const ext = f.split('.').pop().toLowerCase(); (V.UPLOAD_FMT_RE.test(ext) ? list : skipped).push(f); }
     if (skipped.length) toastr.warning(`Skipped ${skipped.length} unsupported picture${skipped.length === 1 ? '' : 's'} (${skipped.slice(0, 3).join(', ')}).`, 'Phone Sim', { timeOut: 6000, escapeHtml: true });
-    const lib = state.media; await lib.loadStore(); const files = {};
-    const copied = await pool(list, 3, async f => { const fp = await fingerprint(V.keyOf(from, f)); const ext = f.split('.').pop().toLowerCase(); const k = await V.uploadBlob(fp.blob, to, f.replace(V.IMG_EXT_RE, ''), ext); files[k] = { hash: fp.hash, size: fp.size, at: Date.now() }; return k; });
+    const usedNames = new Set();
+    for (const f of list) {
+        const rawStem = f.replace(V.IMG_EXT_RE, '');
+        if (!rawStem.includes('.')) usedNames.add(f.toLowerCase());
+    }
+    const planFiles = list.map(f => {
+        const ext = f.split('.').pop().toLowerCase();
+        const rawStem = f.replace(V.IMG_EXT_RE, '');
+        if (!rawStem.includes('.')) return { oldFile: f, newFile: f, stem: rawStem, ext, renamed: false };
+        const baseStem = rawStem.replace(/\./g, '-').replace(/^-+|-+$/g, '') || 'picture';
+        let stem = baseStem; let k = 2;
+        while (usedNames.has(`${stem}.${ext}`.toLowerCase())) stem = `${baseStem}-${k++}`;
+        const newFile = `${stem}.${ext}`;
+        usedNames.add(newFile.toLowerCase());
+        return { oldFile: f, newFile, stem, ext, renamed: true };
+    });
+    const files = {};
+    const copied = await pool(planFiles, 3, async info => {
+        assertAlive();
+        const fp = await fingerprint(V.keyOf(from, info.oldFile));
+        assertAlive();
+        const w = await V.writeVerifiedImage(fp.blob, to, info.stem, info.ext, { expectedHash: fp.hash });
+        files[w.key] = { hash: w.hash, size: w.size, at: Date.now() };
+        info.newKey = w.key;
+        const wp = V.splitKey(w.key);
+        if (wp) { info.newFile = wp.file; info.renamed = wp.file !== info.oldFile; }
+        return w.key;
+    });
+    assertAlive();
     const failed = (copied || []).filter(r => r && r.error);
     if (failed.length) {
-        if (Object.keys(files).length && lib.storeLoaded) {
+        if (Object.keys(files).length && lib.storeLoaded && lib.loadedFor === oldId) {
             const reg = lib.store.registry || (lib.store.registry = {});
             const curFile = c.getCurrentChatId ? c.getCurrentChatId() : '';
             reg[newId] = { file: curFile, files: curFile ? [curFile] : [], avatar: '', group: c.groupId || '', name: storyNameNow() + ' (partial split)', partial: true, at: Date.now() };
@@ -9628,48 +10398,86 @@ export async function splitPictures() {
         }
         throw new Error(`Could not copy ${failed.length} picture${failed.length === 1 ? '' : 's'}: ${failed[0].error.message || failed[0].error}`);
     }
-    const idx = (await V.readJson(V.indexFile(oldId))) || {};
-    const pairs = [[encodeURIComponent(from), encodeURIComponent(to)], [from + '/', to + '/']];
+    const pairs = [];
+    for (const info of planFiles) {
+        if (!info.renamed) continue;
+        pairs.push([`${encodeURIComponent(from)}/${encodeURIComponent(info.oldFile)}`, `${encodeURIComponent(to)}/${encodeURIComponent(info.newFile)}`]);
+        pairs.push([`${from}/${info.oldFile}`, `${to}/${info.newFile}`]);
+    }
+    pairs.push([encodeURIComponent(from), encodeURIComponent(to)], [from + '/', to + '/']);
     const re = (x, d = {}) => replaceStringsDeep(x == null ? d : x, pairs).value;
+    const curChat = (m0 && m0.chatId) || state.memory.chatId || (c.getCurrentChatId ? c.getCurrentChatId() : '') || '';
     const prevFiles = re(idx.files, {}); const mergedFiles = Object.assign({}, prevFiles);
+    const renamedByNewKey = new Map(planFiles.filter(x => x.renamed).map(x => [x.newKey || V.keyOf(to, x.newFile), x]));
     for (const [k, nf] of Object.entries(files)) {
         const pf = prevFiles[k];
-        mergedFiles[k] = pf && Array.isArray(pf.aliases) && pf.aliases.length ? Object.assign({}, nf, { aliases: [...new Set([...pf.aliases, ...(nf.aliases || [])])] }) : nf;
+        const merged = Object.assign({}, nf);
+        if (pf && AM.isAssetId(pf.assetId)) merged.assetId = pf.assetId;
+        if (curChat) merged.refs = [curChat];
+        else if (pf && Array.isArray(pf.refs) && pf.refs.length) merged.refs = pf.refs.slice(0, 64);
+        const ren = renamedByNewKey.get(k);
+        const als = [...new Set([...(pf && Array.isArray(pf.aliases) ? pf.aliases : []), ...(nf.aliases || []), ...(ren ? [ren.oldFile] : [])])];
+        if (als.length) merged.aliases = als;
+        mergedFiles[k] = merged;
     }
     const nextItems = re(idx.items, {});
     for (const it of Object.values(nextItems)) {
         if (it && Array.isArray(it.notIn) && oldId && it.notIn.includes(oldId)) it.notIn = [...new Set(it.notIn.map(x => x === oldId ? newId : x))];
     }
-    const nextIdx = Object.assign({}, idx, { chat: newId, items: nextItems, files: mergedFiles, redirects: re(idx.redirects, {}) });
+    const prevAliases = AM.normalizeAliasesMap(idx.aliases);
+    const nextAliases = Object.assign({}, prevAliases, re(prevAliases, {}));
+    for (const [ak, av] of Object.entries(prevAliases)) {
+        if (typeof av === 'string' && av.includes(from)) nextAliases[ak] = re(av, av);
+    }
+    const nextRedirects = re(idx.redirects, {});
+    const aliasBox = { aliases: nextAliases };
+    for (const [nk, info] of renamedByNewKey) {
+        const oldInFrom = V.keyOf(from, info.oldFile);
+        const oldInTo = V.keyOf(to, info.oldFile);
+        nextRedirects[oldInFrom] = nk;
+        nextRedirects[oldInTo] = nk;
+        const target = (mergedFiles[nk] && mergedFiles[nk].assetId) || (nextItems[nk] && nextItems[nk].assetId) || nk;
+        AM.recordAliases(aliasBox, [oldInFrom, oldInTo], target, { scope: 'chat' });
+    }
+    const nextIdx = Object.assign({}, idx, { v: AM.MANIFEST_VERSION, chat: newId, items: nextItems, files: mergedFiles, redirects: nextRedirects, aliases: aliasBox.aliases });
     if (idx.tidied != null) nextIdx.tidied = re(idx.tidied, {});
     if (idx.dismissed != null) { nextIdx.dismissed = re(idx.dismissed, Array.isArray(idx.dismissed) ? [] : {}); if (isPlain(nextIdx.dismissed) && oldId && nextIdx.dismissed[oldId] && !nextIdx.dismissed[newId]) nextIdx.dismissed[newId] = nextIdx.dismissed[oldId]; }
     if (idx.notIn != null) nextIdx.notIn = re(idx.notIn, Array.isArray(idx.notIn) ? [] : {});
-    await V.writeJson(V.indexFile(newId), nextIdx);
-    c.chatMetadata.phonesim_pictures = newId; await (c.saveMetadata || c.saveMetadataDebounced)();
-    rewriteRefs(new Map(list.map(f => [V.keyOf(from, f), V.keyOf(to, f)]))); state.memory.save();
-    state.store.setChat(state.store.chatKey, newId); lib.chatId = newId; lib.storeLoaded = false; await registerChat();
-    await state.store.refresh(); await scanMedia(); rebuildEngine(); refreshPopout();
+    await V.writeJson(V.indexFile(newId), nextIdx); assertAlive();
+    c.chatMetadata.phonesim_pictures = newId; await (c.saveMetadata || c.saveMetadataDebounced)(); assertAlive();
+    rewriteRefs(new Map(planFiles.map(info => [V.keyOf(from, info.oldFile), info.newKey || V.keyOf(to, info.newFile)]))); state.memory.save();
+    state.store.setChat(state.store.chatKey, newId); lib.chatId = newId; lib.storeLoaded = false;
+    await registerChat(); if (!alivePost()) return list.length;
+    await state.store.refresh(); if (!alivePost()) return list.length;
+    await scanMedia(); if (!alivePost()) return list.length;
+    rebuildEngine(); refreshPopout();
     return list.length;
 }
 /** Let the phone AI guess owner / kind / description for pictures nothing matched (from folder and file names). */
 export async function aiMatchInbox(listIn = null, { dry = false } = {}) {
-    const lib = state.media; const list = (listIn || lib.inbox).slice(0, 40); if (!list.length) return 0;
+    const epoch = state.chatEpoch; const m0 = mem(); const lib = state.media; const cid = lib.chatId || '';
+    const alive = () => epoch === state.chatEpoch && mem() === m0 && lib.storeLoaded && lib.loadedFor === cid && (lib.chatId || '') === cid;
+    const list = (listIn || lib.inbox).slice(0, 40); if (!list.length) return 0;
     const cast = castForMedia();
-    const user = `CAST (id | name | other names):\n${cast.map(c => `${c.id} | ${c.name || nameOf(c.id)}${[...c.aliases, ...c.nicks].length ? ' | ' + [...c.aliases, ...c.nicks].join(', ') : ''}`).join('\n')}\n\nSTORY (recent):\n${storyContext(ctxMsgs(S(), 4), null, { kind: 'pictures' })}\n\nEVENTS (id | name):\n${((mem() && mem().events) || []).map(e => `${e.id} | ${e.name}`).join('\n') || '(none)'}\n\nPICTURES (n | folder | file name | current guess):\n${list.map((it, i) => `${i} | ${it.folder || it.src} | ${it.file} | ${it.owner ? nameOf(it.owner) + ', ' : ''}${it.kind}, ${it.desc}`).join('\n')}\n\nWrite the JSON now.`;
+    const user = `CAST (id | name | other names):\n${cast.map(c => `${c.id} | ${c.name || nameOf(c.id)}${[...c.aliases, ...c.nicks].length ? ' | ' + [...c.aliases, ...c.nicks].join(', ') : ''}`).join('\n')}\n\nSTORY (recent):\n${storyContext(ctxMsgs(S(), 4), null, { kind: 'pictures' })}\n\nEVENTS (id | name):\n${((m0 && m0.events) || []).map(e => `${e.id} | ${e.name}`).join('\n') || '(none)'}\n\nPICTURES (n | folder | file name | current guess):\n${list.map((it, i) => `${i} | ${it.folder || it.src} | ${it.file} | ${it.owner ? nameOf(it.owner) + ', ' : ''}${it.kind}, ${it.desc}`).join('\n')}\n\nWrite the JSON now.`;
     const j = parseJsonLoose(await callPhoneAI({ system: P.MEDIA_MATCH_SYSTEM, user }, S(), { maxTokens: 1800, label: 'match pictures', noUndo: true, kind: 'pictures' }));
-    await lib.loadStore(); let n = 0; const ids = new Set(cast.map(c => c.id)); const out = [];
+    if (epoch !== state.chatEpoch || mem() !== m0) return dry ? [] : 0;
+    await lib.loadStore(); if (!alive()) return dry ? [] : 0;
+    let n = 0; const ids = new Set(cast.map(c => c.id)); const out = [];
     for (const p of j.pictures || []) {
-        const it = list[Number(p.n)]; if (!it) continue;
+        const it = list[Number(p.n)]; if (!it || BAD_KEYS.has(it.key)) continue;
         if (dry) { const own = p.owner === 'shared' ? 'shared' : state.memory.resolveId(p.owner || '') || ''; out.push({ key: it.key, owner: own, kind: MEDIA_KINDS.some(k => k[0] === p.kind) ? p.kind : '', desc: String(p.desc || '').trim(), situation: Array.isArray(p.situation) ? p.situation.map(String).slice(0, 3) : [], eventId: p.event || '', share: p.share || '', tags: Array.isArray(p.tags) ? p.tags.map(String).slice(0, 8) : [] }); continue; }
         const owner = p.owner === 'shared' ? 'shared' : ids.has(slug(p.owner || '')) ? slug(p.owner) : '';
         const kind = MEDIA_KINDS.some(k => k[0] === p.kind) ? p.kind : '';
         if (!owner && !kind) continue;
-        const evIds = ((mem() && mem().events) || []).map(e => String(e.id));
-        lib.store.items[it.key] = Object.assign({}, lib.store.items[it.key] || {}, clean({ owner: owner || undefined, kind: kind || undefined, desc: p.desc || undefined, tags: Array.isArray(p.tags) ? p.tags.map(String).slice(0, 8) : undefined, situation: Array.isArray(p.situation) ? p.situation.map(String).slice(0, 3) : undefined, eventId: evIds.includes(String(p.event || '')) ? String(p.event) : undefined, share: ['private', 'friends', 'public'].includes(p.share) ? p.share : undefined }), { ai: true, at: Date.now() });
+        const evIds = ((m0 && m0.events) || []).map(e => String(e.id));
+        const ownerPatch = owner ? { ownerUid: owner === 'shared' ? '' : (m0 ? AM.uidForChar(m0, owner) : '') } : null;
+        lib.store.items[it.key] = Object.assign({}, lib.store.items[it.key] || {}, clean({ owner: owner || undefined, kind: kind || undefined, desc: p.desc || undefined, tags: Array.isArray(p.tags) ? p.tags.map(String).slice(0, 8) : undefined, situation: Array.isArray(p.situation) ? p.situation.map(String).slice(0, 3) : undefined, eventId: evIds.includes(String(p.event || '')) ? String(p.event) : undefined, share: ['private', 'friends', 'public'].includes(p.share) ? p.share : undefined }), ownerPatch || {}, { ai: true, at: Date.now() });
         n++;
     }
     if (dry) return out;
-    await lib.saveStore(); lib.rebuild(); rebuildEngine(); refreshPopout();
+    await lib.saveStore({ throwIfUnloaded: true }); if (!alive()) return n;
+    lib.rebuild(); rebuildEngine(); refreshPopout();
     return n;
 }
 /* ---------- characters found by the story or on your cards: they wait for your OK unless auto-accept is on */
@@ -9731,7 +10539,260 @@ export const activePov = (mode = 'normal') => activePovNow(mode);
 
 export const { registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage } = ARCS;
 export { ARCS, NOTIF, AP as APP_PATCH, WDES as WORLD_DESIGN };
-export const api = { APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+/* ------------------------------------------------------------------ asset manifest, photo triggers & storage health */
+async function triggerPhotoEvent(ev, { manual = false, env = null, item = null, source = '' } = {}) {
+    const epoch = state.chatEpoch; const m0 = mem(); const s = S();
+    if (!m0 || !ev) return { ok: false, status: 'missing-event' };
+    if (!manual && !(s.events && s.events.enabled)) return { ok: false, status: 'events-disabled' };
+    const maxRuns = Number(ev.maxRuns) || 0;
+    if (maxRuns > 0 && (Number(ev.runs) || 0) >= maxRuns) return { ok: false, status: 'max-runs' };
+    const useEnv = env || eventEnv();
+    const curTurn = Number.isFinite(Number(useEnv && useEnv.turn)) ? Number(useEnv.turn) : (Number(m0.turn) || 0);
+    if (!manual && ev.state && ev.state.delayedUntil != null && curTurn < Number(ev.state.delayedUntil)) {
+        return { ok: false, status: 'delayed', delayedUntil: Number(ev.state.delayedUntil) };
+    }
+    if (ev.mode === 'suggest') {
+        m0.suggestions = Array.isArray(m0.suggestions) ? m0.suggestions : [];
+        if (!m0.suggestions.some(x => x && x.eventId === ev.id)) {
+            m0.suggestions.push({ id: 'sg' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), eventId: ev.id, name: ev.name, prompt: ev.prompt, at: Date.now() });
+        }
+        return { ok: true, status: 'suggested' };
+    }
+    if (!manual && !bgAllowed(s)) return { ok: false, status: 'bg-paused' };
+    if (!manual && hasDeferred('event:' + ev.id)) return { ok: false, status: 'already-deferred' };
+    let prompt = ev.prompt; let approvedPrompt = null;
+    if (ev.mode === 'approve' && !manual) {
+        const ans = await approveEvent(ev, useEnv);
+        if (epoch !== state.chatEpoch || mem() !== m0) return { ok: false, status: 'aborted' };
+        if (ans.action === 'skip') return { ok: false, status: 'skipped' };
+        if (ans.action === 'delay') {
+            const turns = Math.max(1, Number(ans.turns) || 3);
+            const delayedUntil = curTurn + turns;
+            ev.state = isPlain(ev.state) ? ev.state : {};
+            ev.state.delayedUntil = delayedUntil;
+            if (item && source === 'photo-trigger') {
+                const ps = AM.ensurePhotoState(m0, item);
+                if (ps) ps.triggerDelayedUntil = delayedUntil;
+            }
+            state.memory.save();
+            return { ok: false, status: 'delayed', turns, delayedUntil };
+        }
+        prompt = ans.prompt; approvedPrompt = ans.prompt;
+    }
+    const ok = await fireEvent(ev, { prompt, env: useEnv, quiet: ev.mode === 'surprise', noBatch: true, manual, approvedPrompt, deferItem: { type: 'event', kind: 'events', dedupeKey: 'event:' + ev.id, label: ev.name, approvedPrompt, payload: { evId: ev.id } } });
+    if (epoch !== state.chatEpoch || mem() !== m0) return { ok: false, status: 'aborted' };
+    if (ok) return { ok: true, status: 'fired' };
+    if (hasDeferred('event:' + ev.id)) return { ok: true, status: 'deferred' };
+    return { ok: false, status: 'failed' };
+}
+function assetHost(epoch = state.chatEpoch, m0 = mem(), { requireStore = true, storeError = null } = {}) {
+    const lib = state.media;
+    const storeId = state.store.chatId || lib.chatId || '';
+    return {
+        lib,
+        chatId: (m0 && m0.chatId) || state.memory.chatId || '',
+        storeId,
+        storeError,
+        legacyKey: state.store.chatKey || lib.legacyKey || '',
+        storeFiles: state.store.files,
+        get cast() { return castForMedia(); },
+        getMem: () => mem(),
+        isAlive: () => epoch === state.chatEpoch && mem() === m0 && (!requireStore || (!!lib.storeLoaded && lib.loadedFor === storeId && (lib.chatId || '') === storeId)),
+        getHeaders: () => ctx().getRequestHeaders(),
+        getEnv: () => eventEnv(),
+        nameOf,
+        defaultPov: () => activePovNow() || defaultPov(),
+        redact: (txt, it) => redactAssetText(m0, txt, it),
+        neverOf: it => {
+            const nm = photoNeverMap();
+            const keys = [...new Set([it.id, it.key, it.assetId, AM.photoStateKey(it), ...(Array.isArray(it.aliases) ? it.aliases : [])].filter(Boolean).map(k => String(k).toLowerCase()))];
+            return [...new Set([
+                ...keys.flatMap(k => (Object.prototype.hasOwnProperty.call(nm, k) && Array.isArray(nm[k])) ? nm[k] : []),
+                ...AM.effectiveNeverRefs(it, m0),
+            ])];
+        },
+        resolveAsset: idOrKey => resolveAsset(idOrKey, { includeHidden: true }),
+        pictureGate,
+        hasReceived: (it, vid) => {
+            const uses = photoUses(vid);
+            for (const k of [it.id, it.assetId, it.key, ...(it.aliases || [])]) {
+                if (!k) continue;
+                const list = uses.get(String(k).toLowerCase());
+                if (list && list.some(u => u.by === vid || (u.members || []).includes(vid))) return true;
+            }
+            return false;
+        },
+        addToRoll: (tid, it, { caption, stamp }) => {
+            const img = it.id || it.assetId || it.key;
+            const ph = state.memory.phone(tid);
+            const cur = (ph.feeds && Array.isArray(ph.feeds.camera)) ? ph.feeds.camera : [];
+            if (!cur.some(x => x && x.img === img)) state.memory.addFeed(tid, 'camera', [{ img, caption, by: tid, stamp }]);
+        },
+        learn: (vid, text, from) => state.memory.learn(vid, text, from),
+        queueBeat: item => queueStory(item),
+        triggerEvent: (ev, opts) => triggerPhotoEvent(ev, opts),
+        save: () => state.memory.save(),
+        saveMemory: () => state.memory.save(),
+        saveMemoryNow: () => {
+            const cid = (m0 && m0.chatId) || state.memory.chatId || '';
+            if (cid && state.memory.mem === m0 && !state.memory.files) {
+                state.memory.files = AM.chatFiles(cid);
+                state.memory.file = state.memory.files.memory;
+            }
+            return state.memory.save(true, { throwOnError: true });
+        },
+        writeBackup: () => state.memory.writeBackup(),
+        inspectBackup: cid => state.memory.inspectBackup(cid),
+        rewriteRefs,
+        onStoreMove: (fromKey, toKey, deleted) => {
+            const tp = V.splitKey(toKey); if (tp) state.store.add(tp.folder, tp.file);
+            if (deleted) { const fp = V.splitKey(fromKey); if (fp) state.store.remove(fp.folder, fp.file); }
+            state.store.setAliases(lib.store.files);
+        },
+        onDirty: () => { state.memory.save(); rebuildEngine(); refreshPopout(); updateBadge(); },
+        onUpdated: () => { rebuildEngine(); refreshPopout(); },
+        onDone: async () => { await state.store.refresh(); if (epoch === state.chatEpoch && mem() === m0) { await scanMedia(); if (epoch === state.chatEpoch && mem() === m0) { rebuildEngine(); refreshPopout(); decorateAll(); } } },
+    };
+}
+export function resolveAsset(idOrKey, opts = {}) { return state.media && typeof state.media.resolve === 'function' ? state.media.resolve(idOrKey, opts) : null; }
+export function getAssetMeta(idOrKey) { const it = resolveAsset(idOrKey, { includeHidden: true }); return it ? AM.buildAssetMetaView(it, mem()) : null; }
+export function saveAssetMeta(idOrKey, patch) { return AM.saveAssetMetaWith(assetHost(state.chatEpoch, mem(), { requireStore: true }), idOrKey, patch); }
+export async function evaluatePhotoTriggers(opts = {}) {
+    const dryRun = !!(opts && opts.dryRun);
+    if (!dryRun && state.photoTrigBusy) return { ok: true, dryRun: false, fired: [], matched: [], skipped: [], errors: [], busy: true };
+    const epoch = state.chatEpoch;
+    if (!dryRun) state.photoTrigBusy = true;
+    try { return await AM.runPhotoTriggers(assetHost(epoch, mem(), { requireStore: false }), opts); }
+    finally { if (!dryRun && epoch === state.chatEpoch) state.photoTrigBusy = false; }
+}
+export function recordPhotoViewed(idOrKey, viewerId, opts = {}) { return AM.applyPhotoViewed(assetHost(state.chatEpoch, mem(), { requireStore: false }), idOrKey, viewerId, opts); }
+export async function photoSuggestionAction(id, action = 'dismiss') {
+    const epoch = state.chatEpoch;
+    const m = mem(); if (!m || !Array.isArray(m.photoSuggestions)) return false;
+    const sg = m.photoSuggestions.find(x => x && x.id === id); if (!sg) return false;
+    const ref = sg.assetId || sg.key || sg.photoId;
+    if (action === 'unlock' && ref) {
+        const saved = await saveAssetMeta(ref, { revealState: 'released' });
+        if (!saved || epoch !== state.chatEpoch || mem() !== m) return false;
+    } else if (action === 'offer' && ref) {
+        const it = resolveAsset(ref, { includeHidden: true });
+        if (!it || it.circuit === 'other') return false;
+        const patch = AM.effectiveRevealState(it, m) === 'locked' ? { offeredToAi: true, revealState: 'held' } : { offeredToAi: true };
+        const saved = await saveAssetMeta(ref, patch);
+        if (!saved || epoch !== state.chatEpoch || mem() !== m) return false;
+    } else if (action === 'deliver' && ref) {
+        const it = resolveAsset(ref, { includeHidden: true });
+        if (!it || it.circuit === 'other' || it.circuit === 'inbox' || it.src === 'sprite') return false;
+        const host = assetHost(epoch, m, { requireStore: false });
+        const ps0 = AM.getPhotoState(m, it);
+        const nv = new Set([...host.neverOf(it), ...AM.effectiveNeverRefs(it, m, ps0)].map(x => AM.resolveCharRef(m, x)).filter(Boolean));
+        const ow = AM.resolveAssetOwner(it, m);
+        const rawT = (sg.triggerTargets && sg.triggerTargets.length) ? sg.triggerTargets : [(ow && ow !== 'shared') ? ow : (activePovNow() || defaultPov())];
+        const uniq = [...new Set(rawT.map(t => AM.resolveCharRef(m, t, { requireCast: true })).filter(t => t && !nv.has(t)))];
+        if (!uniq.length) return false;
+        const ps = AM.ensurePhotoState(m, it);
+        if (!ps) return false;
+        const day = m.clock && m.clock.day != null ? m.clock.day : null;
+        const stamp = day ? `Day ${day}${m.clock && m.clock.time ? ', ' + m.clock.time : ''}` : '';
+        ps.holders = Array.isArray(ps.holders)
+            ? ps.holders
+            : (Array.isArray(it.holders) ? it.holders.map(h => (isPlain(h) ? Object.assign({}, h) : { id: String(h) })) : []);
+        const caption = host.redact(sg.desc || it.desc || '', it);
+        for (const tid of uniq) {
+            const uid = AM.uidForChar(m, tid);
+            if (!ps.holders.some(h => (h && h.id) === tid || (uid && h && h.uid === uid))) ps.holders.push(clean({ id: tid, uid: uid || undefined, at: Date.now(), day: day ?? undefined }));
+            host.addToRoll(tid, it, { caption, stamp });
+        }
+        if (AM.effectiveRevealState(it, m, ps) === 'locked') ps.revealState = 'held';
+        rebuildEngine(); refreshPopout();
+    } else if (action !== 'dismiss') return false;
+    if (epoch !== state.chatEpoch || mem() !== m) return false;
+    m.photoSuggestions = m.photoSuggestions.filter(x => x && x.id !== id);
+    state.memory.save(); updateBadge(); return true;
+}
+export function exportMediaZip(opts = {}) { return AM.exportMediaZipWith(assetHost(state.chatEpoch, mem(), { requireStore: false }), opts); }
+const needMediaStoreLoad = lib => !lib.storeLoaded || lib.loadedFor !== (lib.chatId || '');
+export async function auditStorageHealth(opts = {}) {
+    const epoch = state.chatEpoch; const m0 = mem(); const lib = state.media;
+    let storeError = null;
+    if (needMediaStoreLoad(lib)) {
+        try {
+            await lib.loadStore({ allowSeedSave: false });
+        } catch (e) {
+            storeError = { message: String((e && e.message) || e), status: (e && e.status) || 0, corrupt: !!(e && e.corrupt), file: (e && e.file) || '' };
+        }
+    }
+    if (epoch !== state.chatEpoch || mem() !== m0) return null;
+    return AM.auditStorageHealthWith(assetHost(epoch, m0, { requireStore: false, storeError }), opts);
+}
+export async function planSafeMigration(opts = {}) {
+    const epoch = state.chatEpoch; const m0 = mem(); const lib = state.media;
+    if (needMediaStoreLoad(lib)) await lib.loadStore({ allowSeedSave: false });
+    if (epoch !== state.chatEpoch || mem() !== m0) return null;
+    const plan = await AM.planSafeMigrationWith(assetHost(epoch, m0, { requireStore: true }), opts);
+    if (epoch === state.chatEpoch && mem() === m0) state.lastMigrationPlan = plan;
+    return plan;
+}
+export async function applySafeMigration(plan, opts = {}) {
+    const epoch = state.chatEpoch; const m0 = mem(); const lib = state.media;
+    if (needMediaStoreLoad(lib)) await lib.loadStore();
+    if (epoch !== state.chatEpoch || mem() !== m0) return { ok: false, aborted: true, applied: [], skipped: [], errors: ['Chat changed.'], aliasesAdded: 0 };
+    return AM.applySafeMigrationWith(assetHost(epoch, m0, { requireStore: true }), plan, opts);
+}
+export async function rebuildMediaIndexFromDisk(opts = {}) {
+    const epoch = state.chatEpoch; const m0 = mem(); const lib = state.media;
+    const dryRun = !!(opts && opts.dryRun);
+    if (needMediaStoreLoad(lib)) await lib.loadStore({ allowSeedSave: !dryRun });
+    if (epoch !== state.chatEpoch || mem() !== m0) return { ok: false, aborted: true, added: 0, updated: 0, preserved: 0, total: 0, errors: [] };
+    return AM.rebuildMediaIndexWith(assetHost(epoch, m0, { requireStore: true }), opts);
+}
+export async function recoverFromBackup(opts = {}) {
+    const epoch = state.chatEpoch;
+    const c = ctx();
+    const activeId = state.memory.chatId || (state.memory.mem && state.memory.mem.chatId) || (c && typeof c.getCurrentChatId === 'function' ? c.getCurrentChatId() : '') || '';
+    const reqId = (opts && typeof opts.chatId === 'string') ? opts.chatId.trim() : '';
+    if (reqId && activeId && reqId !== activeId) {
+        return { ok: false, error: 'Cannot recover a backup belonging to a different chat.', chatId: reqId };
+    }
+    const r = await state.memory.recoverFromBackup(reqId || activeId || null, { save: false, isAlive: () => epoch === state.chatEpoch });
+    if (!r || !r.ok) return r || { ok: false, error: 'Recovery failed.' };
+    if (epoch !== state.chatEpoch) return { ok: false, aborted: true, error: 'Chat changed during recovery.' };
+    const rm = state.memory.mem;
+    const nextEpoch = resetChatTransientState();
+    state.media.renamed = (rm && rm.renamedIds) || {};
+    state.media.uidCast = (rm && rm.cast) || null;
+    state.media.eventIds = ((rm && rm.events) || []).map(e => e && e.id).filter(Boolean);
+    _mediaSig = castSig();
+    if (Array.isArray(state.media.raw)) {
+        state.media.cast = castForMedia();
+        state.media.castIds = new Set(state.media.cast.map(x => x.id));
+        state.media.rebuild();
+    }
+    const curStoreId = state.store.chatId || '';
+    if (state.media.scannedAt > 0 && state.media.scannedFor === curStoreId) state.mediaReady = true;
+    try { syncSettingsUi(); } catch (e) { /* ignore */ }
+    rebuildEngine();
+    updateInjection({ skipBadge: true });
+    updateBadge({ persist: false });
+    refreshPopout({ persist: !!(opts && opts.save) });
+    decorateAll();
+    if (opts && opts.save) {
+        try {
+            await state.memory.save(true, { throwOnError: true });
+        } catch (e) {
+            return Object.assign({}, r, { ok: false, saved: false, restoredInMemory: true, error: String((e && e.message) || e), chatEpoch: nextEpoch, mem: rm });
+        }
+        if (state.chatEpoch !== nextEpoch || mem() !== rm) {
+            return Object.assign({}, r, { ok: false, aborted: true, saved: false, restoredInMemory: true, error: 'Chat changed while saving recovered backup.', chatEpoch: nextEpoch, mem: rm });
+        }
+        return Object.assign({}, r, { saved: true, chatEpoch: nextEpoch, mem: rm });
+    }
+    return Object.assign({}, r, { saved: false, chatEpoch: nextEpoch, mem: rm });
+}
+export const inspectBackup = chatId => state.memory.inspectBackup(chatId);
+export const writeBackup = () => state.memory.writeBackup();
+
+export const api = { ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

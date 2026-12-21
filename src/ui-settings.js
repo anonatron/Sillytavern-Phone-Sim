@@ -9,7 +9,7 @@ import { AI_TIERS, defaultTierConfig, resolveAiRoute } from './budget.js';
 import { DEFAULT_APP_LIMITS, APP_LIMIT_BOUNDS, normalizeAllowedFlags, appSourceIdOf, isSubscriptionCadence } from './app-bridge.js';
 import { estBadge, estTitle } from './ui-budget.js';
 import { tip, advGroup, setAdvBadge, resetBtn, getByPath, setByPath, countChanged, valuesEqual } from './ui-helpers.js';
-import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump, redactForAuthor, hiddenMysteryIds } from './ui-studio.js';
+import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump, redactForAuthor, redactPathForAuthor, hiddenMysteryIds, recoveredBackupBannerHtml } from './ui-studio.js';
 
 const ctx = () => SillyTavern.getContext();
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur ?? '') === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
@@ -330,15 +330,30 @@ export function integrationsSettingsHtml(s, api, { hasChat = true, idSuffix = ''
 
 export function libraryDataHtml(s, api, { hasChat = true } = {}) {
     const M = api.state && api.state.memory; const m = M && M.mem;
-    const chatBox = hasChat && m ? `<div class="phx-sec" style="margin-bottom:10px">
+    const storeId = (api.state && api.state.store && api.state.store.chatId) || (api.state && api.state.media && api.state.media.chatId) || '';
+    let cf = null;
+    try { if (hasChat && m && m.chatId && typeof api.chatFiles === 'function') cf = api.chatFiles(m.chatId, { storeId }); } catch (_e) { cf = null; }
+    const red = txt => (m ? redactPathForAuthor(m, String(txt || '')) : String(txt || ''));
+    const chatBox = hasChat && m ? `${recoveredBackupBannerHtml(api)}<div class="phx-sec" style="margin-bottom:10px">
       <b>💾 This chat’s phone memory</b>
-      <small class="phx-dim phx-break" style="display:block">File: user/files/${esc(M.file || '')} · API keys and custom endpoint URLs are stripped on export and import; imported custom-app permissions reset to Ask / Off.</small>
+      <small class="phx-dim phx-break" style="display:block">File: user/files/${esc(red(M.file || ''))} · API keys and custom endpoint URLs are stripped on export and import; imported custom-app permissions reset to Ask / Off.</small>
       <div class="phx-row" style="margin-top:6px">
         <button type="button" class="menu_button" data-act="export">⬇ Export memory</button>
         <label class="menu_button">⬆ Import<input type="file" accept=".json" data-import hidden></label>
         <button type="button" class="menu_button" data-act="prune">🧹 Drop screens from deleted messages</button>
         <button type="button" class="menu_button redWarningBG phx-red" data-act="wipe">Wipe this chat’s phone memory</button>
       </div>
+    </div>
+    <div class="phx-sec" style="margin-bottom:10px" data-lib-backup>
+      <b>🗄 Backup &amp; Storage Health</b>
+      <small class="phx-dim phx-break" style="display:block">${cf ? `Layout: <code>${esc(red(cf.memory))}</code> · <code>${esc(red(cf.apps))}</code> · <code>${esc(red(cf.media))}</code> · <code>${esc(red(cf.backup))}</code>` : 'Checksum-verified rolling backup, storage audit, safe migration, and index rebuild.'}</small>
+      <div class="phx-row" style="margin-top:6px">
+        <button type="button" class="menu_button phx-mini" data-jump="apps:images:storage">🗄 Storage Health &amp; Safe Migrate</button>
+        <button type="button" class="menu_button phx-mini" data-act="bk-write">💾 Write backup now</button>
+        <button type="button" class="menu_button phx-mini" data-act="bk-check">🔍 Check backup</button>
+        <button type="button" class="menu_button phx-mini phx-red" data-act="bk-recover">♻ Recover from backup</button>
+      </div>
+      <small class="phx-dim phx-break" data-bk-status style="display:block;margin-top:4px"></small>
     </div>` : '<div class="phx-note"><small>Open a chat to export, import, prune, or wipe chat-specific phone memory. The global library below can still be edited.</small></div>';
     return `<div class="phx-lib-pane">${chatBox}
       <h4>📚 Story-wide library</h4>

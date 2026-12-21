@@ -8,6 +8,7 @@ import { ruleUsesAi } from './rules.js';
 import { STYLE_DIALS } from './style.js';
 import { IMAGE_USES } from './images.js';
 import { isSubscriptionCadence, appSourceIdOf } from './app-bridge.js';
+import { resolveAssetOwner, resolveAssetSubjects, resolveCharRef, getPhotoState } from './asset-manifest.js';
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
@@ -164,6 +165,7 @@ export function resolveRoute(opts = {}, { hasChat = true, focusId = null } = {})
         if (rawSub && LEGACY_ROUTES[rawSub] && LEGACY_ROUTES[rawSub].hub === h.id) {
             if (LEGACY_ROUTES[rawSub].arcSub) out.arcSub = LEGACY_ROUTES[rawSub].arcSub;
             if (LEGACY_ROUTES[rawSub].costSub) out.costSub = LEGACY_ROUTES[rawSub].costSub;
+            if (LEGACY_ROUTES[rawSub].picView) out.picView = LEGACY_ROUTES[rawSub].picView;
             if (LEGACY_ROUTES[rawSub].dkey) out.dkey = LEGACY_ROUTES[rawSub].dkey;
         }
     } else if (rawTab && LEGACY_ROUTES[rawTab]) {
@@ -174,6 +176,7 @@ export function resolveRoute(opts = {}, { hasChat = true, focusId = null } = {})
             if (ms) out.sub = ms.id;
             else if (out.sub === 'costs') out.costSub = rawSub;
             else if (out.sub === 'quests') out.arcSub = rawSub;
+            else if (out.sub === 'images') out.picView = rawSub;
         }
     } else if (rawSub && LEGACY_ROUTES[rawSub]) {
         out = Object.assign({}, LEGACY_ROUTES[rawSub]);
@@ -183,6 +186,7 @@ export function resolveRoute(opts = {}, { hasChat = true, focusId = null } = {})
 
     if (o.costSub) out.costSub = o.costSub;
     if (o.arcSub) out.arcSub = o.arcSub;
+    if (o.picView) out.picView = o.picView;
     if (o.dkey) out.dkey = o.dkey;
 
     if (!hasChat) {
@@ -385,6 +389,66 @@ export function redactForAuthor(m, text, opts = {}) {
     return containsHiddenSpoiler(m, raw, opts) ? '[Hidden — spoiler-safe mystery]' : raw;
 }
 
+/** Decode percent-encoded text safely (up to two passes), returning the last valid string. */
+export function safeDecodeText(raw) {
+    let cur = String(raw == null ? '' : raw);
+    for (let i = 0; i < 2; i++) {
+        if (!cur.includes('%')) break;
+        try {
+            const next = decodeURIComponent(cur);
+            if (next === cur) break;
+            cur = next;
+        } catch (_e) {
+            break;
+        }
+    }
+    return cur;
+}
+
+/**
+ * True when `text` (raw, URL-decoded, or with `[_/\\+.:-]+` delimiters spaced)
+ * contains an unrevealed `hideFromMe` mystery spoiler or (by default) secret name.
+ */
+export function containsPathSpoiler(m, text, opts = {}) {
+    const raw = String(text == null ? '' : text);
+    if (!raw.trim() || !m || !m.cast) return false;
+    const o = Object.assign({ includeSecretNames: true }, opts && typeof opts === 'object' ? opts : {});
+    if (containsHiddenSpoiler(m, raw, o)) return true;
+    const dec = safeDecodeText(raw);
+    if (dec !== raw && containsHiddenSpoiler(m, dec, o)) return true;
+    const spaced = dec.replace(/[_/\\+.:-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (spaced && spaced !== dec && spaced !== raw && containsHiddenSpoiler(m, spaced, o)) return true;
+    return false;
+}
+
+/** Redact a file path, filename, or error/reason string using URL-decoding and delimiter spacing. */
+export function redactPathForAuthor(m, text, opts = {}) {
+    const raw = String(text == null ? '' : text);
+    return containsPathSpoiler(m, raw, opts) ? '[Hidden — spoiler-safe mystery]' : raw;
+}
+
+/** Warning banner shown when the active chat was loaded from its rolling backup. */
+export function recoveredBackupBannerHtml(api, { showJump = true } = {}) {
+    const M = api && api.state && api.state.memory;
+    if (!M || !M.recoveredFromBackup) return '';
+    const m = M.mem || null;
+    const info = (M.recoveryInfo && typeof M.recoveryInfo === 'object') ? M.recoveryInfo : {};
+    const bits = [];
+    if (info.from) bits.push(redactPathForAuthor(m, String(info.from)));
+    const atNum = Number(info.at);
+    if (Number.isFinite(atNum) && atNum > 0) {
+        try { bits.push(new Date(atNum).toISOString().replace('T', ' ').slice(0, 19) + ' UTC'); } catch (_e) { /* ignore */ }
+    }
+    if (info.checksum) bits.push(`sha256 ${String(info.checksum).slice(0, 12)}`);
+    if (info.reason) bits.push(redactPathForAuthor(m, String(info.reason)));
+    return `<div class="phx-note phx-recovery-banner" role="status" data-recovered-banner>
+      <div class="phx-row">
+        <span style="flex:1">⚠ <b>Recovered from rolling backup.</b> <small>This chat’s phone memory was restored from its last-known-good backup snapshot. Review your data and export or save once everything looks right.${bits.length ? ` (${esc(bits.join(' · '))})` : ''}</small></span>
+        ${showJump ? '<button type="button" class="menu_button phx-mini" data-jump="apps:images:storage">🗄 Storage &amp; Backup</button>' : ''}
+      </div>
+    </div>`;
+}
+
 /* ------------------------------------------------------------------ settings catalog */
 const cat = (path, label, hub, sub, desc = '', tip = '', extra = {}) => Object.assign({ path, label, hub, sub, desc, tip }, extra);
 
@@ -570,6 +634,8 @@ export const SETTINGS_CATALOG = [
     cat('photos.eventScope', 'New event photo scope', 'apps', 'images', 'Save new event photos to this chat only or the shared library', '', { globalSub: 'api' }),
     cat('photos.rollLibrary', 'Photos app shows saved pictures', 'apps', 'images', 'Include each character’s saved folder photos in their Photos app', '', { globalSub: 'api' }),
     cat('imgBase', 'Image base URL & fallback paths', 'apps', 'images', 'Custom base URL and fallback file paths under user/images/', '', { globalSub: 'api' }),
+    cat('', 'Storage Health & Safe Migrate', 'apps', 'images', 'Audit duplicates, orphans, broken refs, legacy folders, manifest drift, rebuild index from disk, and rolling backup recovery', 'Dry-run preview before applying; SHA-256 write-verified before delete.', { picView: 'storage', selector: '[data-sh="audit"]' }),
+    cat('', 'Export pictures as nested ZIP', 'apps', 'images', 'Download chat or library pictures organized by virtual folder tree with optional manifest.json', 'Zero-dependency store-only ZIP archive.', { selector: '[data-mi="exportzip"]' }),
 ];
 
 /* ------------------------------------------------------------------ Quick Search */
@@ -629,7 +695,7 @@ export function searchStudio(query, api, { hasChat = null, limit = 24 } = {}) {
                 kind: 'setting', icon: '⚙', label: it.label,
                 meta: `${sb ? sb.label : sub}${it.path ? ' · ' + it.path : ''}`,
                 hub, sub, path: it.path || '', selector: it.selector || (it.path ? `[data-s="${it.path}"]` : ''),
-            }, it.costSub ? { costSub: it.costSub } : {}));
+            }, it.costSub ? { costSub: it.costSub } : {}, it.picView ? { picView: it.picView } : {}));
         }
     }
 
@@ -751,18 +817,66 @@ export function searchStudio(query, api, { hasChat = null, limit = 24 } = {}) {
             }
         }
 
-        // 7. Photos (non-hidden, in-chat, non-ignored, non-dup, non-sprite, spoiler-checked)
-        const mediaItems = (api.state && api.state.media && Array.isArray(api.state.media.items)) ? api.state.media.items : [];
+        // 7. Photos (non-hidden, in-chat, non-ignored, non-dup, non-sprite, spoiler-checked; never indexes narrativeNote)
+        const mediaLib = api.state && api.state.media;
+        const mediaItems = (mediaLib && Array.isArray(mediaLib.items)) ? mediaLib.items : [];
+        const aliasesByTarget = new Map();
+        const storeAliases = mediaLib && mediaLib.store && mediaLib.store.aliases && typeof mediaLib.store.aliases === 'object' ? mediaLib.store.aliases : null;
+        if (storeAliases) {
+            for (const [ak, av] of Object.entries(storeAliases)) {
+                if (typeof ak !== 'string' || !ak || typeof av !== 'string' || !av || BAD_KEYS.has(ak) || BAD_KEYS.has(av)) continue;
+                const list = aliasesByTarget.get(av) || [];
+                list.push(ak);
+                aliasesByTarget.set(av, list);
+                const avl = av.toLowerCase();
+                if (avl !== av) {
+                    const llist = aliasesByTarget.get(avl) || [];
+                    llist.push(ak);
+                    aliasesByTarget.set(avl, llist);
+                }
+            }
+        }
+        const hasPhotoSpoil = (txt, aboutId = '') => containsPathSpoiler(m, txt, { aboutId, includeSecretNames: true });
         for (const it of mediaItems) {
             if (!it || it.hidden || it.notHere || it.circuit === 'other' || it.ignore || it.dupOf || it.src === 'sprite' || it.kind === 'ignore' || it.role === 'ignore' || it.role === 'hidden') continue;
-            const ownerChar = it.owner && hasOwn(m.cast || {}, it.owner) ? m.cast[it.owner] : null;
-            if (isHiddenMystery(ownerChar)) continue;
-            const desc = String(it.desc || it.id || it.file || '');
+            const ownerId = resolveAssetOwner(it, m);
+            const ownerCheckIds = ownerId ? [ownerId] : [it.ownerUid, it.owner].map(r => (r ? (resolveCharRef(m, r) || String(r)) : '')).filter(Boolean);
+            if (ownerCheckIds.some(oid => oid && !BAD_KEYS.has(oid) && hasOwn(m.cast || {}, oid) && isHiddenMystery(m.cast[oid]))) continue;
+            const subjIds = resolveAssetSubjects(it, m);
+            if (subjIds.some(sid => sid && !BAD_KEYS.has(sid) && hasOwn(m.cast || {}, sid) && isHiddenMystery(m.cast[sid]))) continue;
+            const ps = getPhotoState(m, it);
+            const holders = Array.isArray(ps && ps.holders) ? ps.holders : (Array.isArray(it.holders) ? it.holders : []);
+            const never = Array.isArray(ps && ps.never) ? ps.never : (Array.isArray(it.never) ? it.never : []);
+            const holderRefs = [];
+            for (const h of holders) {
+                if (h && typeof h === 'object') { if (h.uid) holderRefs.push(h.uid); if (h.id) holderRefs.push(h.id); }
+                else if (h) holderRefs.push(h);
+            }
+            const extraRefs = [
+                ...holderRefs,
+                ...never,
+                ...(Array.isArray(it.triggerTargets) ? it.triggerTargets : []),
+                it.onViewed && it.onViewed.knowsAbout,
+            ].map(r => (r ? (resolveCharRef(m, r) || String(r)) : '')).filter(Boolean);
+            const arc = it.arcId && Array.isArray(m.quests) ? m.quests.find(q => q && q.id === it.arcId) : null;
+            const about = [...new Set([...hiddenMysteryIds(m, [...ownerCheckIds, ...subjIds, ...extraRefs]), ...(arc ? arcHiddenMysteryIds(m, arc) : [])])];
+            const desc = String(it.desc || it.id || it.assetId || it.file || '');
             const file = String(it.file || '');
             const combined = `${desc} ${it.id || ''} ${file}`;
-            if (hasSpoil(combined)) continue;
-            const sc = scoreMatch(tokens, desc, `${it.id || ''} ${it.kind || ''} ${file} photo picture`);
-            if (sc > 0) push(sc, { kind: 'photo', icon: '🖼', label: desc.slice(0, 60), meta: `Picture · ${it.kind || 'photo'}`, hub: 'apps', sub: 'images', photo: it.key || it.id });
+            if (hasPhotoSpoil(combined, about)) continue;
+            const safeAssetId = it.assetId && !hasPhotoSpoil(it.assetId, about) ? String(it.assetId) : '';
+            const idStr = typeof it.id === 'string' ? it.id : '';
+            const idLow = idStr.toLowerCase();
+            const rawAliases = [
+                ...(Array.isArray(it.aliases) ? it.aliases : []),
+                ...(it.assetId && aliasesByTarget.get(it.assetId) ? aliasesByTarget.get(it.assetId) : []),
+                ...(it.key && aliasesByTarget.get(it.key) ? aliasesByTarget.get(it.key) : []),
+                ...(idStr && aliasesByTarget.get(idStr) ? aliasesByTarget.get(idStr) : []),
+                ...(idLow && idLow !== idStr && aliasesByTarget.get(idLow) ? aliasesByTarget.get(idLow) : []),
+            ];
+            const safeAliases = [...new Set(rawAliases.map(a => String(a || '').trim()).filter(a => a && !hasPhotoSpoil(a, about)))];
+            const sc = scoreMatch(tokens, desc, `${it.id || ''} ${safeAssetId} ${safeAliases.join(' ')} ${it.kind || ''} ${file} photo picture`);
+            if (sc > 0) push(sc, { kind: 'photo', icon: '🖼', label: desc.slice(0, 60), meta: `Picture · ${it.kind || 'photo'}${safeAssetId ? ' · ' + safeAssetId : ''}`, hub: 'apps', sub: 'images', photo: it.key || it.assetId || it.id });
         }
     }
 

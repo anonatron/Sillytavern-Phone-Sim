@@ -20,7 +20,7 @@ import { pinDiff } from './watcher.js';
 import { scrubAliases } from './names.js';
 import { mountBudgetStrip, renderCostCenterTab, estBadge, estTitle } from './ui-budget.js';
 import { bindTooltips, captureUiState, restoreUiState, bindDetailsMemory, resetBtn } from './ui-helpers.js';
-import { STUDIO_HUBS, SCOPE_OPTIONS, hubById, resolveRoute, parseJump, searchStudio, revealSearchTarget, confirmDialog, isHiddenMystery, containsHiddenSpoiler } from './ui-studio.js';
+import { STUDIO_HUBS, SCOPE_OPTIONS, hubById, resolveRoute, parseJump, searchStudio, revealSearchTarget, confirmDialog, isHiddenMystery, containsHiddenSpoiler, redactPathForAuthor } from './ui-studio.js';
 import { renderOverviewTab } from './ui-inbox.js';
 import { renderLedgerTab, renderMemoriesBody, namesOverviewHtml, renderStateTab } from './ui-state.js';
 import {
@@ -322,6 +322,7 @@ export async function openManager(focusId, opts = {}) {
     let revealTimer = null;
     const openMap = new Map();
     const dirty = new Set();
+    let closed = false;
     let hostCleanup = null;
     const runHostCleanup = () => {
         const fn = hostCleanup;
@@ -359,18 +360,20 @@ export async function openManager(focusId, opts = {}) {
     };
 
     const runReveal = hit => {
-        if (!hit) return;
+        if (closed || !hit) return;
         if (root.isConnected !== false) { revealSearchTarget(root, hit, openMap); return; }
         clearTimeout(revealTimer);
         revealTimer = setTimeout(() => {
             revealTimer = null;
-            if (activeStudio && activeStudio.root === root && root.isConnected !== false) revealSearchTarget(root, hit, openMap);
+            if (!closed && activeStudio && activeStudio.root === root && root.isConnected !== false) revealSearchTarget(root, hit, openMap);
         }, 0);
         if (revealTimer && typeof revealTimer.unref === 'function') revealTimer.unref();
     };
 
     const navigate = async (target, { skipDirty = false, reveal = null } = {}) => {
+        if (closed) return false;
         const next = resolveRoute(target, { hasChat: hasChatNow(), focusId: target && target.charId });
+        const nextPicView = (target && target.picView !== undefined) ? target.picView : next.picView;
         const changing = next.hub !== hub || next.sub !== sub;
         const subChanging = !!(
             (next.costSub && next.costSub !== plotUi.costSub)
@@ -378,7 +381,7 @@ export async function openManager(focusId, opts = {}) {
             || (target && target.event !== undefined)
             || (target && target.app !== undefined && target.app !== plotUi.appSel)
             || (target && target.photo !== undefined)
-            || (target && target.picView !== undefined && target.picView !== plotUi.picView)
+            || (nextPicView !== undefined && nextPicView !== plotUi.picView)
             || (target && target.questId !== undefined && target.questId !== plotUi.questSel)
             || (target && target.group !== undefined && target.group !== gsel)
             || (target && target.charId !== undefined && target.charId !== sel)
@@ -392,15 +395,16 @@ export async function openManager(focusId, opts = {}) {
                 if (rv) runReveal(rv);
                 return true;
             }
-            if (!(await confirmLeave())) return false;
+            if (!(await confirmLeave()) || closed) return false;
         }
+        resetIfChatChanged();
         hub = next.hub; sub = next.sub; lastSubByHub[hub] = sub;
         if (next.costSub) plotUi.costSub = next.costSub;
         if (next.arcSub) plotUi.arcSub = next.arcSub;
         if (target && target.event !== undefined) plotUi.focusEvent = target.event;
         if (target && target.app !== undefined) plotUi.appSel = target.app;
         if (target && target.photo !== undefined) plotUi.focusPhoto = target.photo;
-        if (target && target.picView !== undefined) plotUi.picView = target.picView;
+        if (nextPicView !== undefined) plotUi.picView = nextPicView;
         if (target && target.questId !== undefined) plotUi.questSel = target.questId;
         if (target && target.ruleScope !== undefined) plotUi.ruleScope = target.ruleScope;
         if (target && target.loreSrc !== undefined) plotUi.loreSrc = target.loreSrc;
@@ -422,9 +426,16 @@ export async function openManager(focusId, opts = {}) {
 
     const plotUi = {
         focusEvent: opts.event, costSub: initRoute.costSub, arcSub: initRoute.arcSub,
-        appSel: opts.app, focusPhoto: opts.photo, picView: opts.picView, questSel: opts.questId,
+        appSel: opts.app, focusPhoto: opts.photo, picView: opts.picView !== undefined ? opts.picView : initRoute.picView, questSel: opts.questId,
         hideCombineBox: true, openMap, idSuffix, get simple() { return uiMode === 'simple'; },
+        get isClosed() { return closed; },
         setDirty, confirmLeave, refreshBadges,
+        redrawStudio: () => {
+            if (closed) return;
+            const libDraft = captureLibDraft();
+            draw();
+            restoreLibDraft(libDraft);
+        },
         setCleanup: fn => {
             if (hostCleanup && hostCleanup !== fn) runHostCleanup();
             hostCleanup = typeof fn === 'function' ? fn : null;
@@ -478,18 +489,39 @@ export async function openManager(focusId, opts = {}) {
         costs: renderCostCenterTab,
     });
 
-    const draw = () => {
-        const hasChat = hasChatNow();
+    const resetIfChatChanged = () => {
         const curMem = M && M.mem;
         const curEpoch = api.state.chatEpoch;
-        const chatChanged = curMem !== lastChatMem || curEpoch !== lastChatEpoch;
-        if (chatChanged) {
-            runHostCleanup();
-            openMap.clear();
-            clearChatDirty();
-            lastChatMem = curMem;
-            lastChatEpoch = curEpoch;
+        if (curMem === lastChatMem && curEpoch === lastChatEpoch) return false;
+        runHostCleanup();
+        openMap.clear();
+        clearChatDirty();
+        sel = null;
+        gsel = null;
+        plotUi.sh = null;
+        plotUi.storage = null;
+        plotUi.picked = null;
+        plotUi.pf = null;
+        plotUi.vfOpen = null;
+        plotUi.picWho = null;
+        plotUi.ovViewer = null;
+        plotUi.metaKey = null;
+        plotUi.trigResult = null;
+        plotUi.ovPreview = null;
+        plotUi.zipLast = null;
+        if (plotUi.shRecoverNotice && (plotUi.shRecoverNotice.mem !== curMem || plotUi.shRecoverNotice.epoch !== curEpoch)) {
+            plotUi.shRecoverNotice = null;
         }
+        lastViewKey = '';
+        lastChatMem = curMem;
+        lastChatEpoch = curEpoch;
+        return true;
+    };
+
+    const draw = () => {
+        if (closed) return;
+        const hasChat = hasChatNow();
+        const chatChanged = resetIfChatChanged();
         searchHits = [];
         if (!hasChat && hub !== 'settings') { hub = 'settings'; sub = 'costs'; }
         if (hasChat && sub === 'groups' && gdraft && root.querySelector('[data-g]')) readDraft();
@@ -502,7 +534,7 @@ export async function openManager(focusId, opts = {}) {
         const viewKey = `${hub}:${sub}:${subKey}`;
         const sameView = !chatChanged && viewKey === lastViewKey;
         const snap = sameView ? captureUiState(root) : null;
-        const prevCastList = (!sameView && !chatChanged && sub === 'cast') ? root.querySelector('[data-scroll-key="cast-list"]') : null;
+        const prevCastList = (!sameView && !chatChanged && lastViewKey && sub === 'cast') ? root.querySelector('[data-scroll-key="cast-list"]') : null;
         const castListTop = prevCastList ? (Number(prevCastList.scrollTop) || 0) : 0;
         lastViewKey = viewKey;
         plotUi.redrawEvents = null;
@@ -652,7 +684,7 @@ export async function openManager(focusId, opts = {}) {
         if (root.isConnected) bindProfileDropdowns(root, api, { onSync: syncSettingsUi });
         else {
             clearTimeout(mountTimer);
-            mountTimer = setTimeout(() => { mountTimer = null; if (activeStudio && activeStudio.root === root) bindProfileDropdowns(root, api, { onSync: syncSettingsUi }); }, 0);
+            mountTimer = setTimeout(() => { mountTimer = null; if (!closed && activeStudio && activeStudio.root === root) bindProfileDropdowns(root, api, { onSync: syncSettingsUi }); }, 0);
             if (mountTimer && typeof mountTimer.unref === 'function') mountTimer.unref();
         }
         if (snap) restoreUiState(root, snap);
@@ -791,9 +823,10 @@ export async function openManager(focusId, opts = {}) {
 
         if (!hasChatNow()) return;
         const epoch = api.state.chatEpoch; const m0 = M.mem;
-        const alive = () => M.mem === m0 && api.state.chatEpoch === epoch;
+        const alive = () => !closed && M.mem === m0 && api.state.chatEpoch === epoch;
 
-        const si = t.closest('[data-sel]'); if (si) { sel = si.dataset.sel; draw(); return; }
+        const si = t.closest('[data-sel]');
+        if (si) { resetIfChatChanged(); sel = (M.mem.cast && hasOwn(M.mem.cast, si.dataset.sel)) ? si.dataset.sel : null; draw(); return; }
         const wc = await watcherClick(t, M, api);
         if (!alive()) return;
         if (wc) { if (typeof api.updateBadge === 'function') api.updateBadge(); draw(); refreshBadges(); return; }
@@ -882,8 +915,8 @@ export async function openManager(focusId, opts = {}) {
             ph.apps.splice(+del.dataset.appDel, 1); save(); draw(); return;
         }
         const gs = t.closest('[data-gsel]');
-        if (gs) { if (gs.dataset.gsel === gsel) return; if (!(await confirmLeave()) || !alive()) return; gsel = gs.dataset.gsel; gdraft = null; draw(); return; }
-        if (t.closest('[data-gnew]')) { if (!(await confirmLeave()) || !alive()) return; gsel = '__new'; gdraft = null; draw(); return; }
+        if (gs) { resetIfChatChanged(); if (gs.dataset.gsel === gsel) return; if (!(await confirmLeave()) || !alive()) return; gsel = gs.dataset.gsel; gdraft = null; draw(); return; }
+        if (t.closest('[data-gnew]')) { resetIfChatChanged(); if (!(await confirmLeave()) || !alive()) return; gsel = '__new'; gdraft = null; draw(); return; }
         const mrm = t.closest('[data-mrm]'); if (mrm && gdraft) { gdraft.members = gdraft.members.filter(x => x !== mrm.dataset.mrm); setDirty('group', true); draw(); return; }
         const mq = t.closest('[data-mquick]'); if (mq && gdraft) { gdraft.members.push(mq.dataset.mquick); setDirty('group', true); draw(); return; }
         const dc = t.closest('[data-delchat],[data-delchatall]');
@@ -982,6 +1015,92 @@ export async function openManager(focusId, opts = {}) {
             }
             return;
         }
+        if (a === 'bk-write' || a === 'bk-check' || a === 'bk-recover') {
+            if (act.disabled) return;
+            act.disabled = true;
+            const statusEl = root.querySelector('[data-bk-status]');
+            const setStatus = txt => {
+                if (closed) return;
+                const el = root.querySelector('[data-bk-status]') || statusEl;
+                if (el) el.textContent = txt;
+            };
+            const redBoth = txt => {
+                const s1 = redactPathForAuthor(m0, String(txt ?? ''));
+                return (M.mem && M.mem !== m0) ? redactPathForAuthor(M.mem, s1) : s1;
+            };
+            const sh = h => { const s0 = String(h || ''); return s0.length > 12 ? s0.slice(0, 12) + '…' : s0; };
+            try {
+                if (a === 'bk-write') {
+                    const r = await api.writeBackup();
+                    if (!alive()) return;
+                    if (r && r.ok) {
+                        const msg = `Backup written (${sh(r.checksum) || 'ok'}).`;
+                        setStatus(msg);
+                        toastr.success(msg, 'Phone Sim', { escapeHtml: true });
+                    } else {
+                        const rawWhy = (r && (r.skipped || r.error)) || 'skipped';
+                        const msg = rawWhy === 'empty' ? 'Backup skipped: chat memory is empty.' : `Backup not written (${redBoth(rawWhy)}).`;
+                        setStatus(msg);
+                        toastr.info(msg, 'Phone Sim', { escapeHtml: true });
+                    }
+                } else if (a === 'bk-check') {
+                    const bk = await api.inspectBackup();
+                    if (!alive()) return;
+                    let when = '';
+                    const atNum = bk ? Number(bk.at) : NaN;
+                    if (Number.isFinite(atNum) && atNum > 0) {
+                        try { when = new Date(atNum).toISOString().replace('T', ' ').slice(0, 19) + ' UTC'; } catch (_e) { when = ''; }
+                    }
+                    if (bk && bk.exists && bk.valid) {
+                        const msg = `Valid backup${when ? ' · ' + when : ''}${bk.checksum ? ' · sha256 ' + sh(bk.checksum) : ''}`;
+                        setStatus(msg);
+                        toastr.success(msg, 'Phone Sim', { escapeHtml: true });
+                    } else if (bk && bk.exists) {
+                        const msg = `Invalid backup: ${redBoth(bk.error || 'checksum mismatch')}`;
+                        setStatus(msg);
+                        toastr.warning(msg, 'Phone Sim', { escapeHtml: true });
+                    } else {
+                        setStatus('No rolling backup file found for this chat.');
+                        toastr.info('No rolling backup file found for this chat.', 'Phone Sim', { escapeHtml: true });
+                    }
+                } else {
+                    const ok = await confirmDialog('Recover this chat’s phone memory from its rolling backup? Current in-memory changes since the backup will be replaced (loaded into memory only until your next save).', { okButton: 'Recover from backup', cancelButton: 'Cancel' });
+                    if (!ok || !alive()) return;
+                    const r = await api.recoverFromBackup({ save: false });
+                    const restored = !!(r && (r.ok || r.restoredInMemory));
+                    if (restored) {
+                        const expectedEpoch = Number.isInteger(r.chatEpoch) ? r.chatEpoch : epoch;
+                        if (api.state.chatEpoch !== expectedEpoch) return;
+                        if (r.mem && M.mem !== r.mem) return;
+                        if (closed) return;
+                        const libDraft = captureLibDraft();
+                        if (typeof api.rebuildEngine === 'function') api.rebuildEngine();
+                        if (typeof api.refreshPopout === 'function') api.refreshPopout();
+                        if (typeof api.updateBadge === 'function') { try { api.updateBadge(); } catch (_e) { /* ignore */ } }
+                        sel = null; gsel = null; clearChatDirty();
+                        draw(); restoreLibDraft(libDraft); refreshBadges();
+                        if (r.ok) {
+                            const msg = `Recovered from rolling backup${r.saved ? ' and saved to disk' : ' (in memory)'}.`;
+                            setStatus(msg);
+                            toastr.success(msg, 'Phone Sim', { escapeHtml: true });
+                        } else {
+                            const msg = `Backup restored in memory, but saving to disk failed: ${redBoth(r.error || 'save failed')}`;
+                            setStatus(msg);
+                            toastr.warning(msg, 'Phone Sim', { escapeHtml: true });
+                        }
+                    } else if (alive()) {
+                        const msg = redBoth((r && r.error) || 'Backup recovery failed.');
+                        setStatus(msg);
+                        toastr.error(msg, 'Phone Sim', { escapeHtml: true });
+                    }
+                }
+            } catch (err) {
+                if (alive()) toastr.error(redBoth((err && err.message) || err), 'Phone Sim', { escapeHtml: true });
+            } finally {
+                act.disabled = false;
+            }
+            return;
+        }
         if (a === 'castToLib') {
             if (dirty.has('library JSON') && !(await confirmLeave())) return;
             if (!alive()) return;
@@ -1048,7 +1167,7 @@ export async function openManager(focusId, opts = {}) {
         }
         if (!hasChatNow()) return;
         const epoch = api.state.chatEpoch; const m0 = M.mem;
-        const alive = () => M.mem === m0 && api.state.chatEpoch === epoch;
+        const alive = () => !closed && M.mem === m0 && api.state.chatEpoch === epoch;
         if (t.dataset.addlib !== undefined && t.value) { const x = (api.library().characters || []).find(k => k.id === t.value); if (x) { M.upsertChar(Object.assign({}, x, { hasPhone: true }), 'library'); sel = x.id; save(); draw(); } return; }
         if (t.dataset.import !== undefined && t.files && t.files[0]) {
             try {
@@ -1163,6 +1282,7 @@ export async function openManager(focusId, opts = {}) {
             onClosing: () => (dirty.size ? confirmLeave() : true),
         });
     } finally {
+        closed = true;
         runHostCleanup();
         openStudios.delete(studioEntry);
         clearTimeout(aiT);

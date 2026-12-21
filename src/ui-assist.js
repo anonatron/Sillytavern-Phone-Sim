@@ -2,9 +2,9 @@
 import { esc } from './engine.js';
 
 const ctx = () => SillyTavern.getContext();
-const SKIP = '.phx-mono,[data-libjson],[data-adata],[data-st-notes],[data-s="narrator.direction"],[data-ui="actions"],[data-acode],[data-aedit],[data-abp-state],[data-abp],[data-an="request"],[data-wd],[data-wd-note],[data-aimport],[data-import],[data-qs-note],[data-qf="premise"]';
+const SKIP = '.phx-mono,[data-libjson],[data-adata],[data-st-notes],[data-s="narrator.direction"],[data-ui="actions"],[data-acode],[data-aedit],[data-abp-state],[data-abp],[data-an="request"],[data-wd],[data-wd-note],[data-aimport],[data-import],[data-qs-note],[data-qf="premise"],[data-pm="virtualPath"],[data-pm="tags"],[data-pm="appId"],[data-pm-ov="flag"],[data-ptg-f="words"],[data-ptg-f="flag"],[data-pm-redacted="1"],[data-mf-redacted="1"],[data-nf-redacted="1"]';
 const labelOf = el => { const fld = el.closest('.phx-fld'); const l = el.closest('label') || (fld && fld.querySelector('.phx-fld-head label')); const t = l ? [...l.childNodes].filter(n => n.nodeType === 3 || (n.tagName === 'SMALL')).map(n => n.textContent).join(' ').trim() : ''; return t || el.placeholder || el.dataset.f || 'text'; };
-const PRIVATE_FIELD = 'input[type="password"],[data-s$="customUrl"],[data-cc-set$="customUrl"],[data-my],[data-sec],[data-psy="secrets"],[data-qf="premise"],[data-ltpremise],[data-qs-note],[data-qf="revealBrief"]';
+const PRIVATE_FIELD = 'input[type="password"],[data-s$="customUrl"],[data-cc-set$="customUrl"],[data-my],[data-sec],[data-psy="secrets"],[data-qf="premise"],[data-ltpremise],[data-qs-note],[data-qf="revealBrief"],[data-pm="narrativeNote"],[data-pm-ov="knows"],[data-pm-ov="beat"],[data-pm-ov="flag"],[data-ptg-f="words"],[data-ptg-f="flag"],[data-pm-redacted="1"],[data-mf-redacted="1"],[data-nf-redacted="1"]';
 const FORM_SKIP = '[data-acode],[data-adata]';
 function inClosedSpoiler(x) {
     let d = x.closest('details');

@@ -534,3 +534,49 @@ details.phx-adv[open]>summary{margin-bottom:6px;opacity:1}
 .phx-app-act-row.is-off,.phx-cadrow.is-off{opacity:.62}
 .phx-cadrow-sub{border-left:3px solid #0284c7}
 .phx-bp-card{border-color:color-mix(in srgb,#0284c7 50%,var(--SmartThemeBorderColor,#555));margin-top:8px}
+/* v4.45 Layered media tree, visual-narrative photo editor, Storage Health & Safe Migrate */
+.phx-recovery-banner{border-color:color-mix(in srgb,#d97706 65%,var(--SmartThemeBorderColor,#555));background:color-mix(in srgb,#f59e0b 16%,transparent);color:var(--SmartThemeBodyColor,inherit)}
+.phx-pic-tools{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;padding:6px 8px;margin:6px 0;border-radius:8px;border:1px solid color-mix(in srgb,var(--SmartThemeBorderColor,#555) 75%,transparent);background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 3.5%,transparent)}
+.phx-pic-tools .text_pole{margin:0}
+.phx-pstats{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin:4px 0 6px}
+.phx-pstat{width:auto;border-radius:99px!important}
+.phx-pstat.is-on,.phx-manager button[data-mi="meta"].is-on,.phx-manager button[data-mi="toggletree"].is-on,.phx-manager button[data-mi="storage"].is-on{border-color:var(--SmartThemeQuoteColor,#3b82f6);background:color-mix(in srgb,var(--SmartThemeQuoteColor,#3b82f6) 18%,transparent);font-weight:600}
+.phx-vtree-layout{display:grid;grid-template-columns:230px minmax(0,1fr);gap:12px;align-items:start}
+.phx-vtree-layout.is-no-tree{grid-template-columns:minmax(0,1fr)}
+.phx-vtree{display:flex;flex-direction:column;gap:3px;padding:6px;border:1px solid var(--SmartThemeBorderColor,#555);border-radius:10px;background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 3%,transparent);position:sticky;top:0;max-height:70vh;overflow-y:auto;min-width:0;scrollbar-width:thin}
+.phx-vt-head{margin-bottom:2px}
+.phx-vt-head .text_pole{margin:0;padding:2px 4px;font-size:.82em}
+.phx-vt-row{display:flex;align-items:center;gap:2px;min-width:0}
+.phx-vt-tog{flex:0 0 18px;width:18px;height:22px;padding:0;border:none;border-radius:4px;background:transparent;color:inherit;cursor:pointer;font-size:.8em;line-height:1}
+.phx-vt-tog:hover,.phx-vt-tog:focus-visible{background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 10%,transparent);outline:none}
+.phx-vt-tog:focus-visible,.phx-vt-btn:focus-visible{outline:2px solid var(--SmartThemeQuoteColor,#3b82f6);outline-offset:1px}
+.phx-vt-sp{flex:0 0 18px;width:18px}
+.phx-vt-btn{flex:1;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 6px;border:1px solid transparent;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:.86em;text-align:left;cursor:pointer}
+.phx-vt-btn:hover{background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 7%,transparent)}
+.phx-vt-btn.is-on{border-color:var(--SmartThemeQuoteColor,#3b82f6);background:color-mix(in srgb,var(--SmartThemeQuoteColor,#3b82f6) 16%,transparent);font-weight:600}
+.phx-vt-all{flex:0 0 auto;width:100%;margin-bottom:2px}
+.phx-vt-lbl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.phx-vt-cnt{flex:0 0 auto;font-size:.78em;opacity:.8;padding:0 5px;border-radius:99px;background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 8%,transparent)}
+.phx-vt-kids{margin-left:10px;padding-left:4px;border-left:1px solid color-mix(in srgb,var(--SmartThemeBorderColor,#555) 55%,transparent);display:flex;flex-direction:column;gap:1px}
+.phx-mcard.is-focused{border-color:var(--SmartThemeQuoteColor,#3b82f6);box-shadow:0 0 0 2px color-mix(in srgb,var(--SmartThemeQuoteColor,#3b82f6) 40%,transparent)}
+.phx-mcard-body .phx-rmrow{flex-wrap:wrap}
+.phx-mcard-badges,.phx-pmeta-badges{display:flex;flex-wrap:wrap;gap:3px 4px;align-items:center}
+.phx-pmeta{margin:6px 0 10px;border-color:color-mix(in srgb,var(--SmartThemeQuoteColor,#3b82f6) 55%,var(--SmartThemeBorderColor,#555));background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 3%,transparent);display:flex;flex-direction:column;gap:6px}
+.phx-pmeta-head{display:flex;align-items:flex-start;gap:10px;padding-bottom:6px;border-bottom:1px solid color-mix(in srgb,var(--SmartThemeBorderColor,#555) 60%,transparent)}
+.phx-pmeta-thumb{width:56px;height:56px;border-radius:8px;object-fit:cover;flex:0 0 auto;background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 10%,var(--SmartThemeBlurTintColor,#111))}
+.phx-pmeta select[data-ptg-add]{max-width:260px}
+.phx-sh-panel{display:flex;flex-direction:column;gap:6px}
+.phx-sh-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:6px;margin:6px 0}
+.phx-sh-grid>div{border:1px solid var(--SmartThemeBorderColor,#555);border-radius:8px;padding:6px;text-align:center;min-width:0;background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 3%,transparent)}
+.phx-sh-grid>div.is-warn{border-color:color-mix(in srgb,#d97706 60%,var(--SmartThemeBorderColor,#555));background:color-mix(in srgb,#f59e0b 12%,transparent)}
+.phx-sh-grid b{display:block;font-size:1.1em}
+.phx-sh-grid small{font-size:.78em;opacity:.82}
+.phx-sh-list{margin:4px 0 2px 1.2em;padding:0;font-size:.86em;display:flex;flex-direction:column;gap:3px}
+.phx-mig-list{display:flex;flex-direction:column;gap:4px;margin:6px 0;max-height:320px;overflow-y:auto;scrollbar-width:thin}
+.phx-mig-row{display:flex;align-items:flex-start;gap:8px;padding:6px 8px;border:1px solid var(--SmartThemeBorderColor,#555);border-radius:8px;background:color-mix(in srgb,var(--SmartThemeBodyColor,currentColor) 3.5%,transparent)}
+.phx-mig-row.is-warn{border-color:color-mix(in srgb,#d97706 55%,var(--SmartThemeBorderColor,#555));background:color-mix(in srgb,#f59e0b 9%,transparent)}
+.phx-mig-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.phx-mig-paths{font-size:.84em}
+.phx-manager img.is-img-err{opacity:.2}
+@media (max-width:1024px){.phx-piclayout .phx-vtree-layout{grid-template-columns:minmax(0,1fr)}.phx-piclayout .phx-vtree{position:static;max-height:40vh}}
+@media (max-width:760px){.phx-vtree-layout{grid-template-columns:minmax(0,1fr)}.phx-vtree{position:static;max-height:40vh}.phx-pmeta-head{flex-wrap:wrap}}
