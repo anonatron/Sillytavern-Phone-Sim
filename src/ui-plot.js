@@ -152,7 +152,7 @@ export function renderEventsTab(host, api, ui) {
         return g.filter(([, l]) => l.length);
     };
     const picker = (attr, chosen, withSets) => pickGroups(withSets).map(([title, list]) => `<div class="phx-pickgroup"><small class="phx-dim">${title}</small><div class="phx-chipsrow">${list.map(([id, name]) => `<label class="checkbox_label"><input type="checkbox" ${attr}="${esc(id)}" ${chosen.includes(id) ? 'checked' : ''}>${esc(name)}</label>`).join('')}</div></div>`).join('');
-    const appList = () => { try { return (api.buildStory().apps || []).filter(a => !['chats', 'contacts', 'camera'].includes(a.type)); } catch (x) { return []; } };
+    const appList = () => { let base = []; try { base = (api.buildStory().apps || []).filter(a => !['chats', 'contacts', 'camera'].includes(a.type)); } catch (x) { /* */ } let mine = []; try { mine = (api.storyApps ? api.storyApps() : []).filter(a => !base.some(b => b.id === a.id)).map(a => Object.assign({}, a, { label: a.label + ' (story app)' })); } catch (x) { /* */ } return [...base, ...mine]; };
     const photoList = () => { try { return [...api.state.media.byId.values()].filter(it => !it.hidden && it.kind !== 'profile' && it.kind !== 'wallpaper' && it.kind !== 'ignore').slice(0, 400); } catch (x) { return []; } };
     const sec = (key, title, body, openDef = false) => { const o = ui.evOpen && key in ui.evOpen ? ui.evOpen[key] : openDef; return `<details class="phx-sec phx-autosec" data-sec="${key}" ${o ? 'open' : ''}><summary><b>${title}</b></summary>${body}</details>`; };
     const draw = () => {

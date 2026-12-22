@@ -83,7 +83,7 @@ export function renderRulesTab(host, api, ui) {
         .map(n => [n.id, redactForAuthor(m, n.name || n.id, { includeSecretNames: true })]);
     const isRuleAlertLocked = r => !!(r && r.hideFromMe === true && r.then && r.then.action === 'alert'
         && !(ui && ui.ruleAlertRevealed instanceof Set && ui.ruleAlertRevealed.has(r.id)));
-    const apps = () => { const s = api.buildStory(); return (s.apps || []).filter(a => !['chats', 'contacts', 'settings'].includes(a.type)).map(a => [a.id, a.label]); };
+    const apps = () => { const s = api.buildStory(); const base = (s.apps || []).filter(a => !['chats', 'contacts', 'settings'].includes(a.type)).map(a => [a.id, a.label]); let mine = []; try { mine = (api.storyApps ? api.storyApps() : []).filter(a => !base.some(b => b[0] === a.id)).map(a => [a.id, a.label + ' (story app)']); } catch (x) { /* */ } return [...base, ...mine]; };
     const ruleAbout = r => hiddenMysteryIds(m, [r && r.scope && r.scope.kind === 'profile' ? r.scope.id : '', r && r.source && r.source.owner]);
     const editor = r => {
         const w = r.when, t = r.then, o = r.often;

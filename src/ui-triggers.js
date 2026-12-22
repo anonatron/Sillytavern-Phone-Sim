@@ -360,6 +360,7 @@ export function triggerOptions(api) {
     const people = Object.values(m.cast || {}).filter(c => !e.SYSTEM_IDS.has(c.id)).map(c => [c.id, c.name || c.id]).sort((a, b) => a[1].localeCompare(b[1]));
     const automations = [...(m.events || []).map(x => [x.id, '📣 ' + x.name]), ...(m.rules || []).map(r => ['rule:' + r.id, '⚡ ' + r.name]), ...((m.appCadence || []).map(c => ['cad:' + c.id, '🔁 App activity ' + c.space]))];
     let apps = []; try { apps = (api.buildStory().apps || []).map(a => [a.id, a.label]); } catch (x) { /* */ }
+    try { (api.storyApps ? api.storyApps() : []).forEach(a => { if (!apps.some(b => b[0] === a.id)) apps.push([a.id, a.label + ' (story app)']); }); } catch (x) { /* */ }
     const customConditions = (isPlain(m.weather) && Array.isArray(m.weather.customConditions)) ? m.weather.customConditions : [];
     return { people, networks: (m.networks || []).map(n => [n.id, n.name]), automations, quests: (m.quests || []).map(q => [q.id, q.name]), apps, customConditions, m };
 }

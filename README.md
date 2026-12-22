@@ -116,7 +116,7 @@ Each character's **Identity & Voice** tab includes eight editable narrative fiel
 ### Plot arcs, automations, and off-screen life
 
 * **Unified Plot Arcs.** Plan long-running arcs with a 6-state lifecycle, planned beats, multi-party threads, climax and reveal gates, and a Story Timeline. Seed subtle, deniable clues into News, Forum, and shared feeds without resolving an arc early.
-* **Automations.** Manage events, IF/THEN rules, scheduled shared feeds, app activity, and outreach in one place with a shared trigger builder (turns, story date/time, weather, location, scene presence, keywords, relationship shifts, flags, arc stages, and phone actions). Automations can ask before acting.
+* **Automations.** Manage events, IF/THEN rules, scheduled shared feeds, app activity, and outreach in one place with a shared trigger builder (turns, story date/time, weather, location, scene presence, keywords, relationship shifts, flags, arc stages, and phone actions). Automations can ask before acting. Apps you made for the story (custom and App Kit apps) appear in the app pickers for events, rules and triggers, and an event or rule can update them: kit apps refill their own content, other custom apps receive the update in their in-app feed.
 * **Off-screen life and Co-pilot.** Let absent characters and networks continue living on their own using only what they know, and use Co-pilot for scene-aware phone ideas.
 
 ## Studio, setup, and multi-book play
