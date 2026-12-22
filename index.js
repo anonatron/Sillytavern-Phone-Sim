@@ -3581,13 +3581,28 @@ export async function makeMissingPicture(id, { manual = false, emoji = false } =
     const s = S(); const m = mem(); if (!m || !id) return null;
     if (!s.images || !s.images.enabled || s.images.backend === 'off') { if (manual) toastr.info('Switch on picture generation first (Studio → Apps & Pictures → Pictures).', 'Phone Sim'); return null; }
     const k = String(id).trim().toLowerCase();
-    const need = neededPhotos().find(x => x.id === k);
+    const need = neededPhotos().find(x => x.id === k) || ((state.appTagNeeds && state.appTagNeeds.get(k)) || appTagNeeds(200).find(x => x.id === k) || null);
     if (!need && pictureExists(k)) { if (manual) toastr.info('That picture already exists.', 'Phone Sim'); return null; }
-    const slot = need ? { id: need.id, use: need.use, owner: need.owner, desc: need.desc, near: need.near } : { id: k, use: 'photos', owner: (state.pop && state.pop.pov) || 'shared', desc: idToWords(k), near: '' };
+    const slot = need ? { id: need.id, use: need.use || 'photos', owner: need.owner || 'shared', desc: need.desc || idToWords(need.id), near: need.near || '' } : { id: k, use: 'photos', owner: (state.pop && state.pop.pov) || 'shared', desc: idToWords(k), near: '' };
     if (emoji) slot.desc = `reaction image / sticker / GIF-style picture: ${slot.desc}`;
     const out = await generateImages([slot], { ask: false, promptMode: 'ai', manual, background: !manual });
     if (manual && !(out && out.length)) toastr.warning('No picture was made (check the image generator, or the per-turn and per-day caps).', 'Phone Sim');
     return out;
+}
+/** v4.52: photo tags written inside app content (feeds, shared feeds, app data, stories, extra apps): [{ id, owner, near, emoji }] with no picture yet. Custom-app code is not read. */
+function appTagNeeds(limit = 40) {
+    const m = mem(); if (!m) return [];
+    const out = new Map(); const RE = /\[(SOCIAL[:\-]|EMOJI:|GIF:)\s*([^\]\n]{1,80})\]/gi; let budget = 4000;
+    const walk = (v, owner, depth) => {
+        if (budget-- <= 0 || depth > 6 || v == null) return;
+        if (typeof v === 'string') { if (v.indexOf('[') < 0) return; RE.lastIndex = 0; let mt; while ((mt = RE.exec(v))) { const k = mt[2].trim().replace(/\s+/g, '-').toLowerCase(); if (k && !out.has(k)) out.set(k, { id: k, owner, near: v.slice(0, 400), emoji: !/^SOCIAL/i.test(mt[1]) }); } return; }
+        if (Array.isArray(v)) { v.slice(-200).forEach(x => walk(x, owner, depth + 1)); return; }
+        if (typeof v === 'object') for (const [kk, x] of Object.entries(v)) { if (kk === 'html' || kk === 'css' || kk === 'js' || kk === 'code') continue; walk(x, owner, depth + 1); }
+    };
+    for (const [pov, ph] of Object.entries(m.phones || {})) { if (ph) { walk(ph.feeds, pov, 0); walk(ph.appState, pov, 0); } }
+    walk(m.publicFeeds, 'shared', 0); walk(m.socialStories, 'shared', 0); walk(m.extraApps, 'shared', 0);
+    for (const ap of Object.values(m.appProfiles || {})) if (ap && ap.data) walk(ap.data, 'shared', 0);
+    return [...out.values()].filter(x => !pictureExists(x.id, x.owner)).slice(0, limit);
 }
 /** After each message (when switched on): pictures for [SOCIAL:id] / [EMOJI:id] tags anywhere on the phones that have no asset yet. */
 async function autoMissingPictures() {
@@ -3596,12 +3611,13 @@ async function autoMissingPictures() {
     if (state.autoMissingBusy) return 0; state.autoMissingBusy = true;
     try {
         const waiting = new Set((m.imageSlots || []).map(x => x.id)); const tried = (m.autoMissingTried = m.autoMissingTried || {});
-        const list = neededPhotos().filter(x => !waiting.has(x.id) && (tried[x.id] || 0) < 2).slice(0, Math.max(1, Number(im.autoMissingMax) || 2));
+        const seenIds = new Set(); const appNeeds = appTagNeeds(); state.appTagNeeds = new Map(appNeeds.map(x => [x.id, x]));
+        const list = [...neededPhotos(), ...appNeeds].filter(x => { if (seenIds.has(x.id)) return false; seenIds.add(x.id); return !waiting.has(x.id) && (tried[x.id] || 0) < 2; }).slice(0, Math.max(1, Number(im.autoMissingMax) || 2));
         let n = 0; const emo = new Set();
         if (list.length) { try { for (const r of validRecords()) for (const sc of recordScripts(r)) { const re = /\[(?:EMOJI|GIF):\s*([^\]]+)\]/gi; let mt; while ((mt = re.exec(String(sc || '')))) emo.add(mt[1].trim().replace(/\s+/g, '-').toLowerCase()); } } catch (e) { /* */ } }
         for (const x of list) {
             tried[x.id] = (tried[x.id] || 0) + 1;
-            const r = await makeMissingPicture(x.id, { manual: false, emoji: emo.has(x.id) });
+            const r = await makeMissingPicture(x.id, { manual: false, emoji: emo.has(x.id) || !!x.emoji });
             if (r && r.length) n++;
         }
         if (list.length) state.memory.save();

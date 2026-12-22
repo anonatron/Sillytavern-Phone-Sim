@@ -93,7 +93,7 @@ export function renderNewsApp(env) {
             .filter(c => { if (isAnonRow(c) || !c.by) return true; const ch = getCharPublic(scalarStr(c.by)); return ch.virtual || ch.id === owner.id || !isHiddenPerson(ch); });
         const readMin = Math.max(1, Math.round(String(a.body || '').split(/\s+/).filter(Boolean).length / 200));
         return detailScreen(`${A}-${a._idx}`, app.label, `<div class="qa-detail">
-          <div class="qa-banner" style="${imgStyle(a.img, a._title || a._idx)}">${a.img ? '' : esc(app.icon || '📰')}</div>
+          <div class="qa-banner" style="${imgStyle(a.img, a._title || a._idx)}">${a.img ? '' : esc(app.icon || '📰')}</div>${a.img && typeof env.missPic === 'function' ? env.missPic(a.img, owner && owner.id) : ''}
           ${a._tag ? `<span class="qa-chip">${esc(a._tag)}</span>` : ''}${a._area ? `<span class="qa-chip">📍 ${esc(a._area)}</span>` : ''}
           <h3>${esc(a._title)}</h3>
           <div class="qa-sub">${esc([metaLine(a), `${readMin} min read`].filter(Boolean).join(' · '))}</div>
@@ -260,7 +260,8 @@ export function renderSocialApp(env) {
         const cbCap = showCbBadge ? [pText, p.throwback || ''].filter(Boolean).join(' · ') : pText;
         const cbViewLbl = showCbBadge ? 'View throwback photo' : 'View photo';
         const cbView = cbSrc ? `<button type="button" class="qs-cb-view" data-act="view" data-callback="1" data-src="${esc(cbSrc)}" data-photo-id="${esc(p.img)}" data-photo-img="${esc(p.img)}" data-cap="${esc(cbCap)}" data-raw-cap="${esc(pText)}" title="${cbViewLbl}" aria-label="${cbViewLbl}">⤢</button>` : '';
-        const mediaDiv = `<div class="qs-media${hasMediaImg ? '' : ' is-text'}" style="position:relative;${mediaStyle}"${canMut ? ' data-act="dbl"' : ''}>${cbChip}${hasMediaImg ? '' : `<span>${esc(applyEmoji(pText, rnd))}</span>`}<div class="qs-heart">❤️</div></div>`;
+        const missChip = (!isCbRaw && p.img && typeof env.missPic === 'function') ? env.missPic(p.img, ownerArg) : '';
+        const mediaDiv = missChip + `<div class="qs-media${hasMediaImg ? '' : ' is-text'}" style="position:relative;${mediaStyle}"${canMut ? ' data-act="dbl"' : ''}>${cbChip}${hasMediaImg ? '' : `<span>${esc(applyEmoji(pText, rnd))}</span>`}<div class="qs-heart">❤️</div></div>`;
         const mediaHtml = cbView ? `<div class="qs-media-wrap" style="position:relative">${mediaDiv}${cbView}</div>` : mediaDiv;
         return `<div class="qs-post${isCb ? ' is-callback' : ''}" data-post-id="${esc(p._id)}" data-fitem${paged ? pageAttr(pos, pageSize) : ''}>
           ${pinned ? '<div class="qs-pin">📌 Pinned</div>' : ''}

@@ -614,6 +614,58 @@ export function iframeMain() {
     show(g);
   });
 
+  // ---- v4.52 photo tags inside app text: show the picture, or a chip that offers to make it
+  (function tagPics() {
+    const map = (window.__PHX__ && window.__PHX__.tagpics) || {};
+    const RE = /\[(?:SOCIAL[:\-]|EMOJI:|GIF:)\s*([^\]\n]{1,80})\]/gi;
+    const SKIP = 'textarea,input,script,style,[contenteditable],.qt-bubble,.qt-msgmenu,.qt-social-card,.qt-tagpic,.qt-tagpic-miss,.qt-thread-scroll';
+    const fix = root => {
+      const tw = document.createTreeWalker(root || document.body, NodeFilter.SHOW_TEXT, { acceptNode: n => (n.nodeValue && n.nodeValue.indexOf('[') >= 0 && /\[(?:SOCIAL|EMOJI|GIF)/i.test(n.nodeValue) && !(n.parentElement && n.parentElement.closest(SKIP))) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
+      const nodes = []; while (tw.nextNode()) nodes.push(tw.currentNode);
+      nodes.forEach(node => {
+        const txt = node.nodeValue; const frag = document.createDocumentFragment(); let last = 0, mt; RE.lastIndex = 0;
+        while ((mt = RE.exec(txt))) {
+          if (mt.index > last) frag.appendChild(document.createTextNode(txt.slice(last, mt.index)));
+          last = RE.lastIndex;
+          const id = mt[1].trim().replace(/\s+/g, '-'); const k = id.toLowerCase(); const url = Object.prototype.hasOwnProperty.call(map, k) ? map[k] : '';
+          if (url === null) continue; // hidden from this phone
+          const cap = id.replace(/[-_]+/g, ' ');
+          if (url) {
+            const fig = mk('span', 'qt-tagpic'); fig.dataset.act = 'view'; fig.dataset.src = url; fig.dataset.cap = cap;
+            const im = document.createElement('img'); im.alt = cap; im.loading = 'lazy'; im.src = url; fig.appendChild(im); frag.appendChild(fig);
+          } else {
+            const b = mk('button', 'qt-tagpic-miss', '📷 ' + cap); b.type = 'button'; b.dataset.tagpic = mt[0]; b.title = interactive ? 'No picture yet. Tap to make one.' : 'No picture yet'; frag.appendChild(b);
+          }
+        }
+        if (last < txt.length) frag.appendChild(document.createTextNode(txt.slice(last)));
+        if (node.parentNode) node.parentNode.replaceChild(frag, node);
+      });
+    };
+    try { fix(document.body); } catch (e) {}
+    // app pictures whose photo id has no file yet (a tag lifted into the item's picture): offer to make it
+    const missChip = img => {
+      if (!img || img.dataset.tagpicDone) return; const id = img.dataset.photoImg || img.dataset.photoId; if (!id || !/^[\w-]{1,80}$/.test(id)) return;
+      img.dataset.tagpicDone = '1';
+      const b = mk('button', 'qt-tagpic-miss', '📷 ' + id.replace(/[-_]+/g, ' ')); b.type = 'button'; b.dataset.tagpic = '[SOCIAL:' + id + ']'; b.title = interactive ? 'No picture yet. Tap to make one.' : 'No picture yet';
+      const host = img.closest('.qn-photo, figure') || img; if (host.parentNode) host.parentNode.insertBefore(b, host.nextSibling);
+    };
+    document.addEventListener('error', e => { const t = e.target; if (t && t.tagName === 'IMG' && (t.dataset.photoId || t.dataset.photoImg) && !(t.closest && t.closest('.qt-bubble, .qt-social-card'))) schedule(() => { if (!t.dataset.fb) missChip(t); }, 60); }, true);
+    try { $$('img[data-photo-id], img[data-photo-img]').forEach(im => { if (im.complete && !im.naturalWidth && !im.dataset.fb && !(im.closest('.qt-bubble, .qt-social-card'))) missChip(im); }); } catch (e) {}
+    let pend = null;
+    try { const mo = new MutationObserver(recs => { if (pend) return; if (!recs.some(r => r.addedNodes && r.addedNodes.length)) return; pend = schedule(() => { pend = null; try { fix(document.body); } catch (e) {} }, 120); }); mo.observe(document.body, { childList: true, subtree: true }); cleanupFns.push(() => mo.disconnect()); } catch (e) {}
+    window.addEventListener('click', e => {
+      const b = e.target.closest && e.target.closest('[data-tagpic]'); if (!b || !interactive) return;
+      e.preventDefault(); e.stopPropagation();
+      $$('.qt-msgmenu').forEach(x => x.remove());
+      const sh = $('.qt-phone-shell'); if (!sh) return;
+      const m = mk('div', 'qt-msgmenu glass');
+      const g = mk('button', '', '🎨 Generate this picture'); g.type = 'button';
+      const c = mk('button', '', 'Cancel'); c.type = 'button';
+      g.addEventListener('click', ev => { ev.stopPropagation(); post('msgop', { op: 'genpic', raw: b.dataset.tagpic }); b.textContent = '⏳ ' + b.textContent.replace(/^\S+\s/, ''); m.remove(); });
+      c.addEventListener('click', ev => { ev.stopPropagation(); m.remove(); });
+      m.appendChild(g); m.appendChild(c); sh.appendChild(m);
+    }, true);
+  })();
   // ---- shared helpers: clipboard, Share Sheet, voice playback, stories viewer, message & chat menus
   const copyText = (txt, done) => {
     const s = String(txt || '');

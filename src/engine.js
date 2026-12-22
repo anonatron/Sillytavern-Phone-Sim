@@ -1631,7 +1631,7 @@ export function createEngine(story, opts = {}) {
                 isLocked: !!shared.isLocked,
                 wrap, detailScreen, search, hint, T,
                 appLabel: (id, fb) => (CUR_APP_LABEL ? CUR_APP_LABEL(id, fb) : fb),
-                asObj, imgStyle, photoUrl, photoUrls, callbackUrls, isNeverFor, canSee: CAN_SEE, hasSpoiler: HAS_SPOILER,
+                asObj, imgStyle, photoUrl, photoUrls, callbackUrls, isNeverFor, canSee: CAN_SEE, hasSpoiler: HAS_SPOILER, missPic,
                 ava, avatarUrl, charById, dmTitle, getCharPublic, getCharPublicKnown,
                 applyEmoji, seeded, dateLabel, socialPeople, forumFavsFor, relLabel,
             });
@@ -2469,6 +2469,29 @@ export function createEngine(story, opts = {}) {
     const IFRAME_READY_EVENT = 'phx_iframe_ready';
     const BASE_CSS = '*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent!important}body{font-family:var(--phx-font-body,system-ui,-apple-system,"Segoe UI",sans-serif);color:var(--phx-ink,rgba(250,250,255,.96));-webkit-font-smoothing:antialiased}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:rgba(128,128,128,.35);border-radius:99px}';
     const lookCss = () => { const l = story.look || {}; const fs = Math.min(1.8, Math.max(0.8, Number(l.textSize) || 1.15)); const fr = Math.min(0.9, Math.max(0, Number(l.frost ?? 0.55))); return `:root{--phx-fs:${fs};--phx-frost:${fr};--phx-blur:${Math.round(8 + fr * 14)}px}`; };
+    /** v4.52: does a photo id have a real asset (generated, in the bank, or held back for this phone)? */
+    function picHas(id, owner) {
+        const k = String(id || '').trim().toLowerCase(); if (!k) return true; if (/[/.]/.test(k) || IMAGES[k]) return true;
+        try { const own = owner || 'shared'; return !!(FIND(own, ['photo', k], toks(), own) || FIND('shared', ['photo', k], toks(), own)); } catch (e) { return true; }
+    }
+    /** A small "no picture yet" chip for an app item whose picture id has no asset; tapping it offers to make the picture. */
+    const missPic = (id, owner) => { const k = String(id || '').trim(); if (!k || !/^[\w-]{1,80}$/.test(k) || isNeverFor(k.toLowerCase(), owner || '') || picHas(k, owner)) return ''; return `<button type="button" class="qt-tagpic-miss" data-tagpic="${esc('[SOCIAL:' + k + ']')}">📷 ${esc(k.replace(/[-_]+/g, ' '))}</button>`; };
+    /** v4.52: photo tags written inside app text ([SOCIAL:id], [EMOJI:id], [GIF:id]) -> picture url, '' when none exists yet, null when hidden for this phone. */
+    function tagPicMap(html, owner) {
+        const out = {}; const re = /\[(?:SOCIAL[:\-]|EMOJI:|GIF:)\s*([^\]\n<"&]{1,80})\]/gi; let mt, n = 0;
+        const own = owner || 'shared';
+        while ((mt = re.exec(String(html || ''))) && n < 80) {
+            const id = mt[1].trim().replace(/\s+/g, '-'); const k = id.toLowerCase(); if (!k || hasOwn(out, k)) continue; n++;
+            try {
+                if (isNeverFor(k, own)) { out[k] = null; continue; }
+                const st1 = IMAGES[k] ? 'img' : FIND(own, ['photo', k], toks(), own); const st2 = st1 ? st1 : FIND('shared', ['photo', k], toks(), own);
+                const st = st1 || st2;
+                if (st === IMG_BLOCKED) { out[k] = null; continue; }
+                out[k] = st ? (photoUrls(id, own, own)[0] || '') : '';
+            } catch (e) { out[k] = ''; }
+        }
+        return out;
+    }
     function buildSrcdoc(type, html, frameId, docOpts = {}) {
         const o = (docOpts && typeof docOpts === 'object') ? docOpts : {};
         const frameCsp = '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'">';
@@ -2479,7 +2502,7 @@ export function createEngine(story, opts = {}) {
         const safeCustom = (type !== 'INTERNAL' && res && res.customCss) ? sanitizeCustomCss(res.customCss, { scope: '.qt-phone', maxBytes: MAX_STACKED_CUSTOM_CSS_BYTES }).css : '';
         const customStyle = safeCustom ? `<style data-phx-custom>${safeCustom}</style>` : '';
         if (type === 'INTERNAL') return `<!doctype html><html><head><meta charset="utf-8">${frameCsp}${fonts}<style>${BASE_CSS}</style>${themeStyle}</head><body class="qt-phone">${html}<script>(function(){function h(t){if(!t||t.tagName!=='IMG'||!t.dataset)return;if(t.dataset.fb){var u=t.dataset.fb;t.dataset.fb='';t.src=u;}else if(t.dataset.fba&&!t.dataset.a){t.dataset.a='1';t.src=t.dataset.fba;}else if(t.dataset.fbb&&!t.dataset.b){t.dataset.b='1';t.src=t.dataset.fbb;}else if(t.dataset.fallbackHide||t.dataset.socialImg){t.style.display='none';}}document.addEventListener('error',function(e){h(e&&e.target);},true);var imgs=document.getElementsByTagName('img');for(var i=0;i<imgs.length;i++){var im=imgs[i];if(im.complete&&im.naturalWidth===0)h(im);}})();try{parent.postMessage({type:${jsJson(IFRAME_READY_EVENT)},id:${jsJson(frameId || '')},h:document.body.scrollHeight},'*')}catch(e){}<\/script></body></html>`;
-        const boot = { ready: IFRAME_READY_EVENT, id: frameId || '', sounds: !!(story.look && story.look.sounds === true), tld: (res && res.theme && res.theme.tld) || '.com' };
+        const boot = { ready: IFRAME_READY_EVENT, id: frameId || '', sounds: !!(story.look && story.look.sounds === true), tld: (res && res.theme && res.theme.tld) || '.com', tagpics: type === 'PHONE' ? tagPicMap(html, o.ownerId || ((/data-owner="([^"]+)"/.exec(String(html || '')) || [])[1]) || '') : {} };
         return `<!doctype html><html><head><meta charset="utf-8">${frameCsp}${fonts}<style>${BASE_CSS}${PHONE_CSS_FN()}${lookCss()}</style>${themeStyle}${customStyle}</head><body class="qt-phone">${html}<script>window.__PHX__=${jsJson(boot)};(${iframeMain.toString()})();<\/script></body></html>`;
     }
 
