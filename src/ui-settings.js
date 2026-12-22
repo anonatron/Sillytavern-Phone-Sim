@@ -886,6 +886,8 @@ export function picturesSettingsHtml(s, api, { simple = false, openMap = null, h
           ${fld(pfx, 'images.promptMode', 'Prompts written by', `<select class="text_pole" data-s="images.promptMode">${opt('ai', im.promptMode, 'The phone AI (uses looks + story)')}${opt('template', im.promptMode, 'A template (style + photo id + look)')}</select>`, rst('images.promptMode'))}
         </div>
         ${fld(pfx, 'images.style', 'Style (added to every prompt)', `<input class="text_pole" data-s="images.style" value="${esc(im.style || '')}">`, `<button type="button" class="menu_button phx-mini" data-ui="imgstyle" ${hasChat ? '' : 'disabled title="Open a chat first"'}>✨ Suggest image style</button> ${rst('images.style')}`)}
+        ${chk(`<input type="checkbox" data-s="images.autoMissing" ${im.autoMissing ? 'checked' : ''}>`, 'Make pictures for photo tags that have none ([SOCIAL:id], [EMOJI:id]) after each message', rst('images.autoMissing'))}
+        ${fld(pfx, 'images.autoMissingMax', 'Missing pictures per message (max)', `<input class="text_pole" type="number" min="1" max="6" data-s="images.autoMissingMax" value="${esc(im.autoMissingMax ?? 2)}">`, rst('images.autoMissingMax'))}
         ${fld(pfx, 'images.negative', 'Negative prompt', `<input class="text_pole" data-s="images.negative" value="${esc(im.negative || '')}">`, rst('images.negative'))}
         <span class="phx-chips">${IMAGE_USES.map(([v, l]) => `<label class="checkbox_label"><input type="checkbox" data-s="images.uses.${esc(v)}" ${uses[v] ? 'checked' : ''}>${esc(l)}</label>`).join('')}</span>
         ${chk(`<input type="checkbox" data-s="images.queue" ${im.queue ? 'checked' : ''}>`, 'Also add each new photo to the Story Queue', rst('images.queue'))}

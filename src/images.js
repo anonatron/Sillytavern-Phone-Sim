@@ -22,6 +22,8 @@ export function defaultImageSettings() {
         style: 'candid smartphone photo, natural light, realistic',
         negative: 'text, watermark, logo, deformed hands, extra fingers, blurry',
         folder: 'PhoneSim',
+        autoMissing: false,         // v4.52: make a picture for any [SOCIAL:id] / [EMOJI:id] tag that has none
+        autoMissingMax: 2,          // most missing pictures made per message
         queue: false,               // add "a photo was generated" to the Story Queue (off: the photo's text already is)
     };
 }

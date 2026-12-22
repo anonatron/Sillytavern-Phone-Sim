@@ -548,7 +548,7 @@ export function createEngine(story, opts = {}) {
     function applyEmoji(text, rnd, theme = CUR_THEME, resTheme = CUR_RES_THEME) { // [angry] -> emoji/kaomoji. Leaves command tags and character names alone.
         return String(text || '').replace(/\[([^\]]+)\]/g, (full, inner) => {
             const k = inner.trim(), u = k.toUpperCase();
-            if (/^(MEME-|MECH-|SOCIAL[:-]|CALLBACK(?:\s*[:-]|$)|SHARE:|QUOTE:|VOICE:|LOC:|DRAFT:|UNSENT(?::|$)|\+)/.test(u) || ['TXTT', 'TYPING', 'SOCEVT'].includes(u)) return full;
+            if (/^(MEME-|MECH-|SOCIAL[:-]|EMOJI:|GIF:|CALLBACK(?:\s*[:-]|$)|SHARE:|QUOTE:|VOICE:|LOC:|DRAFT:|UNSENT(?::|$)|\+)/.test(u) || ['TXTT', 'TYPING', 'SOCEVT'].includes(u)) return full;
             if (getCharKnown(k)) return full;
             return emojiForTrigger(k, rnd, theme, resTheme) || full;
         });
@@ -574,6 +574,8 @@ export function createEngine(story, opts = {}) {
     function detectSocial(text) {
         const s = String(text || '').trim(); const m = s.match(/^\[SOCIAL[:\-]\s*([^\]]+)\]$/i);
         if (m && m[1].trim()) return { type: 'IMAGE', trigger: m[1].trim().replace(/\s+/g, '-') };
+        const em = s.match(/^\[(?:EMOJI|GIF)[:]\s*([^\]]+)\]$/i); // v4.52: picture reaction tag
+        if (em && em[1].trim()) return { type: 'IMAGE', trigger: em[1].trim().replace(/\s+/g, '-'), reaction: true };
         return /^\[SocEVT\]$/i.test(s) ? { type: 'EVENT' } : null;
     }
     const EVENT_RE = /^\[(DAY|CALL|ALERT|BLOCK|BLOCKED|UNSENT|DRAFT|LOC|CRACK|WEATHER|FX|APP|NEWS|SEARCH|WORK|NOTE|POST|JOBS|GUILD)(?::\s*([\s\S]*))?\]$/i;

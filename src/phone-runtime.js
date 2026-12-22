@@ -1312,6 +1312,7 @@ export function iframeMain() {
       if (isOwn) addBtn('unsend', '↩ Unsend');
       let ta = null;
       if (isText) { ta = mk('textarea', 'qt-msgedit'); ta.rows = 2; ta.value = raw; m.appendChild(ta); addBtn('edit', '💾 Save edit'); }
+      if (/^\[(?:SOCIAL[:\-]|EMOJI:|GIF:)\s*[^\]]+\]$/i.test(raw.trim())) addBtn('genpic', '🎨 Generate this picture');
       addBtn('delete', '🗑 Delete message');
       addBtn('regen', '↻ Regenerate this screen');
       addBtn('undo', '↶ Undo last phone AI result');
