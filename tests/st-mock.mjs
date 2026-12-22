@@ -52,6 +52,7 @@ export function installStMock() {
         extension_prompt_types: { NONE: -1, IN_PROMPT: 0, IN_CHAT: 1, BEFORE_PROMPT: 2 },
         extension_prompt_roles: { SYSTEM: 0, USER: 1, ASSISTANT: 2 },
         eventTypes: {
+            APP_READY: 'app_ready',
             CHAT_CHANGED: 'chat_changed',
             MESSAGE_RECEIVED: 'message_received',
             MESSAGE_EDITED: 'message_edited',
@@ -64,7 +65,8 @@ export function installStMock() {
         },
         eventSource: {
             on(ev, fn) { if (!events.has(ev)) events.set(ev, []); events.get(ev).push(fn); },
-            emit(ev, ...args) { return Promise.all((events.get(ev) || []).map(fn => fn(...args))); },
+            removeListener(ev, fn) { if (events.has(ev)) events.set(ev, events.get(ev).filter(x => x !== fn)); },
+            emit(ev, ...args) { return Promise.all((events.get(ev) || []).slice().map(fn => fn(...args))); },
         },
         _chatId: 'test-chat-1',
         _saves: 0,

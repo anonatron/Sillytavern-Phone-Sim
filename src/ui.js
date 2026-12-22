@@ -27,7 +27,7 @@ import {
     drawerHtml, apiSettingsHtml, styleNarratorHtml, weatherSettingsHtml, displaySettingsHtml,
     integrationsSettingsHtml, libraryDataHtml, automationsSettingsHtml, autosHtml,
     memoriesSettingsHtml, namesSecretsHtml, npcAdvHtml, appsSettingsHtml, picturesSettingsHtml,
-    syncSettingsContainer, markOverridesIn, bindProfileDropdowns, bindSettingsEvents,
+    syncSettingsContainer, syncNewChatButtons, markOverridesIn, bindProfileDropdowns, bindSettingsEvents,
 } from './ui-settings.js';
 import {
     renderThemeStudio, phoneLookSectionHtml,
@@ -35,6 +35,7 @@ import {
 } from './ui-theme.js';
 import { openAiPropose, renderUndoBarHtml, bindUndoBar, hasOverriddenApiMethod, safeText, safeToast, isHiddenProfile } from './ui-propose.js';
 import { openStorySetup, setupBannerHtml, handleSetupBannerClick } from './ui-setup.js';
+import { openWelcomeWalkthrough, openNewChatSetup, syncOnboardingPopups } from './ui-onboarding.js';
 import { renderWeatherTools, renderHotlinesPanel } from './ui-world-tools.js';
 import {
     renderImmersionPanel, renderOptInAppsPanel, phoneOptInSectionHtml, phoneLockedAppsSectionHtml,
@@ -158,6 +159,50 @@ export function syncSettingsUi() {
         if (st && typeof st.syncPhoneLook === 'function') { try { st.syncPhoneLook(); } catch (e) { /* */ } }
         if (st && typeof st.syncNarrative === 'function') { try { st.syncNarrative(); } catch (e) { /* */ } }
     }
+    try { syncOnboardingPopups(); } catch (_e) { /* */ }
+}
+
+function openOrNavigateManager(fid, o = {}) {
+    const st = activeStudio;
+    if (st && openStudios.has(st) && !(typeof st.isClosed === 'function' && st.isClosed()) && typeof st.navigate === 'function') {
+        return st.navigate(Object.assign({}, o, fid ? { charId: fid } : {}));
+    }
+    return openManager(fid, o);
+}
+
+function ensureOnboardingOpeners(api, { onlyMissing = false } = {}) {
+    if (!api || typeof api.registerOnboardingOpeners !== 'function') return;
+    let needWelcome = true;
+    let needNewChat = true;
+    if (onlyMissing && typeof api.getOnboardingOpeners === 'function') {
+        try {
+            const cur = api.getOnboardingOpeners();
+            needWelcome = !(cur && typeof cur.welcome === 'function');
+            needNewChat = !(cur && typeof cur.newChat === 'function');
+        } catch (_e) { /* register both */ }
+    }
+    if (!needWelcome && !needNewChat) return;
+    const patch = {};
+    if (needWelcome) {
+        patch.welcome = (apiRef, o) => openWelcomeWalkthrough(apiRef, Object.assign({}, o, {
+            markSeen: false,
+            onOpenManager: openOrNavigateManager,
+            onSync: syncSettingsUi,
+            syncToken: () => _syncSeq,
+            onRedraw: () => refreshStaleStudios(null),
+            onPhoneLookChange: refreshStudiosThemePreview,
+        }));
+    }
+    if (needNewChat) {
+        patch.newChat = (apiRef, o) => openNewChatSetup(apiRef, Object.assign({}, o, {
+            onOpenManager: openOrNavigateManager,
+            onSync: syncSettingsUi,
+            syncToken: () => _syncSeq,
+            onRedraw: () => refreshStaleStudios(null),
+            onWeatherChange: refreshStudiosWeather,
+        }));
+    }
+    try { api.registerOnboardingOpeners(patch); } catch (_e) { /* */ }
 }
 
 export async function initSettingsUi(api) {
@@ -165,6 +210,7 @@ export async function initSettingsUi(api) {
     if (typeof api.registerStorySetupOpener === 'function') {
         try { api.registerStorySetupOpener(openStorySetup); } catch (_e) { /* */ }
     }
+    ensureOnboardingOpeners(api);
     const s = api.S();
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     if (!host) return;
@@ -372,6 +418,7 @@ export async function openManager(focusId, opts = {}) {
     if (typeof api.registerStorySetupOpener === 'function' && !(typeof api.getStorySetupOpener === 'function' && api.getStorySetupOpener())) {
         try { api.registerStorySetupOpener(openStorySetup); } catch (_e) { /* */ }
     }
+    ensureOnboardingOpeners(api, { onlyMissing: true });
     const M = api.state.memory;
     const hasChatNow = () => !!(M && M.mem);
     if (!hasChatNow()) api.state.settingsScope = 'global';
@@ -550,12 +597,14 @@ export async function openManager(focusId, opts = {}) {
         const m = M && M.mem;
         const ix = m && api.NOTIF && typeof api.NOTIF.pendingInboxCount === 'function' ? api.NOTIF.pendingInboxCount(m) : 0;
         root.querySelectorAll('[data-inbox-badge]').forEach(el => { el.textContent = ix ? String(ix) : ''; el.hidden = !ix; });
+        syncNewChatButtons(root, !!m);
         const dw = typeof document !== 'undefined' ? document.getElementById('phx-settings-root') : null;
         if (dw) {
             dw.querySelectorAll('[data-inbox-badge]').forEach(el => { el.textContent = ix ? String(ix) : ''; el.hidden = !ix; });
             let suPend = false;
             try { suPend = !!(typeof api.setupStatus === 'function' && api.setupStatus()?.pending); } catch (_e) { suPend = false; }
             dw.querySelectorAll('[data-setup-btn]').forEach(el => { el.hidden = !suPend; });
+            syncNewChatButtons(dw, !!m);
         }
         const uBtn = root.querySelector('[data-st-undo]');
         if (uBtn) {
@@ -1733,6 +1782,7 @@ export async function openManager(focusId, opts = {}) {
     }
     const studioEntry = {
         root, navigate, draw,
+        isClosed: () => closed,
         cleanupHost: () => { runHostCleanup(); clearChatDirty(); },
         checkChat: () => {
             const curMem = M && M.mem;

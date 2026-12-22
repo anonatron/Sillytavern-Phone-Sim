@@ -19,10 +19,71 @@ import { confirmDialog, explainAutomation, explainAutomationHtml, parseJump, red
 import { openAiPropose, makeAlive, safeProseText, safeToast } from './ui-propose.js';
 import { openStorySetup } from './ui-setup.js';
 import { openSeriesCarry } from './ui-series.js';
+import { DEFAULT_ONBOARDING, normalizeOnboardingSettings } from './onboarding.js';
+import { openWelcomeWalkthrough, openNewChatSetup } from './ui-onboarding.js';
 
 const setupPendingOf = api => {
     try { return !!(api && typeof api.setupStatus === 'function' && api.setupStatus()?.pending); }
     catch (_e) { return false; }
+};
+const hasChatOf = api => !!(api && api.state && api.state.memory && api.state.memory.mem);
+const activeChatIdOf = api => {
+    const M = api && api.state ? api.state.memory : null;
+    const m = M ? M.mem : null;
+    if (m && m.chatId != null && m.chatId !== '') return String(m.chatId);
+    if (M && M.chatId != null && M.chatId !== '') return String(M.chatId);
+    return '';
+};
+const NEWCHAT_TITLE_ON = 'Carry over setup from this card’s chats or set up this chat fresh (0 AI calls)';
+const NEWCHAT_TITLE_OFF = 'Open a chat first';
+/** Keep `[data-newchat-btn]` visibility, disabled state, title, and `[data-newchat-hint]` in sync. */
+export function syncNewChatButtons(container, hasChat) {
+    if (!container || typeof container.querySelectorAll !== 'function') return;
+    const on = !!hasChat;
+    container.querySelectorAll('[data-newchat-btn]').forEach(el => {
+        el.hidden = !on;
+        if (!on) el.disabled = true;
+        else if (!(el.dataset && el.dataset.obBusy === '1')) el.disabled = false;
+        el.title = on ? NEWCHAT_TITLE_ON : NEWCHAT_TITLE_OFF;
+    });
+    container.querySelectorAll('[data-newchat-hint]').forEach(el => { el.hidden = on; });
+}
+const isOnboardingKey = k => k === 'onboarding' || String(k || '').startsWith('onboarding.');
+const readRawOnboarding = (api, s = null) => {
+    let raw = null;
+    if (api && typeof api.rawSettings === 'function') {
+        try { raw = api.rawSettings(); } catch (_e) { raw = null; }
+    }
+    const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : s;
+    return normalizeOnboardingSettings(src && typeof src === 'object' && !Array.isArray(src) ? src.onboarding : undefined);
+};
+const writeNewChatPromptSetting = (api, next, fallbackErr) => {
+    if (api && typeof api.setOnboardingSettings === 'function') {
+        try {
+            const res = api.setOnboardingSettings({ newChatPrompt: next === true });
+            if (res && res.ok === false) return { ok: false, level: 'error', error: res.error || fallbackErr };
+            return { ok: true };
+        } catch (err) {
+            return { ok: false, level: 'error', error: (err && err.message) || fallbackErr };
+        }
+    }
+    let raw = null;
+    if (api && typeof api.rawSettings === 'function') {
+        try { raw = api.rawSettings(); } catch (err) {
+            return { ok: false, level: 'error', error: (err && err.message) || fallbackErr };
+        }
+    }
+    if (!isPlain(raw)) {
+        return { ok: false, level: 'warning', error: 'Global settings are unavailable.' };
+    }
+    try {
+        const curOb = normalizeOnboardingSettings(raw.onboarding);
+        raw.onboarding = Object.assign({}, curOb, { newChatPrompt: next === true });
+        if (typeof api.saveSettings === 'function') api.saveSettings();
+        return { ok: true };
+    } catch (err) {
+        return { ok: false, level: 'error', error: (err && err.message) || fallbackErr };
+    }
 };
 
 const ctx = () => SillyTavern.getContext();
@@ -79,6 +140,9 @@ const settingDefault = (api, key) => {
     }
     if (def === undefined && key && key.startsWith(POV_HANDOFF_PREFIX)) {
         def = getByPath(DEFAULT_POV_HANDOFF, key.slice(POV_HANDOFF_PREFIX.length));
+    }
+    if (def === undefined && key && key.startsWith('onboarding.')) {
+        def = getByPath(DEFAULT_ONBOARDING, key.slice(11));
     }
     return def;
 };
@@ -223,6 +287,7 @@ function apiEndpointFields(s, profileId, pfx = 'phx-s') {
 export function drawerHtml(s, api) {
     const n = inboxCountOf(api);
     const suPending = setupPendingOf(api);
+    const hasChat = hasChatOf(api);
     return `
 <div class="phx-settings inline-drawer">
   <div class="inline-drawer-toggle inline-drawer-header"><b>📱 Phone Sim</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
@@ -246,6 +311,8 @@ export function drawerHtml(s, api) {
       <button type="button" class="menu_button phx-mini" data-jump="overview:inbox">📥 Inbox<span class="phx-hub-badge" data-inbox-badge ${n ? '' : 'hidden'}>${esc(n || '')}</span></button>
       <button type="button" class="menu_button phx-mini" data-ui="autoedit">⚡ Plot &amp; Automations</button>
       <button type="button" class="menu_button phx-mini" data-jump="settings:costs">💰 Budget &amp; Settings</button>
+      <button type="button" class="menu_button phx-mini" data-ui="walkthrough" title="Open the 6-step first-time walkthrough (0 AI calls)">🧭 Walkthrough</button>
+      <button type="button" class="menu_button phx-mini" data-ui="newchatsetup" data-newchat-btn ${hasChat ? '' : 'hidden disabled'} title="${hasChat ? NEWCHAT_TITLE_ON : NEWCHAT_TITLE_OFF}">New-chat setup</button>
     </div>
     <h4>💰 Cost Center</h4>
     <div id="phx-budget"></div>
@@ -444,6 +511,7 @@ export function displaySettingsHtml(s, api, { simple = false, openMap = null, ha
     const scCls = scSt.state === 'invalid' ? 'phx-warn' : (scSt.state === 'valid' ? 'phx-ok' : 'phx-dim');
     const notifPaths = SHARED_READ_KEYS;
     const advPaths = ['autoWeather', 'autoHackFx', 'inlineLast', 'phoneLinesVisible', 'flavorChats', 'readReceipts', 'historyLines'];
+    const ob = readRawOnboarding(api, s);
     return `<div data-settings-pane="display">
       <div class="phx-grid2">
         ${chk(`<input type="checkbox" data-s="showLauncher" ${s.showLauncher !== false ? 'checked' : ''}>`, 'Show 📱 phone launcher next to Send', `${tip('Keeps the send-bar phone button visible even when Story Queue is off. The Extensions wand menu entry is always available.')} ${rst('showLauncher')}`)}
@@ -465,6 +533,16 @@ export function displaySettingsHtml(s, api, { simple = false, openMap = null, ha
       <div class="phx-row" style="margin:6px 0">
         ${hasChat ? '<button type="button" class="menu_button phx-mini" data-jump="apps:themes">🖌 Open Theme Studio</button>' : ''}
         <button type="button" class="menu_button phx-mini" data-ui="homereset" ${hasChat ? '' : 'disabled title="Open a chat first"'}>🏠 Reset home screen folders</button>
+      </div>
+      <div class="phx-sec phx-ob-settings" data-ob-settings>
+        <div class="phx-row"><b style="flex:1">🧭 Guided setup &amp; onboarding</b><span class="phx-badge phx-badge-act">0 AI tokens</span></div>
+        <small class="phx-dim">Re-open the global first-time walkthrough or configure the active chat with same-card carry-over. Neither popup makes AI calls.</small>
+        <div class="phx-row phx-ob-acts" style="margin:6px 0">
+          <button type="button" class="menu_button phx-mini" data-ui="walkthrough" title="Open the 6-step first-time walkthrough (0 AI calls)">🧭 Run first-time walkthrough</button>
+          <button type="button" class="menu_button phx-mini" data-ui="newchatsetup" data-newchat-btn ${hasChat ? '' : 'hidden disabled'} title="${hasChat ? NEWCHAT_TITLE_ON : NEWCHAT_TITLE_OFF}">New-chat setup</button>
+          <small class="phx-dim" data-newchat-hint tabindex="-1" ${hasChat ? 'hidden' : ''}>Open a chat to run New-chat setup.</small>
+        </div>
+        ${chk(`<input type="checkbox" data-s="onboarding.newChatPrompt" data-scope-global="1" ${ob.newChatPrompt ? 'checked' : ''}>`, 'Show new-chat setup automatically on fresh chats <small class="phx-dim">(Applies to all chats)</small>', `${tip('Applies to all chats (global-only; never stored in chat overrides). Offers a zero-token prompt on brand-new, empty chats to carry over setup from another chat on the same card or configure the chat fresh.', { cost: '0 AI tokens' })} ${rst('onboarding.newChatPrompt', 'automatic new-chat setup prompt (all chats)')}`)}
       </div>
       ${advGroup('display-notif', '🔔 Notifications & shared read-state', `
         <small>Checking a shared public app on any phone clears its unread badge across all phones. Personal DMs, group chats, mentions, and private feeds always stay per character. Clearing a badge is author-only and never tells the AI an absent character read it.</small>
@@ -898,7 +976,7 @@ export function markOverridesIn(wrap, api) {
             || chkBox || lbl || el.parentNode;
         if (!host || !host.children) return;
         const dot = Array.from(host.children).find(ch => ch.classList && ch.classList.contains('phx-ovdot') && ch.dataset && ch.dataset.ovclear === key);
-        const on = hasChat && typeof api.isOverridden === 'function' && api.isOverridden(key);
+        const on = hasChat && !isOnboardingKey(key) && typeof api.isOverridden === 'function' && api.isOverridden(key);
         if (on && !dot && doc && typeof doc.createElement === 'function' && typeof host.insertBefore === 'function') {
             const d = doc.createElement('span');
             d.className = 'phx-ovdot'; d.dataset.ovclear = key;
@@ -1026,7 +1104,9 @@ export function syncSettingsContainer(wrap, api) {
     wrap.querySelectorAll('[data-s]').forEach(el => {
         const key = el.dataset.s;
         let v = getByPath(s, key);
-        if (key && key.startsWith('photos.callbacks.')) {
+        if (key === 'onboarding.newChatPrompt') {
+            v = readRawOnboarding(api, s).newChatPrompt;
+        } else if (key && key.startsWith('photos.callbacks.')) {
             if (!normCb) normCb = normalizeCallbackSettings(s && s.photos ? s.photos.callbacks : undefined);
             const ck = key.slice(17);
             if (hasOwn(normCb, ck)) v = normCb[ck];
@@ -1111,6 +1191,7 @@ export function syncSettingsContainer(wrap, api) {
     wrap.querySelectorAll('[data-inbox-badge]').forEach(el => { el.textContent = ix ? String(ix) : ''; el.hidden = !ix; });
     const suPend = setupPendingOf(api);
     wrap.querySelectorAll('[data-setup-btn]').forEach(el => { el.hidden = !suPend; });
+    syncNewChatButtons(wrap, hasChatOf(api));
     syncShortcutHints(wrap, api);
     refreshAdvBadgesIn(wrap, api, s);
     showSrcIn(wrap, api);
@@ -1297,6 +1378,19 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
         }
         if (t.dataset.s) {
             const key = t.dataset.s;
+            if (isOnboardingKey(key)) {
+                if (key !== 'onboarding.newChatPrompt') return true;
+                const next = !!t.checked;
+                const before = typeof syncToken === 'function' ? syncToken() : null;
+                const wr = writeNewChatPromptSetting(api, next, 'Could not update onboarding setting.');
+                if (!wr.ok) {
+                    t.checked = readRawOnboarding(api, s).newChatPrompt;
+                    safeToast(wr.level, wr.error, api);
+                    return true;
+                }
+                if (before === null || syncToken() === before) onSync();
+                return true;
+            }
             const cur = getByPath(s, key);
             const def = settingDefault(api, key);
             if (key === 'phoneLook.shortcut') {
@@ -1493,6 +1587,7 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
         if (ov) {
             e.preventDefault(); e.stopPropagation();
             const key = ov.dataset.ovclear;
+            if (isOnboardingKey(key)) return;
             const prevVal = getByPath(api.S(), key);
             api.ovClear(key.split('.'));
             const nextVal = getByPath(api.S(), key);
@@ -1522,6 +1617,20 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
         if (sr) {
             e.preventDefault(); e.stopPropagation();
             const k = sr.dataset.sreset;
+            if (isOnboardingKey(k)) {
+                if (k !== 'onboarding.newChatPrompt') return;
+                const rawDef = settingDefault(api, 'onboarding.newChatPrompt');
+                const defVal = typeof rawDef === 'boolean' ? rawDef : DEFAULT_ONBOARDING.newChatPrompt;
+                const before = typeof syncToken === 'function' ? syncToken() : null;
+                const wr = writeNewChatPromptSetting(api, defVal, 'Could not reset onboarding setting.');
+                if (!wr.ok) {
+                    safeToast(wr.level, wr.error, api);
+                    return;
+                }
+                if (before === null || syncToken() === before) onSync();
+                safeToast('info', 'Restored the default.', api);
+                return;
+            }
             let def = getByPath(defsOf(api), k);
             if (def === undefined && k.startsWith('npcs.')) def = getByPath(NPC_DEFAULTS, k.slice(5));
             if (def === undefined && k.startsWith('apps.limits.')) def = getByPath(DEFAULT_APP_LIMITS, k.slice(12));
@@ -1917,6 +2026,100 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
                     safeToast('error', (err && err.message) || err, api);
                 }
             } finally { b.disabled = false; }
+            return;
+        }
+        if (u === 'walkthrough' || u === 'newchatsetup') {
+            if (b.disabled) return;
+            const isWelcome = u === 'walkthrough';
+            const m0 = api.state && api.state.memory ? api.state.memory.mem : null;
+            const chatId0 = activeChatIdOf(api);
+            const epoch0 = api.state ? api.state.chatEpoch : 0;
+            const isNewChatBtn = !!(b.dataset && b.dataset.newchatBtn !== undefined);
+            const toastObFailure = (fail, welcomeFlag) => {
+                if (fail.reason === 'already-open') {
+                    const msg = fail.active === 'welcome'
+                        ? 'The first-time walkthrough is already open.'
+                        : (fail.active === 'newChat' ? 'New-chat setup is already open.' : 'A guided setup popup is already open.');
+                    safeToast('info', msg, api);
+                } else if (fail.reason === 'no-chat') {
+                    safeToast('info', 'Open a chat first to run new-chat setup.', api);
+                } else if (fail.reason === 'chat-changed') {
+                    safeToast('warning', 'Chat changed before new-chat setup could open.', api);
+                } else if (fail.reason === 'no-dom') {
+                    safeToast('warning', 'Guided setup could not open because the popup UI is not ready yet.', api);
+                } else if (fail.reason === 'no-opener') {
+                    safeToast('warning', 'Guided setup is not ready yet. Reload SillyTavern and try again.', api);
+                } else if (fail.reason === 'error' || (!fail.aborted && fail.error)) {
+                    safeToast('error', fail.error || (welcomeFlag ? 'Could not open walkthrough.' : 'Could not open new-chat setup.'), api);
+                }
+            };
+            const handleObResult = (res, welcomeFlag, baseM, baseId, baseEp) => {
+                const inner = (res && isPlain(res.result)) ? res.result : res;
+                const failed = (res && res.ok === false)
+                    ? res
+                    : ((res && res.ok && inner && inner.ok === false) ? inner : null);
+                if (failed) {
+                    toastObFailure(failed, welcomeFlag);
+                    return { ok: false, inner };
+                }
+                if (res && res.ok) {
+                    const curM = api.state && api.state.memory ? api.state.memory.mem : null;
+                    const curEp = api.state ? api.state.chatEpoch : 0;
+                    const resEp = (typeof res.chatEpoch === 'number' && Number.isFinite(res.chatEpoch))
+                        ? res.chatEpoch
+                        : (inner && typeof inner.chatEpoch === 'number' && Number.isFinite(inner.chatEpoch) ? inner.chatEpoch : null);
+                    const sameChat = curM === baseM && activeChatIdOf(api) === baseId
+                        && (curEp === baseEp || (resEp !== null && curEp === resEp));
+                    if (welcomeFlag || sameChat) onSync();
+                    const didChange = !!(inner && (
+                        (typeof inner.changedCount === 'number' && inner.changedCount > 0)
+                        || inner.applied === true
+                        || (inner.saved === true && inner.changed !== false)
+                    ));
+                    const didJump = !!(inner && inner.jumped === true);
+                    if (sameChat && onRedraw && didChange && !didJump) onRedraw();
+                    return { ok: true, inner };
+                }
+                return { ok: false, inner: null };
+            };
+            b.disabled = true;
+            if (b.dataset) b.dataset.obBusy = '1';
+            try {
+                let res = null;
+                let usedFallback = false;
+                if (isWelcome) {
+                    if (typeof api.openWelcomeWalkthrough === 'function') {
+                        res = await api.openWelcomeWalkthrough({ auto: false });
+                    } else {
+                        usedFallback = true;
+                        res = await openWelcomeWalkthrough(api, { auto: false, onOpenManager, onSync, syncToken, onRedraw, onPhoneLookChange });
+                    }
+                } else {
+                    res = typeof api.openNewChatSetup === 'function'
+                        ? await api.openNewChatSetup({ auto: false })
+                        : await openNewChatSetup(api, { auto: false, onOpenManager, onSync, syncToken, onRedraw, onWeatherChange });
+                }
+                const handled = handleObResult(res, isWelcome, m0, chatId0, epoch0);
+                if (isWelcome && usedFallback && handled.ok && handled.inner && handled.inner.openNewChat === true && hasChatOf(api)) {
+                    const wantEp = (typeof handled.inner.chatEpoch === 'number' && Number.isFinite(handled.inner.chatEpoch))
+                        ? handled.inner.chatEpoch
+                        : epoch0;
+                    const curEp = api.state ? api.state.chatEpoch : 0;
+                    if (curEp === wantEp) {
+                        const hm = api.state && api.state.memory ? api.state.memory.mem : null;
+                        const hid = activeChatIdOf(api);
+                        const hRes = typeof api.openNewChatSetup === 'function'
+                            ? await api.openNewChatSetup({ auto: false, fromWelcome: true, chatEpoch: wantEp })
+                            : await openNewChatSetup(api, { auto: false, fromWelcome: true, chatEpoch: wantEp, onOpenManager, onSync, syncToken, onRedraw, onWeatherChange });
+                        handleObResult(hRes, false, hm, hid, wantEp);
+                    }
+                }
+            } catch (err) {
+                safeToast('error', (err && err.message) || err, api);
+            } finally {
+                if (b.dataset) delete b.dataset.obBusy;
+                b.disabled = (!isWelcome && isNewChatBtn && !hasChatOf(api));
+            }
             return;
         }
         if (u === 'storysetup') {

@@ -652,6 +652,9 @@ export const SETTINGS_CATALOG = [
     cat('notifications.sharedApps.jobs', 'Shared read: Jobs', 'settings', 'display', 'Sync Jobs unread badge across all phones'),
     cat('', 'Reset home screen folders', 'settings', 'display', 'Restore the default home screen folder layout for this chat', '', { selector: '[data-ui="homereset"]' }),
     cat('', 'Custom pop-out actions', 'settings', 'display', 'Buttons under the pop-out phone (label | prompt)', '', { selector: '[data-ui="actions"]' }),
+    cat('onboarding.newChatPrompt', 'Show new-chat setup on fresh chats', 'settings', 'display', 'Automatically offer the zero-token new-chat setup and same-card carry-over popup on brand-new, empty chats (applies to all chats)', 'Global-only setting; never stored in chat overrides. 0 AI tokens.', { globalSub: 'display' }),
+    cat('', '🧭 First-time walkthrough', 'settings', 'display', 'Re-open the 6-step guided onboarding walkthrough for surfaces, API tiers, POV, fonts, integrations, and Studio features', 'Zero AI calls; edits global (all-chats) settings.', { globalSub: 'display', selector: '[data-ui="walkthrough"]' }),
+    cat('', 'New-chat setup & carry-over', 'settings', 'display', 'Carry over settings, themes, opt-in apps, world, cast, apps, or rules from another chat on the same card, or set up this chat fresh', 'Zero AI calls; open a chat to run.', { globalSub: 'display', selector: '[data-ui="newchatsetup"]' }),
     // Integrations
     cat('integrations.bunnymo.enabled', 'BunnyMo / CarrotKernel', 'settings', 'integrations', 'Read <BunnymoTags> from chat and active lorebooks'),
     cat('integrations.bunnymo.autoAttach', 'BunnyMo: auto-attach tags', 'settings', 'integrations', 'Attach tags to matching profiles automatically'),
@@ -1060,6 +1063,17 @@ export function revealSearchTarget(root, hit, openMap = null) {
             break;
         }
         scan = scan.parentElement || scan.parentNode;
+    }
+    if (target === el && el.dataset && el.dataset.newchatBtn !== undefined && (el.hidden || (el.style && el.style.display === 'none'))) {
+        const isVis = n => !!(n && !n.hidden && !(n.style && n.style.display === 'none'));
+        const card = typeof el.closest === 'function' ? el.closest('[data-ob-settings]') : null;
+        const hint = (card && typeof card.querySelector === 'function' ? card.querySelector('[data-newchat-hint]') : null)
+            || root.querySelector('[data-newchat-hint]');
+        const alt = isVis(hint) ? hint : (isVis(card) ? card : null);
+        if (alt) {
+            target = alt;
+            openAncestors(alt);
+        }
     }
     const box = (typeof target.closest === 'function' && (target.closest('.phx-fld, .phx-chk') || target.closest('label'))) || target;
     let hintEl = null;

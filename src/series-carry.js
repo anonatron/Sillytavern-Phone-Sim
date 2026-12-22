@@ -73,7 +73,7 @@ export const EPHEMERAL_MEMORY_KEYS = Object.freeze([
     'groupBeat', 'feedsDoneDay', 'appActivity', 'appHistory', 'appBlueprintDraft',
     'appIdeas', 'appSchedule', 'acts', 'activityLog', 'usage', 'callLog', 'promptLog',
     'images', 'imageSlots', 'imageLog', 'photoState', 'scene', 'trigPrev',
-    'sceneSeen', 'npcSeen', 'npcUsed', 'lastOffscreenShown',
+    'sceneSeen', 'npcSeen', 'npcUsed', 'lastOffscreenShown', 'newChatPrompted',
 ]);
 
 const BAD_KEYS = new Set([
@@ -4067,7 +4067,7 @@ function resetEphemeralState(target) {
     for (const k of [
         'watcher', 'groupBeat', 'feedsDoneDay', 'sharedFeedsDone', 'feedLast',
         'usage', 'callLog', 'promptLog', 'activityLog', 'imageLog',
-        'trigPrev', 'sceneSeen', 'npcSeen', 'npcUsed', 'lastOffscreenShown',
+        'trigPrev', 'sceneSeen', 'npcSeen', 'npcUsed', 'lastOffscreenShown', 'newChatPrompted',
     ]) {
         delete target[k];
     }

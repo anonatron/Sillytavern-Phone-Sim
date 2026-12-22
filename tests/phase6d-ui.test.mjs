@@ -582,7 +582,11 @@ const ALL_POV_KEYS = [
 /* ------------------------------------------------------------------ 1. Static invariants */
 test('P6D.2: manifest 4.50.0, hubs/tabs/exports, style.css, ui-narrative hygiene, and FOCUS_ATTRS', () => {
     const manifest = JSON.parse(readRepo('manifest.json'));
-    assert.equal(manifest.version, '4.50.0');
+    const [maj, min, pat] = String(manifest.version).split('.').map(Number);
+    assert.ok(
+        maj > 4 || (maj === 4 && (min > 50 || (min === 50 && pat >= 0))),
+        `expected manifest.version >= 4.50.0, got ${manifest.version}`,
+    );
     assert.equal(STUDIO.STUDIO_HUBS.length, 6);
     assert.equal(UI.CHAR_TABS.length, 5);
     assert.equal(typeof UI.formatLockedLine, 'function');

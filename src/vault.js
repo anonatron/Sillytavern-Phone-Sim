@@ -212,23 +212,202 @@ export function enqueueFileOp(name, fn) {
     _fileQueues.set(key, tracked);
     return next;
 }
-export async function readJsonDetailed(name) {
+const isAbortError = (e, signal) => !!(signal && signal.aborted) || !!(e && (e.name === 'AbortError' || e.aborted === true));
+const utf8ByteLength = s => new TextEncoder().encode(s).length;
+async function cancelQuietly(target) {
+    if (!target || typeof target.cancel !== 'function') return;
+    try { await Promise.resolve(target.cancel()).catch(() => {}); } catch (_e) { /* ignore */ }
+}
+function parseMaxBytes(raw) {
+    if (raw === undefined || raw === null) return { ok: true, value: null };
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return { ok: true, value: raw };
+    return { ok: false, value: null };
+}
+function isIdentityEncoding(raw) {
+    if (raw === null || raw === undefined) return true;
+    const parts = String(raw).split(',');
+    for (const part of parts) {
+        const enc = part.trim().toLowerCase();
+        if (enc && enc !== 'identity') return false;
+    }
+    return true;
+}
+/** Read and parse a JSON Fetch Response with a strict UTF-8 byte ceiling and abort support. */
+export async function readBoundedJsonResponse(r, opts = {}) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const parsedMax = parseMaxBytes(o.maxBytes);
+    if (!parsedMax.ok || parsedMax.value === null) {
+        return { ok: false, status: 0, data: null, corrupt: false, error: 'Invalid maxBytes.' };
+    }
+    const maxBytes = parsedMax.value;
+    const signal = o.signal != null ? o.signal : undefined;
+    const abortedRes = () => ({ ok: false, status: 0, data: null, corrupt: false, aborted: true, error: 'Aborted' });
+    if (signal && signal.aborted) {
+        if (r && r.body) await cancelQuietly(r.body);
+        return abortedRes();
+    }
+    if (!r) return { ok: false, status: 0, data: null, corrupt: false, error: 'No response' };
+    const status = r.status || 200;
+    const tooLargeRes = () => ({ ok: false, status, data: null, corrupt: false, tooLarge: true, error: 'File exceeds size limit.' });
+    try {
+        if (r.headers && typeof r.headers.get === 'function') {
+            const ceRaw = r.headers.get('content-encoding');
+            if (isIdentityEncoding(ceRaw)) {
+                const clRaw = r.headers.get('content-length');
+                if (clRaw !== null && clRaw !== undefined) {
+                    const clStr = String(clRaw).trim();
+                    if (/^\d+$/.test(clStr) && BigInt(clStr) > BigInt(maxBytes)) {
+                        await cancelQuietly(r.body);
+                        return tooLargeRes();
+                    }
+                }
+            }
+        }
+    } catch (e) {
+        if (r.body) await cancelQuietly(r.body);
+        if (isAbortError(e, signal)) return abortedRes();
+        return { ok: false, status, data: null, corrupt: false, error: String((e && e.message) || e) };
+    }
+    if (r.body && typeof r.body.getReader === 'function') {
+        const decoder = new TextDecoder('utf-8');
+        const chunks = [];
+        let total = 0;
+        let reader = null;
+        let cancelPromise = null;
+        let onAbort = null;
+        const cancelReader = () => {
+            if (!cancelPromise && reader) cancelPromise = cancelQuietly(reader);
+            return cancelPromise || Promise.resolve();
+        };
+        try {
+            reader = r.body.getReader();
+            let abortPromise = null;
+            if (signal && typeof signal.addEventListener === 'function') {
+                let rejectAbort = null;
+                abortPromise = new Promise((_res, rej) => { rejectAbort = rej; });
+                abortPromise.catch(() => {});
+                onAbort = () => {
+                    void cancelReader();
+                    const err = new Error('Aborted');
+                    err.name = 'AbortError';
+                    if (rejectAbort) rejectAbort(err);
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+            while (true) {
+                if (signal && signal.aborted) { await cancelReader(); return abortedRes(); }
+                const readP = Promise.resolve(reader.read());
+                if (abortPromise) readP.catch(() => {});
+                const step = abortPromise ? await Promise.race([readP, abortPromise]) : await readP;
+                if (signal && signal.aborted) { await cancelReader(); return abortedRes(); }
+                if (!step || step.done) break;
+                const val = step.value;
+                if (val === undefined || val === null) continue;
+                let chunk;
+                if (typeof val === 'string') {
+                    if (!val.length) continue;
+                    if (total + val.length > maxBytes) { await cancelReader(); return tooLargeRes(); }
+                    chunk = new TextEncoder().encode(val);
+                } else if (ArrayBuffer.isView(val)) {
+                    if (total + val.byteLength > maxBytes) { await cancelReader(); return tooLargeRes(); }
+                    chunk = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+                } else if (val instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && val instanceof SharedArrayBuffer)) {
+                    if (total + val.byteLength > maxBytes) { await cancelReader(); return tooLargeRes(); }
+                    chunk = new Uint8Array(val);
+                } else if (Array.isArray(val)) {
+                    if (total + val.length > maxBytes) { await cancelReader(); return tooLargeRes(); }
+                    chunk = new Uint8Array(val);
+                } else {
+                    throw new TypeError('Invalid stream chunk type.');
+                }
+                total += chunk.byteLength;
+                if (total > maxBytes) { await cancelReader(); return tooLargeRes(); }
+                chunks.push(decoder.decode(chunk, { stream: true }));
+            }
+            chunks.push(decoder.decode());
+        } catch (e) {
+            await cancelReader();
+            if (isAbortError(e, signal)) return abortedRes();
+            return { ok: false, status, data: null, corrupt: false, error: String((e && e.message) || e) };
+        } finally {
+            if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+                try { signal.removeEventListener('abort', onAbort); } catch (_e) { /* ignore */ }
+            }
+            try { if (reader && typeof reader.releaseLock === 'function') reader.releaseLock(); } catch (_e) { /* ignore */ }
+        }
+        try {
+            const data = JSON.parse(chunks.join(''));
+            return { ok: true, status, data, corrupt: false, error: '', bytes: total };
+        } catch (e) {
+            return { ok: false, status, data: null, corrupt: true, error: String((e && e.message) || e) };
+        }
+    }
+    if (typeof r.text === 'function') {
+        try {
+            const rawTxt = await r.text();
+            if (signal && signal.aborted) return abortedRes();
+            const txt = typeof rawTxt === 'string' ? rawTxt : String(rawTxt ?? '');
+            if (txt.length > maxBytes) return tooLargeRes();
+            const bytes = utf8ByteLength(txt);
+            if (bytes > maxBytes) return tooLargeRes();
+            const jsonTxt = txt.charCodeAt(0) === 0xFEFF ? txt.slice(1) : txt;
+            const data = JSON.parse(jsonTxt);
+            return { ok: true, status, data, corrupt: false, error: '', bytes };
+        } catch (e) {
+            if (isAbortError(e, signal)) return abortedRes();
+            return { ok: false, status, data: null, corrupt: true, error: String((e && e.message) || e) };
+        }
+    }
+    try {
+        const data = await r.json();
+        if (signal && signal.aborted) return abortedRes();
+        const serialized = JSON.stringify(data);
+        if (serialized !== undefined && serialized.length > maxBytes) return tooLargeRes();
+        const bytes = serialized === undefined ? 0 : utf8ByteLength(serialized);
+        if (bytes > maxBytes) return tooLargeRes();
+        return { ok: true, status, data, corrupt: false, error: '', bytes };
+    } catch (e) {
+        if (isAbortError(e, signal)) return abortedRes();
+        return { ok: false, status, data: null, corrupt: true, error: String((e && e.message) || e) };
+    }
+}
+export async function readJsonDetailed(name, opts = {}) {
     if (!isSafeAssetFileName(name)) return { ok: false, status: 0, data: null, corrupt: false, error: 'Invalid file name.' };
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const parsedMax = parseMaxBytes(o.maxBytes);
+    if (!parsedMax.ok) return { ok: false, status: 0, data: null, corrupt: false, error: 'Invalid maxBytes.' };
+    const maxBytes = parsedMax.value;
+    const signal = o.signal != null ? o.signal : undefined;
+    const abortedRes = () => ({ ok: false, status: 0, data: null, corrupt: false, aborted: true, error: 'Aborted' });
+    if (signal && signal.aborted) return abortedRes();
     let r;
     try {
-        r = await fetch(`/user/files/${encodeURIComponent(name)}?t=${Date.now()}`, { cache: 'no-store', headers: ctx().getRequestHeaders() });
+        const init = { cache: 'no-store', headers: ctx().getRequestHeaders() };
+        if (signal !== undefined) init.signal = signal;
+        r = await fetch(`/user/files/${encodeURIComponent(name)}?t=${Date.now()}`, init);
     } catch (e) {
+        if (isAbortError(e, signal)) return abortedRes();
         return { ok: false, status: 0, data: null, corrupt: false, error: String((e && e.message) || e) };
+    }
+    if (signal && signal.aborted) {
+        if (r && r.body) await cancelQuietly(r.body);
+        return abortedRes();
     }
     if (!r) return { ok: false, status: 0, data: null, corrupt: false, error: 'No response' };
     if (r.status === 404) return { ok: false, status: 404, data: null, corrupt: false, error: '' };
     if (!r.ok) return { ok: false, status: r.status || 0, data: null, corrupt: false, error: `HTTP ${r.status}` };
-    try {
-        const data = await r.json();
-        return { ok: true, status: r.status || 200, data, corrupt: false, error: '' };
-    } catch (e) {
-        return { ok: false, status: r.status || 200, data: null, corrupt: true, error: String((e && e.message) || e) };
+    const status = r.status || 200;
+    if (maxBytes === null) {
+        try {
+            const data = await r.json();
+            if (signal && signal.aborted) return abortedRes();
+            return { ok: true, status, data, corrupt: false, error: '' };
+        } catch (e) {
+            if (isAbortError(e, signal)) return abortedRes();
+            return { ok: false, status, data: null, corrupt: true, error: String((e && e.message) || e) };
+        }
     }
+    return readBoundedJsonResponse(r, { maxBytes, signal });
 }
 export async function readJson(name) {
     const res = await readJsonDetailed(name);

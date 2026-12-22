@@ -52,6 +52,7 @@ import * as PI from './src/phone-interactions.js';
 import * as PAA from './src/phone-app-actions.js';
 import * as PEH from './src/phone-extra-host.js';
 import * as NH from './src/narrative-handoff.js';
+import * as OB from './src/onboarding.js';
 const { PM, PEA, PC, PERF } = PEH;
 import { containsHiddenSpoiler, redactForAuthor, hiddenMysteryIds, arcHiddenMysteryIds } from './src/ui-studio.js';
 export const { BACKGROUND_KINDS, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META } = BUD;
@@ -159,7 +160,7 @@ const DEFAULTS = {
     budget: { perMessage: 0, maxCallsPerTurn: 0, retryInBudget: true, overflow: 'defer', horizon: 12, dayTurns: 10 }, // v4.33/v4.41 Cost Center: 0 = no ceiling
     weather: { enabled: true, every: 1, units: 'C', climate: 'auto', hemisphere: 'north', multiDayStorms: false, autoWeatherAlerts: false, inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
     names: { tellReal: false, leakToast: true }, // v4.30 secret names: default off so real names stay out of prompts (existing saves keep their value)
-    canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {} }, // v4.28 canon and conflicts
+    canon: { block: false, tokens: 250, ranking: ['story', 'phonesim', 'des', 'lore', 'card'], check: true, books: {}, desAuto: false }, // v4.28 canon and conflicts
     feeds: { newsDaily: true, forumDaily: false, // v4.27 (kept in step with schedule.news / schedule.forum)
         // v4.35 shared feeds on a schedule: mode off | day (once per story day) | every (every N of your messages)
         schedule: { news: { mode: 'day', every: 10, tokens: 1800, focus: '' }, forum: { mode: 'off', every: 12, tokens: 2600, focus: '' }, social: { mode: 'off', every: 6, tokens: 1200, focus: '' }, calendar: { mode: 'off', every: 20, tokens: 900, focus: '' }, jobs: { mode: 'off', every: 15, tokens: 1000, focus: '' } } },
@@ -167,6 +168,7 @@ const DEFAULTS = {
     phoneTheme: {},    // global theme layer overrides (4-tier cascade)
     cardOptInApps: {}, // cardKey -> { [appId]: boolean } per-card opt-in app overrides
     apps: AB.defaultAppSettings(), // custom-app PHX v2 bridge default limits & allowedFlags
+    onboarding: OB.defaultOnboardingSettings(), // global-only first-run walkthrough & new-chat prompt
     fx: true,          // screen effects master switch (per-phone override in Phones & cast)
     actAs: false,      // 🎭 record significant phone actions as the phone owner's
 };
@@ -267,7 +269,7 @@ state.memory.onResetChar = (id, mode) => {
 state.memory.onClockTick = () => { PEH.checkAllDueAlarms(extraHost(), { save: true }); };
 
 /* ------------------------------------------------------------------ phone AI calls: usage meter + undo snapshots */
-const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'phoneTheme', 'phoneThemes', 'homeLayout', 'homeLayouts', 'deviceState', 'appState', 'hotlines', 'socialStories', 'appSchedule', 'appIdeas', 'appBlueprintDraft', 'networks', 'world', 'worldSheet', 'worldDesign', 'quests', 'clock', 'weather', 'loreInbox', 'loreMap', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'povLocked', 'povFromMesId', 'lockedThreads', 'conflicts', 'watcher', 'photoState', 'photoSuggestions', 'blocked', 'renamedIds', 'mergedIds', 'notDupes', 'npcPromoteNo', 'relTypes', 'turn', 'images', 'scene', 'settingsOverride', 'trigPrev', 'acts', 'suggestions', 'imageSlots', 'deferred', 'sceneSeen', 'npcSeen', 'npcUsed', 'lastOffscreenShown', 'optInApps', 'phoneOptInApps', 'extraApps', 'extraShared', 'burners', 'alerts', 'clues', 'snoopLog', 'photoCallbacks'];
+const UNDO_FIELDS = ['blocks', 'phones', 'publicFeeds', 'sharedSeq', 'sharedSeen', 'notifV', 'cast', 'groups', 'notes', 'eventLog', 'queue', 'minds', 'threads', 'flags', 'events', 'rules', 'appCadence', 'appProfiles', 'appHistory', 'appActivity', 'appFlags', 'appSkins', 'phoneTheme', 'phoneThemes', 'homeLayout', 'homeLayouts', 'deviceState', 'appState', 'hotlines', 'socialStories', 'appSchedule', 'appIdeas', 'appBlueprintDraft', 'networks', 'world', 'worldSheet', 'worldDesign', 'quests', 'clock', 'startSet', 'weather', 'loreInbox', 'loreMap', 'memoryInbox', 'memoryLog', 'memCursor', 'outreachLog', 'ruleLog', 'backlog', 'forumBoards', 'hiddenChats', 'inventory', 'narratorNotes', 'currentPov', 'povLocked', 'povFromMesId', 'lockedThreads', 'conflicts', 'watcher', 'photoState', 'photoSuggestions', 'blocked', 'renamedIds', 'mergedIds', 'notDupes', 'npcPromoteNo', 'relTypes', 'turn', 'images', 'scene', 'settingsOverride', 'trigPrev', 'acts', 'suggestions', 'imageSlots', 'deferred', 'sceneSeen', 'npcSeen', 'npcUsed', 'lastOffscreenShown', 'optInApps', 'phoneOptInApps', 'extraApps', 'extraShared', 'burners', 'alerts', 'clues', 'snoopLog', 'photoCallbacks'];
 const UNDO_JSON_FIELDS = UNDO_FIELDS.filter(k => k !== 'appHistory');
 function shallowCopyAppHistory(hist) {
     if (hist === null) return null;
@@ -314,10 +316,11 @@ export function undoLast() {
     state.popScreens = Object.create(null);
     state.swSummary = null;
     state.themeRev = (state.themeRev || 0) + 1;
+    state.setupPending = AIG.shouldPromptStorySetup(m, S(), state);
     state.memory.save(); rebuildEngine();
     updateInjection({ skipBadge: true });
     if (!isPopoutOpen()) refreshQueueUi({ skipBadge: true });
-    refreshPopout(); decorateAll();
+    refreshPopout(); decorateAll(); try { syncSettingsUi(); } catch (e) { /* ignore */ }
     toastr.info(`Undid: ${snap.label}`, 'Phone Sim', { escapeHtml: true }); return true;
 }
 const { tokGuess, PHOTO_CALLS, PUBLIC_KINDS, SKIP_LEAK_KINDS } = BUD;
@@ -600,6 +603,7 @@ const isPlain = v => !!v && typeof v === 'object' && !Array.isArray(v) && (Objec
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SECRET_KEY_RE = /^(customKey|apiKey|customUrl)$/;
 const isSecretPath = p => p.some(k => SECRET_KEY_RE.test(String(k))) || (p.length >= 2 && String(p[0]) === 'vision' && String(p[1]) === 'check');
+const isGlobalOnlyPath = p => isSecretPath(p) || (p.length > 0 && String(p[0]) === 'onboarding');
 const UNWRAP = Symbol('phx.unwrap');
 const _migratedSettings = new WeakSet();
 function mergeDefaults(dst, defs) {
@@ -631,6 +635,7 @@ export function S() {
             delete s.ai.tokensByKind.assist; changed = true;
         }
         if (s.narrator && !isPlain(s.narrator.povHandoff)) { s.narrator.povHandoff = NH.defaultPovHandoff(); changed = true; }
+        if (OB.migrateOnboardingSettings(s)) changed = true;
         if (changed && typeof ctx().saveSettingsDebounced === 'function') saveSettings();
     }
     return settingsView(s);
@@ -664,16 +669,16 @@ function syncSecretsToRaw(rawObj, val, path = []) {
     for (const [k, x] of Object.entries(val)) {
         if (BAD_KEYS.has(k)) continue;
         const cp = [...path, k];
-        if (isSecretPath(cp)) rawObj[k] = x;
+        if (isGlobalOnlyPath(cp)) rawObj[k] = x;
         else if (isPlain(x) && isPlain(rawObj[k])) syncSecretsToRaw(rawObj[k], x, cp);
     }
 }
 const OV = () => { const m = state.memory && state.memory.mem; return m && isPlain(m.settingsOverride) ? m.settingsOverride : null; };
-function ovHas(path) { if (isSecretPath(path)) return false; let o = OV(); for (const k of path) { if (BAD_KEYS.has(String(k)) || !isPlain(o) || !Object.prototype.hasOwnProperty.call(o, k)) return false; o = o[k]; } return true; }
+function ovHas(path) { if (isGlobalOnlyPath(path)) return false; let o = OV(); for (const k of path) { if (BAD_KEYS.has(String(k)) || !isPlain(o) || !Object.prototype.hasOwnProperty.call(o, k)) return false; o = o[k]; } return true; }
 function ovGet(path) { let o = OV(); for (const k of path) o = o[k]; return o; }
 export function ovSet(path, val) {
     const m = state.memory && state.memory.mem;
-    if (!m || !Array.isArray(path) || !path.length || path.some(k => BAD_KEYS.has(String(k))) || isSecretPath(path)) return;
+    if (!m || !Array.isArray(path) || !path.length || path.some(k => BAD_KEYS.has(String(k))) || isGlobalOnlyPath(path)) return;
     const cleaned = val === undefined ? undefined : stripSecrets(JSON.parse(JSON.stringify(unwrap(val))), path);
     let o = isPlain(m.settingsOverride) ? m.settingsOverride : (m.settingsOverride = {});
     path.slice(0, -1).forEach(k => { if (!isPlain(o[k])) o[k] = {}; o = o[k]; });
@@ -693,7 +698,7 @@ export function ovClear(path) {
 export const overrideCount = () => {
     const n = (o, path) => isPlain(o) ? Object.entries(o).reduce((a, [k, v]) => {
         const cp = [...path, k];
-        if (BAD_KEYS.has(k) || isSecretPath(cp)) return a;
+        if (BAD_KEYS.has(k) || isGlobalOnlyPath(cp)) return a;
         return a + (isPlain(v) ? n(v, cp) : 1);
     }, 0) : 0;
     return n(OV(), []);
@@ -707,7 +712,7 @@ function assignWithOverrides(rawObj, path, next) {
     for (const [ck, cv] of Object.entries(next)) {
         if (BAD_KEYS.has(ck)) continue;
         const cp = [...path, ck];
-        if (isSecretPath(cp)) { rawObj[ck] = cv; continue; }
+        if (isGlobalOnlyPath(cp)) { rawObj[ck] = cv; continue; }
         if (ovHas(cp)) {
             const ov = ovGet(cp);
             if (isPlain(rawObj[ck]) && isPlain(cv) && isPlain(ov)) assignWithOverrides(rawObj[ck], cp, cv);
@@ -724,7 +729,7 @@ function viewOf(target, path, inOv = false) {
             if (k === UNWRAP) return t;
             if (typeof k === 'symbol' || BAD_KEYS.has(k)) return t[k];
             const p = [...path, k];
-            if (isSecretPath(p)) return inOv ? undefined : t[k];
+            if (isGlobalOnlyPath(p)) return inOv ? undefined : t[k];
             const raw = t[k];
             if (!inOv && hasOwn(t, k) && isPlain(raw)) return viewOf(raw, p, false);
             if (ovHas(p)) { const ov = ovGet(p); return isPlain(ov) ? viewOf(ov, p, true) : ov; }
@@ -735,7 +740,7 @@ function viewOf(target, path, inOv = false) {
             if (BAD_KEYS.has(k)) return true;
             const p = [...path, k];
             const cleanVal = unwrap(v);
-            if (isSecretPath(p)) { if (!inOv) t[k] = cleanVal; return true; }
+            if (isGlobalOnlyPath(p)) { if (!inOv) t[k] = cleanVal; return true; }
             if (inOv || state.settingsScope === 'chat') {
                 if (!inOv && isPlain(t[k]) && isPlain(cleanVal)) syncSecretsToRaw(t[k], cleanVal, p);
                 ovSet(p, cleanVal);
@@ -751,7 +756,7 @@ function viewOf(target, path, inOv = false) {
             if (typeof k === 'symbol') return Reflect.deleteProperty(t, k);
             if (BAD_KEYS.has(k)) return true;
             const p = [...path, k];
-            if (isSecretPath(p)) { if (!inOv) delete t[k]; return true; }
+            if (isGlobalOnlyPath(p)) { if (!inOv) delete t[k]; return true; }
             if (inOv || state.settingsScope === 'chat' || ovHas(p)) ovClear(p);
             else delete t[k];
             return true;
@@ -759,23 +764,23 @@ function viewOf(target, path, inOv = false) {
         has(t, k) {
             if (typeof k === 'string' && !BAD_KEYS.has(k)) {
                 const p = [...path, k];
-                if (isSecretPath(p)) return inOv ? false : Reflect.has(t, k);
+                if (isGlobalOnlyPath(p)) return inOv ? false : Reflect.has(t, k);
                 if (ovHas(p)) return true;
             }
             return Reflect.has(t, k);
         },
         ownKeys(t) {
-            const keys = new Set(Reflect.ownKeys(t).filter(k => !(inOv && typeof k === 'string' && isSecretPath([...path, k]))));
+            const keys = new Set(Reflect.ownKeys(t).filter(k => !(inOv && typeof k === 'string' && isGlobalOnlyPath([...path, k]))));
             if (ovHas(path)) {
                 const ov = ovGet(path);
-                if (isPlain(ov)) for (const k of Object.keys(ov)) if (!BAD_KEYS.has(k) && !isSecretPath([...path, k])) keys.add(k);
+                if (isPlain(ov)) for (const k of Object.keys(ov)) if (!BAD_KEYS.has(k) && !isGlobalOnlyPath([...path, k])) keys.add(k);
             }
             return [...keys];
         },
         getOwnPropertyDescriptor(t, k) {
             if (typeof k === 'symbol' || BAD_KEYS.has(k)) return Reflect.getOwnPropertyDescriptor(t, k);
             const p = [...path, k];
-            if (isSecretPath(p)) return inOv ? undefined : Reflect.getOwnPropertyDescriptor(t, k);
+            if (isGlobalOnlyPath(p)) return inOv ? undefined : Reflect.getOwnPropertyDescriptor(t, k);
             if (hasOwn(t, k)) {
                 const d = Reflect.getOwnPropertyDescriptor(t, k);
                 if (d && d.configurable && !isPlain(t[k]) && ovHas(p)) return Object.assign({}, d, { value: ovGet(p) });
@@ -1493,7 +1498,7 @@ function todayWeather() {
 }
 function weatherInjection() { const s = S(); const m = mem(); const today = storyDate(); if (!m || !s.weather || s.weather.enabled === false || s.weather.inject === false || !today || !m.weather) return ''; return WX.weatherNote(m.weather, today, s.weather.units || 'C', Math.max(0, numOr(s.weather.ahead, 3))); }
 /** Set the story's start date: mmdd 'MM-DD', time 'HH:MM', weekday, optional year. */
-export function setStoryStart({ mmdd, time, weekday, year, skipWeather = false } = {}) {
+export function setStoryStart({ mmdd, time, weekday, year, skipWeather = false, skipRefresh = false } = {}) {
     const m = mem(); if (!m) return false;
     const mm = /^(\d{1,2})-(\d{1,2})$/.exec(String(mmdd || '').trim()); if (!mm) throw new Error('Use MM-DD, for example 03-14.');
     const y = Number(year) || WX.yearFor(`${mm[1]}-${mm[2]}`, weekday);
@@ -1509,7 +1514,7 @@ export function setStoryStart({ mmdd, time, weekday, year, skipWeather = false }
     if (normTime) m.clock.time = normTime;
     m.startSet = true; state.setupPending = false; if (m.weather) { m.weather.days = {}; m.weather.lastTurn = null; }
     PEH.checkAllDueAlarms(extraHost(), { save: false });
-    state.memory.save(); if (!skipWeather) runWeather(true, { silent: true }); rebuildEngine(); updateInjection({ skipBadge: true }); refreshPopout();
+    if (!skipRefresh) { state.memory.save(); if (!skipWeather) runWeather(true, { silent: true }); rebuildEngine(); updateInjection({ skipBadge: true }); refreshPopout(); } else if (!skipWeather) runWeather(true, { silent: true });
     return date;
 }
 /** Ask once per chat for the start date (new chats, or chats without a date). Accepts `true` or `{ force: true }`. */
@@ -1784,6 +1789,7 @@ export function migrateImportedMemory(imported, target = mem(), opts = {}) {
     const notifV0 = hasNotifV ? (Number(imported.notifV) || 0) : 0;
     if (isPlain(imported.settingsOverride)) {
         imported.settingsOverride = stripSecrets(imported.settingsOverride);
+        delete imported.settingsOverride.onboarding;
         if (!trustPermissions && isPlain(imported.settingsOverride.apps)) {
             delete imported.settingsOverride.apps.allowedFlags;
             if (isPlain(imported.settingsOverride.apps.limits)) {
@@ -2731,7 +2737,7 @@ export function renderPopout(opts = {}) {
     const passLocked = isLocked && !!dev.passcode;
     const history = passLocked ? [] : sums.filter(su => su.ckey !== th.ckey).reverse();
     const ph = passLocked ? { feeds: {}, apps: [], appState: {} } : phoneOf(pov);
-    if (!passLocked && !snoopSess && !noTrace && s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !state.memory.noPhoneContent(pov) && !ph.backlogAt && !(state.backlogBusy || {})[pov] && bgAllowed(s)) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
+    if (!(opts && opts.skipBacklog) && !passLocked && !snoopSess && !noTrace && s.fillerMode === 'ai' && Number(s.flavorChats) > 0 && !state.memory.noPhoneContent(pov) && !ph.backlogAt && !(state.backlogBusy || {})[pov] && bgAllowed(s)) generateBacklog(pov).then(b => { if (b) refreshPopout(); });
     const allRoll = passLocked ? [] : photoRoll(pov, { baseUses: batchUses(batch), neverMap: batchNever(batch), includeHidden: true, includeDeleted: true });
     const povTheme = PT.resolveThemeWith(themeHost(), pov);
     const povLayout = getHomeLayout(pov);
@@ -4160,7 +4166,7 @@ function currentLocation(opts = {}) {
     const s = S();
     const desLoc = state.des && s.integrations && s.integrations.des && s.integrations.des.location ? state.des.location : '';
     let cur = '';
-    try { const cs = mem() ? (worldSheet().sections.current || {}) : null; cur = (cs && !(opts && opts.includeHidden === false && (cs.hidden || cs.hideFromMe))) ? (cs.text || '') : ''; } catch (e) { /* ignore */ }
+    try { const mm = mem(); const cs = (mm && mm.worldSheet && mm.worldSheet.sections) ? (mm.worldSheet.sections.current || {}) : null; cur = (cs && !(opts && opts.includeHidden === false && (cs.hidden || cs.hideFromMe))) ? (cs.text || '') : ''; } catch (e) { /* ignore */ }
     return [desLoc, cur].filter(Boolean).join('\n');
 }
 function charPlaces(ids) {
@@ -5968,6 +5974,7 @@ export function resetChatTransientState({ resetScope = true, keepOtherChatUndo =
     state.appBridge = AB.resetBridgeRuntime(state.appBridge);
     PAA.resetTransientAppState(state);
     PEH.clearExtraTransient(state, mem(), validRecordsCache);
+    OB.onChatReset(epoch);
     lastInjectionRaw = []; state.promptLog = []; state.injectionBlocks = []; state.pendingAfterReply = false; state.afterReplyBusy = false; state.drainingDeferred = false;
     state.copilotAi = []; state.copilotDismissed = []; state.activeLore = [];
     state.desSig = null; state.des = null; state.groupBeat = null; state.hintQuests = []; state.inflightHintQuests = null; state.inflightSeeds = new Set();
@@ -5987,32 +5994,38 @@ export function resetChatTransientState({ resetScope = true, keepOtherChatUndo =
 }
 export async function onChatChanged() {
     const epoch = resetChatTransientState();
-    await state.memory.open();
-    if (epoch !== state.chatEpoch) return;
-    try { if (mem() && state.memory.shareFeeds(sharedFeedIds())) state.memory.save(); } catch (e) { console.warn('[Phone Sim] shared feeds', e); }
-    try { syncSettingsUi(); } catch (e) { /* ignore */ }
+    OB.onChatChanging(epoch);
     try {
-        const cid = ctx().getCurrentChatId();
-        state.store.setChat(chatKeyFor(cid), cid ? V.chatIdNow(storyNameNow()) : '');
-        await state.store.refresh();
+        await state.memory.open();
         if (epoch !== state.chatEpoch) return;
-        await registerChat();
+        try { if (mem() && state.memory.shareFeeds(sharedFeedIds())) state.memory.save(); } catch (e) { console.warn('[Phone Sim] shared feeds', e); }
+        try { syncSettingsUi(); } catch (e) { /* ignore */ }
+        try {
+            const cid = ctx().getCurrentChatId();
+            state.store.setChat(chatKeyFor(cid), cid ? V.chatIdNow(storyNameNow()) : '');
+            await state.store.refresh();
+            if (epoch !== state.chatEpoch) return;
+            await registerChat();
+            if (epoch !== state.chatEpoch) return;
+        } catch (e) { /* ignore */ }
         if (epoch !== state.chatEpoch) return;
-    } catch (e) { /* ignore */ }
-    if (epoch !== state.chatEpoch) return;
-    try { await readActiveCardTheme({ epoch, silent: true }); } catch (e) { /* fail-soft */ }
-    if (epoch !== state.chatEpoch) return;
-    syncDES();
-    try { if (mem() && !(mem().weather && mem().weather.today === storyDate())) runWeather(true, { silent: true }); } catch (e) { console.warn('[Phone Sim] weather', e); }
-    rebuildEngine();
-    if (mem()) syncRecords();
-    if (mem() && S().photos.autoScan) scanMedia().then(() => { if (epoch === state.chatEpoch) { rebuildEngine(); refreshPopout(); } }).catch(() => {});
-    state.setupPending = AIG.shouldPromptStorySetup(mem(), S(), state);
-    updateInjection({ skipBadge: true });
-    state.decorateTimer = setTimeout(() => { state.decorateTimer = null; if (epoch === state.chatEpoch) decorateAll(); }, 50);
-    if (mem() && S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach) attachBunnyTags().catch(() => {});
-    if (S().popout.open && mem()) openPopout(); else refreshPopout();
-    try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
+        try { await readActiveCardTheme({ epoch, silent: true }); } catch (e) { /* fail-soft */ }
+        if (epoch !== state.chatEpoch) return;
+        syncDES();
+        try { if (mem() && !(mem().weather && mem().weather.today === storyDate())) runWeather(true, { silent: true }); } catch (e) { console.warn('[Phone Sim] weather', e); }
+        rebuildEngine();
+        if (mem()) syncRecords();
+        if (mem() && S().photos.autoScan) scanMedia().then(() => { if (epoch === state.chatEpoch) { rebuildEngine(); refreshPopout(); } }).catch(() => {});
+        state.setupPending = AIG.shouldPromptStorySetup(mem(), S(), state);
+        updateInjection({ skipBadge: true });
+        state.decorateTimer = setTimeout(() => { state.decorateTimer = null; if (epoch === state.chatEpoch) decorateAll(); }, 50);
+        if (mem() && S().integrations.bunnymo.enabled && S().integrations.bunnymo.autoAttach) attachBunnyTags().catch(() => {});
+        if (S().popout.open && mem()) openPopout(); else refreshPopout();
+        try { api.redrawBudget && api.redrawBudget(); } catch (e) { /* */ }
+        if (epoch === state.chatEpoch) { try { OB.onChatLoaded(onboardingHost, () => api, epoch); } catch (e) { console.warn('[Phone Sim] onboarding', e); } }
+    } finally {
+        OB.onChatChangeDone(epoch);
+    }
 }
 function onRendered(mesId) {
     mesId = Number(mesId); if (!Number.isFinite(mesId) || !S().enabled) return;
@@ -11216,10 +11229,34 @@ export const {
 } = narrativeApi;
 export { NARRATIVE_FILL_FIELDS, ALL_FILL_FIELDS, personaIdNow };
 export { PERF };
+function onboardingHost() {
+    return {
+        state, mem, S, rawSettings, ctx, defaults: DEFAULTS, extraHost, validRecordsCache,
+        stripSettingsSecrets, ovSet, ovClear, setStoryStart, runWeather, todayWeather, setActivePov,
+        cardThemeInfo, activeCardTheme: () => AIG.activeCardThemeWith({ state, ctx }),
+        shouldPromptStorySetup: AIG.shouldPromptStorySetup, containsHiddenSpoiler,
+        resetChatTransientState, snapshot, saveMemory: () => state.memory.save(), saveSettings,
+        rebuildEngine, updateInjection, updateBadge, syncSettingsUi, decorateAll, refreshPopout,
+        redrawBudget: () => { if (api && api.redrawBudget) api.redrawBudget(); },
+    };
+}
+const onboardingApi = OB.createOnboardingApi(onboardingHost, () => api, { self: OB });
+export const {
+    ONBOARDING, ONBOARDING_VERSION, DEFAULT_ONBOARDING,
+    MAX_SIBLING_CANDIDATES, MAX_SIBLING_FILE_BYTES, SIBLING_PROBE_CONCURRENCY,
+    CARRY_OVER_SECTIONS, CARRY_OVER_SECTION_KEYS, FRESH_SETUP_OVERRIDE_KEYS,
+    defaultOnboardingSettings, normalizeOnboardingSettings, isSafeChatFileRef,
+    shouldPromptNewChat, sanitizeSettingsOverride,
+    registerOnboardingOpeners, getOnboardingOpeners, resetOnboardingRuntime,
+    bindOnboardingEvents, onAppReady, onChatCreated,
+    markWelcomeSeen, setOnboardingSettings, markNewChatPrompted,
+    openWelcomeWalkthrough, openNewChatSetup, onboardingStatus,
+    listSiblingChats, inspectSiblingChat, applySiblingCarryOver, applyFreshChatSetup,
+} = onboardingApi;
 AIP.registerThemeProposeProvider(PT.createThemeProposeProvider(themeHost));
 PEH.registerExtraCapabilities({ appHost, AIP });
 
-export const api = { ...extraApi, ...narrativeApi, PHONE_INTERACTIONS: PI, PHONE_APP_ACTIONS: PAA, FEED_PAGE_SIZE, PUBLIC_FEED_CAP, FORUM_FEED_CAP, JOB_STATUSES, MAIL_FOLDERS, NOTE_TINTS, CAMERA_MODES, CAMERA_FACINGS, MAX_LIVE_CALL_TURNS, MAX_UPLOAD_PHOTO_BYTES, stableItemId, paginateItems, storyClockTimestamp, sortFeedChronological, normalizePhoneNumber, registerWalletPayoutHook, getWalletPayoutHook, isContactBlocked, isBlockedEitherWay, getOwnerAppState, getHotlines, saveHotline, deleteHotline, setWeatherDay, clearWeatherDay, getWeatherModel, setWeatherCustomConditions, searchLocalWeb, onAppSchedule, uploadPhoto, getPopoutAppContext, PHONE_THEME: PT, PHONE_SHELL: PSH, THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES, APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK, LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS, resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets, buildThemePreviewDoc, inspectThemePack, createThemeProposeProvider, resolveIconImage, getThemeModel, setThemeField, patchThemeLayer, resetThemeField, resetThemeLayer, promoteChatThemeToCard, copyCardThemeToChat, exportThemePack, importThemePack, deleteActiveCardTheme, appsSheet, getHomeLayout, setHomeLayout, getDeviceState, setDeviceState, resetDeviceState, syncDeviceFx, setContactBlocked, setPopMode, placePopout: () => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; if (h && h.classList?.contains('is-open')) placePopout(h); }, togglePopout, toggleDirectorDrawer, parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex, AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { ...extraApi, ...narrativeApi, ...onboardingApi, PHONE_INTERACTIONS: PI, PHONE_APP_ACTIONS: PAA, FEED_PAGE_SIZE, PUBLIC_FEED_CAP, FORUM_FEED_CAP, JOB_STATUSES, MAIL_FOLDERS, NOTE_TINTS, CAMERA_MODES, CAMERA_FACINGS, MAX_LIVE_CALL_TURNS, MAX_UPLOAD_PHOTO_BYTES, stableItemId, paginateItems, storyClockTimestamp, sortFeedChronological, normalizePhoneNumber, registerWalletPayoutHook, getWalletPayoutHook, isContactBlocked, isBlockedEitherWay, getOwnerAppState, getHotlines, saveHotline, deleteHotline, setWeatherDay, clearWeatherDay, getWeatherModel, setWeatherCustomConditions, searchLocalWeb, onAppSchedule, uploadPhoto, getPopoutAppContext, PHONE_THEME: PT, PHONE_SHELL: PSH, THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES, APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK, LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS, resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets, buildThemePreviewDoc, inspectThemePack, createThemeProposeProvider, resolveIconImage, getThemeModel, setThemeField, patchThemeLayer, resetThemeField, resetThemeLayer, promoteChatThemeToCard, copyCardThemeToChat, exportThemePack, importThemePack, deleteActiveCardTheme, appsSheet, getHomeLayout, setHomeLayout, getDeviceState, setDeviceState, resetDeviceState, syncDeviceFx, setContactBlocked, setPopMode, placePopout: () => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; if (h && h.classList?.contains('is-open')) placePopout(h); }, togglePopout, toggleDirectorDrawer, parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex, AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {
@@ -11230,10 +11267,11 @@ jQuery(async () => {
     state.memory.librarySeed = id => (library().characters || []).find(c => c.id === id) || null;
     state.memory.autoAccept = () => !!S().autoAcceptCast;
     state.memory.onChange(() => { try { rematchMedia(); } catch (e) { /* ignore */ } });
+    const et = c.eventTypes || c.event_types;
+    const flushAppReady = OB.captureEarlyAppReady(c, et);
     await initSettingsUi(api);
     ensureWandMenu();
     updateBadge();
-    const et = c.eventTypes || c.event_types;
     c.eventSource.on(et.CHAT_CHANGED, onChatChanged);
     c.eventSource.on(et.CHARACTER_MESSAGE_RENDERED, onRendered);
     c.eventSource.on(et.USER_MESSAGE_RENDERED, onRendered);
@@ -11255,5 +11293,6 @@ jQuery(async () => {
     for (const ev of [et.IMPERSONATE_READY, et.GENERATION_ENDED]) if (ev) c.eventSource.on(ev, () => { if (state.genMode === 'impersonate') { state.genMode = 'normal'; updateInjection({ mode: 'normal' }); } });
     registerCommands();
     if (c.getCurrentChatId && c.getCurrentChatId()) onChatChanged();
+    flushAppReady(onboardingApi);
     LOG('ready');
 });
