@@ -1497,6 +1497,18 @@ function todayWeather() {
     const rawF = d.now != null ? d.now : (d.temp != null ? d.temp : d.hi);
     return { cond: d.cond || '', f: rawF != null ? Number(rawF) : null, now: d.now != null ? Number(d.now) : null, hi: d.hi != null ? Number(d.hi) : null, lo: d.lo != null ? Number(d.lo) : null };
 }
+function birthdayOn(raw, today) {
+    const b = String(raw || '').trim(); if (!b || !today) return false;
+    const mm = /^(?:\d{4}-)?(\d{1,2})[-/](\d{1,2})$/.exec(b); if (!mm) return false;
+    return `${String(+mm[1]).padStart(2, '0')}-${String(+mm[2]).padStart(2, '0')}` === today.slice(5);
+}
+/** Narrator note when a core Character whose birthday is today (story date) is in the scene. */
+function birthdayInjection(m, presentIds) {
+    const today = storyDate(); if (!m || !m.cast || !today) return '';
+    const who = (presentIds || []).map(id => m.cast[id]).filter(ch => ch && (ch.kind || 'character') === 'character' && birthdayOn(ch.birthday, today));
+    if (!who.length) return '';
+    return `[Today (${today}) is ${who.map(ch => nameOf(ch.id) || ch.name || ch.id).join(' and ')}'s birthday. Let it matter naturally in the scene: people who know may remember it (or forget), and it can color moods and plans.]`;
+}
 function weatherInjection() { const s = S(); const m = mem(); const today = storyDate(); if (!m || !s.weather || s.weather.enabled === false || s.weather.inject === false || !today || !m.weather) return ''; return WX.weatherNote(m.weather, today, s.weather.units || 'C', Math.max(0, numOr(s.weather.ahead, 3))); }
 /** Set the story's start date: mmdd 'MM-DD', time 'HH:MM', weekday, optional year. */
 export function setStoryStart({ mmdd, time, weekday, year, skipWeather = false, skipRefresh = false } = {}) {
@@ -2268,6 +2280,7 @@ export function updateInjection(opt = {}) {
     // World tier: canon, weather, dynamics/beliefs, safe secret guidance, NPCs
     add('world', 'canon', canonInjection(view));
     add('world', 'weather', weatherInjection());
+    add('world', 'birthday', birthdayInjection(m, presentIds));
     if ((s.web || {}).hint !== false) {
         const hasPov = !!(view.activePov && m.cast[view.activePov]);
         if (!((view.isImpersonate || view.strictPov) && !hasPov)) {

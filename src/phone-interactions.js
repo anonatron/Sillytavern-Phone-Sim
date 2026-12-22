@@ -2924,6 +2924,12 @@ export function buildCalendarItems(m, ownerId, {
         ...Object.keys(isPlain(ownerChar.rel) ? ownerChar.rel : {}),
         ...Object.keys(isPlain(ownerChar.num) ? ownerChar.num : {}).filter(k => ownerChar.num[k]),
     ]);
+    // Anyone who shares a network with the owner, or who lists the owner in their own relationships.
+    const ownNets = Object.keys(isPlain(ownerChar.networks) ? ownerChar.networks : {});
+    for (const [cid, ch] of Object.entries(cast)) {
+        if (!isPlain(ch) || cid === oid || !ch.birthday) continue;
+        if ((isPlain(ch.rel) && hasOwn(ch.rel, oid)) || (ownNets.length && isPlain(ch.networks) && ownNets.some(n => hasOwn(ch.networks, n)))) knownSet.add(cid);
+    }
     for (const cid of knownSet) {
         const tid = safeOwnerId(cid);
         if (!tid || tid === oid) continue;

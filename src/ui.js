@@ -301,6 +301,7 @@ export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix =
             <label>Icon emoji <input class="text_pole" data-f="emoji" value="${esc(c.emoji || '')}"></label>
             <label>Role <small>(${isEntity ? 'e.g. city transit, café' : 'barista, rival’s manager…'})</small><input class="text_pole" data-f="role" value="${esc(c.role || '')}"></label>
             ${isEntity ? '' : `<label>Hangs out at <small>(places, comma)</small><input class="text_pole" data-f="places" value="${esc(c.places || '')}" placeholder="the café on 5th, the gym"></label>`}
+            ${isEntity ? '' : `<label>Birthday <small>(MM-DD or YYYY-MM-DD; shows in their friends' calendars)</small><input class="text_pole" data-f="birthday" maxlength="24" value="${esc(c.birthday || '')}" placeholder="MM-DD"></label>`}
             <label>${isEntity ? 'Based in' : 'Lives in'} <small>(city or area, for local news)</small><input class="text_pole" data-f="area" value="${esc(c.area || '')}"></label>
           </div>
           ${isEntity

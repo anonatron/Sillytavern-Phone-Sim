@@ -108,6 +108,7 @@ Each character's **Identity & Voice** tab includes eight editable narrative fiel
 ### Cast, relationships, and continuity
 
 * **Profiles and secret identities.** Manage main characters, NPCs, entities (outlets, businesses, bots, organizations), and **Mystery** profiles for anonymous senders or alter egos (which you can even hide from yourself). Secret names stay concealed until marked revealed.
+* **Birthdays.** Characters and NPCs have a birthday field. Each birthday appears in the calendar of everyone connected to them (contacts, relationships, shared networks), and when a main Character's birthday matches the story date while they're in the scene, the narrator is told.
 * **Relationship Web.** Track each direction of a relationship with trust, warmth, tension, shared or mistaken beliefs, open threads, and an interactive visual map. Group people with networks and linked group chats.
 * **NPCs and scene privacy.** Scenes are rated public, semi-public, or private so nearby NPCs only surface where they fit.
 * **Continuity Watcher and Canon.** Periodically track story changes with a review queue and undo. Rank canon sources (story, Phone Sim, DES, lorebooks, card) to catch and resolve conflicting facts.
