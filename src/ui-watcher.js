@@ -1,20 +1,21 @@
 /** 📝 Story updates (v4.23): what the continuity watcher changed or wants to change, plus relationship history. */
 import { esc } from './engine.js';
 import { describe, watchState } from './watcher.js';
+import { estBadge, estTitle } from './ui-budget.js';
 
 const ctx = () => SillyTavern.getContext();
 
-export function watcherPanel(M, api) {
+export function watcherPanel(M, api, { open: forceOpen = false } = {}) {
     const m = M.mem; const s = api.S(); const ws = s.watcher || {}; const w = watchState(m);
     const nameOf = id => { try { return api.E().charById(id).name; } catch (e) { return ''; } }; const pend = w.pending; const flags = w.flags || []; const recent = w.log.slice(-8).reverse();
-    const open = pend.length || (w.flags || []).length ? 'open' : '';
+    const open = forceOpen || pend.length || (w.flags || []).length ? 'open' : '';
     const q = x => x.quote ? `<div class="phx-wquote">“${esc(x.quote)}”${Number.isFinite(x.mesId) ? ` <small>#${x.mesId}</small>` : ''}</div>` : '';
     const tag = x => `<span class="phx-wcert is-${esc(x.certainty || 'implied')}">${esc(x.certainty || 'implied')}</span>`;
-    return `<details class="phx-watch" ${open}><summary>📝 Story updates${pend.length ? ` <b>${pend.length} to review</b>` : ''}${flags.length ? ` <b class="phx-wflagc">⚠ ${flags.length}</b>` : ''}<small> · ${ws.mode === 'off' ? 'off' : `${ws.mode === 'ask' ? 'asks first' : 'auto with undo'}, every ${ws.every || 5} replies`}</small></summary>
+    return `<details class="phx-watch" data-dkey="watcher-panel" ${open}><summary>📝 Story updates${pend.length ? ` <b>${pend.length} to review</b>` : ''}${flags.length ? ` <b class="phx-wflagc">⚠ ${flags.length}</b>` : ''}<small> · ${ws.mode === 'off' ? 'off' : `${ws.mode === 'ask' ? 'asks first' : 'auto with undo'}, every ${ws.every || 5} replies`}</small></summary>
       <div class="phx-row phx-wctl">
         <label>Mode <select class="text_pole" data-wset="mode">${[['auto', 'Auto with undo (implied changes ask)'], ['ask', 'Ask about every change'], ['off', 'Off']].map(([v, l]) => `<option value="${v}" ${(ws.mode || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         <label>Every <input class="text_pole" type="number" min="1" max="50" data-wset="every" value="${esc(ws.every || 5)}" style="width:5em"> replies</label>
-        <button class="menu_button" data-wact="run">🔍 Check now</button>
+        <button class="menu_button" data-wact="run" title="${esc(estTitle(api, 'watcher'))}">🔍 Check now</button>${estBadge(api, 'watcher')}
       </div>
       <small>Reads new story replies and updates relationships, numbers, saved names, profile details and networks. Changes the story states or shows are applied (undo below); implied ones and anything you set by hand wait here. Swiping, editing or deleting a message undoes what it caused.</small>
       ${pend.length ? `<h4>To review</h4>${pend.map(p => `<div class="phx-witem" data-wid="${esc(p.id)}"><div>${tag(p)} ${esc(describe(M, p, nameOf))}${p.why ? ` <small>(${esc(p.why)})</small>` : ''}</div>${q(p)}
@@ -29,14 +30,14 @@ export function watcherPanel(M, api) {
 export function relHistorySection(c, M, api) {
     const h = c.relHistory || {}; const ids = Object.keys(h).filter(k => (h[k] || []).length); if (!ids.length) return '';
     const nm = id => { try { return api.E().charById(id).name || id; } catch (e) { return id; } };
-    return `<details class="phx-relhist"><summary>📜 Relationship history (${ids.length})</summary>${ids.map(id => `<div><b>${esc(c.name || c.id)} → ${esc(nm(id))}</b><ul>${h[id].slice(-8).map(x => `<li>${x.prev ? `${esc(x.prev)} → ` : ''}<b>${esc(x.type)}</b>${x.day ? ` · Day ${esc(x.day)}` : ''}${x.quote ? ` · <i>“${esc(x.quote)}”</i>` : ''}</li>`).join('')}</ul></div>`).join('')}</details>`;
+    return `<details class="phx-relhist" data-dkey="rel-history:${esc(c.id || '')}"><summary>📜 Relationship history (${ids.length})</summary>${ids.map(id => `<div><b>${esc(c.name || c.id)} → ${esc(nm(id))}</b><ul>${h[id].slice(-8).map(x => `<li>${x.prev ? `${esc(x.prev)} → ` : ''}<b>${esc(x.type)}</b>${x.day ? ` · Day ${esc(x.day)}` : ''}${x.quote ? ` · <i>“${esc(x.quote)}”</i>` : ''}</li>`).join('')}</ul></div>`).join('')}</details>`;
 }
 
 /** Returns true when it handled the click (caller redraws). */
 export async function watcherClick(t, M, api) {
     const b = t.closest('[data-wact]'); if (!b) return false;
     const act = b.dataset.wact; const id = b.closest('[data-wid]')?.dataset.wid;
-    if (act === 'run') { await api.runWatcher({}); return true; }
+    if (act === 'run') { await api.runWatcher({ manual: true }); return true; }
     if (act === 'dismissall' || act === 'clearflags') return api.watcherAction(act);
     if (act === 'edit') {
         const p = watchState(M.mem).pending.find(x => x.id === id); if (!p) return false;
@@ -53,5 +54,6 @@ export async function watcherClick(t, M, api) {
 }
 export function watcherChange(t, api) {
     const k = t.dataset.wset; if (!k) return false;
+    if (k === 'every' && String(t.value || '').trim() === '') return true;
     api.setDashboard('watcher.' + k, k === 'every' ? Math.max(1, Math.min(50, Number(t.value) || 5)) : t.value); return true;
 }

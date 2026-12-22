@@ -8,7 +8,9 @@ export const STYLE_DIALS = {
             ['first', '1st person', 'One POV character tells it.'],
             ['deep1st', 'Deep 1st (rotating)', 'First person; the POV moves at natural beats to the core character with the most at stake.'],
             ['second', '2nd person', '“You” is your character.'],
-            ['third', '3rd person', 'A free camera.'],
+            ['thirdLimited', '3rd limited', 'Close third person anchored to one POV character.'],
+            ['deep3rd', '3rd limited (rotating)', 'Close third person; the POV moves at natural beats to the core character with the most at stake.'],
+            ['third', '3rd person', 'Third person without head-hopping within a beat.'],
             ['group', 'Group (turn-based)', 'Each reply is one character’s turn.'],
         ],
     },
@@ -38,7 +40,7 @@ export const STYLE_DIALS = {
         ],
     },
 };
-export const STYLE_DEFAULTS = { perspective: 'second', plot: 'novel', narrator: 'limited', world: 'concentrated' };
+export const STYLE_DEFAULTS = { perspective: 'second', plot: 'novel', narrator: 'limited', world: 'concentrated', strictPov: false };
 
 export const POV_MARK_RE = /<pov>\s*([^<\n]{1,60}?)\s*<\/pov>/gi;
 export const NOTES_RE = /<filter\s*=?\s*["']?notes["']?\s*>([\s\S]*?)<\/filter>|<filter\s*=?\s*["']?notes["']?\s*\/>/gi;
@@ -49,7 +51,9 @@ const GUIDE = {
         first: 'Write in first person as the POV character: only what they perceive, know and believe.',
         deep1st: 'Write in deep first person. Switch POV only at a natural beat (a scene break or a shift in tension), to the core character with the most at stake right now, and never mid-moment. Begin each POV section with a marker line <pov>Name</pov>. The new POV knows only what that character knows.',
         second: 'Write in second person: “you” is {{user}}’s character. Never write {{user}}’s dialogue, thoughts or decisions.',
-        third: 'Write in third person.',
+        thirdLimited: 'Write in close third person limited, anchored strictly to the active POV character: only what they perceive, know and believe. Show everyone else solely from the outside through action, tone and expression.',
+        deep3rd: 'Write in close third person limited (rotating). Switch POV only at a natural beat (a scene break or a clear shift in tension), to the core character with the most at stake, and never mid-paragraph or mid-moment. Begin each POV section with a marker line <pov>Name</pov>. The new POV knows only what that character knows.',
+        third: 'Write in third person. Stay in one viewpoint per scene beat; never head-hop between characters’ private thoughts inside the same moment, and keep each character acting only on what they know.',
         group: 'Turn-based: this reply is one character’s turn. Write only that character’s words and actions; never speak or act for anyone else.',
     },
     plot: {
@@ -72,29 +76,47 @@ const GUIDE = {
 const PSYCHOLOGY = 'Every character has an inner world and an outer persona. No one can read another’s thoughts, motives or knowledge; they only see behaviour and draw their own, possibly wrong, conclusions. Core beliefs change slowly, after repeated experience.';
 
 export const styleOf = s => Object.assign({}, STYLE_DEFAULTS, (s && s.style) || {});
-export const psychologyOn = st => st.plot === 'epic' || st.narrator === 'unreliable' || st.world === 'immersive';
+export const psychologyOn = (st, s = null) => {
+    const ov = s && s.web ? s.web.psychology : undefined;
+    if (ov === 'on' || ov === true) return true;
+    if (ov === 'off' || ov === false) return false;
+    return st.plot === 'epic' || st.narrator === 'unreliable' || st.narrator === 'limited' || st.world === 'immersive';
+};
 
 /** The narrator guidance for these dials (one short block). */
-export function styleGuidance(st) {
+export function styleGuidance(st, s = null) {
     const lines = ['perspective', 'plot', 'narrator', 'world'].map(k => (GUIDE[k] || {})[st[k]]).filter(Boolean);
-    if (psychologyOn(st)) lines.push(PSYCHOLOGY);
+    if (st.strictPov) lines.push('Strict POV: never switch viewpoint, never state another character’s unvoiced thoughts, motives or hidden knowledge, and never depict events the active POV cannot perceive or recall.');
+    if (psychologyOn(st, s)) lines.push(PSYCHOLOGY);
     return lines;
 }
 
 /** Light / balanced / max: how much context and how many calls this style is worth. */
 export function styleTier(st) {
-    const score = ({ deep1st: 2, first: 1, second: 0, third: 0, group: 0 })[st.perspective]
-        + ({ epic: 2, novel: 1, roleplay: 0, nonprose: -2 })[st.plot]
-        + ({ unreliable: 1, omniscient: 0, limited: 0 })[st.narrator]
-        + ({ immersive: 2, concentrated: 1, whimsical: 0 })[st.world];
+    const score = (({ deep1st: 2, deep3rd: 2, first: 1, thirdLimited: 1, second: 0, third: 0, group: 0 })[st.perspective] || 0)
+        + (({ epic: 2, novel: 1, roleplay: 0, nonprose: -2 })[st.plot] || 0)
+        + (({ unreliable: 1, omniscient: 0, limited: 0 })[st.narrator] || 0)
+        + (({ immersive: 2, concentrated: 1, whimsical: 0 })[st.world] || 0);
     return score <= 1 ? 'light' : score >= 5 ? 'max' : 'balanced';
 }
-export const TIER_LABEL = { light: 'Light (0-1 extra AI calls per reply)', balanced: 'Balanced (about 1 extra call per reply)', max: 'Max (2-4 extra calls per reply, bigger context)' };
+export const TIER_LABEL = {
+    light: 'Light (0-1 extra AI calls per reply)',
+    balanced: 'Balanced (about 1 extra call per reply)',
+    max: 'Rich / Max (2-4 extra calls per reply, bigger context)',
+};
 
-const TIER_SET = {
+/** Single source of truth for context/cadence tier values shared by style recommendations and Cost Center presets. */
+export const TIER_SET = {
     light: { 'narrator.recapLines': 6, 'narrator.groupBeatEvery': 15, 'story.queueBudget': 3, 'ai.contextMessages': 4, 'ai.maxTokens': 1000, 'ai.expansion': 'faithful', 'events.perTurn': 1, 'outreach.perTurn': 1, 'rules.perTurn': 1 },
     balanced: { 'narrator.recapLines': 12, 'narrator.groupBeatEvery': 10, 'story.queueBudget': 6, 'ai.contextMessages': 8, 'ai.maxTokens': 1600, 'ai.expansion': 'light', 'events.perTurn': 1, 'outreach.perTurn': 1, 'rules.perTurn': 1 },
-    max: { 'narrator.recapLines': 24, 'narrator.groupBeatEvery': 6, 'story.queueBudget': 12, 'ai.contextMessages': 20, 'ai.maxTokens': 3000, 'ai.expansion': 'rich', 'events.perTurn': 2, 'outreach.perTurn': 2, 'rules.perTurn': 2 },
+    max: { 'narrator.recapLines': 20, 'narrator.groupBeatEvery': 6, 'story.queueBudget': 10, 'ai.contextMessages': 14, 'ai.maxTokens': 2400, 'ai.expansion': 'rich', 'events.perTurn': 2, 'outreach.perTurn': 2, 'rules.perTurn': 2 },
+};
+
+/** Cost Center context presets derived directly from TIER_SET (`rich` maps to the `max` style tier). */
+export const CONTEXT_PRESETS = {
+    light: { label: 'Light', tier: 'light', about: 'Small prompts, few background calls', set: Object.assign({}, TIER_SET.light, { 'copilot.ai': false, 'images.enabled': false }) },
+    balanced: { label: 'Balanced', tier: 'balanced', about: 'The defaults', set: Object.assign({}, TIER_SET.balanced) },
+    rich: { label: 'Rich', tier: 'max', about: 'More memory and more life on the phones (matches Max style tier)', set: Object.assign({}, TIER_SET.max) },
 };
 /** Settings this style recommends (path → value). You see them before they are applied. */
 export function styleRecommended(st) {

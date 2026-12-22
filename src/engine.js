@@ -10,7 +10,46 @@
  * Nothing in here touches SillyTavern: history comes in through ctx, so it can come from the memory file.
  */
 import { PHONE_CSS_FN } from './phone-css.js';
-import { iframeMain } from './phone-runtime.js';
+import { iframeMain, phxAppShim } from './phone-runtime.js';
+import { contrastInk, parseColor } from './ui-helpers.js';
+import { worldDesignCss, GOOGLE_FONTS_LINK, isExternalFontsEnabled } from './world-design.js';
+import { parseCallbackToken, findCallbackTokens, formatCallbackToken } from './callback-dsl.js';
+import {
+    resolveTheme, resolveIconImage, sanitizeCustomCss, MAX_STACKED_CUSTOM_CSS_BYTES,
+    appLabel as resolveAppLabel, appTerm, formatThemeDate, formatThemeTime, weekdayLabel,
+} from './phone-theme.js';
+import {
+    defaultBatteryFor, normalizeDeviceState, deviceFxTokens, resolveHomeLayout,
+    renderAppIconHtml, renderStatusBar, renderHomeScreen, buildNotifications,
+    renderNotificationCenter, renderLockScreen, renderLockScreenAlerts, buildSearchIndex, renderSearchScreen,
+    renderSettingsApp,
+} from './phone-shell.js';
+import {
+    PUBLIC_FEED_CAP, FORUM_FEED_CAP, hasOwn, isPlain, isBadKey, safeCopy, messageReactionKey,
+} from './phone-interactions.js';
+import { parseTimeMin } from './events.js';
+import {
+    safeImgSrc, safeDisplayUrl, safeJsonAttr, finiteNum, emojiBankFor,
+    isHiddenPerson, isSecretNetwork, isVisibleNetMembership, isValidFeedRaw, isHiddenItem, isVisibleClue,
+    parseInlineMessage, renderInlineMessageBody, renderMessagePreview, renderCallbackCard, renderShareSheet,
+    renderChatScreen, renderChatsListAndConvos, renderContactsScreens,
+    renderPhoneApp, renderCallScreen, renderMailApp,
+} from './phone-apps-comms.js';
+import {
+    renderNewsApp, renderSocialApp, renderForumApp, renderJobsApp, renderBrowserApp,
+} from './phone-apps-feeds.js';
+import {
+    renderWorkApp, renderNotesApp, renderCalendarApp, renderWeatherApp,
+    renderGalleryApp, renderCameraApp,
+} from './phone-apps-life.js';
+import {
+    renderWalletApp, renderMapsApp, renderVoiceMemosApp, renderMusicApp, renderClockApp,
+    renderSnoopLockedGate, renderSnoopBanner, renderSnoopDeviceGate, renderDiscoverySheet,
+    renderSnoopLogSection, renderAlertsOverlay, renderCluesScreen,
+} from './phone-apps-extra.js';
+
+export const CUSTOM_APP_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none';";
+export const CUSTOM_APP_CSP_FONTS = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; img-src data: blob:; font-src data: https://fonts.gstatic.com; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none';";
 
 // Image layout inside SillyTavern's user/images/ (v4.26; one folder level: ST's image API can't make deeper folders,
 // so the rest of the hierarchy is in the file name, separated by "__", owner first):
@@ -58,6 +97,9 @@ export const TAG_ALIASES = {
 
 /* ---------------- B – helpers (pure) ---------------- */
 export const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+export const safeColor = (c, dflt = '#4aa3ff') => { const s = String(c == null ? '' : c).trim(); return /^(#[0-9a-f]{3,8}|(?:rgba?|hsla?)\(\s*[\d.]+%?(?:\s*[,/]\s*|\s+)[\d.]+%?(?:\s*[,/]\s*|\s+)[\d.]+%?(?:\s*[,/]\s*[\d.]+%?)?\s*\)|[a-z]{3,20})$/i.test(s) ? s : dflt; };
+export const cssUrl = u => { const s = String(u == null ? '' : u).trim(); if (!s || /^(?:javascript|vbscript):/i.test(s)) return ''; return s.replace(/[\r\n\f\0]/g, '').replace(/(['"\\()])/g, '\\$1'); };
+const jsJson = v => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 export const norm = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]+/g, '');
 /** An app item whose text carries a photo tag ("… [SOCIAL:beach-selfie]"): move the photo into its img field. */
 const PHOTO_TAG_RE = /\s*\[(?:SOCIAL|PHOTO|IMG|IMAGE)\s*:\s*([^\]]+)\]\s*/gi;
@@ -87,6 +129,7 @@ const pick = (arr, rnd) => arr[Math.floor((rnd ? rnd() : Math.random()) * arr.le
 const shuffled = (arr, rnd) => arr.map(v => [rnd(), v]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
 export const sanitizeRawText = raw => String(raw || '').replace(/<font[^>]*>/gi, '').replace(/<\/font>/gi, '').replace(/<br\s*\/?>/gi, '\n').trim();
 export const HEADER_RE = /\[\[\s*PHONE\s*:([^\]]+)\]\]|\[phone:([^\]]+)\]/i;
+export const IMG_BLOCKED = '__PHX_BLOCKED__';
 const fill = (tpl, id, owner) => String(tpl).replace(/\{id\}/g, id).replace(/\{owner\}/g, owner || 'shared');
 const DEFAULT_PALETTE = { leftBg: 'rgba(49,187,255,.4)', leftBorder: '#7ce7ff', leftText: '#fafdff', rightBg: 'rgba(240,112,210,.4)', rightBorder: '#ff9ff5', rightText: '#fff5ff' };
 
@@ -98,28 +141,253 @@ export function createEngine(story, opts = {}) {
     const BASE = opts.baseImgPath || 'user/images/';
     const absUrl = u => { try { return u ? new URL(u, (typeof location !== 'undefined' && location.href) || 'http://localhost/').href : ''; } catch (e) { return u || ''; } };
     const REDIRECT = opts.redirect || (p => p); // pictures moved by Reorganize keep working under their old paths
-    const imgUrl = p0 => { const p = p0 ? REDIRECT(p0) : p0; return !p ? '' : /^(https?:|data:|blob:|\/)/i.test(p) ? p : BASE + p; };
+    const imgUrl = p0 => {
+        const p = p0 ? String(REDIRECT(p0)).trim() : '';
+        const clean = safeImgSrc(p);
+        if (!clean) return '';
+        if (/^(?:data:|https?:|blob:|\/(?!\/))/i.test(clean)) return clean;
+        return safeImgSrc(BASE + clean);
+    };
     // generated pictures (Phase 5): photo id (lowercase) -> image path/url; wins over the Social_Images folder
-    const IMAGES = opts.images || {};
-    // a photo: generated picture > PhoneSim_<owner>/photo__<id> > PhoneSim_shared/photo__<id>
-    const photoUrls = (id, owner) => { const k = String(id || '').trim().toLowerCase(); const g = IMAGES[k]; if (g) return [imgUrl(g)]; if (/[/.]/.test(k)) return [imgUrl(id)]; const st = FIND(owner || 'shared', ['photo', k], toks()); if (st) return [st]; return [...new Set([owner ? imgUrl(fill(PATH.social, k, owner)) : null, imgUrl(fill(PATH.socialShared || PATH.social, k, 'shared'))].filter(Boolean))]; };
-    const photoUrl = (id, owner) => photoUrls(id, owner)[0];
-    const ST_AVATAR = opts.stAvatar || (() => '');
+    const IMAGES = Object.assign(Object.create(null), opts.images || {});
+    const buildNeverMap = src => {
+        const map = Object.create(null);
+        if (!src || typeof src !== 'object') return map;
+        for (const [k, v] of Object.entries(src)) {
+            if (Array.isArray(v)) map[String(k).trim().toLowerCase()] = v;
+        }
+        return map;
+    };
+    let CUR_NEVER = null, CUR_SNOOP_VIEWER = '';
+    const activeNeverMap = () => CUR_NEVER || buildNeverMap(story.photoNever);
+    const isNeverFor = (id, viewer) => {
+        if (!id || (typeof id !== 'string' && !(typeof id === 'number' && Number.isFinite(id)))) return false;
+        if (!viewer && !CUR_SNOOP_VIEWER) return false;
+        const nv = activeNeverMap()[String(id).trim().toLowerCase()];
+        if (!Array.isArray(nv)) return false;
+        return !!(viewer && nv.includes(viewer)) || !!(CUR_SNOOP_VIEWER && nv.includes(CUR_SNOOP_VIEWER));
+    };
+    const isNeverForAny = (id, members, neverMap = activeNeverMap()) => {
+        if (!id || (typeof id !== 'string' && !(typeof id === 'number' && Number.isFinite(id)))) return false;
+        const hasMems = Array.isArray(members) && members.length > 0;
+        if (!hasMems && !CUR_SNOOP_VIEWER) return false;
+        const nv = neverMap[String(id).trim().toLowerCase()];
+        if (!Array.isArray(nv)) return false;
+        if (CUR_SNOOP_VIEWER && nv.includes(CUR_SNOOP_VIEWER)) return true;
+        return hasMems && nv.some(mid => members.includes(mid));
+    };
+    const scrubCallbackTokens = (input, members, neverMap, depth = 0) => {
+        if (typeof input !== 'string' || depth > 6 || !/\[callback/i.test(input)) return input;
+        let out = input;
+        const hits = findCallbackTokens(out);
+        for (let i = hits.length - 1; i >= 0; i--) {
+            const tok = hits[i];
+            if (!tok) continue;
+            if (tok.id && isNeverForAny(tok.id, members, neverMap)) {
+                let end = tok.end;
+                if (end < out.length && (out[end] === '"' || out[end] === '\u201C')) {
+                    const full = parseCallbackToken(out.slice(tok.start), { allowQuotePrefix: false });
+                    if (full && full.end > 0) end = tok.start + full.end;
+                }
+                out = out.slice(0, tok.start) + '📷 (photo moment)' + out.slice(end);
+                continue;
+            }
+            const closeIdx = out.indexOf(']', tok.start);
+            const headEnd = closeIdx >= tok.start ? closeIdx + 1 : tok.end;
+            if (headEnd < tok.end) {
+                const tail = out.slice(headEnd, tok.end);
+                if (/\[callback/i.test(tail)) {
+                    const cleanTail = scrubCallbackTokens(tail, members, neverMap, depth + 1);
+                    if (tail.includes('\\')) {
+                        const cCap = scrubCallbackTokens(tok.caption, members, neverMap, depth + 1);
+                        const cTop = scrubCallbackTokens(tok.top, members, neverMap, depth + 1);
+                        const cBot = scrubCallbackTokens(tok.bottom, members, neverMap, depth + 1);
+                        if (cCap !== tok.caption || cTop !== tok.top || cBot !== tok.bottom) {
+                            const rebuilt = formatCallbackToken({ id: tok.id, stamp: tok.stamp, caption: cCap, top: cTop, bottom: cBot });
+                            if (rebuilt) { out = out.slice(0, tok.start) + rebuilt + out.slice(tok.end); continue; }
+                        }
+                    }
+                    if (cleanTail !== tail) {
+                        out = out.slice(0, headEnd) + cleanTail + out.slice(tok.end);
+                    }
+                }
+            }
+        }
+        return out;
+    };
+    const scrubNeverText = (str, members, neverMap = activeNeverMap()) => {
+        if (typeof str !== 'string' || !str.includes('[')) return str;
+        if (!neverMap || !Object.keys(neverMap).length) return str;
+        // Strip blocked callbacks (including nested captions) before parseInlineMessage so inner `]` cannot break `[QUOTE:...]`.
+        let out = scrubCallbackTokens(str, members, neverMap, 0);
+        const trimmed = out.trim();
+        const parsed = parseInlineMessage(trimmed);
+        if (parsed.kind === 'share' && isNeverForAny(parsed.share.img, members, neverMap)) {
+            const qm = /^(\[QUOTE:[^|\]]*\|[^\]]*\]\s*)/i.exec(trimmed);
+            const pre = qm ? qm[1] : '';
+            const sm = /^\[SHARE:([^\]]*)\]$/i.exec(trimmed.slice(pre.length));
+            if (sm) {
+                const ps = sm[1].split('|');
+                ps[4] = '';
+                out = `${pre}[SHARE:${ps.join('|')}]`;
+            }
+        } else if (parsed.kind === 'social' && isNeverForAny(parsed.trigger, members, neverMap)) {
+            out = parsed.quote ? `[QUOTE:${parsed.quote.who}|${parsed.quote.text}] 📷 (photo moment)` : '📷 (photo moment)';
+        } else if (parsed.kind === 'callback' && parsed.callback && parsed.callback.id && isNeverForAny(parsed.callback.id, members, neverMap)) {
+            out = parsed.quote ? `[QUOTE:${parsed.quote.who}|${parsed.quote.text}] 📷 (photo moment)` : '📷 (photo moment)';
+        }
+        return out;
+    };
+    const scrubCallbackObj = (cb, members, neverMap = activeNeverMap()) => {
+        if (!cb || typeof cb !== 'object' || cb.blocked) return cb;
+        if (!neverMap || !Object.keys(neverMap).length) return cb;
+        let changed = false;
+        const next = Object.assign({}, cb);
+        for (const k of ['caption', 'top', 'bottom', 'stamp']) {
+            if (typeof next[k] === 'string' && next[k].includes('[')) {
+                const sc = scrubNeverText(next[k], members, neverMap);
+                if (sc !== next[k]) { next[k] = sc; changed = true; }
+            }
+        }
+        return changed ? next : cb;
+    };
+    const CAN_SEE = opts.canSee || (() => true);
+    const HAS_SPOILER = typeof opts.hasSpoiler === 'function' ? opts.hasSpoiler : (() => false);
+    const RESOLVE_ICON = typeof opts.resolveIcon === 'function'
+        ? opts.resolveIcon
+        : ((ref, viewer) => resolveIconImage(ref, { viewer, pictureVisible: CAN_SEE, baseImgPath: BASE, hasSpoiler: HAS_SPOILER }));
     // image store lookup (per-chat folder > story folder > shared), with the conditions active while rendering
     const FIND = opts.find || (() => '');
-    let CUR_TOKENS = [], CUR_APP = '', CUR_SKIN = '';
+    let CUR_TOKENS = [], CUR_APP = '', CUR_APP_ID = '', CUR_SKIN = '', CUR_ACCENT = '', CUR_VARIANT = '', CUR_THEME = null, CUR_RES_THEME = null, CUR_APP_LABEL = null, CUR_CKEY = '', CUR_MEMBERS = [], CUR_REACTS = null, CUR_INTERACTIVE = false, CUR_CB_BADGE = true, CUR_TH_EMOJI_BANK = '', CUR_TH_SEED = '', LAST_THEME = null, CUR_VIEWER = null;
+    const iconUrlOf = (app, viewer = CUR_VIEWER) => (app && app.iconImage) ? RESOLVE_ICON(app.iconImage, viewer) : '';
+    const CLASSIC_APP_SURFACES = {
+        news: ['#fffdf8', '#f6f3ec', '#16130f'],
+        feed: ['#fffdf8', '#f6f3ec', '#16130f'],
+        mail: ['#ffffff', '#f6f8fc', '#202124'],
+        browser: ['#ffffff', '#f1f3f4', '#202124'],
+        notes: ['#fffdf4', '#fffbea', '#3b2f00'],
+        board: ['#131f36', '#0c1424', '#f3f4f6'],
+        login: ['#12294a', '#0b1f3a', '#f3f4f6'],
+        forum: ['#181c1f', '#0e1113', '#e8ecef'],
+        settings: ['#1c1c1e', '#000000', '#f3f4f6'],
+    };
+    const cLin = v => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+    const cLum = c => 0.2126 * cLin(c.r) + 0.7152 * cLin(c.g) + 0.0722 * cLin(c.b);
+    const cRatio = (a, b) => { const l1 = cLum(a), l2 = cLum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+    const cMix = (a, b, t) => ({ r: a.r * t + b.r * (1 - t), g: a.g * t + b.g * (1 - t), b: a.b * t + b.b * (1 - t), a: 1 });
+    const cComp = (c, bg) => (c.a < 1 ? cMix(c, bg, c.a) : c);
+    const toHex = c => '#' + [c.r, c.g, c.b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+    const readableAccent = (col, bgCols, fgCol) => {
+        const base = parseColor(col);
+        const bg0 = parseColor(bgCols[1] || bgCols[0] || '#0f1115') || { r: 15, g: 17, b: 21, a: 1 };
+        const bgs = bgCols.map(x => parseColor(x)).filter(Boolean).map(x => cComp(x, bg0));
+        if (!base || !bgs.length) return col;
+        const minCr = rgb => Math.min(...bgs.map(b => cRatio(cComp(rgb, b), b)));
+        if (minCr(base) >= 4.5) return col;
+        const white = { r: 255, g: 255, b: 255, a: 1 }, black = { r: 0, g: 0, b: 0, a: 1 };
+        const fg = parseColor(fgCol);
+        const target = (fg && minCr(fg) >= 4.5) ? cComp(fg, bg0) : (minCr(white) >= minCr(black) ? white : black);
+        const solid = cComp(base, bg0);
+        for (let k = 1; k <= 20; k++) {
+            const cand = cMix(target, solid, k / 20);
+            if (minCr(cand) >= 4.5) return toHex(cand);
+        }
+        return toHex(target);
+    };
+    const accentStyle = (col, dflt = '#4aa3ff', appType = '', resTheme = CUR_RES_THEME) => {
+        const c = safeColor(col, dflt);
+        const pal = (resTheme && resTheme.theme && resTheme.theme.palette) || null;
+        const classic = Object.prototype.hasOwnProperty.call(CLASSIC_APP_SURFACES, appType) ? CLASSIC_APP_SURFACES[appType] : ['#1a1d24', '#0f1115', '#f3f4f6'];
+        const bgCols = (resTheme && resTheme.surfaceOverridden && pal) ? [pal.card || pal.surface || pal.bg, pal.bg || '#0f1115'] : [classic[0], classic[1]];
+        const fgCol = (resTheme && resTheme.surfaceOverridden && pal && pal.fg) ? pal.fg : classic[2];
+        const backdrop = bgCols[1] || '#0f1115';
+        let ink = contrastInk(c, { light: '#ffffff', dark: '#111827', backdrop });
+        const cp = parseColor(c), bp = parseColor(backdrop) || { r: 15, g: 17, b: 21, a: 1 };
+        if (cp) {
+            const solid = cComp(cp, bp);
+            const ip = parseColor(ink);
+            if (ip && cRatio(solid, ip) < 4.5) ink = contrastInk(toHex(solid), { light: '#ffffff', dark: '#000000' });
+        }
+        const txt = readableAccent(c, bgCols, fgCol);
+        return `--qa-accent:${c};--qa-accent-ink:${ink};--qa-accent-text:${txt}`;
+    };
+    const appAccentColor = (app, dflt, resTheme = CUR_RES_THEME) => {
+        const sources = (resTheme && resTheme.sources && typeof resTheme.sources === 'object') ? resTheme.sources : null;
+        const palAcc = resTheme && resTheme.theme && resTheme.theme.palette && resTheme.theme.palette.accent;
+        const skKey = (app && app.id) ? `appSkins.${app.id}.color` : '';
+        const skinSrc = (sources && skKey && Object.prototype.hasOwnProperty.call(sources, skKey)) ? sources[skKey] : 'default';
+        const palSrc = (sources && Object.prototype.hasOwnProperty.call(sources, 'palette.accent')) ? sources['palette.accent'] : 'default';
+        const hasExplicitSkin = skinSrc !== 'default' && skinSrc !== 'pack';
+        if (palAcc && !hasExplicitSkin && palSrc !== 'default' && (skinSrc === 'default' || palSrc !== 'pack')) {
+            return safeColor(palAcc, dflt);
+        }
+        return safeColor(app && app.color, dflt);
+    };
+    const themeFor = (ownerId = '', explicit = null) => {
+        if (explicit && typeof explicit === 'object' && explicit.theme && typeof explicit.cssText === 'string') return explicit;
+        if (typeof opts.resolveTheme === 'function') return opts.resolveTheme(ownerId || '');
+        const oid = String(ownerId || '').trim();
+        const phoneLayer = (oid && story.phoneThemes && typeof story.phoneThemes === 'object' && Object.prototype.hasOwnProperty.call(story.phoneThemes, oid)) ? story.phoneThemes[oid] : null;
+        if (!phoneLayer && story.theme && story.theme.theme && typeof story.theme.cssText === 'string') return story.theme;
+        return resolveTheme({
+            global: story.globalTheme || null,
+            card: story.cardTheme || null,
+            chat: story.phoneTheme || null,
+            phone: phoneLayer,
+            worldDesign: story.worldDesign || null,
+            appSkins: story.appSkins || null,
+            phoneLook: story.look || null,
+            baseApps: (Array.isArray(story.apps) ? story.apps : []).filter(a => isPlain(a) && !a.disabled),
+        });
+    };
     const toks = () => CUR_APP ? [...CUR_TOKENS, ...CUR_APP.split(' ')] : CUR_TOKENS;
+    // a photo: generated picture > PhoneSim_<owner>/photo__<id> > PhoneSim_shared/photo__<id> (fail-closed on IMG_BLOCKED)
+    const photoUrls = (id, owner, viewer = CUR_VIEWER) => {
+        const k = String(id || '').trim().toLowerCase(); if (!k || isNeverFor(k, viewer)) return [];
+        const g = IMAGES[k];
+        if (g) { if (!CAN_SEE(g, viewer) || !CAN_SEE(k, viewer)) return []; const u = imgUrl(g); return u ? [u] : []; }
+        if (/[/.]/.test(k)) { if (!CAN_SEE(id, viewer)) return []; const u = imgUrl(id); return u ? [u] : []; }
+        const st = FIND(owner || 'shared', ['photo', k], toks(), viewer);
+        if (st === IMG_BLOCKED) return [];
+        if (st) { const su = safeImgSrc(st); return su ? [su] : []; }
+        const fbs = [owner ? fill(PATH.social, k, owner) : null, fill(PATH.socialShared || PATH.social, k, 'shared')].filter(p => p && CAN_SEE(p, viewer)).map(imgUrl).filter(Boolean);
+        return [...new Set(fbs)];
+    };
+    const photoUrl = (id, owner, viewer = CUR_VIEWER) => photoUrls(id, owner, viewer)[0] || '';
+    const callbackUrls = (id, owner, viewer = CUR_VIEWER) => {
+        const k = String(id || '').trim().toLowerCase();
+        if (!k || isBadKey(k) || isNeverFor(k, viewer)) return [];
+        const g = IMAGES[k];
+        if (g) { if (!CAN_SEE(g, viewer) || !CAN_SEE(k, viewer)) return []; const u = imgUrl(g); return u ? [u] : []; }
+        if (/[/.]/.test(k)) { if (!CAN_SEE(id, viewer)) return []; const u = imgUrl(id); return u ? [u] : []; }
+        const st = FIND(owner || 'shared', ['photo', k], toks(), viewer);
+        if (st === IMG_BLOCKED) return [];
+        if (st) { const su = safeImgSrc(st); return su ? [su] : []; }
+        const ms = FIND('shared', ['meme', k], toks(), viewer);
+        if (ms === IMG_BLOCKED) return [];
+        if (ms) { const mu = safeImgSrc(ms); return mu ? [mu] : []; }
+        if (!CAN_SEE(k, viewer)) return [];
+        const fbs = [owner ? fill(PATH.social, k, owner) : null, fill(PATH.socialShared || PATH.social, k, 'shared')].filter(p => p && CAN_SEE(p, viewer)).map(imgUrl).filter(Boolean);
+        return [...new Set(fbs)];
+    };
+    const ST_AVATAR = opts.stAvatar || (() => '');
     const ST_BG = opts.stBackground || '';
-    const TAG_ALIASES_ALL = Object.assign({}, TAG_ALIASES, story.tagAliases || {}); // a library can add its own, e.g. { FEATHER: 'MYFX' }
-    const TXTT = Object.assign({ typingMs: 180000, messageMs: 180000, interMs: 30000 }, story.txtt || {});
-    const EMOJI_BANK = story.emojiBank || {};
-    const EMOJI_TRIGGERS = Object.assign({}, story.emojiTriggers || {});
+    const TAG_ALIASES_ALL = Object.assign(Object.create(null), TAG_ALIASES, story.tagAliases || {}); // a library can add its own, e.g. { FEATHER: 'MYFX' }
+    const cleanTxMs = (v, dflt) => { const n = finiteNum(v); return n != null ? Math.round(clamp(n, 0, 600000)) : dflt; };
+    const rawTxtt = isPlain(story.txtt) ? story.txtt : {};
+    const TXTT = {
+        typingMs: cleanTxMs(rawTxtt.typingMs, 1800),
+        messageMs: cleanTxMs(rawTxtt.messageMs, 60000),
+        interMs: cleanTxMs(rawTxtt.interMs, 2200),
+    };
+    const EMOJI_BANK = Object.assign(Object.create(null), story.emojiBank || {});
+    const EMOJI_TRIGGERS = Object.assign(Object.create(null), story.emojiTriggers || {});
     Object.keys(EMOJI_BANK).forEach(k => { if (!EMOJI_TRIGGERS[k]) EMOJI_TRIGGERS[k] = k; });
-    const REACTIONS = story.reactions || {};
-    const MEME_ALIASES = story.memeAliases || {};
-    const OVERLAY_FILES = story.overlayFiles || {};
-    const APPS = (story.apps || []).filter(a => !a.disabled);
-    const APP_SHORTCUTS = Object.assign({ NEWS: 'news', SEARCH: 'browser', WORK: 'work', NOTE: 'notes', POST: 'social', JOBS: 'jobs', GUILD: 'jobs' }, story.appShortcuts || {});
+    const REACTIONS = Object.assign(Object.create(null), story.reactions || {});
+    const MEME_ALIASES = Object.assign(Object.create(null), story.memeAliases || {});
+    const OVERLAY_FILES = Object.assign(Object.create(null), story.overlayFiles || {});
+    const APPS = (Array.isArray(story.apps) ? story.apps : []).filter(a => isPlain(a) && !a.disabled);
+    const APP_SHORTCUTS = Object.assign(Object.create(null), { NEWS: 'news', SEARCH: 'browser', WORK: 'work', NOTE: 'notes', POST: 'social', JOBS: 'jobs', GUILD: 'jobs' }, isPlain(story.appShortcuts) ? story.appShortcuts : {});
     const FLAVOR = story.flavor || {};
     const FLAVOR_PAIRS = story.flavorPairs || {};
     const SYSTEM_IDS = new Set(story.systemIds || ['notification']);
@@ -128,16 +396,47 @@ export function createEngine(story, opts = {}) {
     const timeOfDayFromHour = h => (h >= DAY_START_HOUR && h < NIGHT_START_HOUR) ? 'DAY' : 'NIGHT';
 
     /* ---------------- C – character lookup + chat resolver ---------------- */
-    const CHARACTERS = (story.characters || []).map(c => Object.assign({ aliases: [], rel: {}, nick: {}, overlays: [] }, JSON.parse(JSON.stringify(c))));
-    const CHAR_BY_KEY = {}, ALIAS = {};
-    CHARACTERS.forEach(c => { c.id = slug(c.id) || slug(c.name); if (!c.name) c.name = c.id.charAt(0).toUpperCase() + c.id.slice(1); if (!c.handle) c.handle = c.name; c.key = c.id.toUpperCase(); c.palette = Object.assign({}, DEFAULT_PALETTE, c.colors || {}); CHAR_BY_KEY[c.key] = c; });
-    const addAlias = (a, c) => { const n = norm(a); if (n && !ALIAS[n]) ALIAS[n] = c.key; };
-    CHARACTERS.forEach(c => [c.id, c.name, c.handle, ...(c.aliases || []), ...((c.secret && Array.isArray(c.secret.names)) ? c.secret.names : [])].forEach(a => addAlias(a, c))); // secret names resolve but are never listed
-    CHARACTERS.forEach(c => String(c.name || '').split(/\s+/).forEach(w => { if (w.length >= 4) addAlias(w, c); }));
-    Object.entries(story.renamedIds || {}).forEach(([o, n]) => { const c = CHARACTERS.find(x => x.id === n); if (c) addAlias(o, c); }); // old ids (v4.30.1): only old records use them, real names win
+    const CHARACTERS = (Array.isArray(story.characters) ? story.characters : []).filter(isPlain).map(c => Object.assign({ aliases: [], rel: {}, nick: {}, overlays: [] }, safeCopy(JSON.parse(JSON.stringify(c)))));
+    const CHAR_BY_KEY = Object.create(null), ALIAS = Object.create(null), PUB_ALIAS = Object.create(null);
+    const secNames = c => { const s = c && c.secret; if (!s) return []; return (Array.isArray(s.names) ? s.names : String(s.names || '').split(',')).map(x => String(x).trim()).filter(Boolean); };
+    CHARACTERS.forEach(c => {
+        c.id = slug(c.id) || slug(c.name);
+        if (!c.name) c.name = c.id.charAt(0).toUpperCase() + c.id.slice(1);
+        if (!c.handle) c.handle = c.name;
+        c.key = c.id.toUpperCase();
+        const col = c.colors && typeof c.colors === 'object' ? c.colors : null;
+        const pal = Object.assign({}, DEFAULT_PALETTE, col || {});
+        if (col && (col.leftBg || col.leftBorder)) {
+            if (!col.leftText) pal.leftText = contrastInk(col.leftBg || col.leftBorder, { light: DEFAULT_PALETTE.leftText, dark: '#111827', backdrop: '#0e101c' });
+            else if (col.leftText === '#fafdff' && col.leftBg) pal.leftText = contrastInk(col.leftBg, { light: '#fafdff', dark: '#111827', backdrop: '#0e101c' });
+        }
+        if (col && (col.rightBg || col.rightBorder)) {
+            if (!col.rightText) pal.rightText = contrastInk(col.rightBg || col.rightBorder, { light: DEFAULT_PALETTE.rightText, dark: '#111827', backdrop: '#0e101c' });
+            else if (col.rightText === '#fff8fd' && col.rightBg) pal.rightText = contrastInk(col.rightBg, { light: '#fff8fd', dark: '#111827', backdrop: '#0e101c' });
+        }
+        c.palette = pal;
+        CHAR_BY_KEY[c.key] = c;
+    });
+    const addAlias = (a, c, pub = false) => { const n = norm(a); if (!n) return; if (!ALIAS[n]) ALIAS[n] = c.key; if (pub && !PUB_ALIAS[n]) PUB_ALIAS[n] = c.key; };
+    CHARACTERS.forEach(c => {
+        const sn = secNames(c); const rev = !!(c.secret && c.secret.revealed);
+        const hidden = rev ? new Set() : new Set(sn.map(norm));
+        addAlias(c.id, c, true); // canonical id always resolves so pre-rekey saves display c.name/handle instead of raw id
+        [c.name, c.handle, ...(c.aliases || [])].forEach(a => addAlias(a, c, !hidden.has(norm(a))));
+        sn.forEach(a => addAlias(a, c, rev)); // unrevealed secret names resolve internally only, never on public surfaces
+    });
+    CHARACTERS.forEach(c => String(c.name || '').split(/\s+/).forEach(w => { if (w.length >= 4) addAlias(w, c, true); }));
+    Object.entries(Object.assign({}, story.mergedIds || {}, story.renamedIds || {})).forEach(([o, n]) => { const c = CHARACTERS.find(x => x.id === n); if (c) { const hidden = !(c.secret && c.secret.revealed) && secNames(c).some(x => norm(x) === norm(o)); addAlias(o, c, !hidden); } }); // old/merged ids (v4.30.1): only old records use them, real names win
     const DEFAULT_CHAR = { key: 'DEFAULT', id: 'unknown', name: 'Chat', handle: 'Chat', aliases: [], rel: {}, nick: {}, overlays: [], palette: DEFAULT_PALETTE };
 
     function getCharKnown(raw) { const k = ALIAS[norm(raw)]; return k ? CHAR_BY_KEY[k] : null; }
+    function getCharPublicKnown(raw) { const k = PUB_ALIAS[norm(raw)]; return k ? CHAR_BY_KEY[k] : null; }
+    function getCharPublic(raw) {
+        const known = getCharPublicKnown(raw); if (known) return known;
+        const display = String(raw || '').trim(); if (!display) return DEFAULT_CHAR;
+        const id = slug(display) || 'unknown';
+        return { key: 'VP_' + id.toUpperCase(), id, name: display, handle: display, aliases: [], rel: {}, nick: {}, overlays: [], palette: DEFAULT_PALETTE, virtual: true };
+    }
     function getChar(raw) { // known character, or an on-the-fly one so new names never break a thread
         const known = getCharKnown(raw); if (known) return known;
         const display = String(raw || '').trim(); if (!display) return DEFAULT_CHAR;
@@ -149,23 +448,47 @@ export function createEngine(story, opts = {}) {
     }
     const charById = id => CHAR_BY_KEY[String(id).toUpperCase()] || getChar(id);
     // portrait: set in Phones & cast > the SillyTavern card/persona avatar (when the phone folder has none) > PhoneSim_<id>/profile__avatar
-    const avatarUrl = c => (c && c.avatar) ? imgUrl(c.avatar) : ((c && c.id && FIND(c.id, ['profile', 'avatar'], toks())) || ST_AVATAR(c) || imgUrl(fill(PATH.avatar, (c && (c.avatarId || c.id)) || 'unknown')));
-    function bgUrls(c) {
+    const avatarUrl = (c, viewer = CUR_VIEWER) => {
+        if (c && c.avatar) return CAN_SEE(c.avatar, viewer) ? imgUrl(c.avatar) : '';
+        if (c && c.id) { const st = FIND(c.id, ['profile', 'avatar'], toks(), viewer); if (st === IMG_BLOCKED) return ''; if (st) return safeImgSrc(st); }
+        const sa = ST_AVATAR(c); if (sa) return safeImgSrc(sa);
+        const fp = fill(PATH.avatar, (c && (c.avatarId || c.id)) || 'unknown');
+        return CAN_SEE(fp, viewer) ? imgUrl(fp) : '';
+    };
+    function bgUrls(c, viewer = CUR_VIEWER, { skipStBg = false } = {}) {
         const id = (c && (c.avatarId || c.id)) || 'unknown';
-        // wallpaper layers: set/phone-folder wallpaper over the current SillyTavern chat background
-        const tail = ST_BG ? `'),url('${ST_BG}` : '';
-        const fd = c && c.id && !c.bgDay ? FIND(c.id, ['profile', 'wallpaper-day'], toks()) : '';
-        const fn = c && c.id && !c.bgNight && !c.bgDay ? (FIND(c.id, ['profile', 'wallpaper-night'], toks()) || fd) : '';
-        return { day: (fd || imgUrl((c && c.bgDay) || fill(PATH.bgDay, id))) + tail, night: (fn || imgUrl((c && (c.bgNight || c.bgDay)) || fill(PATH.bgNight, id))) + tail };
+        // wallpaper layers: set/phone-folder wallpaper over the current SillyTavern chat background (omitted on light themed packs)
+        const bgTail = skipStBg ? '' : cssUrl(safeImgSrc(ST_BG));
+        const fd = c && c.id && !c.bgDay ? FIND(c.id, ['profile', 'wallpaper-day'], toks(), viewer) : '';
+        const fnRaw = c && c.id && !c.bgNight && !c.bgDay ? FIND(c.id, ['profile', 'wallpaper-night'], toks(), viewer) : '';
+        const fn = fnRaw || fd;
+        const pick = p => (p && CAN_SEE(p, viewer)) ? imgUrl(p) : '';
+        const day = fd === IMG_BLOCKED ? '' : (fd ? safeImgSrc(fd) : pick((c && c.bgDay) || fill(PATH.bgDay, id)));
+        const night = fn === IMG_BLOCKED ? '' : (fn ? safeImgSrc(fn) : pick((c && (c.bgNight || c.bgDay)) || fill(PATH.bgNight, id)));
+        const toCss = u => [cssUrl(safeImgSrc(u)), bgTail].filter(Boolean).map(x => `url('${x}')`).join(',') || 'none';
+        return { day, night, dayCss: toCss(day), nightCss: toCss(night) };
     }
     const REL_FLIP = { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' };
-    const hasNum = (c, id) => c && c.num && Object.prototype.hasOwnProperty.call(c.num, id) ? !!c.num[id] : !!(c && ((c.nick || {})[id] || (c.rel || {})[id]));
-    const dmTitle = (owner, other) => (owner.nick && owner.nick[other.id]) || other.handle || other.name;
+    const hasNum = (c, id) => (c && isPlain(c.num) && hasOwn(c.num, id))
+        ? !!c.num[id]
+        : !!(c && ((isPlain(c.nick) && hasOwn(c.nick, id) && c.nick[id]) || (isPlain(c.rel) && hasOwn(c.rel, id) && c.rel[id])));
+    const dmTitle = (owner, other) => (owner && isPlain(owner.nick) && other && hasOwn(owner.nick, other.id) && owner.nick[other.id]) || (other && (other.handle || other.name)) || '';
 
-    const TEAMS = story.teams || {};
-    const GROUPS = (story.groups || []).map(g => ({ name: g.name, members: [...(g.members || [])] }));
+    const TEAMS = isPlain(story.teams) ? story.teams : {};
+    const GROUPS = (Array.isArray(story.groups) ? story.groups : [])
+        .filter(g => isPlain(g) && g.name)
+        .map(g => ({ name: String(g.name), members: Array.isArray(g.members) ? [...g.members] : [], vibe: g.vibe || '', hideFromMe: !!g.hideFromMe, hidden: !!g.hidden }));
     GROUPS.forEach(g => {
-        g.members = uniq(g.members.flatMap(m => String(m).startsWith('@') ? (TEAMS[m.slice(1)] || []) : [slug(m)]));
+        g.members = uniq(g.members.flatMap(m => {
+            if (m == null) return [];
+            const ms = String(m);
+            if (ms.startsWith('@')) {
+                const tk = ms.slice(1);
+                return (!isBadKey(tk) && hasOwn(TEAMS, tk) && Array.isArray(TEAMS[tk])) ? TEAMS[tk].map(slug).filter(Boolean) : [];
+            }
+            const s = slug(ms);
+            return s ? [s] : [];
+        }));
         g.real = g.members.filter(m => !SYSTEM_IDS.has(m)); g.set = new Set(g.real); g.key = norm(g.name);
     });
     const findGroup = name => GROUPS.find(g => g.key === norm(name)) || null;
@@ -201,20 +524,37 @@ export function createEngine(story, opts = {}) {
     }
 
     /* ---------------- emoji ---------------- */
-    function emojiForTrigger(key, rnd) {
-        const bank = EMOJI_BANK[EMOJI_TRIGGERS[String(key || '').trim().toLowerCase()]];
-        return bank && bank.length ? pick(bank, rnd) : '';
+    function emojiForTrigger(key, rnd, theme = CUR_THEME, resTheme = CUR_RES_THEME) {
+        const k = String(key || '').trim().toLowerCase();
+        if (!k || k === 'reactions') return '';
+        const tk = EMOJI_TRIGGERS[k] ? String(EMOJI_TRIGGERS[k]).trim().toLowerCase() : '';
+        const tb = theme ? emojiBankFor(theme) : null;
+        const pickTheme = () => {
+            if (!tb) return '';
+            for (const ck of [k, tk]) {
+                if (ck && ck !== 'reactions' && hasOwn(tb, ck) && Array.isArray(tb[ck]) && tb[ck].length) return pick(tb[ck], rnd);
+            }
+            return '';
+        };
+        const explicitThemeBank = !!(tb && (tb.id !== 'modern' || (resTheme && resTheme.sources && resTheme.sources.emojiBank && resTheme.sources.emojiBank !== 'default')));
+        if (explicitThemeBank) {
+            const hit = pickTheme();
+            if (hit) return hit;
+        }
+        const bank = tk ? EMOJI_BANK[tk] : null;
+        if (Array.isArray(bank) && bank.length) return pick(bank, rnd);
+        return explicitThemeBank ? '' : pickTheme();
     }
-    function applyEmoji(text, rnd) { // [angry] -> kaomoji. Leaves command tags and character names alone.
+    function applyEmoji(text, rnd, theme = CUR_THEME, resTheme = CUR_RES_THEME) { // [angry] -> emoji/kaomoji. Leaves command tags and character names alone.
         return String(text || '').replace(/\[([^\]]+)\]/g, (full, inner) => {
             const k = inner.trim(), u = k.toUpperCase();
-            if (/^(MEME-|MECH-|SOCIAL[:-]|\+)/.test(u) || ['TXTT', 'TYPING', 'SOCEVT'].includes(u)) return full;
+            if (/^(MEME-|MECH-|SOCIAL[:-]|CALLBACK(?:\s*[:-]|$)|SHARE:|QUOTE:|VOICE:|LOC:|DRAFT:|UNSENT(?::|$)|\+)/.test(u) || ['TXTT', 'TYPING', 'SOCEVT'].includes(u)) return full;
             if (getCharKnown(k)) return full;
-            return emojiForTrigger(k, rnd) || full;
+            return emojiForTrigger(k, rnd, theme, resTheme) || full;
         });
     }
-    function reactionEmoji(k) { const t = String(k || '').trim(); return REACTIONS[t.toLowerCase()] || (/^[a-z0-9_-]+$/i.test(t) ? emojiForTrigger(t) || '👍' : t); }
-    const memePath = id => { const k = String(id).toUpperCase(); const mid = MEME_ALIASES[k] || String(id).toLowerCase(); return FIND('shared', ['meme', mid], toks()) || imgUrl(fill(PATH.meme, mid)); };
+    function reactionEmoji(k, theme = CUR_THEME, resTheme = CUR_RES_THEME) { const t = String(k || '').trim(); return REACTIONS[t.toLowerCase()] || (/^[a-z0-9_-]+$/i.test(t) ? emojiForTrigger(t, null, theme, resTheme) || '👍' : t); }
+    const memePath = id => { const k = String(id).toUpperCase(); const mid = MEME_ALIASES[k] || String(id).toLowerCase(); const st = FIND('shared', ['meme', mid], toks(), CUR_VIEWER); if (st === IMG_BLOCKED) return ''; return st || imgUrl(fill(PATH.meme, mid)); };
 
     /* ---------------- D – parser ---------------- */
     const MECH_RE = /^\[MECH-([A-Z0-9_]+)(?::\s*"([^"]*)")?\]$/i;
@@ -239,9 +579,18 @@ export function createEngine(story, opts = {}) {
     const EVENT_RE = /^\[(DAY|CALL|ALERT|BLOCK|BLOCKED|UNSENT|DRAFT|LOC|CRACK|WEATHER|FX|APP|NEWS|SEARCH|WORK|NOTE|POST|JOBS|GUILD)(?::\s*([\s\S]*))?\]$/i;
     function detectEvent(text) {
         const m = String(text || '').trim().match(EVENT_RE); if (!m) return null;
+        const raw = (m[2] || '').trim();
         const args = (m[2] || '').split('|').map(stripQuotes);
-        return { type: m[1].toUpperCase(), arg: args[0] || '', args };
+        return { type: m[1].toUpperCase(), arg: args[0] || '', args, raw };
     }
+    const stripOuterQuotes = s => {
+        const t = String(s || '').trim();
+        if (t.length >= 2) {
+            const a = t[0], b = t[t.length - 1];
+            if ((a === '"' && b === '"') || (a === "'" && b === "'") || (a === '\u201C' && b === '\u201D')) return t.slice(1, -1).trim();
+        }
+        return t;
+    };
     function parseTimePrefix(body) { // "HH:MM(:SS)** rest" ; SS = reveal delay seconds for [TXTT]
         const m = String(body || '').trim().match(/^(\d{1,2}):(\d{2})(?::(\d{1,3}))?\s*\*\*\s*([\s\S]*)$/);
         if (!m) return null;
@@ -253,14 +602,15 @@ export function createEngine(story, opts = {}) {
         let h = String(headerRaw || '');
         if (h.indexOf(':') === -1 && h.indexOf('-') !== -1) h = h.split('-').map(s => s.trim()).filter(Boolean).join(':');
         const parts = h.split(':').map(s => s.trim()).filter(Boolean);
-        const owner = getChar(parts[0] || ''); let mode = null; const moods = []; const flags = {};
+        const owner = getChar(parts[0] || ''); let mode = null; const moods = [], explicitFx = []; const flags = {};
         parts.slice(1).forEach(t => {
             const eq = t.indexOf('=');
             if (eq > 0) { flags[t.slice(0, eq).trim().toUpperCase()] = t.slice(eq + 1).trim(); return; }
-            let u = t.toUpperCase().replace(/[^A-Z_]/g, ''); u = TAG_ALIASES_ALL[u] || u;
-            if (!mode && (u === 'DAY' || u === 'NIGHT')) mode = u; else if (u) moods.push(u);
+            const rawU = t.toUpperCase().replace(/[^A-Z_]/g, ''); const u = TAG_ALIASES_ALL[rawU] || rawU;
+            if (!mode && (u === 'DAY' || u === 'NIGHT')) mode = u;
+            else if (u) { moods.push(u); explicitFx.push((rawU === 'CRACK' || rawU === 'CRACKED') ? 'CRACK' : u); }
         });
-        return { owner, mode, moods, flags };
+        return { owner, mode, moods, explicitFx, flags };
     }
     function extractStoryDay(text) {
         const t = String(text || ''); const m = t.match(/\[[^\]]*?\bDay\s+(\d+)\b[^\]]*\]/i) || t.match(/\bDay\s+(\d+)\b/i);
@@ -277,12 +627,27 @@ export function createEngine(story, opts = {}) {
         let after = raw.slice(hm.index + hm[0].length);
         after = after.replace(/[ \t]*(\[[^\[\]\n]{1,40}\]\s*\d{1,2}:\d{2}(?::\d{1,3})?\s*\*\*)/g, '\n$1');
 
-        const messages = [], txBlocks = [], alerts = [], feeds = {};
-        const moods = new Set(head.moods); const senders = [];
+        const messages = [], txBlocks = [], alerts = [], feeds = Object.create(null);
+        const moods = new Set(head.moods), explicitFx = new Set(head.explicitFx || []); const senders = [];
         let activeTx = null, lastSpeaker = owner, draft = null;
-        const feed = (id, item) => (feeds[id] || (feeds[id] = [])).push(item);
+        let cachedParseRes = null;
+        const getParseTheme = () => {
+            if (cachedParseRes) return cachedParseRes;
+            if (popts.theme && typeof popts.theme === 'object') {
+                cachedParseRes = popts.theme.theme ? popts.theme : { theme: popts.theme, sources: { emojiBank: 'explicit' } };
+            } else {
+                cachedParseRes = themeFor(owner.id);
+            }
+            return cachedParseRes;
+        };
+        const feed = (id, item) => {
+            const k = String(id || '').trim().toLowerCase();
+            if (!k || isBadKey(k)) return;
+            if (!feeds[k]) feeds[k] = [];
+            feeds[k].push(item);
+        };
         const lastMsg = () => { for (let i = messages.length - 1; i >= 0; i--) if (messages[i].kind !== 'event') return messages[i]; return null; };
-        const addReaction = (speaker, k) => { const t = lastMsg(); if (t) (t.reacts || (t.reacts = [])).push({ e: reactionEmoji(k), by: speaker.handle }); };
+        const addReaction = (speaker, k) => { const t = lastMsg(); if (t) { const pr = getParseTheme(); (t.reacts || (t.reacts = [])).push({ e: reactionEmoji(k, pr && pr.theme, pr), by: speaker.handle }); } };
         const newBlock = (speaker, typingMs) => {
             activeTx = { id: 'tx-' + hash32(raw + txBlocks.length), initialSpeakerKey: speaker.key, typingMs: typingMs != null ? typingMs : TXTT.typingMs,
                 messageMs: TXTT.messageMs, interMs: TXTT.interMs, anchorIndex: messages.length, messageIndexes: [] };
@@ -301,14 +666,29 @@ export function createEngine(story, opts = {}) {
                         transcript: ev.args[1] || '' }));
                     break; }
                 case 'DAY': messages.push(Object.assign(base, { label: ev.args.join(' · ') })); break;
-                case 'ALERT': { const two = ev.args.length > 1; const a = { app: two ? ev.args[0] : 'Notification', text: two ? ev.args[1] : ev.args[0] }; alerts.push(a); messages.push(Object.assign(base, { alert: a })); break; }
+                case 'ALERT': {
+                    const two = ev.args.length > 1;
+                    const hasCb = /\[callback/i.test(ev.raw || '');
+                    const pipe = hasCb ? ev.raw.indexOf('|') : -1;
+                    const brk = hasCb ? ev.raw.indexOf('[') : -1;
+                    const hasAppPipe = hasCb ? (pipe >= 0 && (brk < 0 || pipe < brk)) : two;
+                    const txt = hasCb ? stripOuterQuotes(hasAppPipe ? ev.raw.slice(pipe + 1) : ev.raw) : (two ? ev.args[1] : ev.args[0]);
+                    const a = { app: hasAppPipe ? ev.args[0] : 'Notification', text: txt };
+                    alerts.push(a); messages.push(Object.assign(base, { alert: a }));
+                    break;
+                }
                 case 'BLOCK': messages.push(Object.assign(base, { who: getChar(ev.arg || speaker.id) })); break;
                 case 'BLOCKED': messages.push(base); break;
-                case 'UNSENT': if (speaker.id && !SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id); pushMsg({ cfg: speaker, time, kind: 'unsent', ghost: ev.arg }); break;
-                case 'LOC': if (speaker.id && !SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id); pushMsg({ cfg: speaker, time, kind: 'loc', place: ev.arg || 'Shared location' }); break;
-                case 'DRAFT': draft = ev.arg; break;
-                case 'CRACK': moods.add('BROKEN'); break;
-                case 'WEATHER': case 'FX': ev.args.join(':').split(/[:,\s]+/).forEach(t => { let u = t.toUpperCase(); u = TAG_ALIASES_ALL[u] || u; if (u) moods.add(u); }); break;
+                case 'UNSENT': {
+                    if (speaker.id && !SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id);
+                    const ghost = /\[callback/i.test(ev.raw || '') ? stripOuterQuotes(ev.raw) : ev.arg;
+                    pushMsg({ cfg: speaker, time, kind: 'unsent', ghost });
+                    break;
+                }
+                case 'LOC': if (speaker.id && !SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id); pushMsg({ cfg: speaker, time, kind: 'loc', place: ev.arg || 'Shared location', src: `[LOC:${ev.arg || 'Shared location'}]` }); break;
+                case 'DRAFT': draft = /\[callback/i.test(ev.raw || '') ? stripOuterQuotes(ev.raw) : ev.arg; break;
+                case 'CRACK': moods.add('BROKEN'); explicitFx.add('CRACK'); break;
+                case 'WEATHER': case 'FX': ev.args.join(':').split(/[:,\s]+/).forEach(t => { const rawU = t.toUpperCase().replace(/[^A-Z_]/g, ''); const u = TAG_ALIASES_ALL[rawU] || rawU; if (u) { moods.add(u); explicitFx.add((rawU === 'CRACK' || rawU === 'CRACKED') ? 'CRACK' : u); } }); break;
                 case 'APP': feed(String(ev.args[0] || 'notes').toLowerCase(), ev.args.length > 2 ? ev.args.slice(1) : ev.args[1] || ''); break;
                 case 'SEARCH': feed('browser', [ev.args[0], ev.args[1] || '']); break;
                 case 'POST': feed('social', ev.args.length > 1 ? [ev.args[0], ev.args[1]] : [speaker.id, ev.args[0]]); break;
@@ -321,12 +701,13 @@ export function createEngine(story, opts = {}) {
             const ev0 = detectEvent(line); if (ev0) { handleEvent(ev0, lastSpeaker, null); continue; }
             const r0 = line.match(/^\[\+\s*([^\]]+)\]$/); if (r0) { addReaction(lastSpeaker, r0[1]); continue; }
             const soc0 = detectSocial(line); if (soc0) { pushMsg({ cfg: lastSpeaker, time: null, kind: 'social', social: soc0 }); continue; }
+            const cb0 = parseCallbackToken(line, { allowQuotePrefix: false }); if (cb0) { pushMsg({ cfg: lastSpeaker, time: null, kind: 'callback', callback: cb0, src: line, text: line }); continue; }
 
             const m = line.match(/^\[([^\]]+)\]\s*([\s\S]*)$/);
-            if (!m) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') last.text += '\n' + line; continue; }
+            if (!m) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') { last.text += '\n' + line; last._cont = true; } continue; }
             const speakerRaw = m[1].trim(), body = m[2].trim(); const tp = parseTimePrefix(body);
             if (speakerRaw.toUpperCase() === 'TXTT') { newBlock(lastSpeaker, tp && tp.delayMs); continue; }
-            if (!tp && !getCharKnown(speakerRaw)) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') last.text += '\n' + line; continue; }
+            if (!tp && !getCharKnown(speakerRaw)) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') { last.text += '\n' + line; last._cont = true; } continue; }
 
             const speaker = getChar(speakerRaw); lastSpeaker = speaker; if (!SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id);
             const time = tp ? tp.time : null; let text = tp ? tp.rest : body;
@@ -341,7 +722,8 @@ export function createEngine(story, opts = {}) {
             else if ((msg.meme = detectMeme(text))) msg.kind = 'meme';
             else if ((msg.mech = detectMech(text))) msg.kind = 'mech';
             else if ((msg.social = detectSocial(text))) msg.kind = 'social';
-            else msg.text = applyEmoji(text, rnd);
+            else if ((msg.callback = parseCallbackToken(text, { allowQuotePrefix: false }))) msg.kind = 'callback';
+            else if (text.includes('[')) { const pr = getParseTheme(); msg.text = applyEmoji(text, rnd, pr && pr.theme, pr); }
             pushMsg(msg);
         }
         if (!messages.length && !txBlocks.length && !draft && !Object.keys(feeds).length && !popts.allowEmpty) return null;
@@ -360,69 +742,201 @@ export function createEngine(story, opts = {}) {
 
         const chat = resolveChat(owner, [...senders, ...withIds], head.flags.GROUP || head.flags.CHAT);
         // a photo rule's "never share with": a picture never shows in a chat that has one of those people in it
-        const NEVER = story.photoNever || {};
-        if (Object.keys(NEVER).length) messages.forEach(mm => { if (mm.kind === 'social' && mm.social && mm.social.trigger) { const nv = NEVER[String(mm.social.trigger).toLowerCase()]; if (nv && nv.some(id => (chat.members || []).includes(id))) mm.social = { type: 'EVENT', trigger: '' }; } });
+        const NEVER = buildNeverMap(story.photoNever);
+        const chatMems = Array.isArray(chat.members) ? chat.members : [];
+        if (Object.keys(NEVER).length) {
+            messages.forEach(mm => {
+                if (mm.kind === 'social' && mm.social && mm.social.trigger && isNeverForAny(mm.social.trigger, chatMems, NEVER)) {
+                    mm.social = { type: 'EVENT', trigger: '' };
+                    mm.src = '';
+                    mm.text = '';
+                }
+                if (mm.kind === 'callback' && mm.callback) {
+                    if (mm.callback.id && isNeverForAny(mm.callback.id, chatMems, NEVER)) {
+                        mm.callback = { blocked: true };
+                        mm.src = '';
+                        mm.text = '';
+                    } else {
+                        mm.callback = scrubCallbackObj(mm.callback, chatMems, NEVER);
+                        if (typeof mm.text === 'string') mm.text = scrubNeverText(mm.text, chatMems, NEVER);
+                        if (typeof mm.src === 'string') mm.src = scrubNeverText(mm.src, chatMems, NEVER);
+                    }
+                }
+                if (mm.kind === 'unsent' && typeof mm.ghost === 'string') {
+                    mm.ghost = scrubNeverText(mm.ghost, chatMems, NEVER);
+                }
+                if (mm.kind === 'text') {
+                    if (typeof mm.text === 'string') mm.text = scrubNeverText(mm.text, chatMems, NEVER);
+                    if (typeof mm.src === 'string') mm.src = scrubNeverText(mm.src, chatMems, NEVER);
+                }
+            });
+            if (typeof draft === 'string') draft = scrubNeverText(draft, chatMems, NEVER);
+        }
         const day = head.flags.DAY ? parseInt(head.flags.DAY, 10) : extractStoryDay(ctxText || raw);
         const lastTimed = [...messages].reverse().find(x => x.time);
-        return { owner, mode, moods: [...moods], flags: head.flags, chat, ckey: chat.ckey, alerts, feeds, txBlocks, messages, draft, raw,
+        const hasBatFlag = head.flags.BATTERY !== undefined && head.flags.BATTERY !== null && String(head.flags.BATTERY).trim() !== '';
+        const batFlagNum = hasBatFlag ? parseInt(head.flags.BATTERY, 10) : NaN;
+        const parsedEmojiBank = (cachedParseRes && cachedParseRes.theme && cachedParseRes.theme.emojiBank) ? String(cachedParseRes.theme.emojiBank) : '';
+        return { owner, mode, moods: [...moods], explicitFx: [...explicitFx], flags: head.flags, chat, ckey: chat.ckey, alerts, feeds, txBlocks, messages, draft, raw,
+            _emojiBank: parsedEmojiBank,
             day: Number.isFinite(day) ? day : null, headerTime: lastTimed ? lastTimed.time : null, seed: hash32(raw),
-            battery: moods.has('DEAD') ? 1 : moods.has('LOWBATT') ? 2 + Math.floor(rnd() * 8) : (head.flags.BATTERY ? clamp(parseInt(head.flags.BATTERY, 10) || 50, 1, 100) : 18 + Math.floor(rnd() * 80)) };
+            battery: moods.has('DEAD') ? 0 : (hasBatFlag ? clamp(Number.isFinite(batFlagNum) ? batFlagNum : 50, 0, 100) : (moods.has('LOWBATT') ? 9 : defaultBatteryFor(owner.id))) };
     }
 
     /* ---------------- E – summaries for the memory file ---------------- */
+    const summarizeCallback = (cb, members, neverMap = activeNeverMap()) => {
+        if (!cb || typeof cb !== 'object' || cb.blocked) return '📷 (photo moment)';
+        if (cb.id && isNeverForAny(cb.id, members, neverMap)) return '📷 (photo moment)';
+        const sc = scrubCallbackObj(cb, members, neverMap);
+        const cap = sc.mode === 'meme'
+            ? [sc.top, sc.bottom].filter(x => typeof x === 'string' && x).join(' / ')
+            : (sc.mode === 'caption' && typeof sc.caption === 'string' ? sc.caption : '');
+        return cap ? `↩ Throwback: ${cap}` : '↩ Throwback photo';
+    };
+    function summarizeText(raw, members) {
+        const NEVER = buildNeverMap(story.photoNever);
+        const scrubbed = scrubNeverText(String(raw == null ? '' : raw), members, NEVER);
+        const p = parseInlineMessage(scrubbed);
+        if (p.kind === 'unsent') return '(unsent a message)';
+        const qPre = p.quote ? `[QUOTE:${p.quote.who}|${p.quote.text}] ` : '';
+        if (p.kind === 'social') return `${qPre}📷 Photo`;
+        if (p.kind === 'callback') return `${qPre}${summarizeCallback(p.callback, members, NEVER)}`;
+        if (p.kind === 'share') {
+            const sh = p.share;
+            const sUrl = safeDisplayUrl(sh.url || '');
+            const sImg = (sh.img && !isNeverForAny(sh.img, members, NEVER)) ? safeImgSrc(sh.img, { allowBlob: false }) : '';
+            const safeImg = (/^data:/i.test(sImg) && sImg.length > 160) ? '' : sImg;
+            return `${qPre}[SHARE:${[sh.kind, sh.title, sh.snippet, sUrl, safeImg, sh.source].join('|')}]`;
+        }
+        if (p.kind === 'voice') {
+            return `${qPre}[VOICE:${p.voice.durationSec}s|${p.voice.transcript}]`;
+        }
+        if (p.kind === 'loc') {
+            return p.quote ? `${qPre}[LOC:${p.place}]` : `📍 ${p.place}`;
+        }
+        return scrubbed;
+    }
     function summarize(th) {
-        const lines = th.messages.filter(m => ['text', 'meme', 'social', 'loc', 'unsent'].includes(m.kind) || (m.kind === 'event' && m.ev === 'CALL')).map(m => ({
+        const mems = (th && th.chat && Array.isArray(th.chat.members)) ? th.chat.members : [];
+        const NEVER = buildNeverMap(story.photoNever);
+        const lines = th.messages.filter(m => ['text', 'meme', 'social', 'callback', 'loc', 'unsent'].includes(m.kind) || (m.kind === 'event' && m.ev === 'CALL')).map(m => ({
             sid: m.cfg.id, time: m.time || '',
             text: m.kind === 'meme' ? `[meme: ${[m.meme.top, m.meme.bottom].filter(Boolean).join(' / ') || m.meme.template.toLowerCase()}]`
-                : m.kind === 'social' ? '📷 Photo' : m.kind === 'loc' ? '📍 ' + m.place
-                    : m.kind === 'unsent' ? '(unsent a message)'
-                        : m.kind === 'event' ? `📞 ${m.state} call${m.transcript ? ': “' + m.transcript + '”' : ''}` : m.text,
+                : m.kind === 'social' ? '📷 Photo'
+                    : m.kind === 'callback' ? summarizeCallback(m.callback, mems, NEVER)
+                        : m.kind === 'loc' ? '📍 ' + m.place
+                            : m.kind === 'unsent' ? '(unsent a message)'
+                                : m.kind === 'event' ? `📞 ${m.state} call${m.transcript ? ': “' + m.transcript + '”' : ''}` : summarizeText(m.text, mems),
         }));
         return { ckey: th.ckey, kind: th.chat.kind, title: th.chat.title, pairName: th.chat.pairName || null, members: th.chat.members, owner: th.owner.id, lines, time: th.headerTime || '', day: th.day };
     }
 
     /* ---------------- F – renderer ---------------- */
-    const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
     function locationForDay(d) { const L = W.locations && W.locations.length ? W.locations : [{ fromDay: 1, label: '' }]; let label = L[0].label; if (d) L.forEach(l => { if (d >= l.fromDay) label = l.label; }); return label; }
-    const imgFallbackAttr = `onerror="var s=this.dataset;if(!s.a){s.a=1;this.src='${esc(imgUrl(PATH.memeFallback))}'}else if(!s.b){s.b=1;this.src='${esc(imgUrl(PATH.memePlaceholder))}'}else{this.onerror=null}"`;
-    const hideImg = 'onerror="this.style.visibility=\'hidden\'"';
-    const ava = (c, cls) => `<div class="${cls}"><img src="${esc(avatarUrl(c))}" alt="" ${hideImg}><b>${esc(c.emoji || String(c.handle || c.name || '?').trim().charAt(0).toUpperCase())}</b></div>`;
+    const imgFallbackAttr = `data-fba="${esc(safeImgSrc(imgUrl(PATH.memeFallback)))}" data-fbb="${esc(safeImgSrc(imgUrl(PATH.memePlaceholder)))}"`;
+    const hideImg = 'data-fallback-vis="1"';
+    const ava = (c, cls) => `<div class="${cls}"><img src="${esc(safeImgSrc(avatarUrl(c)))}" alt="" ${hideImg}><b>${esc(c.emoji || String(c.handle || c.name || '?').trim().charAt(0).toUpperCase())}</b></div>`;
 
-    const innerMeme = m => `<div class="qt-meme-card"><img class="qt-meme-img" src="${esc(memePath(m.template))}" alt="" ${imgFallbackAttr}><div class="qt-meme-caption-top">${esc(m.top)}</div><div class="qt-meme-caption-bottom">${esc(m.bottom)}</div></div>`;
+    const innerMeme = m => `<div class="qt-meme-card"><img class="qt-meme-img" src="${esc(safeImgSrc(memePath(m.template)))}" alt="" ${imgFallbackAttr}><div class="qt-meme-caption-top">${esc(m.top)}</div><div class="qt-meme-caption-bottom">${esc(m.bottom)}</div></div>`;
     function innerMech(mech) {
         const c = mech.code; const desc = mech.label || (c === 'D20' ? 'Roll a D20 check.' : c === 'D100' ? 'Roll a D100 check.' : c === 'STATUS' ? 'Status updated.' : c === 'EVENT' ? 'Event hook active.' : 'Custom mech.');
         return `<div class="qt-mech-chip" data-mech-code="${esc(c)}" data-mech-roll="pending"><span class="qt-mech-code">${esc(c)}</span><span class="qt-mech-text">${esc(desc)}</span></div>`;
     }
-    const innerSocial = (trigger, owner) => { const u = photoUrls(trigger, owner); return `<figure class="qt-social-card"><img class="qt-social-img" src="${esc(u[0])}" data-fb="${esc(u[1] || '')}" alt="${esc(trigger)}" onerror="if(this.dataset.fb){this.src=this.dataset.fb;this.dataset.fb=''}else{this.closest('.qt-bubble').classList.add('qt-photo-missing');this.remove()}"><figcaption>📷 ${esc(String(trigger).replace(/[-_]+/g, ' '))}</figcaption></figure>`; };
+    const innerSocial = (trigger, owner) => {
+        const u = photoUrls(trigger, owner).map(x => safeImgSrc(x)).filter(Boolean);
+        const cap = String(trigger).replace(/[-_]+/g, ' ');
+        return `<figure class="qt-social-card" data-act="view" data-src="${esc(u[0] || '')}" data-fb="${esc(u[1] || '')}" data-photo-id="${esc(trigger)}" data-photo-img="${esc(trigger)}" data-cap="${esc(cap)}"><img class="qt-social-img" src="${esc(u[0] || '')}" data-social-img="1" data-fb="${esc(u[1] || '')}" alt="${esc(trigger)}"><figcaption>📷 ${esc(cap)}</figcaption></figure>`;
+    };
     const innerLoc = place => `<div class="qt-map"><div class="qt-map-grid"></div><div class="qt-map-pin">📍</div></div><div class="qt-map-label">${esc(place)}<small>Shared location · Live</small></div>`;
+    const inlineHelpersFor = (ownerId, members = CUR_MEMBERS) => {
+        const memList = Array.isArray(members) ? members : [];
+        return {
+            photoUrl,
+            photoUrls,
+            callbackUrls,
+            callbackBadge: CUR_CB_BADGE,
+            hasSpoiler: HAS_SPOILER,
+            isNeverFor: (id, viewer) => isNeverFor(id, viewer) || isNeverForAny(id, memList),
+            viewer: CUR_VIEWER || '',
+            members: memList,
+            ownerId: ownerId || '',
+            interactive: CUR_INTERACTIVE,
+            innerLoc,
+            innerSocial,
+        };
+    };
 
+    function safeCallbackRaw(cb, srcText, senderId) {
+        if (!cb || typeof cb !== 'object' || cb.blocked || cb.bare) return null;
+        const cid = typeof cb.id === 'string' ? cb.id.trim() : '';
+        if (!cid || isBadKey(cid) || isNeverForAny(cid, CUR_MEMBERS)) return null;
+        const urls = callbackUrls(cid, senderId || '', CUR_VIEWER).map(u => safeImgSrc(u)).filter(Boolean);
+        if (!urls.length) return null;
+        const sc = scrubCallbackObj(cb, CUR_MEMBERS);
+        if (HAS_SPOILER(cid) || HAS_SPOILER(cid.replace(/[-_]+/g, ' '))) return null;
+        for (const k of ['stamp', 'top', 'bottom', 'caption']) {
+            if (typeof sc[k] === 'string' && sc[k].trim() && HAS_SPOILER(sc[k])) return null;
+        }
+        if (sc === cb && typeof srcText === 'string' && srcText.trim()) {
+            const trimmedSrc = srcText.trim();
+            const cleanSrc = scrubNeverText(trimmedSrc, CUR_MEMBERS);
+            if (cleanSrc === trimmedSrc && !HAS_SPOILER(cleanSrc)) {
+                const parsedSrc = parseCallbackToken(cleanSrc, { allowQuotePrefix: false });
+                if (parsedSrc && !parsedSrc.bare && parsedSrc.id && parsedSrc.id.toLowerCase() === cid.toLowerCase()) {
+                    return cleanSrc;
+                }
+            }
+        }
+        return formatCallbackToken(sc) || null;
+    }
     function bubbleRow(ownerKey, msg, inner, cls, meta) {
         const own = msg.cfg.key === ownerKey, side = own ? 'right' : 'left';
-        const reacts = msg.reacts && msg.reacts.length ? `<div class="qt-reacts" title="${esc(msg.reacts.map(r => r.by).join(', '))}">${msg.reacts.map(r => esc(r.e)).join('')}</div>` : '';
+        const senderId = (msg.cfg && msg.cfg.id) || '';
+        const raw0 = msg.kind === 'text' ? (msg.src != null ? msg.src : msg.text)
+            : (msg.kind === 'social' && msg.social && msg.social.trigger && !isNeverForAny(msg.social.trigger, CUR_MEMBERS) ? '[SOCIAL:' + msg.social.trigger + ']'
+            : (msg.kind === 'callback' ? safeCallbackRaw(msg.callback, msg.src, senderId)
+            : (msg.kind === 'loc' ? (msg.src || '[LOC:' + (msg.place || '') + ']') : null)));
+        let raw = (msg.kind === 'text' && typeof raw0 === 'string') ? scrubNeverText(raw0, CUR_MEMBERS) : raw0;
+        if (msg.kind === 'text' && typeof raw === 'string' && /\[callback/i.test(raw)) {
+            const parsed = parseInlineMessage(raw.trim());
+            if (parsed.kind === 'callback') {
+                if (!safeCallbackRaw(parsed.callback, null, senderId)) raw = null;
+                else if (parsed.quote && HAS_SPOILER(`${parsed.quote.who} ${parsed.quote.text}`)) raw = null;
+            }
+        }
+        const msgKey = (CUR_CKEY && raw != null && msg.cfg && msg.cfg.id)
+            ? messageReactionKey(CUR_CKEY, { id: msg.id || '', who: msg.cfg.id, time: msg.time || '', raw }) : '';
+        const mergedReacts = [...(Array.isArray(msg.reacts) ? msg.reacts : [])];
+        if (msgKey && CUR_REACTS && hasOwn(CUR_REACTS, msgKey) && Array.isArray(CUR_REACTS[msgKey])) {
+            for (const r of CUR_REACTS[msgKey]) {
+                if (r && r.emoji) mergedReacts.push({ e: r.emoji, by: r.by ? charById(r.by).handle : '' });
+            }
+        }
+        const reacts = mergedReacts.length ? `<div class="qt-reacts" title="${esc(mergedReacts.map(r => r.by).filter(Boolean).join(', '))}">${mergedReacts.map(r => esc(r.e)).join('')}</div>` : '';
         const metaTxt = [msg.time, meta].filter(Boolean).join(' · ');
-        const raw = msg.kind === 'text' ? (msg.src != null ? msg.src : msg.text) : msg.kind === 'social' && msg.social ? '[SOCIAL:' + msg.social.trigger + ']' : null;
-        const editable = raw != null && msg.cfg && msg.cfg.id ? ` data-who="${esc(msg.cfg.id)}" data-raw="${esc(raw)}"` : '';
+        const editable = raw != null && msg.cfg && msg.cfg.id
+            ? ` data-who="${esc(msg.cfg.id)}" data-handle="${esc(msg.cfg.handle)}" data-own="${own ? 1 : 0}" data-time="${esc(msg.time || '')}" data-ckey="${esc(CUR_CKEY)}" data-msg-key="${esc(msgKey)}" data-raw="${esc(raw)}"` : '';
         return `<div class="qt-row qt-row--${side}">${own ? '' : ava(msg.cfg, 'qt-avatar-bubble')}<div class="qt-bubble ${cls || ''}"${editable}><div class="qt-author">${esc(msg.cfg.handle)}</div>${inner}${reacts}</div></div>` +
             (metaTxt ? `<div class="qt-row-meta qt-row-meta--${side}${/Not delivered/.test(meta || '') ? ' is-fail' : ''}">${esc(metaTxt)}</div>` : '');
     }
     const sysRow = (html, cls) => `<div class="qt-row qt-row--system"><div class="qt-bubble qt-bubble--system ${cls || ''}">${html}</div></div>`;
 
     function callRow(msg, ownerKey, owner) {
-        const o = msg.other, t = msg.time ? ' · ' + esc(msg.time) : '', nm = owner ? dmTitle(owner, o) : o.handle;
-        const data = `data-name="${esc(nm)}" data-ava="${esc(avatarUrl(o))}" data-transcript="${esc(msg.transcript || '')}"`;
+        const o = isPlain(msg && msg.other) ? msg.other : DEFAULT_CHAR;
+        const t = msg.time ? ' · ' + esc(msg.time) : '', nm = owner ? dmTitle(owner, o) : o.handle;
+        const data = `data-name="${esc(nm)}" data-ava="${esc(safeImgSrc(avatarUrl(o)))}" data-transcript="${esc(msg.transcript || '')}"`;
         if (msg.state === 'outgoing') return sysRow(`📞 Outgoing call to ${esc(o.handle)}${t}${msg.transcript ? `<div class="qt-vm-text">“${esc(msg.transcript)}”</div>` : ''}`);
         if (msg.state === 'missed') return sysRow(`<span class="qt-red">📵 Missed call</span> from ${esc(o.handle)}${t}`, 'qt-call-log');
         if (msg.state === 'declined') return sysRow(`📵 Declined call from ${esc(o.handle)}${t}`);
         if (msg.state === 'voicemail') return sysRow(`<details><summary>📼 Voicemail from ${esc(o.handle)}${t} ▸</summary><div class="qt-vm-text">“${esc(msg.transcript || '…')}”</div></details>`, 'qt-call-log');
-        return `<div class="qt-row qt-row--system"><div class="qt-call glass" data-state="ring" ${data}>${ava(o, 'qt-call-ava')}<div class="qt-call-info"><div class="qt-call-name">${esc(o.handle)}</div><div class="qt-call-status">Incoming call…${t}</div></div><button class="qt-btn qt-btn--green" data-act="opencall">✆</button></div></div>`;
+        return `<div class="qt-row qt-row--system"><div class="qt-call glass" data-state="ring" ${data}>${ava(o, 'qt-call-ava')}<div class="qt-call-info"><div class="qt-call-name">${esc(o.handle)}</div><div class="qt-call-status">Incoming call…${t}</div></div><button type="button" class="qt-btn qt-btn--green" data-act="opencall" aria-label="Open call">✆</button></div></div>`;
     }
 
     function renderMessage(ownerKey, msg, meta) {
         if (msg.kind === 'event') {
             if (msg.ev === 'DAY') return msg.label ? `<div class="qt-divider qt-daystamp">${esc(msg.label)}</div>` : '';
             if (msg.ev === 'CALL') return callRow(msg, ownerKey, CHAR_BY_KEY[ownerKey]);
-            if (msg.ev === 'ALERT') return sysRow('🔔 ' + esc(msg.alert.app) + ' · ' + esc(msg.alert.text));
+            if (msg.ev === 'ALERT') { const lbl = CUR_APP_LABEL ? CUR_APP_LABEL(msg.alert.app, msg.alert.app) : msg.alert.app; const aTxt = typeof msg.alert.text === 'string' ? scrubNeverText(msg.alert.text, CUR_MEMBERS) : msg.alert.text; return sysRow('🔔 ' + esc(lbl) + ' · ' + esc(aTxt)); }
             if (msg.ev === 'BLOCK') return sysRow('🚫 ' + (msg.cfg.key === ownerKey ? 'You' : esc(msg.cfg.handle)) + ' blocked ' + esc(msg.who.handle), 'qt-bubble--danger');
             if (msg.ev === 'BLOCKED') return sysRow('⚠️ This contact is no longer receiving your messages.', 'qt-bubble--danger');
             return '';
@@ -431,43 +945,91 @@ export function createEngine(story, opts = {}) {
             case 'meme': return bubbleRow(ownerKey, msg, innerMeme(msg.meme), 'qt-bubble--meme', meta);
             case 'mech': return bubbleRow(ownerKey, msg, innerMech(msg.mech), 'qt-bubble--mech');
             case 'loc': return bubbleRow(ownerKey, msg, innerLoc(msg.place), 'qt-bubble--loc', meta);
-            case 'unsent': return sysRow(`<span class="qt-unsent" data-ghost="${esc(msg.ghost || '')}">${msg.cfg.key === ownerKey ? 'You unsent a message' + (msg.ghost ? ' <u>· tap</u>' : '') : esc(msg.cfg.handle) + ' unsent a message' + (msg.ghost ? ' <u>· you saw it</u>' : '')}</span>`);
-            case 'social': return msg.social.type === 'EVENT' ? sysRow('📷 (photo moment)') : bubbleRow(ownerKey, msg, innerSocial(msg.social.trigger, msg.cfg && msg.cfg.id), 'qt-bubble--social', meta);
+            case 'unsent': { const ghost = typeof msg.ghost === 'string' ? scrubNeverText(msg.ghost, CUR_MEMBERS) : ''; return sysRow(`<span class="qt-unsent" data-ghost="${esc(ghost)}">${msg.cfg.key === ownerKey ? 'You unsent a message' + (ghost ? ' <u>· tap</u>' : '') : esc(msg.cfg.handle) + ' unsent a message' + (ghost ? ' <u>· you saw it</u>' : '')}</span>`); }
+            case 'social': return (!msg.social || msg.social.type === 'EVENT' || isNeverForAny(msg.social.trigger, CUR_MEMBERS)) ? sysRow('📷 (photo moment)') : bubbleRow(ownerKey, msg, innerSocial(msg.social.trigger, msg.cfg && msg.cfg.id), 'qt-bubble--social', meta);
+            case 'callback': return (!msg.callback || msg.callback.blocked || (msg.callback.id && isNeverForAny(msg.callback.id, CUR_MEMBERS))) ? sysRow('📷 (photo moment)') : bubbleRow(ownerKey, msg, renderCallbackCard(scrubCallbackObj(msg.callback, CUR_MEMBERS), inlineHelpersFor(msg.cfg && msg.cfg.id)), 'qt-bubble--social qt-bubble--callback', meta);
             case 'typing': return bubbleRow(ownerKey, msg, '<div class="qt-dots"><i></i><i></i><i></i></div>', 'qt-bubble--typing');
-            default: return bubbleRow(ownerKey, msg, `<div class="qt-text">${esc(msg.text)}</div>`, '', meta);
+            default: {
+                const curBankId = (CUR_THEME && CUR_THEME.emojiBank) ? String(CUR_THEME.emojiBank) : '';
+                let msgText = (typeof msg.text === 'string' && msg.text.includes('[')) ? scrubNeverText(msg.text, CUR_MEMBERS) : msg.text;
+                if (!msg._cont && typeof msg.src === 'string' && msg.src.includes('[') && CUR_THEME && CUR_TH_EMOJI_BANK !== curBankId) {
+                    const safeSrc = scrubNeverText(msg.src, CUR_MEMBERS);
+                    msgText = applyEmoji(safeSrc, seeded(`${CUR_TH_SEED}:${msg.time || ''}:${safeSrc}`), CUR_THEME, CUR_RES_THEME);
+                }
+                const body = renderInlineMessageBody(msgText, inlineHelpersFor(msg.cfg && msg.cfg.id));
+                if (body.kind === 'unsent') return sysRow(body.html);
+                return bubbleRow(ownerKey, msg, body.html, body.cls, meta);
+            }
         }
     }
 
     function renderTxtt(ownerKey, blk, messages) {
-        const typingSrc = FIND('_ui', ['typing'], []) || FIND('shared', ['ui', 'typing'], []) || imgUrl(PATH.typing);
+        const findUi = (o, n) => { const r = FIND(o, n, [], CUR_VIEWER); return r === IMG_BLOCKED ? '' : r; };
+        const typingSrc = findUi('_ui', ['typing']) || findUi('shared', ['ui', 'typing']) || imgUrl(PATH.typing);
         let initial = CHAR_BY_KEY[blk.initialSpeakerKey] || DEFAULT_CHAR; const first = messages[blk.messageIndexes[0]]; if (first) initial = first.cfg;
         const side = initial.key === ownerKey ? 'right' : 'left';
+        const initAva = safeImgSrc(avatarUrl(initial));
         const parts = blk.messageIndexes.map((idx, rel) => { const msg = messages[idx]; if (!msg) return '';
-            return `<div class="qt-txtt-message" data-role="txtt-message" data-message-index="${rel}" data-speaker-key="${esc(msg.cfg.key)}" data-avatar-src="${esc(avatarUrl(msg.cfg))}" ${msg.delayMs != null ? `data-delay-ms="${msg.delayMs}"` : ''} style="display:none;">${renderMessage(ownerKey, msg, '')}</div>`; }).join('');
-        return `<div class="qt-txtt-block" data-txtt-id="${esc(blk.id)}" data-typing-ms="${blk.typingMs}" data-inter-message-ms="${blk.interMs}" data-message-ms="${blk.messageMs}" data-initial-speaker-key="${esc(initial.key)}" data-initial-avatar-src="${esc(avatarUrl(initial))}">
+            const dMs = finiteNum(msg.delayMs);
+            return `<div class="qt-txtt-message" data-role="txtt-message" data-message-index="${rel}" data-speaker-key="${esc(msg.cfg.key)}" data-avatar-src="${esc(safeImgSrc(avatarUrl(msg.cfg)))}" ${dMs != null ? `data-delay-ms="${esc(Math.round(clamp(dMs, 0, 600000)))}"` : ''} style="display:none;">${renderMessage(ownerKey, msg, '')}</div>`; }).join('');
+        return `<div class="qt-txtt-block" data-txtt-id="${esc(blk.id)}" data-typing-ms="${esc(cleanTxMs(blk.typingMs, TXTT.typingMs))}" data-inter-message-ms="${esc(cleanTxMs(blk.interMs, TXTT.interMs))}" data-message-ms="${esc(cleanTxMs(blk.messageMs, TXTT.messageMs))}" data-initial-speaker-key="${esc(initial.key)}" data-initial-avatar-src="${esc(initAva)}">
     <div class="qt-txtt-anchor" data-role="txtt-anchor"></div>
-    <div class="qt-row qt-txtt-typing-row qt-row--${side}" data-role="txtt-typing-row"><div class="qt-avatar-bubble"><img class="qt-avatar-img" data-role="txtt-typing-avatar" src="${esc(avatarUrl(initial))}" alt=""></div>
-    <div class="qt-bubble qt-bubble--typing"><img class="qt-typing-img" data-role="txtt-typing-img" src="${esc(typingSrc)}" alt="typing" onerror="this.outerHTML='<div class=qt-dots><i></i><i></i><i></i></div>'"></div></div>
+    <div class="qt-row qt-txtt-typing-row qt-row--${side}" data-role="txtt-typing-row"><div class="qt-avatar-bubble"><img class="qt-avatar-img" data-role="txtt-typing-avatar" src="${esc(initAva)}" alt=""></div>
+    <div class="qt-bubble qt-bubble--typing"><img class="qt-typing-img" data-role="txtt-typing-img" data-typing-fb="1" src="${esc(safeImgSrc(typingSrc))}" alt="typing"></div></div>
     <div class="qt-txtt-messages">${parts}</div></div>`;
     }
 
     const REL_LABEL = { close: '❤ Close', friend: 'Friend', family: 'Family', work: 'Work', rival: 'Rival', teacher: 'Teacher', partner: '💍 Partner', ex: 'Ex', crush: '💘 Crush', enemy: 'Enemy', unknown: 'Unknown' };
+    const groupVibeOf = name => {
+        const g = findGroup(name);
+        if (g && g.vibe) return g.vibe;
+        const k = String(name || '').toLowerCase();
+        return (story.groupVibes && hasOwn(story.groupVibes, k)) ? String(story.groupVibes[k] || '') : '';
+    };
     // Messages list: current chat, every earlier chat from the memory file, then seeded background flavor
     function buildChatList(th, ctx) {
-        const rnd = seeded(ctx.seed + 'chats'), owner = th.owner, list = []; const hiddenKeys = new Set(ctx.hiddenChats || []); // chats deleted on this phone: no filler stand-ins either
-        const titleFor = s => s.kind === 'group' ? s.title : s.kind === 'self' ? 'Notes to self' : (s.pairName || dmTitle(owner, charById(s.members.find(id => id !== owner.id))));
-        const dmOf = s => s.kind === 'dm' ? s.members.find(id => id !== owner.id) : null;
-        const lastTxt = [...th.messages].reverse().find(m => ['text', 'meme', 'social', 'loc'].includes(m.kind));
-        list.push({ cur: true, ckey: th.ckey, name: th.chat.title, cid: th.chat.kind === 'dm' ? th.chat.contact.id : null, time: th.headerTime || 'now', unread: 0,
-            preview: lastTxt ? (lastTxt.kind === 'text' ? lastTxt.text : lastTxt.kind === 'meme' ? '[meme]' : lastTxt.kind === 'loc' ? '📍 Location' : '📷 Photo') : '' });
+        const rnd = seeded(ctx.seed + 'chats'), owner = th.owner, list = []; const hiddenKeys = new Set(Array.isArray(ctx.hiddenChats) ? ctx.hiddenChats : []); // chats deleted on this phone: no filler stand-ins either
+        const memsOf = s => Array.isArray(s.members) ? s.members : [];
+        const titleFor = s => s.kind === 'group' ? s.title : s.kind === 'self' ? 'Notes to self' : (s.pairName || dmTitle(owner, charById(memsOf(s).find(id => id !== owner.id) || '')));
+        const dmOf = s => s.kind === 'dm' ? (memsOf(s).find(id => id !== owner.id) || null) : null;
+        const lastTxt = [...(Array.isArray(th.messages) ? th.messages : [])].reverse().find(m => m && ['text', 'meme', 'social', 'callback', 'loc', 'unsent'].includes(m.kind));
+        const isLocked = ctx._isLocked !== undefined ? !!ctx._isLocked : !!((th.moods && th.moods.some(x => String(x).toUpperCase() === 'LOCK')) || (owner && Array.isArray(owner.overlays) && owner.overlays.some(x => String(x).toUpperCase() === 'LOCK')));
+        const curUnread = ((isLocked || (ctx.startScreen && ctx.startScreen !== 'chat')) && hasOwn(ctx.chatUnread, th.ckey)) ? Math.max(0, Number(ctx.chatUnread[th.ckey]) || 0) : 0;
+        const scrubLines = (arr, aud) => arr.map(l => (isPlain(l) && typeof l.text === 'string' && l.text.includes('[')) ? { ...l, text: scrubNeverText(l.text, aud) } : l);
+        const cbPreview = m => {
+            const cb = m && m.callback;
+            if (!cb || typeof cb !== 'object' || cb.blocked || (cb.id && isNeverForAny(cb.id, CUR_MEMBERS))) return '📷 (photo moment)';
+            const cid = typeof cb.id === 'string' ? cb.id.trim() : '';
+            if (cb.bare || !cid || isBadKey(cid) || !callbackUrls(cid, m.cfg && m.cfg.id, CUR_VIEWER).length) return '↩ Throwback unavailable';
+            return summarizeCallback(cb, CUR_MEMBERS);
+        };
+        const textPreview = m => {
+            const st = scrubNeverText(m.text, CUR_MEMBERS);
+            if (typeof st === 'string' && /\[callback/i.test(st)) {
+                const p = parseInlineMessage(st.trim());
+                if (p.kind === 'callback' && !safeCallbackRaw(p.callback, null, m.cfg && m.cfg.id)) return '↩ Throwback unavailable';
+            }
+            return renderMessagePreview(st);
+        };
+        list.push({ cur: true, ckey: th.ckey, kind: th.chat.kind, members: th.chat.members, vibe: th.chat.kind === 'group' ? (th.chat.vibe || groupVibeOf(th.chat.title)) : '', name: th.chat.title, cid: (th.chat.kind === 'dm' && th.chat.contact) ? th.chat.contact.id : null, time: th.headerTime || 'now', unread: curUnread,
+            preview: lastTxt ? (lastTxt.kind === 'text' ? textPreview(lastTxt) : lastTxt.kind === 'meme' ? '[meme]' : lastTxt.kind === 'callback' ? cbPreview(lastTxt) : lastTxt.kind === 'loc' ? '📍 Location' : lastTxt.kind === 'unsent' ? '(unsent a message)' : '📷 Photo') : '' });
         const used = new Set([th.ckey]);
         const maxStory = ctx.interactive ? 60 : 9;
-        for (const s of ctx.history) {
-            if (used.has(s.ckey) || list.length >= maxStory || !s.lines || !s.lines.length) continue; used.add(s.ckey);
-            const total = s.lines.length; const unread = ctx.seen ? Math.max(0, total - (ctx.seen['c:' + s.ckey] || 0)) : 0; // v4.31: new since you last opened it
-            list.push({ ckey: s.ckey, name: titleFor(s), cid: dmOf(s), lines: s.lines.slice(-30), time: s.time, tag: 'earlier in story', preview: s.lines[s.lines.length - 1].text, story: true, total, unread });
+        for (const s of Array.isArray(ctx.history) ? ctx.history : []) {
+            if (!isPlain(s) || !s.ckey || used.has(s.ckey) || list.length >= maxStory || !Array.isArray(s.lines)) continue;
+            const sLines = s.lines.filter(isPlain);
+            if (!sLines.length) continue;
+            used.add(s.ckey);
+            const total = Number.isFinite(s.totalLines) ? s.totalLines : sLines.length;
+            const unread = hasOwn(ctx.chatUnread, s.ckey) ? Math.max(0, Number(ctx.chatUnread[s.ckey]) || 0) : (ctx.seen ? Math.max(0, total - (hasOwn(ctx.seen, 'c:' + s.ckey) ? (Number(ctx.seen['c:' + s.ckey]) || 0) : 0)) : 0);
+            const sMems = memsOf(s);
+            const sAud = uniq([owner.id, ...sMems].filter(Boolean));
+            const safeSLines = scrubLines(sLines.slice(-30), sAud);
+            const sPrev = safeSLines[safeSLines.length - 1].text;
+            list.push({ ckey: s.ckey, kind: s.kind, members: sMems, vibe: s.kind === 'group' ? groupVibeOf(s.title) : '', name: titleFor(s), cid: dmOf(s), lines: safeSLines, time: s.time, tag: 'earlier in story', preview: sPrev, story: true, total, unread });
         }
         let n = 0;
+        const allowCanned = S.fillerMode !== 'off' && !(ctx.backlog && S.fillerMode !== 'canned');
         // v4.27.1: older chats are the same on both phones: AI history comes from the shared store, canned filler is picked per pair (not per phone), and every thread is dated before the story starts
         const pairRnd = k => seeded('pair:' + k);
         const dated = (k, lines, daysAgo) => { const r = pairRnd(k + 't'); const d = daysAgo || 1 + Math.floor(r() * 6); let min = 8 * 60 + Math.floor(r() * 13 * 60); const st = preStamp(d);
@@ -477,69 +1039,482 @@ export function createEngine(story, opts = {}) {
         for (const id of uniq([...blIds, ...relIds])) {
             if (n >= S.flavorChats || list.length >= maxStory + 1) break;
             const pk = [owner.id, id].sort().join('+'); const key = 'D:' + pk; if (used.has(key) || hiddenKeys.has(key) || th.chat.members.includes(id) || !hasNum(owner, id)) continue;
-            const other = CHAR_BY_KEY[id.toUpperCase()]; if (!other) continue;
-            const pairPool = FLAVOR_PAIRS[pk];
-            const own = ctx.backlog && ctx.backlog.dms && ctx.backlog.dms[id];
+            const other = CHAR_BY_KEY[id.toUpperCase()]; if (!other || other.pending || isHiddenPerson(other)) continue;
+            const pairPool = hasOwn(FLAVOR_PAIRS, pk) ? FLAVOR_PAIRS[pk] : null;
+            const own = ctx.backlog && ctx.backlog.dms && hasOwn(ctx.backlog.dms, id) ? ctx.backlog.dms[id] : null;
             let lines;
             if (own && own.length) lines = own.map(x => ({ sid: x.from === 'me' ? owner.id : id, text: x.text, time: x.time, daysAgo: x.daysAgo }));
-            else if (ctx.backlog && S.fillerMode !== 'canned') continue; // this phone has its own history: no canned stand-ins
+            else if (!allowCanned) continue; // fillerMode === 'off' or phone has its own AI backlog: no canned stand-ins
             else if (pairPool) lines = pick(pairPool, pairRnd(pk)).map(([who, t]) => ({ sid: who, text: t }));
-            else { const first = pk.split('+')[0]; const second = first === owner.id ? id : owner.id; const pool = FLAVOR[(charById(first).rel || {})[second]] || FLAVOR.friend; if (!pool || !pool.length) continue; const snip = pick(pool, pairRnd(pk));
+            else { const first = pk.split('+')[0]; const second = first === owner.id ? id : owner.id; const fRel = charById(first).rel; const rk = (isPlain(fRel) && hasOwn(fRel, second)) ? fRel[second] : ''; const pool = (rk && hasOwn(FLAVOR, rk) && FLAVOR[rk]) || FLAVOR.friend; if (!pool || !pool.length) continue; const snip = pick(pool, pairRnd(pk));
                 lines = snip.map(([s0, t]) => ({ sid: s0 === 'm' ? first : second, text: t })); }
-            lines = dated(pk, lines);
+            const dmAud = uniq([owner.id, id].filter(Boolean));
+            lines = scrubLines(dated(pk, lines), dmAud);
             used.add(key); n++;
-            list.push({ ckey: key, name: dmTitle(owner, other), cid: id, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true }); // older chats are not new
+            list.push({ ckey: key, kind: 'dm', name: dmTitle(owner, other), cid: id, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true }); // older chats are not new
         }
         const mine = GROUPS.filter(g => g.set.has(owner.id) && g.real.length >= 3 && !used.has('G:' + g.key) && !hiddenKeys.has('G:' + g.key));
-        const ownG = mine.find(g => ctx.backlog && ctx.backlog.groups && (ctx.backlog.groups[g.key] || []).length);
+        const ownG = mine.find(g => ctx.backlog && ctx.backlog.groups && hasOwn(ctx.backlog.groups, g.key) && (ctx.backlog.groups[g.key] || []).length);
         if (ownG) {
             const gr = pairRnd('G:' + ownG.key);
-            const lines = dated('G:' + ownG.key, ctx.backlog.groups[ownG.key].map(x => ({ sid: x.by && ownG.real.includes(x.by) ? x.by : pick(ownG.real, gr), text: x.text, time: x.time, daysAgo: x.daysAgo })));
-            list.push({ ckey: 'G:' + ownG.key, name: ownG.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true });
-        } else if (mine.length && FLAVOR.group && FLAVOR.group.length && !(ctx.backlog && S.fillerMode !== 'canned')) {
+            const gAud = uniq([owner.id, ...ownG.real].filter(Boolean));
+            const lines = scrubLines(dated('G:' + ownG.key, ctx.backlog.groups[ownG.key].map(x => ({ sid: x.by && ownG.real.includes(x.by) ? x.by : pick(ownG.real, gr), text: x.text, time: x.time, daysAgo: x.daysAgo }))), gAud);
+            list.push({ ckey: 'G:' + ownG.key, kind: 'group', members: ownG.real, vibe: ownG.vibe || '', name: ownG.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true });
+        } else if (allowCanned && mine.length && FLAVOR.group && FLAVOR.group.length) {
             const g = mine.slice().sort((a, b) => a.key.localeCompare(b.key))[0], gr = pairRnd('G:' + g.key);
-            const lines = dated('G:' + g.key, pick(FLAVOR.group, gr).map(([, t]) => ({ sid: pick(g.real, gr), text: t })));
-            list.push({ ckey: 'G:' + g.key, name: g.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true });
+            const gAud = uniq([owner.id, ...g.real].filter(Boolean));
+            const lines = scrubLines(dated('G:' + g.key, pick(FLAVOR.group, gr).map(([, t]) => ({ sid: pick(g.real, gr), text: t }))), gAud);
+            list.push({ ckey: 'G:' + g.key, kind: 'group', members: g.real, vibe: g.vibe || '', name: g.name, lines, preview: lines[lines.length - 1].text, time: whenOf(lines), unread: 0, flavor: true });
         }
         return list;
     }
-    function buildContacts(th, chats) {
-        const owner = th.owner, ids = uniq([...[...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})].filter(id => hasNum(owner, id)), ...th.chat.members, ...chats.filter(c => c.cid).map(c => c.cid)])
-            .filter(id => id !== owner.id && !SYSTEM_IDS.has(id));
-        return ids.map(id => charById(id)).sort((a, b) => dmTitle(owner, a).localeCompare(dmTitle(owner, b)))
-            .map(c => { const r = ((owner.rel || {})[c.id]) || REL_FLIP[(c.rel || {})[owner.id]] || (c.rel || {})[owner.id] || ''; return { c, name: dmTitle(owner, c), rel: REL_LABEL[r] || r, chatIdx: chats.findIndex(x => x.cid === c.id) }; });
+    function buildContacts(th, chats, ctx = null, lockOpts = null) {
+        const lo = lockOpts && typeof lockOpts === 'object' ? lockOpts : {};
+        const owner = th.owner;
+        const cm = (ctx && isPlain(ctx.contactsModel)) ? ctx.contactsModel : null;
+        const hasCmItems = !!(cm && Array.isArray(cm.items));
+        const inter = (ctx && isPlain(ctx.interactions)) ? ctx.interactions : null;
+        const cMeta = (inter && isPlain(inter.contacts)) ? inter.contacts : {};
+        const cmById = new Map();
+        const extraIds = [];
+        const secretNets = new Set((Array.isArray(story.networks) ? story.networks : []).filter(isSecretNetwork).map(n => n.id));
+        const myNets = new Set(isPlain(owner.networks) ? Object.keys(owner.networks).filter(k => hasOwn(owner.networks, k) && isVisibleNetMembership(owner.networks[k]) && !secretNets.has(k)) : []);
+        const hasSavedMeta = m => !!(m && (m.fav || m.savedAs || m.note || m.number || m.email || m.birthday || m.role || m.address));
+        if (hasCmItems) {
+            for (const it of cm.items) {
+                if (!isPlain(it) || !it.id) continue;
+                const tid = String(it.id);
+                cmById.set(tid, it);
+                const ownMeta = hasOwn(cMeta, tid) && isPlain(cMeta[tid]) ? cMeta[tid] : null;
+                const hasMeta = !!(it.blocked || hasSavedMeta(ownMeta));
+                const sharesNet = Array.isArray(it.networks) && it.networks.some(n => myNets.has(n));
+                if (hasMeta || sharesNet) extraIds.push(tid);
+            }
+        }
+        const safeField = v => { const s = String(v || ''); return (s && HAS_SPOILER(s)) ? '' : s; };
+        const enrichGroup = g => {
+            if (!isPlain(g) || !g.name) return null;
+            const gObj = findGroup(g.name);
+            const members = (gObj && Array.isArray(gObj.real)) ? [...gObj.real] : (Array.isArray(g.members) ? [...g.members] : []);
+            const ckey = g.ckey || (gObj && gObj.key ? 'G:' + gObj.key : (norm(g.name) ? 'G:' + norm(g.name) : ''));
+            return { ...safeCopy(g), name: String(g.name), vibe: String(g.vibe || (gObj && gObj.vibe) || ''), count: gObj ? gObj.real.length : (g.count || members.length), members, ckey };
+        };
+        const ids = uniq([...[...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})].filter(id => hasNum(owner, id)), ...(!lo.chatsLocked && th.chat && Array.isArray(th.chat.members) ? th.chat.members : []), ...chats.filter(c => c && c.cid).map(c => c.cid), ...extraIds])
+            .filter(id => id && id !== owner.id && !SYSTEM_IDS.has(id) && !isBadKey(String(id)));
+        return ids.map(id => charById(id))
+            .filter(c => {
+                if (!c || c.pending || c.hideFromMe) return false;
+                if (c.mystery && c.mystery.hideFromMe && !c.mystery.revealed) return false;
+                if (c.kind === 'mystery' && !hasNum(owner, c.id) && !(c.mystery && c.mystery.revealed)) return false;
+                return true;
+            })
+            .map(c => {
+                const mod = cmById.get(c.id) || null;
+                const hidden = isHiddenPerson(c);
+                if (hasCmItems && !c.virtual && !hidden && !mod) return null;
+                const meta = hasOwn(cMeta, c.id) && isPlain(cMeta[c.id]) ? cMeta[c.id] : {};
+                const r = (isPlain(owner.rel) && hasOwn(owner.rel, c.id) && owner.rel[c.id]) || '';
+                const savedAs = (mod && hasOwn(mod, 'savedAs'))
+                    ? String(mod.savedAs || '')
+                    : String(meta.savedAs || (isPlain(owner.nick) && hasOwn(owner.nick, c.id) ? owner.nick[c.id] : '') || '');
+                const name = savedAs || dmTitle(owner, c);
+                if (HAS_SPOILER(c.name || '') || HAS_SPOILER(savedAs) || HAS_SPOILER(`${c.name || ''} ${savedAs}`) || HAS_SPOILER(name)) return null;
+                const sharedGroups = lo.chatsLocked ? [] : ((mod && Array.isArray(mod.sharedGroups))
+                    ? mod.sharedGroups.map(enrichGroup).filter(Boolean)
+                    : GROUPS.filter(g => !g.hideFromMe && !g.hidden && g.set.has(owner.id) && g.set.has(c.id)).map(g => ({ name: g.name, vibe: g.vibe || '', count: g.real.length, members: [...g.real], ckey: 'G:' + g.key })));
+                const networks = hidden ? [] : ((mod && Array.isArray(mod.networks))
+                    ? mod.networks.filter(n => typeof n === 'string' && !secretNets.has(n))
+                    : (isPlain(c.networks) ? Object.keys(c.networks).filter(n => hasOwn(c.networks, n) && isVisibleNetMembership(c.networks[n]) && !secretNets.has(n)) : []));
+                const pickField = (k, rawVal) => {
+                    if (hidden) return safeField(meta[k]);
+                    if (mod && hasOwn(mod, k)) return safeField(mod[k]);
+                    return safeField(meta[k] || rawVal || '');
+                };
+                return {
+                    c, name, savedAs,
+                    rel: (r && hasOwn(REL_LABEL, r) ? REL_LABEL[r] : r),
+                    chatIdx: chats.findIndex(x => x && x.cid === c.id),
+                    publicBio: hidden ? '' : (mod ? safeField(mod.publicBio) : safeField(c.publicBio)),
+                    fav: mod ? !!mod.fav : !!meta.fav,
+                    blocked: !!(mod && mod.blocked),
+                    note: (mod && hasOwn(mod, 'note')) ? safeField(mod.note) : safeField(meta.note),
+                    number: pickField('number', c.number || c.phone),
+                    birthday: pickField('birthday', c.birthday),
+                    role: pickField('role', c.role || c.job),
+                    address: pickField('address', c.address || c.area),
+                    email: pickField('email', c.email),
+                    networks, sharedGroups,
+                    sharedPhotos: (!lo.galleryLocked && mod && Array.isArray(mod.sharedPhotos)) ? mod.sharedPhotos : [],
+                    recentCalls: (!lo.phoneLocked && mod && Array.isArray(mod.recentCalls)) ? mod.recentCalls : [],
+                };
+            })
+            .filter(Boolean)
+            .sort((a, b) => a.name.localeCompare(b.name));
     }
 
     function feedItems(app, th, rnd, extraFeeds) {
-        const pushed = [...((extraFeeds && extraFeeds[app.id]) || []), ...(th.feeds[app.id] || [])];
-        if (pushed.length) return { items: pushed.slice(-20).reverse(), fresh: (th.feeds[app.id] || []).length };
-        return { items: app.pool ? shuffled(app.pool, rnd).slice(0, 4) : [], fresh: 0 };
+        const ef = (extraFeeds && hasOwn(extraFeeds, app.id) && Array.isArray(extraFeeds[app.id])) ? extraFeeds[app.id] : [];
+        const tf = (th.feeds && hasOwn(th.feeds, app.id) && Array.isArray(th.feeds[app.id])) ? th.feeds[app.id] : [];
+        const pushed = [...ef, ...tf];
+        const cap = app.type === 'forum' ? FORUM_FEED_CAP : (app.type === 'notes' ? 200 : PUBLIC_FEED_CAP);
+        if (pushed.length) return { items: pushed.slice(-cap).reverse(), fresh: tf.length, total: pushed.length };
+        return { items: app.pool ? shuffled(app.pool, rnd).slice(0, 4) : [], fresh: 0, total: 0 };
     }
     // AI-built apps run in their own sandboxed frame (no access to SillyTavern). They can save state with
     //   parent.postMessage({ phxApp: 'save', state: {...} }, '*')   and read it back from window.PHX.state
-    function customAppDoc(app, owner, state) {
-        const sched = (story.appSchedule || []).filter(x => x.appId === app.id && x.owner === owner.id);
-        const boot = { owner: { id: owner.id, name: owner.name, handle: owner.handle }, app: { id: app.id, label: app.label }, state: state || {}, data: app.data || {}, levers: app.levers || {}, names: Object.fromEntries(CHARACTERS.map(c => [c.id, c.name])), clock: story.clock || {}, cast: CHARACTERS.filter(c => !SYSTEM_IDS.has(c.id)).map(c => ({ id: c.id, name: c.name, handle: c.handle || '', aliases: c.aliases || [], savedAs: (owner.nick || {})[c.id] || '', kind: c.kind || '', emoji: c.emoji || '', avatar: absUrl(avatarUrl(c)) })), scheduled: sched };
-        boot.owner.avatar = absUrl(avatarUrl(owner)); boot.origin = (typeof location !== 'undefined' && location.origin) || '';
-        const helper = `window.PHX=${JSON.stringify(boot).replace(/</g, '\\u003c')};(function(){var cache={},wait={},n=0;function abs(u){try{return new URL(u,document.baseURI).href}catch(e){return ''}}function ours(u){try{return new URL(u,document.baseURI).origin===PHX.origin}catch(e){return false}}function fix(img){var s=img.getAttribute('src');if(!s||/^(data:|blob:)/i.test(s)||!ours(s))return;var u=abs(s);if(cache[u]){img.src=cache[u];return}img.removeAttribute('src');(wait[u]=wait[u]||[]).push(img);if(wait[u].length===1){parent.postMessage({phxImg:u},'*')}}window.addEventListener('message',function(ev){var d=ev.data||{};if(d.phxImgUrl&&wait[d.phxImgUrl]){var l=wait[d.phxImgUrl];delete wait[d.phxImgUrl];if(d.data)cache[d.phxImgUrl]=d.data;l.forEach(function(im){im.src=d.data||'data:,'})}});new MutationObserver(function(ms){ms.forEach(function(m){if(m.type==='attributes'){if(m.target.tagName==='IMG')fix(m.target)}else m.addedNodes.forEach(function(nd){if(nd.nodeType!==1)return;if(nd.tagName==='IMG')fix(nd);if(nd.querySelectorAll)nd.querySelectorAll('img').forEach(fix)})})}).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['src']});})();PHX.person=function(x){if(x&&typeof x==='object')x=x.id||x.name;var n=function(v){return String(v==null?'':v).toLowerCase().replace(/[^a-z0-9]+/g,'')};var k=n(x);if(!k)return null;var keys=function(c){return [c.id,c.name,c.handle,c.savedAs].concat(c.aliases||[])};return PHX.cast.find(function(c){return keys(c).some(function(v){return n(v)===k})})||PHX.cast.find(function(c){return keys(c).some(function(v){return String(v||'').toLowerCase().split(/[^a-z0-9]+/).some(function(w){return w.length>2&&w===k})})})||null};PHX.avatar=function(x){var p=PHX.person(x);return p?p.avatar:''};PHX.save=function(st){PHX.state=st;parent.postMessage({phxApp:'save',appId:PHX.app.id,state:st},'*')};PHX.act=function(text){parent.postMessage({phxApp:'act',appId:PHX.app.id,text:String(text)},'*')};PHX.send=function(kind,data){parent.postMessage({phxApp:String(kind),appId:PHX.app.id,data:JSON.parse(JSON.stringify(data||{}))},'*')};PHX.schedule=function(it){it=JSON.parse(JSON.stringify(it||{}));if(!it.id)it.id='s'+Date.now().toString(36);PHX.send('schedule',it);return it.id};PHX.unschedule=function(id){PHX.send('unschedule',{id:String(id)})};`;
-        return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>:root{--accent:${app.color || '#8b5cf6'}}html,body{margin:0;padding:0;background:transparent;color:#f5f5ff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px}*{box-sizing:border-box}${app.css || ''}</style><script>${helper}<\/script></head><body>${app.html || ''}${app.js ? `<script>${String(app.js).replace(/<\/script/gi, '<\\/script')}<\/script>` : ''}</body></html>`;
+    const SECRET_PART_STOP = new Set(['the', 'and', 'von', 'van', 'del', 'der', 'den', 'de', 'la', 'le', 'du', 'of', 'mr', 'mrs', 'ms', 'mx', 'dr', 'sir', 'lady', 'lord', 'jr', 'sr', 'ii', 'iii', 'iv']);
+    const BAD_BOOT_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', 'toLocaleString']);
+    function hasUnrevealedSecret(c, raw) {
+        if (!c || !c.secret || c.secret.revealed) return false;
+        const names = secNames(c); if (!names.length) return false;
+        const text = String(raw || '').trim(); if (!text) return false;
+        const nt = norm(text);
+        const low = text.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+        const pub = new Set([c.id, c.name, c.handle].flatMap(v => String(v || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)));
+        for (const nm of names) {
+            const nn = norm(nm);
+            if (nn && (nt === nn || nt.includes(nn))) return true;
+            const toks = nm.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').split(/[^a-z0-9]+/).filter(Boolean);
+            if (toks.length > 1) {
+                const words = new Set(low.split(/[^a-z0-9]+/).filter(Boolean));
+                if (toks.some(t => t.length >= 3 && !SECRET_PART_STOP.has(t) && !pub.has(t) && words.has(t))) return true;
+            }
+        }
+        return false;
+    }
+    const META_TAG_RE = /<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+    const RASTER_EXT_APP = /\.(?:png|jpe?g|gif|webp|avif|bmp)$/i;
+    const stripMetaRefresh = html => String(html || '').replace(META_TAG_RE, tag => {
+        const hm = /\bhttp-equiv\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"'/]+))/i.exec(tag);
+        if (!hm) return tag;
+        const hv = (hm[1] ?? hm[2] ?? hm[3] ?? '')
+            .replace(/&#x([0-9a-f]+);?/gi, (_, h) => String.fromCharCode(parseInt(h, 16) || 0))
+            .replace(/&#(\d+);?/g, (_, d) => String.fromCharCode(parseInt(d, 10) || 0))
+            .replace(/[\u0000-\u0020]+/g, ' ').trim().toLowerCase();
+        return hv === 'refresh' ? tag.replace(/[^\n]/g, '') : tag;
+    });
+    const escapeInlineJs = raw => {
+        const s = String(raw || '');
+        if (!s.includes('<!--') && !/<\/script/i.test(s)) return s;
+        let out = '';
+        const n = s.length;
+        let i = 0;
+        let st = 'code';
+        let reClass = false;
+        let lastSig = '';
+        const tplBraces = [];
+        const canStartRe = () => !lastSig || /[(,[{;:?=+\-*%&|^!~<>]$/.test(lastSig) || /^(?:return|throw|case|in|of|typeof|void|delete|new|else|do|yield|await)$/.test(lastSig);
+        while (i < n) {
+            const ch = s[i];
+            if (st === 'sq' || st === 'dq') {
+                const q = st === 'sq' ? "'" : '"';
+                if (ch === '\\' && i + 1 < n) { out += ch + s[i + 1]; i += 2; continue; }
+                if (ch === q) { out += ch; st = 'code'; lastSig = q; i++; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\!--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (st === 'tpl') {
+                if (ch === '\\' && i + 1 < n) { out += ch + s[i + 1]; i += 2; continue; }
+                if (ch === '`') { out += ch; st = 'code'; lastSig = '`'; i++; continue; }
+                if (ch === '$' && s[i + 1] === '{') { out += '${'; tplBraces.push(0); st = 'code'; lastSig = '{'; i += 2; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\!--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (st === 'line') {
+                if (ch === '\n' || ch === '\r') { out += ch; st = 'code'; i++; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\!--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (st === 'block') {
+                if (ch === '*' && s[i + 1] === '/') { out += '*/'; st = 'code'; i += 2; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\!--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (st === 're') {
+                if (ch === '\\' && i + 1 < n) { out += ch + s[i + 1]; i += 2; continue; }
+                if (ch === '[') { reClass = true; out += ch; i++; continue; }
+                if (ch === ']' && reClass) { reClass = false; out += ch; i++; continue; }
+                if (ch === '/' && !reClass) { out += ch; st = 'code'; lastSig = 're'; i++; continue; }
+                if (ch === '\n' || ch === '\r') { out += ch; st = 'code'; reClass = false; i++; continue; }
+                if (ch === '<' && s.startsWith('<!--', i)) { out += '<\\x21--'; i += 4; continue; }
+                if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '<\\/' + s.slice(i + 2, i + 8); i += 8; continue; }
+                out += ch; i++; continue;
+            }
+            if (ch === "'") { out += ch; st = 'sq'; i++; continue; }
+            if (ch === '"') { out += ch; st = 'dq'; i++; continue; }
+            if (ch === '`') { out += ch; st = 'tpl'; i++; continue; }
+            if (ch === '/' && s[i + 1] === '/') { out += '//'; st = 'line'; i += 2; continue; }
+            if (ch === '/' && s[i + 1] === '*') { out += '/*'; st = 'block'; i += 2; continue; }
+            if (ch === '/' && canStartRe()) { out += ch; st = 're'; reClass = false; i++; continue; }
+            if (ch === '{' && tplBraces.length) { tplBraces[tplBraces.length - 1]++; out += ch; lastSig = '{'; i++; continue; }
+            if (ch === '}' && tplBraces.length) {
+                if (tplBraces[tplBraces.length - 1] === 0) { tplBraces.pop(); out += ch; st = 'tpl'; i++; continue; }
+                tplBraces[tplBraces.length - 1]--; out += ch; lastSig = '}'; i++; continue;
+            }
+            if (ch === '<' && s.startsWith('<!--', i)) { out += '< !--'; lastSig = '--'; i += 4; continue; }
+            if (ch === '<' && /^<\/script/i.test(s.slice(i, i + 8))) { out += '< '; lastSig = '<'; i++; continue; }
+            if (/[A-Za-z0-9_$]/.test(ch)) {
+                let j = i + 1;
+                while (j < n && /[A-Za-z0-9_$]/.test(s[j])) j++;
+                const word = s.slice(i, j);
+                out += word; lastSig = word; i = j; continue;
+            }
+            if (!/\s/.test(ch)) lastSig = ch;
+            out += ch; i++;
+        }
+        return out.replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
+    };
+    const countNewlines = str => { let n = 0; for (let i = 0; i < str.length; i++) if (str.charCodeAt(i) === 10) n++; return n; };
+    function customAppDoc(app, ownerOrId, state, extraAllow = [], docOpts = {}) {
+        const o = docOpts && typeof docOpts === 'object' ? docOpts : {};
+        const rawOwnerId = typeof ownerOrId === 'string'
+            ? ownerOrId.trim()
+            : (ownerOrId && typeof ownerOrId === 'object' && typeof ownerOrId.id === 'string' ? ownerOrId.id.trim() : '');
+        const rawOwnerSlug = rawOwnerId ? slug(rawOwnerId) : '';
+        const rawOwnerOk = !!(rawOwnerId && !isBadKey(rawOwnerId) && !BAD_BOOT_KEYS.has(rawOwnerId)
+            && rawOwnerSlug && !isBadKey(rawOwnerSlug) && !BAD_BOOT_KEYS.has(rawOwnerSlug));
+        const hasRealUnknown = rawOwnerSlug === 'unknown' && CHARACTERS.some(c => c && c.id === 'unknown');
+        const owner = typeof ownerOrId === 'string'
+            ? ((rawOwnerOk && (rawOwnerSlug !== 'unknown' || hasRealUnknown)) ? charById(rawOwnerId) : DEFAULT_CHAR)
+            : ((ownerOrId && typeof ownerOrId === 'object') ? ownerOrId : DEFAULT_CHAR);
+        const ownerIdTrim = (owner && typeof owner.id === 'string') ? owner.id.trim() : '';
+        const isVirtualUnknown = ownerIdTrim.toLowerCase() === 'unknown' && (owner === DEFAULT_CHAR || owner.virtual === true || !CHARACTERS.some(c => c && c.id === 'unknown'));
+        const validOwnerId = (rawOwnerOk && owner !== DEFAULT_CHAR && !isVirtualUnknown
+            && ownerIdTrim && !isBadKey(ownerIdTrim) && !BAD_BOOT_KEYS.has(ownerIdTrim))
+            ? ownerIdTrim : '';
+        const visChars = CHARACTERS.filter(c => c && ((validOwnerId && c.id === validOwnerId) || (c.hideFromMe !== true && (c.kind !== 'mystery' || !!(c.mystery && c.mystery.revealed)))));
+        const visIds = new Set(visChars.map(c => c.id));
+        const secretChars = CHARACTERS.filter(sc => sc && sc.secret && !sc.secret.revealed && secNames(sc).length > 0);
+        const leaksAnySecret = raw => !!raw && secretChars.some(sc => hasUnrevealedSecret(sc, raw));
+        const safeText = (raw, fallback = '') => {
+            const s = String(raw || '');
+            return (!s || leaksAnySecret(s)) ? fallback : s;
+        };
+        const safeCharName = c => safeText(c.name) || safeText(c.handle) || (leaksAnySecret(c.id) ? 'Unknown' : String(c.id || 'Unknown'));
+        const safeCharHandle = c => safeText(c.handle);
+        const rawSched = Array.isArray(o.scheduled) ? o.scheduled : (story.appSchedule || []);
+        const sched = rawSched
+            .filter(x => x && validOwnerId && x.appId === app.id && x.owner === validOwnerId)
+            .map(x => ({
+                id: String(x.id || ''),
+                title: String(x.title || ''),
+                day: x.day != null ? x.day : null,
+                date: String(x.date || ''),
+                time: String(x.time || ''),
+                with: (Array.isArray(x.with) ? x.with : []).filter(id => visIds.has(id)),
+                status: String(x.status || 'booked'),
+            }));
+        const rawFeed = Array.isArray(o.feed) ? o.feed : [];
+        const feed = rawFeed.slice(-40).map(it => {
+            if (!it || typeof it !== 'object' || Array.isArray(it)) return null;
+            const from = String(it.from || '').slice(0, 80);
+            const subject = String(it.subject || it.title || '').slice(0, 120);
+            const title = String(it.title || it.subject || '').slice(0, 120);
+            const body = String(it.body || it.text || '').slice(0, 4000);
+            if (leaksAnySecret(`${from}\n${subject}\n${title}\n${body}`)) return null;
+            return {
+                id: String(it.id || '').slice(0, 64),
+                from, subject, title, body,
+                kind: String(it.kind || '').slice(0, 32),
+                tag: String(it.tag || '').slice(0, 32),
+                time: String(it.time || '').slice(0, 64),
+                subId: String(it.subId || '').slice(0, 120),
+                at: Number.isFinite(Number(it.at)) ? Number(it.at) : 0,
+            };
+        }).filter(Boolean);
+        const srcData = o.data !== undefined ? o.data : app.data;
+        const hasOwnerField = rec => isPlain(rec) && ((rec.by != null && rec.by !== '') || (rec.owner != null && rec.owner !== '') || (rec.who != null && rec.who !== ''));
+        const ownedBy = (rec, oid) => {
+            if (!oid || !isPlain(rec)) return false;
+            if (rec.by != null && rec.by !== '') return rec.by === oid;
+            if (rec.owner != null && rec.owner !== '') return rec.owner === oid;
+            if (rec.who != null && rec.who !== '') return rec.who === oid;
+            return false;
+        };
+        let appData = {};
+        if (srcData && typeof srcData === 'object' && !Array.isArray(srcData)) {
+            appData = safeCopy(srcData);
+            if (hasOwn(srcData, 'orders')) {
+                appData.orders = (validOwnerId && Array.isArray(srcData.orders))
+                    ? srcData.orders.filter(ord => ownedBy(ord, validOwnerId)).map(x => safeCopy(x))
+                    : [];
+            }
+            if (hasOwn(srcData, 'bookings')) {
+                appData.bookings = (validOwnerId && Array.isArray(srcData.bookings))
+                    ? srcData.bookings.filter(b => ownedBy(b, validOwnerId)).map(x => safeCopy(x))
+                    : [];
+            }
+            if (hasOwn(srcData, 'logs')) {
+                appData.logs = (validOwnerId && Array.isArray(srcData.logs))
+                    ? srcData.logs.filter(l => isPlain(l) && (!hasOwnerField(l) || ownedBy(l, validOwnerId))).map(x => safeCopy(x))
+                    : [];
+            }
+            if (hasOwn(srcData, 'metersByOwner')) {
+                const mbo = srcData.metersByOwner;
+                appData.metersByOwner = (validOwnerId && isPlain(mbo) && hasOwn(mbo, validOwnerId) && isPlain(mbo[validOwnerId]))
+                    ? { [validOwnerId]: safeCopy(mbo[validOwnerId]) }
+                    : {};
+            }
+        }
+        const names = Object.create(null);
+        for (const c of visChars) {
+            if (c.id && !BAD_BOOT_KEYS.has(c.id)) names[c.id] = safeCharName(c);
+        }
+        const safeAliases = c => (Array.isArray(c.aliases) ? c.aliases : []).filter(a => typeof a === 'string' && !leaksAnySecret(a));
+        const safeSavedAs = c => {
+            const raw = owner.nick && Object.prototype.hasOwnProperty.call(owner.nick, c.id) ? String(owner.nick[c.id] || '') : '';
+            if (!raw || leaksAnySecret(raw)) return '';
+            return raw;
+        };
+        const origin = o.origin || ((typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '');
+        const baseHref = o.baseHref || ((typeof location !== 'undefined' && location.href) ? location.href : (origin ? origin + '/' : ''));
+        let effOrigin = origin && /^https?:/i.test(origin) ? origin : '';
+        if (!effOrigin && baseHref) {
+            try { const bo = new URL(baseHref).origin; if (bo && bo !== 'null' && /^https?:/i.test(bo)) effOrigin = bo; } catch (e) { /* */ }
+        }
+        const BAD_ALLOW_RAW = /[\u0000-\u001f\u007f]|\\|\.\.|%(?:2e|2f|5c|00|25(?:2e|2f|5c|00))/i;
+        const toAbs = u => {
+            if (!u) return '';
+            const raw = typeof u === 'string' ? u.trim() : (u && typeof u === 'object' && typeof u.url === 'string' ? u.url.trim() : '');
+            if (!raw || raw.startsWith('//') || BAD_ALLOW_RAW.test(raw)) return '';
+            if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+                if (!/^https?:/i.test(raw) || !effOrigin) return '';
+            }
+            try { return new URL(raw, baseHref || 'http://localhost/').href; } catch (e) { return ''; }
+        };
+        const isSafeAllow = u => {
+            if (!u || typeof u !== 'string' || u.length > 2048 || BAD_ALLOW_RAW.test(u) || !/^https?:/i.test(u)) return false;
+            let parsed;
+            try { parsed = new URL(u); } catch (e) { return false; }
+            if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.origin || parsed.origin === 'null') return false;
+            if (effOrigin && parsed.origin !== effOrigin) return false;
+            if (/^\/proxy(\/|$)/i.test(parsed.pathname)) return false;
+            let decP = '', decS = '';
+            try { decP = decodeURIComponent(parsed.pathname); decS = decodeURIComponent(parsed.search || ''); } catch (e) { return false; }
+            if (/[\u0000-\u001f\u007f\\%]|(\.\.)/.test(decP) || /[\u0000-\u001f\u007f\\%]|(\.\.)/.test(decS)) return false;
+            if (/\.svgz?(?:$|[?#&/])/i.test(decP) || /\.svgz?(?:$|[?#&/])/i.test(decS)) return false;
+            if (parsed.pathname === '/thumbnail') {
+                const f = parsed.searchParams.get('file') || '';
+                return !!f && !/[/\\]|\.\.|[\u0000-\u001f\u007f%]/.test(f) && RASTER_EXT_APP.test(f);
+            }
+            return RASTER_EXT_APP.test(decP);
+        };
+        const allowAvatars = o.allowAvatars !== false;
+        const safeAvatar = c => {
+            if (!allowAvatars) return '';
+            const abs = toAbs(avatarUrl(c, owner.id));
+            if (!abs || !isSafeAllow(abs)) return '';
+            try {
+                const parsed = new URL(abs);
+                const decPath = decodeURIComponent(parsed.pathname);
+                const filePart = parsed.pathname === '/thumbnail' ? (parsed.searchParams.get('file') || '') : (decPath.split('/').pop() || '');
+                const decFile = filePart.replace(RASTER_EXT_APP, '').replace(/[_-]+/g, ' ');
+                if (leaksAnySecret(decFile) || leaksAnySecret(decPath.replace(/[_/.-]+/g, ' '))) return '';
+            } catch (e) { return ''; }
+            return abs;
+        };
+        const ownerAva = safeAvatar(owner);
+        const ownerName = safeCharName(owner);
+        const boot = {
+            owner: { id: owner.id, name: ownerName, handle: safeCharHandle(owner) || ownerName, avatar: ownerAva },
+            app: { id: app.id, label: app.label },
+            state: state || {},
+            data: appData,
+            levers: app.levers || {},
+            names: Object.assign({}, names),
+            clock: story.clock || {},
+            cast: visChars.filter(c => !SYSTEM_IDS.has(c.id)).map(c => ({
+                id: c.id,
+                name: safeCharName(c),
+                handle: safeCharHandle(c),
+                aliases: safeAliases(c),
+                savedAs: safeSavedAs(c),
+                kind: c.kind || '',
+                emoji: c.emoji || '',
+                avatar: safeAvatar(c),
+            })),
+            scheduled: sched,
+            feed,
+            origin,
+            baseHref,
+        };
+        const avatarImgs = uniq([ownerAva, ...boot.cast.map(c => c.avatar)].filter(isSafeAllow));
+        const allowImgs = uniq([...avatarImgs, ...(Array.isArray(extraAllow) ? extraAllow : []).map(toAbs).filter(isSafeAllow)]);
+        const shimCfg = {
+            captureConsole: !!o.captureConsole,
+            preview: !!o.preview,
+            namespaces: Array.isArray(o.registeredNamespaces) ? o.registeredNamespaces : [],
+            htmlStartLine: 0,
+            jsStartLine: 0,
+        };
+        if (Number(o.rpcTimeoutMs) > 0) shimCfg.rpcTimeoutMs = Number(o.rpcTimeoutMs);
+        if (Number(o.longTimeoutMs) > 0) shimCfg.longTimeoutMs = Number(o.longTimeoutMs);
+        const escapeCss = s => String(s || '').replace(/<\/style/gi, '<\\/style');
+        const rawWd = o.worldDesign !== undefined ? o.worldDesign : story.worldDesign;
+        const appTheme = (o.theme || o.worldDesign === undefined) ? themeFor(owner.id, o.theme) : null;
+        const thSources = (appTheme && appTheme.sources && typeof appTheme.sources === 'object') ? appTheme.sources : null;
+        const has6aVisual = !!(appTheme && appTheme.theme && (appTheme.theme.pack || (thSources && Object.entries(thSources).some(([k, src]) => src && src !== 'default' && src !== 'worldDesign' && (k === 'surfaceMode' || k === 'radius' || k.startsWith('palette.') || k.startsWith('fonts.'))))));
+        let effWd = rawWd;
+        let extraThemeCss = '';
+        if (has6aVisual) {
+            const tt = appTheme.theme, tp = tt.palette || {}, tf = tt.fonts || {};
+            const baseShape = (rawWd && rawWd.shape && typeof rawWd.shape === 'object') ? rawWd.shape : {};
+            effWd = Object.assign({}, (rawWd && typeof rawWd === 'object') ? rawWd : {}, {
+                surfaceMode: tt.surfaceMode,
+                palette: { bg: tp.bg, surface: tp.surface, surface2: tp.surface2, ink: tp.fg, muted: tp.muted, accent: tp.accent, border: tp.line, danger: tp.danger, ok: tp.ok },
+                fonts: { heading: tf.display, body: tf.body, mono: tf.mono },
+                shape: Object.assign({}, baseShape, { radius: tt.radius }),
+            });
+            const cv = (appTheme.cssVars && typeof appTheme.cssVars === 'object') ? appTheme.cssVars : {};
+            const extraKeys = ['--phx-card', '--phx-bar', '--phx-accent2', '--phx-accent2-ink', '--phx-ok-ink', '--phx-warn', '--phx-warn-ink', '--phx-danger-ink', '--phx-font-display', '--phx-radius', '--phx-radius-sm', '--qx-surface', '--qx-surface2', '--qx-card', '--qx-bar', '--qx-accent2', '--qx-ok', '--qx-warn', '--qx-danger'];
+            const pairs = [];
+            if (typeof appTheme.cssText === 'string' && appTheme.cssText.includes('color-scheme:light') && tt.surfaceMode !== 'light') pairs.push('color-scheme:light');
+            for (const k of extraKeys) {
+                if (Object.prototype.hasOwnProperty.call(cv, k) && cv[k] != null && cv[k] !== '') {
+                    pairs.push(`${k}:${String(cv[k]).replace(/[<>;{}\r\n]/g, '').replace(/-->/g, '')}`);
+                }
+            }
+            if (pairs.length) extraThemeCss = `:root{${pairs.join(';')}}`;
+        }
+        const skCol = (appTheme && appTheme.appSkins && app.id && !BAD_BOOT_KEYS.has(app.id) && Object.prototype.hasOwnProperty.call(appTheme.appSkins, app.id) && appTheme.appSkins[app.id] && appTheme.appSkins[app.id].color) || '';
+        const baseCss = escapeCss(worldDesignCss(effWd, { appAccent: skCol || app.color }) + extraThemeCss).replace(/\r\n?/g, '\n');
+        const safeCss = escapeCss(app.css || '').replace(/\r\n?/g, '\n');
+        const safeHtml = stripMetaRefresh(String(app.html || '').replace(/\r\n?/g, '\n'));
+        const safeJs = app.js ? escapeInlineJs(String(app.js).replace(/\r\n?/g, '\n')) : '';
+        const shimFn = phxAppShim.toString().replace(/\r\n?/g, '\n');
+        const bootJson = jsJson(boot);
+        const efRaw = o.externalFonts ?? (story.look ? story.look.externalFonts : undefined) ?? story.externalFonts;
+        const useFonts = isExternalFontsEnabled(efRaw);
+        const csp = `<meta http-equiv="Content-Security-Policy" content="${useFonts ? CUSTOM_APP_CSP_FONTS : CUSTOM_APP_CSP}">`;
+        const fontLinks = useFonts ? GOOGLE_FONTS_LINK : '';
+        const makeHead = cfg => `<!doctype html><html><head><meta charset="utf-8">${csp}${fontLinks}<style data-phx-design>${baseCss}</style><style>${safeCss}</style><script>${escapeInlineJs(`(${shimFn})(${bootJson},${jsJson(cfg)});`)}<\/script></head><body>\n`;
+        const htmlStartLine = 1 + countNewlines(makeHead(shimCfg));
+        const jsStartLine = safeJs ? (htmlStartLine + countNewlines(`${safeHtml}<script>\n`)) : 0;
+        shimCfg.htmlStartLine = htmlStartLine;
+        shimCfg.jsStartLine = jsStartLine;
+        const doc = `${makeHead(shimCfg)}${safeHtml}${safeJs ? `<script>\n${safeJs}<\/script>` : ''}</body></html>`;
+        return { doc, allowImgs, avatarImgs, htmlStartLine, jsStartLine };
     }
     const asObj = (it, keys) => {
-        if (it && typeof it === 'object' && !Array.isArray(it)) return liftPhoto(it);
-        const arr = Array.isArray(it) ? it : [it]; const o = {}; keys.forEach((k, i) => { if (arr[i] != null) o[k] = arr[i]; }); return o;
+        let o;
+        if (isPlain(it)) o = liftPhoto(safeCopy(it));
+        else if (it && typeof it === 'object' && !Array.isArray(it)) o = {};
+        else { const arr = Array.isArray(it) ? it : [it]; o = {}; keys.forEach((k, i) => { if (arr[i] != null) o[k] = arr[i]; }); }
+        if (o && o.img && isNeverFor(o.img, CUR_VIEWER)) { delete o.img; delete o.callback; delete o.throwback; }
+        return o;
     };
     const hueOf = s => parseInt(hash32(s).slice(0, 4), 16) % 360;
     const grad = s => { const h = hueOf(s); return `background-image:linear-gradient(135deg,hsl(${h},70%,45%),hsl(${(h + 50) % 360},70%,30%))`; };
-    const imgStyle = (img, seed, owner) => img ? `background-image:${photoUrls(img, owner).map(u => `url('${esc(u)}')`).join(',')},linear-gradient(135deg,#334,#556)` : grad(seed);
-    const AGO = ['just now', '12m', '1h', '3h', 'Today', 'Yesterday', '2d', 'Last week'];
-    const detailScreen = (id, title, body) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(id)}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(title)}</b></div><div class="qt-pane">${body}</div></div>`;
+    const imgStyle = (img, seed, owner) => { if (!img) return grad(seed); const us = photoUrls(img, owner).map(u => cssUrl(safeImgSrc(u))).filter(Boolean); return us.length ? `background-image:${us.map(u => `url('${esc(u)}')`).join(',')},linear-gradient(135deg,#334,#556)` : grad(seed); };
+    const detailScreen = (id, title, body) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(id)}"${CUR_APP_ID ? ` data-app="${esc(CUR_APP_ID)}"` : ''}${CUR_VARIANT ? ` data-variant="${esc(CUR_VARIANT)}"` : ''}${CUR_ACCENT ? ` style="${CUR_ACCENT}"` : ''}><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(title)}</b></div><div class="qt-pane">${body}</div></div>`;
 
-    /* v4.27: story date in the tracker's own words (DES), else the calendar date, else weekday + story day */
+    /* Story date formatted with theme weekdays/months/era/dateFormat (no April 1 fallback). */
     function dateLabel(day, short) {
-        const ck = story.clock || {};
-        if (ck.dateText) return String(ck.dateText);
-        if (ck.date && /^\d{4}-\d{2}-\d{2}$/.test(ck.date)) { const d = new Date(ck.date + 'T12:00:00'); if (!isNaN(d)) return d.toLocaleDateString(undefined, short ? { weekday: 'short', month: 'short', day: 'numeric' } : { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }); }
-        const dd = day || ck.day || 1; return `${WEEKDAYS[((dd - 1) + W.startWeekday) % 7]} · Day ${dd}`;
+        return formatThemeDate(story.clock || {}, CUR_THEME || themeFor('').theme, { day, startWeekday: W.startWeekday, short: !!short });
     }
     /** A day before the story starts: the real date when the story has a calendar date, else "Day 0", "Day -1"… */
     function preStamp(daysAgo) {
@@ -551,309 +1526,382 @@ export function createEngine(story, opts = {}) {
     const WORDS = t => String(t || '').toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 4 && !STOPW.has(w));
     /** Forum boards a character follows: their stars, plus boards matching their networks, group chats, job or traits, minus boards they un-starred. */
     function forumFavsFor(owner, boards, st) {
-        st = st || {}; const un = new Set(st.unfavs || []), mine = new Set(st.favs || []);
-        const nets = (story.networks || []).filter(n => owner.networks && owner.networks[n.id]);
-        const words = new Set([...nets.map(n => `${n.name} ${n.type || ''}`), ...GROUPS.filter(g => g.set.has(owner.id)).map(g => g.name), owner.job || '', owner.tags ? String(owner.tags).slice(0, 300) : '', owner.interests || ''].flatMap(WORDS));
+        st = isPlain(st) ? st : {};
+        const un = new Set(Array.isArray(st.unfavs) ? st.unfavs : []);
+        const mine = new Set(Array.isArray(st.favs) ? st.favs : []);
+        const ownerNets = (owner && isPlain(owner.networks)) ? owner.networks : null;
+        const nets = (Array.isArray(story.networks) ? story.networks : []).filter(n => isPlain(n) && n.id && !isSecretNetwork(n) && ownerNets && hasOwn(ownerNets, n.id) && isVisibleNetMembership(ownerNets[n.id]));
+        const words = new Set([...nets.map(n => `${n.name} ${n.type || ''}`), ...GROUPS.filter(g => !g.hideFromMe && !g.hidden && g.set.has(owner.id)).map(g => g.name), owner.job || '', owner.tags ? String(owner.tags).slice(0, 300) : '', owner.interests || ''].flatMap(WORDS));
         const out = new Set(mine);
-        (boards || []).forEach(b => { if (!un.has(b.name) && WORDS(`${b.name} ${b.about || ''}`).some(w => words.has(w))) out.add(b.name); });
+        (Array.isArray(boards) ? boards : []).forEach(b => { if (isPlain(b) && b.name && !un.has(b.name) && WORDS(`${b.name} ${b.about || ''}`).some(w => words.has(w))) out.add(b.name); });
         return [...out];
     }
-    /** Social: everyone in the owner's networks, plus everyone whose number they have. */
+    /** Social: everyone in the owner's visible networks, plus everyone whose number they have. */
     function socialPeople(owner) {
-        const netIds = Object.keys(owner.networks || {});
-        const nets = CHARACTERS.filter(c => c.id !== owner.id && !SYSTEM_IDS.has(c.id) && !INTRUDER_IDS.has(c.id) && c.networks && netIds.some(n => c.networks[n]));
-        const nums = uniq([...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})]).filter(id => id !== owner.id && hasNum(owner, id) && !SYSTEM_IDS.has(id)).map(id => CHAR_BY_KEY[String(id).toUpperCase()]).filter(Boolean);
+        const secretNets = new Set((Array.isArray(story.networks) ? story.networks : []).filter(isSecretNetwork).map(n => n.id));
+        const netIds = (owner && isPlain(owner.networks))
+            ? Object.keys(owner.networks).filter(k => !secretNets.has(k) && hasOwn(owner.networks, k) && isVisibleNetMembership(owner.networks[k]))
+            : [];
+        const nets = CHARACTERS.filter(c => c.id !== owner.id && !c.pending && !isHiddenPerson(c) && !SYSTEM_IDS.has(c.id) && !INTRUDER_IDS.has(c.id) && isPlain(c.networks) && netIds.some(n => hasOwn(c.networks, n) && isVisibleNetMembership(c.networks[n])));
+        const nums = uniq([...Object.keys(owner.rel || {}), ...Object.keys(owner.nick || {}), ...Object.keys(owner.num || {})]).filter(id => id !== owner.id && hasNum(owner, id) && !SYSTEM_IDS.has(id)).map(id => CHAR_BY_KEY[String(id).toUpperCase()]).filter(c => c && !c.pending && !isHiddenPerson(c));
         const seen = new Set(); return [...nums, ...nets].filter(c => !seen.has(c.id) && seen.add(c.id));
     }
-    function renderApp(app, th, rnd, socials, extraFeeds, ctx) {
-        const owner = th.owner, A = app.id, accent = `--qa-accent:${app.color || '#4aa3ff'}`;
+    const APP_RENDERERS = Object.freeze({
+        feed: renderNewsApp, news: renderNewsApp,
+        board: renderJobsApp,
+        social: renderSocialApp,
+        forum: renderForumApp,
+        mail: renderMailApp,
+        browser: renderBrowserApp,
+        notes: renderNotesApp,
+        weather: renderWeatherApp,
+        calendar: renderCalendarApp,
+        camera: renderCameraApp,
+        gallery: renderGalleryApp,
+        login: renderWorkApp,
+        phone: renderPhoneApp,
+        wallet: renderWalletApp,
+        maps: renderMapsApp,
+        voicememos: renderVoiceMemosApp,
+        music: renderMusicApp,
+        clock: renderClockApp,
+    });
+    const EXTRA_APP_TYPES = new Set(['wallet', 'maps', 'voicememos', 'music', 'clock']);
+    const DEFER_EMPTY_TYPES = new Set(['news', 'feed', 'board', 'social', 'forum', 'mail', 'browser', 'notes', 'login', 'phone', 'gallery']);
+    // Kept in sync with notifications.js (which imports engine.js, so cannot be imported here).
+    const DETAIL_SUFFIX_RE = /-(?:t-\d+|b-\d+|u-\d+|s-\d+|d-\d+|c-\d+|p-\d+|m-\d+|e-\d+|a-\d+|tx-\d+|pl-\d+|st-\d+|cd-\d+|me|new|compose|reader|detail|\d+)$/;
+    const EXTRA_APP_SCREEN_RE = /^(?:(wallet)-(?:send|transfer|passes|inventory)|(maps)-(?:pins|places)|(voicememos)-player|(music)-(?:player|radio|podcasts|playlists)|(clock)-(?:alarms|zones|countdowns))$/;
+    const EXTRA_APP_SUBS = Object.freeze({
+        wallet: /^(?:send|transfer|passes|inventory)$/,
+        maps: /^(?:pins|places)$/,
+        voicememos: /^player$/,
+        music: /^(?:player|radio|podcasts|playlists)$/,
+        clock: /^(?:alarms|zones|countdowns)$/,
+    });
+    const stripScreenSuffix = k => {
+        const em = EXTRA_APP_SCREEN_RE.exec(k);
+        if (em) return em[1] || em[2] || em[3] || em[4] || em[5] || k;
+        return k.replace(DETAIL_SUFFIX_RE, '');
+    };
+    function renderApp(app, th, rnd, socials, extraFeeds, ctx, shared = {}) {
+        const owner = th.owner, A = app.id, appCol = safeColor(app.color, '#4aa3ff');
+        const accent = accentStyle(app.custom ? appCol : appAccentColor(app, '#4aa3ff'), '#4aa3ff', app.type || 'feed');
+        const vKey = app.type === 'social' ? 'social' : (app.type === 'board' || A === 'jobs') ? 'jobs' : (app.type === 'login' || A === 'work') ? 'work' : (app.type === 'news' || app.type === 'feed') ? 'news' : '';
+        const variant = (vKey && CUR_THEME && CUR_THEME.variants && hasOwn(CUR_THEME.variants, vKey) && CUR_THEME.variants[vKey]) || '';
         CUR_SKIN = app.custom ? '' : `qx qx-${esc(app.type || 'feed')}`;
-        const bar = `<div class="qt-appbar glass" style="${accent}"><span data-go="back">‹</span><span class="qx-appic" style="background:${esc(app.color || '#4aa3ff')}">${esc(app.icon || '')}</span><b>${esc(app.label)}</b>${app.custom ? '<small>✨</small>' : ''}</div>`;
-        const wrap = (body, extra) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(A)}" style="${accent}">${bar}<div class="qt-pane" style="padding:0">${body}</div></div>${extra || ''}`;
+        CUR_ACCENT = accent;
+        CUR_VARIANT = variant;
+        const T = (aid, k, fb) => appTerm(CUR_THEME, aid, k, fb);
+        const bar = `<div class="qt-appbar glass" style="${accent}"><span data-go="back">‹</span><span class="qx-appic" style="background:${appCol}">${renderAppIconHtml(app, iconUrlOf(app))}</span><b>${esc(app.label)}</b>${app.custom ? '<small>✨</small>' : ''}</div>`;
+        const wrap = (body, extra) => `<div class="qt-screen ${CUR_SKIN}" data-screen="${esc(A)}"${variant ? ` data-variant="${esc(variant)}"` : ''} style="${accent}">${bar}<div class="qt-pane" style="padding:0">${body}</div></div>${extra || ''}`;
         const search = (ph) => `<div class="qx-search">⌕<input data-filter placeholder="${esc(ph)}"></div>`;
-        if (app.custom) return `<div class="qt-screen" data-screen="${esc(A)}">${bar}<div class="qt-pane qt-pane--app"><iframe class="qt-appframe" sandbox="allow-scripts" srcdoc="${esc(customAppDoc(app, owner, (ctx.appState || {})[app.id]))}"></iframe></div></div>`;
+        if (typeof shared.isSnoopLocked === 'function' && shared.isSnoopLocked(app)) {
+            const gateAppId = (typeof shared.snoopLockKey === 'function' && shared.snoopLockKey(app)) || A;
+            return `<div class="qt-screen ${CUR_SKIN || 'qx'}" data-screen="${esc(A)}" data-snoop-locked="1" style="${accent}">${bar}<div class="qt-pane" style="padding:0">${renderSnoopLockedGate({ appId: gateAppId, label: app.label, snoop: shared.snoop, interactive: !!ctx.interactive, hasSpoiler: HAS_SPOILER })}</div></div>`;
+        }
+        if (app.custom) {
+            const allowList = typeof ctx.allowedAppImgs === 'function' ? ctx.allowedAppImgs(app.id) : ctx.allowedAppImgs;
+            const allowAvatars = typeof ctx.allowAppAvatars === 'function' ? ctx.allowAppAvatars(app.id) : (ctx.allowAppAvatars !== false);
+            const appFeed = (extraFeeds && !BAD_BOOT_KEYS.has(app.id) && !isBadKey(app.id) && Object.prototype.hasOwnProperty.call(extraFeeds, app.id) && Array.isArray(extraFeeds[app.id])) ? extraFeeds[app.id] : [];
+            const appSt = (ctx.appState && typeof ctx.appState === 'object' && !BAD_BOOT_KEYS.has(app.id) && !isBadKey(app.id) && hasOwn(ctx.appState, app.id)) ? ctx.appState[app.id] : undefined;
+            const built = customAppDoc(app, owner, appSt, allowList, { registeredNamespaces: ctx.registeredNamespaces, allowAvatars, feed: appFeed, theme: CUR_RES_THEME, externalFonts: ctx.externalFonts });
+            const isEager = !shared.isLocked && (ctx.eagerCustomApps === true || shared.activeScreen === A);
+            const docAttr = isEager ? 'srcdoc' : 'data-lazy-srcdoc';
+            return `<div class="qt-screen${(!shared.isLocked && shared.activeScreen === A) ? ' is-active' : ''}" data-screen="${esc(A)}">${bar}<div class="qt-pane qt-pane--app"><iframe class="qt-appframe" sandbox="allow-scripts" data-appid="${esc(A)}" data-allow-imgs="${esc(JSON.stringify(built.allowImgs))}" data-avatar-imgs="${esc(JSON.stringify(built.avatarImgs || []))}" ${docAttr}="${esc(built.doc)}"></iframe></div></div>`;
+        }
         const { items, fresh } = feedItems(app, th, rnd, extraFeeds);
         const hint = t => `<div class="qt-hint">${t}</div>`;
         const isNew = i => i < fresh ? '<span class="qa-chip is-new">new</span>' : '';
-        let extra = '';
-        switch (app.type) {
-            case 'feed': case 'news': {
-                const arts = items.map(it => asObj(it, ['title', 'body']));
-                const tags = uniq(arts.map(a => a.tag).filter(Boolean)).slice(0, 5);
-                const top = arts[0];
-                const body = `<div class="qa"><div class="qn-mast">${ctx.interactive ? `<button class="qn-refresh" data-act="refreshfeed" data-app="${esc(A)}" data-kind="news" title="Get the latest edition">↻</button>` : ''}<div class="qn-name">${esc(app.label)}</div><div class="qn-date">${esc(dateLabel(th.day))}</div></div>
-          ${top && fresh ? `<div class="qn-ticker"><b>BREAKING</b><span>${esc(top.title || top.text || '')}</span></div>` : ''}
-          ${tags.length ? `<div class="qa-tabs qx-tags"><span class="qa-tab is-on" data-ftag="">Top</span>${tags.map(t => `<span class="qa-tab" data-ftag="${esc(t)}">${esc(t)}</span>`).join('')}</div>` : ''}
-          ${top ? `<div class="qn-hero" style="${imgStyle(top.img, top.title)}" data-go="${esc(A)}-0">${top.img ? '' : `<span class="qn-hero-ic">${esc(app.icon || '📰')}</span>`}<div class="qn-hero-txt">${top.tag ? `<span class="qa-chip">${esc(top.tag)}</span>` : ''}<b>${esc(top.title || top.text || '')}</b><small>${esc(top.source || app.label)} · ${esc(top.time || AGO[1])}</small></div></div>` : ''}
-          <div class="qa-list">${arts.length > 1 ? arts.map((a, i) => i === 0 ? '' : `<div class="qa-item" data-fitem data-tag="${esc(a.tag || '')}" data-go="${esc(A)}-${i}"><div class="qa-thumb" style="${imgStyle(a.img, a.title || i)}">${a.img ? '' : esc(app.icon || '📰')}</div><div class="qa-main"><div class="qa-title">${isNew(i)}${esc(a.title || a.text || '')}</div><div class="qa-sub">${esc(a.source || app.label)} · ${esc(a.time || AGO[(i + 1) % AGO.length])}</div>${a.body ? `<div class="qa-snip">${esc(a.body)}</div>` : ''}</div></div>`).join('') : arts.length ? '' : hint('Nothing here yet.')}</div></div>`;
-                extra = arts.map((a, i) => detailScreen(`${A}-${i}`, app.label, `<div class="qa-detail"><div class="qa-banner" style="${imgStyle(a.img, a.title || i)}">${a.img ? '' : esc(app.icon || '📰')}</div>${a.tag ? `<span class="qa-chip">${esc(a.tag)}</span>` : ''}<h3>${esc(a.title || a.text || '')}</h3><div class="qa-sub">${esc(a.source || app.label)} · ${esc(a.time || AGO[(i + 1) % AGO.length])} · ${Math.max(1, Math.round(String(a.body || '').split(/\s+/).length / 200))} min read</div><div class="qa-body">${esc(a.body || 'Developing story. More details to follow as they come in.')}</div><button class="qa-btn is-ghost" data-act="share" data-text="${esc(a.title || '')}">↗ Share</button></div>`)).join('');
-                return wrap(body, extra);
-            }
-            case 'board': {
-                const qs = items.map(it => { const o = asObj(it, ['title', 'body']); if (!o.rank) { const m = String(o.title || '').match(/\b([SABCDE])-rank\b/i); o.rank = m ? m[1].toUpperCase() : 'C'; } return o; });
-                const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>${qs.length} open postings</small></div><div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-open">Open</span><span class="qa-tab" data-tab="${esc(A)}-mine">Accepted</span></div>
-          <div class="qa-tabpane is-on" data-pane="${esc(A)}-open">${qs.length > 2 ? search('Search postings') : ''}<div class="qa-list">${qs.length ? qs.map((q, i) => `<div class="qa-item qj-card qj-${esc(String(q.rank).charAt(0).toUpperCase())}" data-fitem data-go="${esc(A)}-${i}"><div class="qa-rank qa-rank-${esc(String(q.rank).charAt(0).toUpperCase())}">${esc(String(q.rank).charAt(0).toUpperCase())}</div><div class="qa-main"><div class="qa-title">${isNew(i)}${esc(q.title || '')}</div><div class="qj-meta">${q.where ? `<span>📍 ${esc(q.where)}</span>` : ''}${q.reward ? `<span class="qj-pay">💰 ${esc(q.reward)}</span>` : ''}<span>${esc(q.time || AGO[(i + 2) % AGO.length])}</span></div>${q.body ? `<div class="qa-snip">${esc(q.body)}</div>` : ''}</div></div>`).join('') : hint('No postings.')}</div></div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-mine"><div class="qa-list" data-accepted>${hint('Nothing accepted yet.')}</div></div></div>`;
-                extra = qs.map((q, i) => detailScreen(`${A}-${i}`, app.label, `<div class="qa-detail"><div style="display:flex;gap:10px;align-items:center"><div class="qa-rank qa-rank-${esc(String(q.rank).charAt(0).toUpperCase())}">${esc(String(q.rank).charAt(0).toUpperCase())}</div><h3>${esc(q.title || '')}</h3></div><div class="qa-sub">${esc([q.where, q.reward && '💰 ' + q.reward].filter(Boolean).join(' · '))}</div><div class="qa-body">${esc(q.body || 'Full details are shared with applicants. Apply to get in touch with the poster.')}</div><button class="qa-btn" data-act="accept" data-text="${esc(q.title || '')}">Accept posting</button><button class="qa-btn is-ghost" data-act="share" data-text="${esc(q.title || '')}">↗ Share</button></div>`)).join('');
-                return wrap(body, extra);
-            }
-            case 'social': {
-                const all = [...((extraFeeds && extraFeeds[A]) || []), ...(th.feeds[A] || [])].map(it => { const o = asObj(it, ['by', 'text']); o.by = slug(o.by || o.who || owner.id) || owner.id; return o; });
-                const posts = items.map(it => { const o = asObj(it, ['by', 'text']); o.by = slug(o.by || o.who || owner.id) || owner.id; return o; });
-                const people = socialPeople(owner); const pIdx = new Map(people.map((c, i) => [c.id, i]));
-                const profGo = id => id === owner.id ? `${A}-me` : pIdx.has(id) ? `${A}-u-${pIdx.get(id)}` : '';
-                const likesOf = (p, i) => p.likes != null ? Number(p.likes) || 0 : 12 + Math.floor(seeded((p.text || '') + i)() * 4000);
-                const postHtml = (p, i) => { const c = getChar(p.by); const likes = likesOf(p, i); const coms = (p.comments || []).map(x => asObj(x, ['by', 'text'])); const go = profGo(c.id);
-                    return `<div class="qs-post"><div class="qs-head"${go ? ` data-go="${go}"` : ''}>${ava(c, 'qt-li-ava')}<div class="qs-who"><b>${esc(c.handle)}</b><small>${esc(p.time || (p.day ? 'Day ' + p.day : AGO[(i + 1) % AGO.length]))}</small></div><span class="qs-dots">···</span></div>
-            <div class="qs-media${p.img ? '' : ' is-text'}" style="position:relative;${imgStyle(p.img, (p.text || '') + i, p.by)}" data-act="dbl">${p.img ? '' : `<span>${esc(applyEmoji(p.text || '', rnd))}</span>`}<div class="qs-heart">❤️</div></div>
-            <div class="qs-acts"><span data-act="like" data-n="${likes}">♡</span><span data-act="comments">💬</span><span data-act="share" data-text="${esc(p.text || '')}">↗</span><span class="qs-save">🔖</span></div>
-            <div class="qs-likes" data-likes>${likes.toLocaleString()} likes</div>${p.img ? `<div class="qs-cap"><b>${esc(c.handle)}</b> ${esc(applyEmoji(p.text || '', rnd))}</div>` : ''}
-            ${coms.length ? `<div class="qs-more" data-act="comments">View all ${coms.length} comments</div><div class="qs-comments">${coms.map(x => `<div><b>${esc(getChar(x.by).handle)}</b> ${esc(applyEmoji(x.text || '', rnd))}</div>`).join('')}</div>` : ''}</div>`; };
-                const tile = (p, i) => `<div class="qs-tile${p.img ? '' : ' is-text'}" style="${imgStyle(p.img, (p.text || '') + i, p.by)}" ${p.img ? `data-act="view" data-src="${esc(photoUrl(p.img, p.by))}" data-cap="${esc(p.text || '')}"` : ''}>${p.img ? '' : `<span>${esc(String(p.text || '').slice(0, 60))}</span>`}</div>`;
-                const profile = (c, id) => { const mine = all.filter(p => p.by === c.id).reverse(); const r = seeded(c.id + 'fol'); const fol = c.id === owner.id ? 80 + Math.floor(r() * 900) : 40 + Math.floor(r() * 20000);
-                    const rel = c.id === owner.id ? '' : (REL_LABEL[(owner.rel || {})[c.id]] || (owner.rel || {})[c.id] || (c.networks ? Object.keys(c.networks).filter(n => (owner.networks || {})[n]).map(n => ((story.networks || []).find(x => x.id === n) || {}).name || n).join(', ') : ''));
-                    return `<div class="qt-screen qx qx-social" data-screen="${esc(id)}" style="${accent}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(c.handle)}</b></div><div class="qt-pane" style="padding:0"><div class="qa">
-              <div class="qs-prof"><div class="qs-prof-top">${ava(c, 'qs-prof-ava')}<div class="qs-stats"><div><b>${mine.length}</b><small>posts</small></div><div><b>${fol.toLocaleString()}</b><small>followers</small></div><div><b>${(20 + Math.floor(r() * 700)).toLocaleString()}</b><small>following</small></div></div></div>
-              <div class="qs-prof-name">${esc(c.name)}</div>${rel ? `<div class="qs-prof-rel">${esc(rel)}</div>` : ''}${c.bio ? `<div class="qs-prof-bio">${esc(c.bio)}</div>` : ''}
-              ${c.id !== owner.id && ctx.interactive ? `<div class="qs-prof-btns"><button class="qs-btn is-on" data-act="like" data-n="0">Follow</button><button class="qs-btn" data-act="newchat" data-cid="${esc(c.id)}">Message</button></div>` : ''}</div>
-              <div class="qs-grid">${mine.map(tile).join('') || '<div class="qt-hint" style="grid-column:1/-1">No posts yet.</div>'}</div></div></div></div>`; };
-                const body = `<div class="qa"><div class="qs-top"><span class="qs-brand">${esc(app.label)}</span><span class="qs-top-ic">♡ ✉</span></div>
-          <div class="qa-tabs qs-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-feed">Feed</span><span class="qa-tab" data-tab="${esc(A)}-ppl">People · ${people.length}</span><span class="qa-tab" data-go="${A}-me">Me</span></div>
-          <div class="qa-tabpane is-on" data-pane="${esc(A)}-feed">
-          <div class="qs-stories"><div class="qs-story" data-go="${A}-me">${ava(owner, 'qt-li-ava')}Your story</div>${people.slice(0, 12).map(c => `<div class="qs-story" data-go="${profGo(c.id)}">${ava(c, 'qt-li-ava')}${esc(String(c.handle).slice(0, 9))}</div>`).join('')}</div>
-          ${ctx.interactive ? `<div class="qs-compose">${ava(owner, 'qt-li-ava')}<input data-compose="${esc(A)}" placeholder="What's this post about? ${ctx.picturesOn ? '(a photo is made for it)' : ''}"><button class="qs-attach" data-act="postattach" data-app="${esc(A)}" title="Post one of your photos with this caption, exactly as written (no AI)">📎</button><button class="qt-send" data-act="post" data-app="${esc(A)}">➤</button></div>` : ''}
-          ${posts.length ? posts.map(postHtml).join('') : hint('Your feed is quiet.')}</div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-ppl">${people.length > 6 ? search('Search people') : ''}${people.map(c => `<div class="qs-person" data-fitem data-go="${profGo(c.id)}">${ava(c, 'qt-li-ava')}<div><b>${esc(c.handle)}</b><small>${esc(c.name)}${(owner.rel || {})[c.id] ? ' · ' + esc(REL_LABEL[owner.rel[c.id]] || owner.rel[c.id]) : ''}</small></div><span class="qs-btn">View</span></div>`).join('') || hint('No one yet. People in their networks, and anyone whose number they have, show up here.')}</div></div>`;
-                extra = profile(owner, `${A}-me`) + people.map((c, i) => profile(c, `${A}-u-${i}`)).join('');
-                return wrap(body, extra);
-            }
-            case 'forum': {
-                const raw = [...((extraFeeds && extraFeeds[A]) || []), ...(th.feeds[A] || [])].map(it => asObj(it, ['title', 'body'])).filter(p => p.title);
-                const posts = raw.slice().reverse();
-                const boards = [...(story.forumBoards || [])]; posts.forEach(p => { if (p.community && !boards.some(b => b.name.toLowerCase() === String(p.community).toLowerCase())) boards.push({ name: String(p.community) }); });
-                const st = (ctx.appState || {})[A] || {}; const favs = new Set(forumFavsFor(owner, boards, st));
-                const who = x => { const c = x && getCharKnown(x); return c ? c.handle : (x || 'anon'); };
-                const votes = (p, i) => p.votes != null ? Number(p.votes) || 0 : 1 + Math.floor(seeded((p.title || '') + i)() * 400);
-                const bIcon = b => (boards.find(x => x.name === b) || {}).icon || '◉';
-                const row = (p, i) => `<div class="qf-post" data-fitem data-tag="${esc(p.community || '')}" data-go="${esc(A)}-t-${i}"><div class="qf-vote"><span data-act="vote" data-n="${votes(p, i)}">▲</span><b>${votes(p, i).toLocaleString()}</b><span class="qf-down">▼</span></div><div class="qf-main"><div class="qf-meta"><span class="qf-board">${esc(bIcon(p.community))} ${esc(p.community || 'general')}</span> · ${esc(who(p.by))} · ${esc(p.time || (p.day ? 'Day ' + p.day : AGO[(i + 2) % AGO.length]))}</div><div class="qf-title">${p.flair ? `<span class="qf-flair">${esc(p.flair)}</span>` : ''}${esc(p.title)}</div>${p.body ? `<div class="qf-snip">${esc(String(p.body).slice(0, 140))}</div>` : ''}<div class="qf-foot">💬 ${(p.comments || []).length} · ↗ Share</div></div></div>`;
-                const idx = new Map(posts.map((p, i) => [p, i]));
-                const home = posts.filter(p => favs.has(p.community));
-                const pop = posts.slice().sort((a, b) => votes(b, idx.get(b)) - votes(a, idx.get(a)));
-                const refresh = ctx.interactive ? `<button class="qf-new" data-act="refreshfeed" data-app="${esc(A)}" data-kind="forum">↻ New threads</button>` : '';
-                const body = `<div class="qa"><div class="qf-top"><small>${favs.size ? `Following ${favs.size} board${favs.size === 1 ? '' : 's'}` : `${boards.length} boards`}</small>${refresh}</div>
-          <div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-home">Home</span><span class="qa-tab" data-tab="${esc(A)}-pop">Popular</span><span class="qa-tab" data-tab="${esc(A)}-boards">Boards · ${boards.length}</span></div>
-          <div class="qa-tabpane is-on" data-pane="${esc(A)}-home">${favs.size ? `<div class="qf-favs">${[...favs].map(b => `<span data-go="${esc(A)}-b-${boards.findIndex(x => x.name === b)}">${esc(bIcon(b))} ${esc(b)}</span>`).join('')}</div>` : ''}${(home.length ? home : posts).map(p => row(p, idx.get(p))).join('') || hint('No threads yet.' + (ctx.interactive ? ' Tap ↻ New threads.' : ''))}</div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-pop">${pop.length > 4 ? search('Search threads') : ''}${pop.map(p => row(p, idx.get(p))).join('') || hint('Nothing popular yet.')}</div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-boards">${boards.map((b, i) => `<div class="qf-boardrow" data-go="${esc(A)}-b-${i}"><span class="qf-bic">${esc(b.icon || '◉')}</span><div><b>${esc(b.name)}</b><small>${esc(b.about || '')} · ${posts.filter(p => p.community === b.name).length} threads</small></div><span class="qf-star${favs.has(b.name) ? ' is-on' : ''}" data-act="favboard" data-board="${esc(b.name)}" title="Follow">${favs.has(b.name) ? '★' : '☆'}</span></div>`).join('') || hint('No boards yet.')}</div></div>`;
-                extra = posts.map((p, i) => detailScreen(`${A}-t-${i}`, p.community || app.label, `<div class="qf-thread"><div class="qf-meta"><span class="qf-board">${esc(bIcon(p.community))} ${esc(p.community || 'general')}</span> · ${esc(who(p.by))}</div><h3>${esc(p.title)}</h3><div class="qa-body">${esc(p.body || '')}</div><div class="qf-acts"><span data-act="vote" data-n="${votes(p, i)}">▲ ${votes(p, i).toLocaleString()}</span><span>💬 ${(p.comments || []).length}</span><span data-act="share" data-text="${esc(p.title)}">↗ Share</span></div>
-              <div class="qf-comments">${(p.comments || []).map((c0, k) => { const c = asObj(c0, ['by', 'text']); return `<div class="qf-com"><div class="qf-meta"><b>${esc(who(c.by))}</b> · ${esc(c.votes != null ? c.votes + ' pts' : (3 + ((k * 7) % 40)) + ' pts')}</div><div>${esc(c.text || '')}</div></div>`; }).join('') || hint('No comments yet.')}</div></div>`)).join('')
-                    + boards.map((b, bi) => detailScreen(`${A}-b-${bi}`, b.name, `<div class="qf-bhead"><span class="qf-bic">${esc(b.icon || '◉')}</span><div><b>${esc(b.name)}</b><small>${esc(b.about || '')}</small></div><span class="qf-star${favs.has(b.name) ? ' is-on' : ''}" data-act="favboard" data-board="${esc(b.name)}">${favs.has(b.name) ? '★' : '☆'}</span></div>${posts.map((p, i) => p.community === b.name ? row(p, i) : '').join('') || hint('No threads here yet.')}`)).join('');
-                return wrap(body, extra);
-            }
-            case 'mail': {
-                const ms = items.map(it => { const o = asObj(it, ['subject', 'body']); o.from = o.from || o.by || 'notification'; o.subject = o.subject || o.title || '(no subject)'; return o; });
-                const isNl = m => /newsletter|digest|weekly|bulletin/i.test((m.kind || '') + ' ' + (m.tag || ''));
-                const row = (m, i) => { const c = getChar(m.from); return `<div class="qa-item qm-row${i < fresh ? ' is-unread' : ''}" data-fitem data-go="${esc(A)}-${i}">${ava(c, 'qt-li-ava')}<div class="qa-main"><div class="qa-title">${isNew(i)}<b>${esc(c.name || m.from)}</b></div><div class="qa-sub" style="font-weight:600">${esc(m.subject)}</div><div class="qa-snip">${esc(String(m.body || '').slice(0, 90))}</div></div><small class="qa-sub">${esc(m.time || AGO[(i + 1) % AGO.length])}</small></div>`; };
-                const inbox = ms.map((m, i) => [m, i]).filter(([m]) => !isNl(m)), nls = ms.map((m, i) => [m, i]).filter(([m]) => isNl(m));
-                const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>${ms.length} messages${fresh ? ` · ${fresh} unread` : ''}</small></div>
-          <div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-in">Inbox</span><span class="qa-tab" data-tab="${esc(A)}-nl">Newsletters${nls.length ? ' · ' + nls.length : ''}</span></div>
-          <div class="qa-tabpane is-on" data-pane="${esc(A)}-in">${ms.length > 3 ? search('Search mail') : ''}<div class="qa-list">${inbox.length ? inbox.map(([m, i]) => row(m, i)).join('') : hint('Inbox zero.')}</div></div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-nl"><div class="qa-list">${nls.length ? nls.map(([m, i]) => row(m, i)).join('') : hint('No newsletters.')}</div></div></div>`;
-                extra = ms.map((m, i) => { const c = getChar(m.from); return detailScreen(`${A}-${i}`, app.label, `<div class="qa-detail"><h3>${esc(m.subject)}</h3><div class="qa-row" style="display:flex;gap:8px;align-items:center">${ava(c, 'qt-li-ava')}<div><b>${esc(c.name || m.from)}</b><div class="qa-sub">to ${esc(owner.handle)} · ${esc(m.time || AGO[(i + 1) % AGO.length])}</div></div></div><div class="qa-body" style="white-space:pre-wrap">${esc(m.body || '')}</div><button class="qa-btn is-ghost" data-act="share" data-text="${esc(m.subject)}">↗ Forward</button></div>`); }).join('');
-                return wrap(body, extra);
-            }
-            case 'browser': {
-                const ss = items.map(it => { const o = asObj(it, ['q', 'answer']); return o; });
-                const body = `<div class="qa"><div class="qbr-logo">${esc(app.icon || '🌐')} <b>${esc(app.label)}</b></div><div class="qa-search">🔎<input data-search="${esc(A)}" placeholder="Search or type URL"></div><div data-results="${esc(A)}"></div>
-          ${ss.length ? `<div class="qbr-tiles">${ss.slice(0, 8).map((x, i) => `<div class="qbr-tile" data-go="${esc(A)}-${i}"><span>${esc(String(x.q || '?').trim().charAt(0).toUpperCase())}</span><small>${esc(String(x.q || '').slice(0, 14))}</small></div>`).join('')}</div>` : ''}
-          <small class="qt-sub" style="margin:6px 10px 4px">Recent searches</small><div class="qb-chiprow">${ss.map((s, i) => `<span data-go="${esc(A)}-${i}">🕘 ${esc(s.q || '')}</span>`).join('') || '<span>No history</span>'}</div></div>`;
-                extra = ss.map((s, i) => { const res = (s.results && s.results.length ? s.results : [{ title: s.q, snippet: s.answer || 'No cached result.' }]).map(r => asObj(r, ['title', 'snippet']));
-                    return detailScreen(`${A}-${i}`, s.q || 'Search', `<div class="qa-search">🔎<input value="${esc(s.q || '')}" data-search="${esc(A)}"></div>${s.answer && s.results ? `<div class="qb-result" style="background:rgba(232,240,254,.95)"><div>${esc(s.answer)}</div></div>` : ''}${res.map(r => `<div class="qb-result"><small>${esc(r.url || ('www.' + slug(r.title || 'result').slice(0, 18) + '.jp'))}</small><b>${esc(r.title || '')}</b><div>${esc(r.snippet || '')}</div></div>`).join('')}`); }).join('');
-                return wrap(body, extra);
-            }
-            case 'notes': {
-                const ns = items.map(it => { const o = asObj(it, ['title', 'body']); if (!o.body && o.title && o.title.length > 28) { o.body = o.title; o.title = o.title.slice(0, 26) + '…'; } return o; });
-                const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>${ns.length} notes</small></div>${ctx.interactive ? `<div class="qa-list"><button class="qa-btn is-ghost" data-act="newnote" data-app="${esc(A)}">＋ New note</button></div>` : ''}${ns.length > 3 ? search('Search notes') : ''}<div class="qn-grid">${ns.map((n, i) => `<div class="qn-card" data-fitem data-go="${esc(A)}-${i}"><b>${esc(n.title || 'Note')}</b>${esc(String(n.body || '').slice(0, 90))}</div>`).join('') || hint('No notes.')}</div></div>`;
-                extra = ns.map((n, i) => detailScreen(`${A}-${i}`, n.title || 'Note', `<div style="padding:8px"><div class="qn-edit" ${ctx.interactive ? `contenteditable="true" data-note="${esc(A)}" data-idx="${i}" data-key="${hash32((n.title || '') + '|' + (n.body || ''))}" data-title="${esc(n.title || '')}"` : ''}>${esc(n.body || n.title || '')}</div></div>`)).join('');
-                return wrap(body, extra);
-            }
-            case 'weather': { // v4.32: one shared forecast for every phone, built without an AI call
-                const W = story.weather || {}; const wk = W.week || []; const td = wk.find(d => d.today) || null;
-                const ICON = { sunny: '☀️', partly: '⛅', cloudy: '☁️', fog: '🌫️', windy: '🌬️', drizzle: '🌦️', rain: '🌧️', storm: '⛈️', snow: '🌨️', sleet: '🌨️', hail: '🧊', heat: '🥵', cold: '🥶' };
-                const LABEL = { sunny: 'Sunny', partly: 'Partly cloudy', cloudy: 'Cloudy', fog: 'Foggy', windy: 'Windy', drizzle: 'Drizzle', rain: 'Rain', storm: 'Thunderstorms', snow: 'Snow', sleet: 'Sleet', hail: 'Hail', heat: 'Hot', cold: 'Bitter cold' };
-                const T = f => f == null ? '–' : W.units === 'C' ? Math.round((f - 32) * 5 / 9) + '°' : Math.round(f) + '°';
-                if (!W.today || !td || !td.cond) { const body = `<div class="qw qw-none"><div class="qw-hero"><div class="qw-big">🗓️</div><div class="qw-cond">No story date yet</div><small>Set when the story starts to see the weather and the week ahead.</small>${ctx.interactive ? '<button class="qw-btn" data-act="setaction" data-a="setstart">Set the start date</button>' : ''}</div></div>`; return wrap(body); }
-                const dd = W.today.slice(5).replace('-', '/');
-                const body = `<div class="qw qw-${esc(td.cond)}"><div class="qw-fx"><i></i><i></i><i></i></div><div class="qw-hero">
-                    <div class="qw-place">${esc(W.location || 'Current location')}</div>
-                    <div class="qw-temp">${T(td.now != null ? td.now : td.hi)}</div>
-                    <div class="qw-cond">${ICON[td.cond] || ''} ${esc(LABEL[td.cond] || td.cond)}</div>
-                    <div class="qw-hilo">H ${T(td.hi)} · L ${T(td.lo)}</div>
-                    <div class="qw-date">${esc(td.day)} · ${esc(dd)}${W.time ? ' · ' + esc(W.time) : ''}</div></div>
-                  ${[['This week', wk], ['Next week', W.next || []]].filter(([, l]) => l.length && l.some(d => d.cond)).map(([title, list]) => `<div class="qw-week glass"><div class="qw-wtitle">${title}</div>${list.map(d => `<div class="qw-day${d.today ? ' is-today' : ''}${d.past ? ' is-past' : ''}"><b>${esc(d.today ? 'Today' : d.day.slice(0, 3))}</b><span class="qw-ic">${ICON[d.cond] || '·'}</span><small>${esc(LABEL[d.cond] || '')}</small><span class="qw-t"><b>${T(d.hi)}</b> ${T(d.lo)}</span></div>`).join('')}</div>`).join('')}
-                  ${W.climate ? `<div class="qw-foot">${esc(W.climate)} climate</div>` : ''}</div>`;
-                return wrap(body);
-            }
-            case 'calendar': { // v4.35: the world's public calendar, shared by every phone
-                const today = String((story.clock || {}).date || '');
-                const evs = items.map(it => asObj(it, ['title', 'body'])).filter(e => e.date || e.title).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
-                const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']; const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-                const lab = d => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d || ''); if (!m) return { wd: '', dd: d || '?', mo: '' }; const dt = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])); return { wd: WD[dt.getUTCDay()], dd: String(+m[3]), mo: MON[+m[2] - 1] }; };
-                const up = evs.filter(e => !today || !e.date || e.date >= today); const past = evs.filter(e => today && e.date && e.date < today).slice(-3);
-                const ICO = { holiday: '🎉', sports: '🏟️', school: '🎓', work: '💼', local: '📍', culture: '🎭', deadline: '⏰' };
-                const row = (e, i, old) => { const L = lab(e.date); return `<div class="qc-row${old ? ' is-past' : ''}${e.date === today ? ' is-today' : ''}"><div class="qc-date"><small>${esc(L.wd)}</small><b>${esc(L.dd)}</b><small>${esc(L.mo)}</small></div><div class="qc-main"><b>${ICO[e.kind] || '•'} ${esc(e.title || '')}</b>${e.body ? `<small>${esc(e.body)}</small>` : ''}</div>${i < fresh && !old ? '<span class="qa-chip is-new">new</span>' : ''}</div>`; };
-                const tl = lab(today);
-                const body = `<div class="qa qc"><div class="qc-hero"><div><small>${esc(tl.wd)}</small><h2>${esc(tl.mo)} ${esc(tl.dd)}</h2></div><small>${up.length} coming up</small></div>
-                  <div class="qa-list">${up.length ? up.map((e, i) => row(e, i, false)).join('') : hint('Nothing on the calendar yet. Public dates arrive on the schedule you set in the Extensions panel (Shared feeds).')}
-                  ${past.length ? `<div class="qc-sep">Earlier</div>${past.map((e, i) => row(e, i, true)).join('')}` : ''}</div></div>`;
-                return wrap(body);
-            }
-            case 'camera': { // the owner's own camera: the shutter asks the phone AI what they would photograph right now
-                const galleryId = (APPS.find(a => a.type === 'gallery') || { id: 'gallery' }).id;
-                const shots = ((extraFeeds && extraFeeds[A]) || []).filter(x => x && typeof x === 'object' && x.img).slice().reverse();
-                const last = shots[0];
-                const view = last ? `<div class="qc-view" style="${imgStyle(last.img, last.caption || 'shot', owner.id)}" data-act="view" data-src="${esc(photoUrl(last.img, owner.id))}" data-cap="${esc([last.caption, last.stamp].filter(Boolean).join(' · '))}"></div>` : `<div class="qc-view qc-empty"><span>${ctx.interactive ? 'Point and shoot.<br><small>' + esc(owner.name) + ' decides what to photograph.</small>' : 'Open the pop-out phone to take photos.'}</span></div>`;
-                const body = `<div class="qc"><div class="qc-top"><span>⚡ Auto</span><span>HDR</span><span>◔ 3s</span></div>${view.replace('class="qc-view', 'class="qc-grid-on qc-view')}
-          <div class="qc-modes"><span>TIME-LAPSE</span><span>VIDEO</span><span class="is-on">PHOTO</span><span>PORTRAIT</span><span>PANO</span></div>
-          ${ctx.interactive ? `<input class="qc-hint" data-camhint placeholder="Optional: what to shoot (or let ${esc(owner.name)} decide)">` : ''}
-          <div class="qc-bar"><div class="qc-thumb" data-go="${esc(galleryId)}" title="Photos" ${last ? `style="${imgStyle(last.img, 'thumb', owner.id)}"` : ''}>${last ? '' : '🖼️'}</div>${ctx.interactive ? '<button class="qc-shutter" data-act="snap" title="Take a photo"></button>' : '<div class="qc-shutter is-off"></div>'}<div class="qc-photos" data-go="${esc(galleryId)}" title="Open Photos">🖼️<small>Photos${shots.length ? ' · ' + shots.length : ''}</small></div></div></div>`;
-                return wrap(body);
-            }
-            case 'gallery': {
-                if (Array.isArray(ctx.photoRoll)) { // photos this character took, received, posted or saved, grouped by story day
-                    const roll = [...ctx.photoRoll, ...items.map(it => Object.assign({ tag: 'Saved', where: [] }, asObj(it, ['img', 'caption'])))];
-                    const groups = []; roll.forEach(p => { const k = p.stamp || (p.tag === 'Saved' ? 'Saved' : 'Earlier'); let g = groups.find(x => x.k === k); if (!g) groups.push(g = { k, list: [] }); g.list.push(p); });
-                    const TAGI = { Taken: '📷', Received: '📥', Posted: '🌐', Saved: '🗂' };
-                    let auto = !!ctx.openPhoto;
-                    const cell = (p, i) => `<div class="qg-cell" ${auto && p.img === ctx.openPhoto ? (auto = false, 'data-autoview="1" ') : ''}style="${imgStyle(p.img, (p.caption || '') + i, p.by || (th.owner && th.owner.id))}" data-act="view" data-src="${esc(p.img ? photoUrl(p.img, p.by || (th.owner && th.owner.id)) : '')}" data-cap="${esc([p.caption, p.tag, (p.where || []).length ? 'in ' + p.where.join(', ') : '', p.stamp].filter(Boolean).join(' · '))}">${p.img ? '' : esc(p.caption || '')}<span class="qg-tag" title="${esc(p.tag || '')}">${TAGI[p.tag] || ''}</span></div>`;
-                    let n = 0;
-                    const albums = ['Taken', 'Received', 'Posted', 'Saved'].map(t => ({ t, list: roll.filter(p => p.tag === t) })).filter(a => a.list.length);
-                    let m2 = 0;
-                    const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>${roll.length} photos</small></div><div class="qa-tabs"><span class="qa-tab is-on" data-tab="${esc(A)}-lib">Library</span><span class="qa-tab" data-tab="${esc(A)}-alb">Albums</span></div>
-          <div class="qa-tabpane is-on" data-pane="${esc(A)}-lib">${groups.map(g => `<div class="qg-day">${esc(g.k)}</div><div class="qg-grid">${g.list.map(p => cell(p, n++)).join('')}</div>`).join('') || hint('No photos yet.')}</div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-alb"><div class="qg-albums">${albums.map(a => `<div class="qg-album" data-act="album" data-album="${esc(a.t)}"><div class="qg-cover" style="${imgStyle(a.list[0].img, a.t, a.list[0].by || owner.id)}"></div><b>${TAGI[a.t]} ${esc(a.t)}</b><small>${a.list.length}</small></div>`).join('') || hint('No albums yet.')}</div>${albums.map(a => `<div class="qg-albsec" data-albsec="${esc(a.t)}"><div class="qg-albhead"><span class="qg-back" data-act="albback">‹ Albums</span><b>${TAGI[a.t]} ${esc(a.t)}</b><small>${a.list.length}</small></div><div class="qg-grid">${a.list.map(p => cell(p, m2++)).join('')}</div></div>`).join('')}</div></div>`;
-                    return wrap(body);
-                }
-                const pics = [...socials.map(t => ({ img: t, caption: String(t).replace(/[-_]+/g, ' ') })), ...items.map(it => asObj(it, ['img', 'caption']))];
-                const body = `<div class="qa"><div class="qa-hero"><h2>${esc(app.label)}</h2><small>Recents · ${pics.length}</small></div><div class="qg-grid">${pics.map((p, i) => `<div class="qg-cell" style="${imgStyle(p.img, (p.caption || '') + i, th.owner && th.owner.id)}" data-act="view" data-src="${esc(p.img ? photoUrl(p.img, th.owner && th.owner.id) : '')}" data-cap="${esc(p.caption || '')}">${p.img ? '' : esc(p.caption || '')}</div>`).join('') || hint('No photos.')}</div></div>`;
-                return wrap(body);
-            }
-            case 'login': {
-                const work = app.portal || owner.work || W.defaultWork;
-                const ns = items.map(it => asObj(it, ['title', 'body']));
-                const body = `<div class="qt-card glass qt-work" style="margin:8px"><div class="qt-work-form"><div class="qt-lock">🔐</div><div class="qt-work-name">${esc(work)}</div><div class="qt-field">${esc(owner.handle)}</div><div class="qt-field">••••••••••</div><button class="qt-signin" data-act="signin">Sign in</button></div>
-        <div class="qw-dash"><div class="qt-work-name">✔ ${esc(work)}</div><div class="qw-kpis"><div class="qw-kpi"><b>${ns.length}</b>Notices</div><div class="qw-kpi"><b>${1 + Math.floor(rnd() * 5)}</b>Tasks</div><div class="qw-kpi"><b>${['Lv.2', 'Lv.3', 'Lv.4', 'Lv.5'][Math.floor(rnd() * 4)]}</b>Clearance</div></div>
-        ${ns.length ? ns.map((n, i) => `<div class="qw-row" data-act="expand">📄 ${esc(n.title || n.text || '')}<i class="${i < fresh ? '' : 'is-low'}">${i < fresh ? 'NEW' : 'READ'}</i></div><div class="qw-open">${esc(n.body || 'Classified attachment. Access logged.')}</div>`).join('') : '<div class="qt-notice">No new notices.</div>'}</div></div>`;
-                return wrap(body);
-            }
-            case 'phone': {
-                const calls = [];
-                (ctx.history || []).forEach(s => (s.lines || []).forEach(l => { if (/^📞/.test(l.text)) calls.push({ who: s.members.find(m => m !== owner.id), text: l.text, time: l.time }); }));
-                th.messages.forEach(m => { if (m.kind === 'event' && m.ev === 'CALL') calls.push({ who: m.other.id, text: m.state, time: m.time }); });
-                const rows = calls.reverse().slice(0, 25).map(c => { const ch = charById(c.who || 'unknown'); const miss = /miss|declin/.test(c.text);
-                    return `<div class="qp-row">${ava(ch, 'qt-li-ava')}<div><span class="${miss ? 'is-miss' : ''}">${esc(dmTitle(owner, ch))}</span><small>${esc(/voicemail/.test(c.text) ? '📼 voicemail' : miss ? '↙ missed' : /outgoing/.test(c.text) ? '↗ outgoing' : '↙ incoming')} · ${esc(c.time || '')}</small></div><span class="qp-call" data-act="dial" data-cid="${esc(ch.id)}" data-name="${esc(dmTitle(owner, ch))}" data-ava="${esc(avatarUrl(ch))}">📞</span></div>`; }).join('');
-                const people = buildContacts(th, []);
-                const vms = rows ? calls.filter(c => /voicemail/.test(c.text)) : [];
-                const body = `<div class="qa"><div class="qa-tabs" style="padding-top:8px"><span class="qa-tab is-on" data-tab="${esc(A)}-rec">Recents</span><span class="qa-tab" data-tab="${esc(A)}-con">Contacts</span><span class="qa-tab" data-tab="${esc(A)}-pad">Keypad</span><span class="qa-tab" data-tab="${esc(A)}-vm">Voicemail${vms.length ? ' · ' + vms.length : ''}</span></div>
-          <div class="qa-tabpane is-on" data-pane="${esc(A)}-rec">${rows || hint('No recent calls.')}</div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-con">${people.length > 5 ? search('Search') : ''}${people.map(x => `<div class="qp-row" data-fitem>${ava(x.c, 'qt-li-ava')}<div><span>${esc(x.name)}</span><small>${esc(x.rel || x.c.name)}</small></div><span class="qp-call" data-act="dial" data-cid="${esc(x.c.id)}" data-name="${esc(x.name)}" data-ava="${esc(avatarUrl(x.c))}">📞</span></div>`).join('') || hint('No contacts.')}</div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-vm">${vms.map(c => { const ch = charById(c.who || 'unknown'); return `<div class="qp-row">${ava(ch, 'qt-li-ava')}<div><span>${esc(dmTitle(owner, ch))}</span><small>📼 ${esc(c.time || '')}</small></div><span class="qp-call" data-act="dial" data-cid="${esc(ch.id)}" data-name="${esc(dmTitle(owner, ch))}" data-ava="${esc(avatarUrl(ch))}">📞</span></div>`; }).join('') || hint('No voicemail.')}</div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-pad"><div class="qp-num" data-num></div><div class="qp-pad">${[1, 2, 3, 4, 5, 6, 7, 8, 9, '*', 0, '#'].map(k => `<div class="qp-key" data-act="key" data-k="${k}">${k}</div>`).join('')}</div><div style="text-align:center"><button class="qt-btn qt-btn--green" style="width:48px;height:48px" data-act="dial" data-name="Unknown number" data-ava="">✆</button></div></div></div>`;
-                return wrap(body);
-            }
-            case 'plot': {
-                const pm = ctx.plotModel; if (!pm) return wrap(hint('The Plot app works in the pop-out phone.'));
-                const tabs = [['dir', '🎬 Direct'], ['ev', `📣 Events${pm.events.length ? ' ' + pm.events.length : ''}`], ['sg', `💡 Ideas${pm.suggestions.length ? ' ' + pm.suggestions.length : ''}`], ['cal', '📅 Calendar'], ['log', '🗂 Log']];
-                const evRow = ev => `<div class="qy-card${ev.enabled ? '' : ' is-off'}"><div class="qy-top"><b>${esc(ev.name)}</b><small>${esc(ev.type)} · ${esc(ev.mode === 'surprise' ? 'surprise' : ev.mode === 'suggest' ? 'suggest' : 'ask first')}${ev.recurring ? ' · recurring' : ''}${ev.runs ? ' · fired ' + ev.runs + '×' : ''}</small><small class="qy-st">${esc(ev.status)}</small></div>
-                  <div class="qy-btns"><span data-act="plot" data-a="toggle" data-id="${esc(ev.id)}">${ev.enabled ? '⏸ Off' : '▶ On'}</span><span data-act="plot" data-a="fire" data-id="${esc(ev.id)}">⚡ Fire now</span><span data-act="plot" data-a="edit" data-id="${esc(ev.id)}">✎ Edit</span></div></div>`;
-                const body = `<div class="qa qy"><div class="qa-tabs" style="padding-top:8px">${tabs.map(([k, l], i) => `<span class="qa-tab${i ? '' : ' is-on'}" data-tab="${esc(A)}-${k}">${esc(l)}</span>`).join('')}</div>
-          <div class="qa-tabpane is-on" data-pane="${esc(A)}-${'dir'}"><div class="qy-pad">
-            <div class="qy-h">Prompt a moment</div>
-            <textarea class="qy-in" data-plot="text" rows="3" placeholder="e.g. Alex sends a voice memo from the station"></textarea>
-            <div class="qy-row"><select class="qy-in" data-plot="pov">${pm.povs.map(([id, n]) => `<option value="${esc(id)}" ${id === pm.pov ? 'selected' : ''}>${esc(n)}'s phone</option>`).join('')}</select>
-            <select class="qy-in" data-plot="target">${[['text', 'Texts'], ['call', 'Call / voicemail'], ['news', 'News'], ['post', 'Social post'], ['app', 'App update'], ['storm', 'Notification storm']].map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
-            <button class="qy-go" data-act="plot" data-a="direct">🎬 Make it happen</button>
-            <div class="qy-note">Goes to the phone and to the 📖 Story Queue (uncheck it there to keep it off the record).</div>
-            ${pm.actions.length ? `<div class="qy-h">Quick actions</div><div class="qy-chips">${pm.actions.map(([i, l]) => `<span data-act="plot" data-a="action" data-i="${i}">${esc(l)}</span>`).join('')}</div>` : ''}
-            <div class="qy-h">Story</div><div class="qy-kv"><span>Clock</span><b>${esc(pm.clock)}</b></div><div class="qy-kv"><span>Turn</span><b>${pm.turn}</b></div><div class="qy-kv" data-act="plot" data-a="queue"><span>Story Queue</span><b>${pm.queue} checked ›</b></div>
-          </div></div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-ev"><div class="qy-pad">${pm.events.map(evRow).join('') || hint('No events yet. Create them in Phones & cast → Events (templates and AI ideas are there).')}<div class="qy-chips"><span data-act="plot" data-a="edit" data-id="">＋ New / manage events</span></div></div></div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-sg"><div class="qy-pad">${pm.suggestions.map(sg => `<div class="qy-card"><div class="qy-top"><b>💡 ${esc(sg.name)}</b><small>${esc(sg.prompt)}</small></div><div class="qy-btns"><span data-act="plot" data-a="sugg-run" data-id="${esc(sg.id)}">⚡ Run it</span><span data-act="plot" data-a="sugg-drop" data-id="${esc(sg.id)}">✕ Dismiss</span></div></div>`).join('') || hint('Events set to "Suggest only" leave their ideas here.')}</div></div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-cal"><div class="qy-pad">${pm.calendar ? pm.calendar.days.map(d => `<div class="qy-day${d.today ? ' is-today' : ''}${d.items.length ? '' : ' is-empty'}"><div class="qy-dlab"><b>${esc(d.label)}</b>${d.date ? `<small>Day ${d.day}</small>` : ''}${d.today ? '<small>today</small>' : ''}</div><div class="qy-ditems">${d.items.map(it => `<span class="qy-di qy-di--${esc(it.k)}">${esc(it.t)}</span>`).join('')}</div></div>`).join('') + (pm.calendar.recurring.length ? `<div class="qy-note">Repeating: ${esc(pm.calendar.recurring.join(', '))}</div>` : '') + (pm.calendar.note ? `<div class="qy-note">${esc(pm.calendar.note)}</div>` : '') : ''}${pm.usage ? `<div class="qy-note">📊 This chat: ${esc(pm.usage)}</div>` : ''}</div></div>
-          <div class="qa-tabpane" data-pane="${esc(A)}-log"><div class="qy-pad">${pm.log.map(l => `<div class="qy-card"><div class="qy-top"><b>${esc(l.name)}</b><small>turn ${l.turn} · ${esc(l.summary)}</small></div><div class="qy-btns"><span data-act="plot" data-a="undo" data-id="${esc(l.id)}">↶ Undo</span></div></div>`).join('') || hint('Fired events show up here.')}</div></div></div>`;
-                return wrap(body);
-            }
-            case 'settings': {
-                // iOS-style settings built from ctx.settingsModel: [{ title, note, rows:[{ key, label, type:'toggle'|'select'|'number'|'text'|'action'|'info', value, options:[[v,label]], danger, sub }] }]
-                const row = r => {
-                    const lab = `<div class="qz-lab">${esc(r.label)}${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</div>`;
-                    if (r.type === 'toggle') return `<label class="qz-row">${lab}<input type="checkbox" class="qz-tg" data-set="${esc(r.key)}" ${r.value ? 'checked' : ''}><span class="qz-sw"></span></label>`;
-                    if (r.type === 'select') return `<div class="qz-row">${lab}<select class="qz-in" data-set="${esc(r.key)}">${(r.options || []).map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(r.value) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>`;
-                    if (r.type === 'number') return `<div class="qz-row">${lab}<input type="number" class="qz-in qz-num" data-set="${esc(r.key)}" value="${esc(r.value)}" min="${r.min ?? 0}" max="${r.max ?? 99}"></div>`;
-                    if (r.type === 'text') return `<div class="qz-row qz-col">${lab}<input type="text" class="qz-in" data-set="${esc(r.key)}" value="${esc(r.value || '')}" placeholder="${esc(r.placeholder || '')}"></div>`;
-                    if (r.type === 'action') return `<div class="qz-row qz-btn${r.danger ? ' is-danger' : ''}" data-act="setaction" data-a="${esc(r.key)}">${lab}<span class="qz-chev">›</span></div>`;
-                    return `<div class="qz-row">${lab}<span class="qz-val">${esc(r.value ?? '')}</span></div>`;
-                };
-                const secs = (ctx.settingsModel || []).map(sec => `<div class="qz-sec"><div class="qz-h">${esc(sec.title)}</div><div class="qz-group">${sec.rows.map(row).join('')}</div>${sec.note ? `<div class="qz-note">${esc(sec.note)}</div>` : ''}</div>`).join('');
-                return wrap(`<div class="qz">${ctx.settingsModel ? `<div class="qz-me">${ava(owner, 'qt-li-ava')}<div><b>${esc(owner.name)}</b><small>${esc(owner.handle)} · Phone Sim</small></div></div>` + secs : hint('Settings are available in the pop-out phone.')}</div>`);
-            }
-            default: {
-                const body = items.length ? items.map((n, i) => { const o = asObj(n, ['title', 'body']); return `<div class="qa-item"><div class="qa-main"><div class="qa-title">${isNew(i)}${esc(o.title || o.text || '')}</div>${o.body ? `<div class="qa-snip">${esc(o.body)}</div>` : ''}</div></div>`; }).join('') : hint('Nothing here yet.');
-                return wrap(`<div class="qa-list">${body}</div>`);
-            }
+        const fn = hasOwn(APP_RENDERERS, app.type) ? APP_RENDERERS[app.type] : null;
+        if (fn) {
+            const relLabel = cid => { const r = (owner.rel && hasOwn(owner.rel, cid) && owner.rel[cid]) || ''; return (r && hasOwn(REL_LABEL, r)) ? REL_LABEL[r] : r; };
+            return fn({
+                app, th, rnd, socials, extraFeeds, ctx, story: shared.story || story, W, owner,
+                theme: CUR_THEME, variant, accent, items, fresh,
+                contacts: shared.contacts || buildContacts(th, [], ctx),
+                groups: shared.groups || GROUPS,
+                blockedSet: shared.blockedSet || null,
+                snoop: shared.snoop || null,
+                isSnoopLocked: shared.isSnoopLocked || null,
+                callbackBadge: CUR_CB_BADGE,
+                allApps: shared.allApps || APPS,
+                device: shared.device || null,
+                isLocked: !!shared.isLocked,
+                wrap, detailScreen, search, hint, T,
+                appLabel: (id, fb) => (CUR_APP_LABEL ? CUR_APP_LABEL(id, fb) : fb),
+                asObj, imgStyle, photoUrl, photoUrls, callbackUrls, isNeverFor, canSee: CAN_SEE, hasSpoiler: HAS_SPOILER,
+                ava, avatarUrl, charById, dmTitle, getCharPublic, getCharPublicKnown,
+                applyEmoji, seeded, dateLabel, socialPeople, forumFavsFor, relLabel,
+            });
         }
+        if (app.type === 'settings') {
+            let sBody = renderSettingsApp({ owner, avatarHtml: ava(owner, 'qt-li-ava'), model: ctx.settingsModel, carrier: (CUR_THEME && CUR_THEME.carrier) || W.networkName });
+            if (!shared.snooping && Array.isArray(ctx.snoopLog) && ctx.snoopLog.length > 0) {
+                const logHtml = renderSnoopLogSection(ctx.snoopLog, { clock: story.clock || {}, charById, hasSpoiler: HAS_SPOILER });
+                if (logHtml) sBody = sBody.endsWith('</div>') ? (sBody.slice(0, -6) + logHtml + '</div>') : (sBody + logHtml);
+            }
+            return wrap(sBody);
+        }
+        const defRows = (Array.isArray(items) ? items : []).map((n, i) => {
+            if (!isValidFeedRaw(n) || (isPlain(n) && isHiddenItem(n, { checkLocked: true, checkDeleted: true }))) return '';
+            const o = asObj(n, ['title', 'body']);
+            return `<div class="qa-item"><div class="qa-main"><div class="qa-title">${isNew(i)}${esc(o.title || o.text || '')}</div>${o.body ? `<div class="qa-snip">${esc(o.body)}</div>` : ''}</div></div>`;
+        }).filter(Boolean);
+        const body = defRows.length ? defRows.join('') : hint('Nothing here yet.');
+        return wrap(`<div class="qa-list">${body}</div>`);
     }
 
     // ctx = { seed, prior:[lines], history:[chat summaries], live, interactive, extraFeeds:{appId:[items]}, customApps:[...] }
-    /* v4.27 home screen: folders (Inbox, World, Utilities, Media) until the user arranges their own (story.homeLayout) */
-    const HOME_FOLDERS = [['Inbox', ['chats', 'contacts', 'phone', 'mail']], ['World', ['news', 'board', 'login', 'browser', 'forum', 'weather', 'calendar']], ['Utilities', ['settings', 'plot', 'notes']], ['Media', ['social', 'gallery', 'camera']]];
-    function homeModel(allApps) {
-        const ids = new Set(allApps.map(a => a.id)), used = new Set(), out = [];
-        const L = Array.isArray(story.homeLayout) && story.homeLayout.length ? story.homeLayout : null;
-        if (L) L.forEach(x => {
-            if (typeof x === 'string') { if (ids.has(x) && !used.has(x)) { used.add(x); out.push(x); } }
-            else if (x && Array.isArray(x.apps)) { const apps = x.apps.filter(id => ids.has(id) && !used.has(id)); apps.forEach(id => used.add(id)); if (apps.length) out.push({ name: String(x.name || 'Folder').slice(0, 24), apps }); }
-        });
-        else HOME_FOLDERS.forEach(([name, types]) => { const apps = allApps.filter(a => !used.has(a.id) && types.includes(a.type)).map(a => a.id); apps.forEach(id => used.add(id)); if (apps.length) out.push({ name, apps }); });
-        allApps.forEach(a => { if (!used.has(a.id)) out.push(a.id); });
-        return out;
+    function homeModel(allApps, ownerId = '') {
+        const per = (ownerId && story.homeLayouts && typeof story.homeLayouts === 'object' && Object.prototype.hasOwnProperty.call(story.homeLayouts, ownerId)) ? story.homeLayouts[ownerId] : null;
+        return resolveHomeLayout(allApps, per, story.homeLayout).items;
     }
     function renderPhone(th, ctx) {
-        ctx = Object.assign({ seed: th.seed, prior: [], history: [], live: false, interactive: false, extraFeeds: {}, customApps: [], appState: {} }, ctx || {});
-        const owner = th.owner, ownerKey = owner.key, isNight = th.mode === 'NIGHT', rnd = seeded(ctx.seed + 'feeds');
-        const active0 = new Set(th.moods); (owner.overlays || []).forEach(o => active0.add(String(o).toUpperCase()));
-        CUR_APP = ''; CUR_TOKENS = [isNight ? 'night' : 'day', ...[...active0].map(x => String(x).toLowerCase()), ...(ctx.tokens || []).map(x => String(x).toLowerCase())];
-        const pal = owner.palette || DEFAULT_PALETTE, bg = bgUrls(owner);
-        const style = [`--bg-image-day:url('${bg.day}')`, `--bg-image-night:url('${bg.night}')`, `--bubble-left-bg:${pal.leftBg}`, `--bubble-left-border:${pal.leftBorder}`,
-            `--bubble-left-text:${pal.leftText}`, `--bubble-right-bg:${pal.rightBg}`, `--bubble-right-border:${pal.rightBorder}`, `--bubble-right-text:${pal.rightText}`].join(';');
-        const day = th.day, dotw = WEEKDAYS[(((day || 1) - 1) + W.startWeekday) % 7];
+        ctx = { seed: th.seed, live: false, interactive: false, ...(isPlain(ctx) ? safeCopy(ctx) : {}) };
+        if (!Array.isArray(ctx.prior)) ctx.prior = [];
+        if (!Array.isArray(ctx.history)) ctx.history = [];
+        if (!isPlain(ctx.extraFeeds)) ctx.extraFeeds = {};
+        if (!Array.isArray(ctx.customApps)) ctx.customApps = [];
+        if (!isPlain(ctx.appState)) ctx.appState = {};
+        const clockTime = (story.clock && typeof story.clock.time === 'string' && story.clock.time.trim()) ? story.clock.time.trim() : '';
+        const clockMin = (ctx.interactive && clockTime) ? parseTimeMin(clockTime) : null;
+        const owner = th.owner, ownerKey = owner.key, isNight = clockMin != null ? (timeOfDayFromHour(Math.floor(clockMin / 60)) === 'NIGHT') : (th.mode === 'NIGHT'), rnd = seeded(ctx.seed + 'feeds');
+        const resTheme = themeFor(owner.id, ctx.theme);
+        const thTheme = resTheme.theme;
+        LAST_THEME = resTheme;
+        const rawDev = ctx.deviceState !== undefined
+            ? ctx.deviceState
+            : (ctx.interactive && story.deviceState && typeof story.deviceState === 'object' && Object.prototype.hasOwnProperty.call(story.deviceState, owner.id) ? story.deviceState[owner.id] : null);
+        const device = normalizeDeviceState(rawDev, owner.id);
+        const active0 = new Set(th.moods);
+        (owner.overlays || []).forEach(o => active0.add(String(o).toUpperCase()));
+        const thDead = active0.has('DEAD');
+        const thLow = active0.has('LOWBATT');
+        deviceFxTokens(device).forEach(t => active0.add(t));
+        const hasBatFlag = th.flags.BATTERY !== undefined && th.flags.BATTERY !== null && String(th.flags.BATTERY).trim() !== '';
+        const batFlagNum = hasBatFlag ? parseInt(th.flags.BATTERY, 10) : NaN;
+        const bat = thDead ? 0
+            : (hasBatFlag && Number.isFinite(batFlagNum)) ? clamp(batFlagNum, 0, 100)
+            : (hasBatFlag ? 50
+            : (active0.has('DEAD') ? 0
+            : (thLow && device.battery > 15 ? 9 : device.battery)));
+        if (hasBatFlag && Number.isFinite(batFlagNum) && !thDead && bat > 0) {
+            active0.delete('DEAD');
+            if (bat > 15 && !thLow) active0.delete('LOWBATT');
+        }
+        const snoop = (isPlain(ctx.snoop) && ctx.snoop.active === true) ? ctx.snoop : null;
+        const snooping = ctx.snooping === true || !!snoop;
+        if (snoop && snoop.unlockedDevice !== true && !ctx.bypassLock) active0.add('LOCK');
+        if (ctx.bypassLock) active0.delete('LOCK');
+        const viewerIdRaw = (snoop && typeof snoop.viewerId === 'string') ? snoop.viewerId.trim() : '';
+        const snoopViewerId = (viewerIdRaw && !isBadKey(viewerIdRaw)) ? (slug(viewerIdRaw) || viewerIdRaw) : '';
+        const prevViewer = CUR_VIEWER, prevSnoopViewer = CUR_SNOOP_VIEWER, prevNever = CUR_NEVER, prevTheme = CUR_THEME, prevResTheme = CUR_RES_THEME, prevAppLabel = CUR_APP_LABEL, prevCkey = CUR_CKEY, prevMembers = CUR_MEMBERS, prevReacts = CUR_REACTS, prevInter = CUR_INTERACTIVE, prevCbBadge = CUR_CB_BADGE, prevThBank = CUR_TH_EMOJI_BANK, prevThSeed = CUR_TH_SEED;
+        CUR_CB_BADGE = ctx.callbackBadge !== undefined ? ctx.callbackBadge !== false : (story.callbackBadge !== false && !(isPlain(story.photoCallbacks) && story.photoCallbacks.badge === false));
+        CUR_NEVER = buildNeverMap(story.photoNever);
+        CUR_SNOOP_VIEWER = snoopViewerId;
+        CUR_VIEWER = owner.id || null; CUR_THEME = thTheme; CUR_RES_THEME = resTheme; CUR_CKEY = th.ckey || ''; CUR_MEMBERS = uniq([owner.id, ...((th.chat && Array.isArray(th.chat.members)) ? th.chat.members : [])].filter(Boolean)); CUR_REACTS = (isPlain(ctx.interactions) && isPlain(ctx.interactions.reactions)) ? ctx.interactions.reactions : null; CUR_INTERACTIVE = !!ctx.interactive; CUR_TH_EMOJI_BANK = typeof th._emojiBank === 'string' ? th._emojiBank : ''; CUR_TH_SEED = String(th.seed || ''); CUR_APP = ''; CUR_TOKENS = [isNight ? 'night' : 'day', ...[...active0].map(x => String(x).toLowerCase()), ...(Array.isArray(ctx.tokens) ? ctx.tokens : []).map(x => String(x).toLowerCase())];
+        try {
+        const isLightThemed = !!(resTheme.surfaceOverridden && thTheme.surfaceMode === 'light');
+        const pal = owner.palette || DEFAULT_PALETTE, bg = bgUrls(owner, CUR_VIEWER, { skipStBg: isLightThemed });
+        const lText = safeColor(pal.leftText, DEFAULT_PALETTE.leftText);
+        const rText = safeColor(pal.rightText, DEFAULT_PALETTE.rightText);
+        const lDarkInk = contrastInk(lText, { fallback: null }) === '#fafdff';
+        const rDarkInk = contrastInk(rText, { fallback: null }) === '#fafdff';
+        const style = [`--bg-image-day:${bg.dayCss}`, `--bg-image-night:${bg.nightCss}`, `--bubble-left-bg:${safeColor(pal.leftBg, DEFAULT_PALETTE.leftBg)}`, `--bubble-left-border:${safeColor(pal.leftBorder, DEFAULT_PALETTE.leftBorder)}`,
+            `--bubble-left-text:${lText}`, `--bubble-left-frost:${lDarkInk ? 'rgba(244,246,252,max(var(--phx-frost,.55),.65))' : 'rgba(14,16,28,var(--phx-frost,.55))'}`, `--bubble-left-shadow:${lDarkInk ? '0 1px 1px rgba(255,255,255,.45)' : '0 1px 1px rgba(0,0,0,.55)'}`,
+            `--bubble-right-bg:${safeColor(pal.rightBg, DEFAULT_PALETTE.rightBg)}`, `--bubble-right-border:${safeColor(pal.rightBorder, DEFAULT_PALETTE.rightBorder)}`,
+            `--bubble-right-text:${rText}`, `--bubble-right-frost:${rDarkInk ? 'rgba(244,246,252,max(var(--phx-frost,.55),.65))' : 'rgba(14,16,28,var(--phx-frost,.55))'}`, `--bubble-right-shadow:${rDarkInk ? '0 1px 1px rgba(255,255,255,.45)' : '0 1px 1px rgba(0,0,0,.55)'}`].join(';');
+        const day = th.day, dotw = weekdayLabel(((day || 1) - 1) + W.startWeekday, thTheme);
         const loc = th.flags.LOC || locationForDay(day);
-        const headerTime = th.headerTime || (isNight ? '20:00' : '08:23');
-        const active = new Set(th.moods); (owner.overlays || []).forEach(o => active.add(String(o).toUpperCase()));
+        const headerTimeRaw = ctx.interactive
+            ? (clockTime || th.headerTime || (isNight ? '20:00' : '08:23'))
+            : (th.headerTime || clockTime || (isNight ? '20:00' : '08:23'));
+        const headerTime = formatThemeTime(headerTimeRaw, thTheme);
+        const active = new Set(active0);
+        const isLocked = active.has('LOCK');
+        const passLocked = isLocked && (!!device.passcode || !!(snoop && snoop.hasPasscode === true));
+        const rawHidden = new Set(Array.isArray(ctx.hiddenApps) ? ctx.hiddenApps : (ctx.hiddenApps instanceof Set ? ctx.hiddenApps : []));
+        const hidden = new Set(rawHidden);
+        const hasCtxOptIn = isPlain(ctx.optInApps) || (isPlain(ctx.extraApps) && isPlain(ctx.extraApps.enabled));
+        const rawOptIn = isPlain(ctx.optInApps)
+            ? (isPlain(ctx.optInApps.enabled) ? ctx.optInApps.enabled : ctx.optInApps)
+            : (isPlain(ctx.extraApps) && isPlain(ctx.extraApps.enabled)
+                ? ctx.extraApps.enabled
+                : (isPlain(story.optInApps) ? (isPlain(story.optInApps.enabled) ? story.optInApps.enabled : story.optInApps) : null));
+        const ownerApps = (ctx.customApps || []).filter(a => a && a.id).map(a => (a.html || a.js) ? Object.assign({ icon: '✨', color: '#8b5cf6' }, a, { custom: true, id: 'x-' + slug(a.id) }) : Object.assign({ icon: '📱', color: '#64748b', type: 'feed' }, a, { id: slug(a.id) })).filter(a => !APPS.some(b => b.id === a.id));
+        const disabledOptIn = new Set();
+        const disabledOptInType = new Map();
+        for (const id of EXTRA_APP_TYPES) {
+            if (rawHidden.has(id)) { disabledOptIn.add(id); disabledOptInType.set(id, id); continue; }
+            if (rawOptIn) {
+                if (hasCtxOptIn) {
+                    if (!hasOwn(rawOptIn, id) || rawOptIn[id] !== true) { disabledOptIn.add(id); disabledOptInType.set(id, id); }
+                } else if (hasOwn(rawOptIn, id) && rawOptIn[id] !== true) {
+                    const hasPhoneModel = isPlain(ctx.extraApps) && hasOwn(ctx.extraApps, id) && isPlain(ctx.extraApps[id]);
+                    if (!hasPhoneModel) { disabledOptIn.add(id); disabledOptInType.set(id, id); }
+                }
+            }
+        }
+        for (const a of [...APPS, ...ownerApps]) {
+            if (!a || a.custom === true) continue;
+            const tp = a.type ? String(a.type).trim().toLowerCase() : '';
+            if (!EXTRA_APP_TYPES.has(tp)) continue;
+            const aid = a.id ? String(a.id).trim().toLowerCase() : '';
+            if (aid && (disabledOptIn.has(tp) || rawHidden.has(a.id) || rawHidden.has(aid))) {
+                disabledOptIn.add(aid);
+                disabledOptInType.set(aid, tp);
+            }
+        }
+        for (const id of disabledOptIn) hidden.add(id);
+        const isDisabledOptInObj = x => {
+            if (!disabledOptIn.size || !x || x.custom === true) return false;
+            const aid = x.id ? String(x.id).trim().toLowerCase() : '';
+            const atp = x.type ? String(x.type).trim().toLowerCase() : '';
+            return !!(aid && disabledOptIn.has(aid)) || !!(atp && disabledOptIn.has(atp));
+        };
+        const viewerChar = viewerIdRaw ? getCharPublicKnown(viewerIdRaw) : null;
+        const viewerName = viewerChar ? (viewerChar.handle || viewerChar.name || viewerIdRaw) : viewerIdRaw;
+        const strictDefer = !ctx.interactive && ctx.deferHidden === true;
+        const softDefer = !ctx.interactive && ctx.deferHidden !== false;
+        ctx._isLocked = isLocked;
         const chat = th.chat;
+        const carrier = thTheme.carrier || W.networkName || 'Net';
+        const allApps0 = [
+            ...APPS.filter(a => !(a.custom === true ? rawHidden.has(a.id) : hidden.has(a.id)) && !isDisabledOptInObj(a) && a.type !== 'plot' && a.id !== 'phxplot'),
+            ...ownerApps.filter(a => !(a.custom === true ? rawHidden.has(a.id) : hidden.has(a.id)) && !isDisabledOptInObj(a) && a.type !== 'plot' && a.id !== 'phxplot'),
+            ...(!APPS.some(a => a.type === 'camera') && !hidden.has('camera') && !ownerApps.some(a => a.id === 'camera') ? [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }] : []),
+            ...(!passLocked && ctx.settingsModel && !APPS.some(a => a.type === 'settings') && !hidden.has('phxsettings') ? [{ id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#636366', type: 'settings' }] : []),
+        ];
+        const SK = Object.assign(Object.create(null), resTheme.appSkins || {});
+        const SKIN_KEYS = new Set(['label', 'icon', 'iconImage', 'color', 'hidden']);
+        const allAppsSkinned = allApps0.map(a => {
+            const base = { label: a.label, icon: a.icon, color: a.color };
+            const sObj = SK[a.id] && typeof SK[a.id] === 'object' ? SK[a.id] : null;
+            if (!sObj) return Object.assign({}, a, { base });
+            const patch = Object.fromEntries(Object.entries(sObj).filter(([k, v]) => SKIN_KEYS.has(k) && (k === 'hidden' ? typeof v === 'boolean' : !!v)).map(([k, v]) => [k, k === 'color' ? safeColor(v, a.color || '#64748b') : v]));
+            return Object.assign({}, a, patch, { base });
+        });
+        const allApps = allAppsSkinned.filter(a => a.hidden !== true);
+        const appById = new Map();
+        const enabledAppIds = new Set();
+        for (const a of allAppsSkinned) {
+            const aid = a && a.id ? String(a.id).trim() : '';
+            if (!aid) continue;
+            const low = aid.toLowerCase();
+            appById.set(aid, a);
+            if (!appById.has(low)) appById.set(low, a);
+            enabledAppIds.add(low);
+        }
+        const isDisabledOptIn = x => {
+            if (!disabledOptIn.size || !x) return false;
+            if (typeof x === 'string') {
+                const k = x.trim().toLowerCase();
+                if (!k || enabledAppIds.has(k)) return false;
+                if (disabledOptIn.has(k)) return true;
+                const base = stripScreenSuffix(k);
+                if (base !== k && !enabledAppIds.has(base) && disabledOptIn.has(base)) return true;
+                const dash = k.lastIndexOf('-');
+                if (dash > 0) {
+                    const pre = k.slice(0, dash), suf = k.slice(dash + 1);
+                    const tp = disabledOptInType.get(pre);
+                    if (tp && hasOwn(EXTRA_APP_SUBS, tp) && EXTRA_APP_SUBS[tp].test(suf) && !enabledAppIds.has(pre)) return true;
+                }
+                return false;
+            }
+            return isDisabledOptInObj(x);
+        };
+        const rawStart = (typeof ctx.startScreen === 'string' && ctx.startScreen.trim()) ? ctx.startScreen.trim() : '';
+        const safeStart = (rawStart && isDisabledOptIn(rawStart)) ? 'apps' : rawStart;
+        const activeScreen = isLocked ? 'lock' : (safeStart || 'chat');
+        const rawLockedApps = snoop
+            ? (Array.isArray(snoop.stillLockedApps) ? snoop.stillLockedApps : [])
+            : (snooping && Array.isArray(device.lockedApps) ? device.lockedApps : []);
+        const snoopLockedSet = new Set(rawLockedApps.filter(x => typeof x === 'string').map(x => x.trim()).filter(Boolean));
+        const directLockKey = k => {
+            if (!k) return '';
+            if (snoopLockedSet.has(k)) return k;
+            if (k === 'chat' && snoopLockedSet.has('chats')) return 'chats';
+            if (k === 'chats' && snoopLockedSet.has('chat')) return 'chat';
+            if (k === 'phxclues' && snoopLockedSet.has('clues')) return 'clues';
+            if (k === 'clues' && snoopLockedSet.has('phxclues')) return 'phxclues';
+            return '';
+        };
+        const snoopLockKey = x => {
+            if (!snoopLockedSet.size || !x) return '';
+            if (typeof x === 'string') {
+                const k = x.trim();
+                if (!k) return '';
+                const d0 = directLockKey(k);
+                if (d0) return d0;
+                const kl = k.toLowerCase();
+                let base = k;
+                if (kl === 'chat' || kl === 'chats' || kl === 'chats-new' || /^convo-\d+$/.test(kl)) base = 'chats';
+                else if (kl === 'contacts' || kl === 'contact-new' || /^contact-(?:c-)?\d+$/.test(kl)) base = 'contacts';
+                else if (kl === 'phxclues') base = 'clues';
+                else if (!appById.has(k) && !appById.has(kl)) {
+                    const stripped = stripScreenSuffix(kl);
+                    if (stripped !== kl) {
+                        base = k.slice(0, stripped.length);
+                    } else {
+                        const dash = kl.lastIndexOf('-');
+                        if (dash > 0) {
+                            const pre = k.slice(0, dash);
+                            const pa = appById.get(pre) || appById.get(pre.toLowerCase());
+                            const ptp = pa && pa.type ? String(pa.type).trim().toLowerCase() : '';
+                            if (ptp && hasOwn(EXTRA_APP_SUBS, ptp) && EXTRA_APP_SUBS[ptp].test(kl.slice(dash + 1))) base = pre;
+                        }
+                    }
+                }
+                const bl = base.toLowerCase();
+                const d1 = directLockKey(base) || (bl !== base ? directLockKey(bl) : '');
+                if (d1) return d1;
+                const hit = appById.get(k) || appById.get(kl) || appById.get(base) || appById.get(bl);
+                if (hit) {
+                    return directLockKey(hit.id ? String(hit.id).trim() : '') || directLockKey(hit.type ? String(hit.type).trim() : '');
+                }
+                for (const a of allAppsSkinned) {
+                    if (!a || a.custom === true || !a.type || String(a.type).trim().toLowerCase() !== bl) continue;
+                    const ak = directLockKey(a.id ? String(a.id).trim() : '');
+                    if (ak) return ak;
+                }
+                return '';
+            }
+            return directLockKey(x.id ? String(x.id).trim() : '') || directLockKey(x.type ? String(x.type).trim() : '');
+        };
+        const isSnoopLocked = x => !!snoopLockKey(x);
+        const appLabel = (id, d) => resolveAppLabel(id, thTheme, allAppsSkinned, d);
+        CUR_APP_LABEL = appLabel;
+        const chatsApp = allAppsSkinned.find(a => !a.custom && (a.id === 'chats' || a.type === 'chats'));
+        const contactsApp = allAppsSkinned.find(a => !a.custom && (a.id === 'contacts' || a.type === 'contacts'));
+        const chatsRenamed = !!((SK.chats && SK.chats.label) || (chatsApp && SK[chatsApp.id] && SK[chatsApp.id].label) || (chatsApp && chatsApp.label && chatsApp.label !== 'Messages'));
+        const dmBrand = chatsRenamed ? appLabel('chats', 'Messages') : (W.chatAppName || appLabel('chats', 'Messages'));
+        const chatsAccent = accentStyle(appAccentColor(chatsApp, '#34c759', resTheme), '#34c759', 'chats', resTheme);
+        const contactsAccent = accentStyle(appAccentColor(contactsApp, '#0a84ff', resTheme), '#0a84ff', 'contacts', resTheme);
 
         let hSub, leftAva = '', strip = '';
         const circ = c => ava(c, 'qt-header-avatar-circle');
-        if (chat.kind === 'group') { hSub = `${chat.vibe ? VIBE_LABEL(chat.vibe) + ' · ' : ''}${chat.members.length} members`; strip = chat.members.slice(0, 8).map(id => circ(charById(id))).join('') + (chat.members.length > 8 ? `<div class="qt-header-avatar-circle qt-more">+${chat.members.length - 8}</div>` : ''); }
+        if (chat.kind === 'group') { const gv = chat.vibe || groupVibeOf(chat.title); hSub = `${gv ? VIBE_LABEL(gv) + ' · ' : ''}${chat.members.length} members`; strip = chat.members.slice(0, 8).map(id => circ(charById(id))).join('') + (chat.members.length > 8 ? `<div class="qt-header-avatar-circle qt-more">+${chat.members.length - 8}</div>` : ''); }
         else if (chat.kind === 'self') { hSub = 'Only you can see this'; leftAva = ava(owner, 'qt-header-avatar-main'); }
-        else { hSub = active.has('NOSIGNAL') ? 'Waiting for network…' : (chat.pairName ? chat.contact.handle + ' · ' : '') + W.chatAppName + ' · Encrypted'; leftAva = ava(chat.contact, 'qt-header-avatar-main'); }
+        else { const dc = isPlain(chat.contact) ? chat.contact : DEFAULT_CHAR; hSub = active.has('NOSIGNAL') ? 'Waiting for network…' : (chat.pairName ? dc.handle + ' · ' : '') + dmBrand + ' · ' + appTerm(thTheme, 'chats', 'encrypted', 'Encrypted'); leftAva = ava(dc, 'qt-header-avatar-main'); }
 
-        const msgs = th.messages; const fail = new Set();
-        const blockedAt = msgs.findIndex(m => m.kind === 'event' && m.ev === 'BLOCKED');
-        if (blockedAt >= 0) msgs.forEach((m, i) => { if (i > blockedAt && m.cfg.key === ownerKey && m.kind !== 'event') fail.add(i); });
-        if (active.has('NOSIGNAL')) { for (let i = msgs.length - 1; i >= 0; i--) { const m = msgs[i]; if (m.kind === 'event') continue; if (m.cfg.key !== ownerKey) break; fail.add(i); } }
+        const msgs = Array.isArray(th.messages) ? th.messages : []; const fail = new Set();
+        const blockedAt = msgs.findIndex(m => isPlain(m) && m.kind === 'event' && m.ev === 'BLOCKED');
+        if (blockedAt >= 0) msgs.forEach((m, i) => { if (i > blockedAt && isPlain(m) && m.cfg && m.cfg.key === ownerKey && m.kind !== 'event') fail.add(i); });
+        if (active.has('NOSIGNAL')) { for (let i = msgs.length - 1; i >= 0; i--) { const m = msgs[i]; if (!isPlain(m) || m.kind === 'event') continue; if (!m.cfg || m.cfg.key !== ownerKey) break; fail.add(i); } }
         const member = new Set(); const anchor = new Map();
-        th.txBlocks.forEach(b => { anchor.set(b.anchorIndex, b); b.messageIndexes.forEach(i => member.add(i)); });
+        (Array.isArray(th.txBlocks) ? th.txBlocks : []).forEach(b => { if (!isPlain(b)) return; anchor.set(b.anchorIndex, b); (Array.isArray(b.messageIndexes) ? b.messageIndexes : []).forEach(i => member.add(i)); });
         let lastOwn = -1, lastAny = -1;
-        msgs.forEach((m, i) => { if (member.has(i) || m.kind === 'event') return; lastAny = i; if (m.cfg.key === ownerKey && !fail.has(i)) lastOwn = i; });
-        const metaFor = i => fail.has(i) ? '⚠ Not delivered' : (S.readReceipts && i === lastOwn ? (i === lastAny ? 'Delivered' : (chat.kind === 'group' ? 'Seen by ' + Math.max(1, chat.members.length - 1) : 'Read')) : '');
+        msgs.forEach((m, i) => { if (!isPlain(m) || member.has(i) || m.kind === 'event') return; lastAny = i; if (m.cfg && m.cfg.key === ownerKey && !fail.has(i)) lastOwn = i; });
+        const showReceipts = device.readReceipts != null ? device.readReceipts : S.readReceipts;
+        const metaFor = i => fail.has(i) ? '⚠ Not delivered' : (showReceipts && i === lastOwn ? (i === lastAny ? appTerm(thTheme, 'chats', 'delivered', 'Delivered') : (chat.kind === 'group' ? 'Seen by ' + Math.max(1, chat.members.length - 1) : appTerm(thTheme, 'chats', 'read', 'Read'))) : '');
 
         const chunks = [], rendered = new Set();
-        const sideOf = m => m.kind === 'event' || m.kind === 'unsent' ? 'center' : (m.cfg.key === ownerKey ? 'right' : 'left');
+        const sideOf = m => m.kind === 'event' || m.kind === 'unsent' ? 'center' : (m.cfg && m.cfg.key === ownerKey ? 'right' : 'left');
         for (let i = 0; i < msgs.length; i++) {
             const b = anchor.get(i);
             if (b) { chunks.push({ html: renderTxtt(ownerKey, b, msgs), txtt: true }); rendered.add(b.id); }
-            if (member.has(i)) continue;
+            if (member.has(i) || !isPlain(msgs[i]) || !isPlain(msgs[i].cfg)) continue;
+            if (msgs[i].kind === 'event' && msgs[i].ev === 'ALERT' && msgs[i].alert && (isDisabledOptIn(msgs[i].alert.app) || isSnoopLocked(msgs[i].alert.app))) continue;
             chunks.push({ html: renderMessage(ownerKey, msgs[i], metaFor(i)), side: sideOf(msgs[i]), buzz: msgs[i].cfg.key !== ownerKey });
         }
         th.txBlocks.forEach(b => { if (!rendered.has(b.id)) chunks.push({ html: renderTxtt(ownerKey, b, msgs), txtt: true }); });
@@ -862,101 +1910,513 @@ export function createEngine(story, opts = {}) {
         const firstVisible = Math.max(0, chunks.length - vis);
         let lastStamp = null;
         const stampRow = st => { if (!st || st === lastStamp) return ''; lastStamp = st; return `<div class="qt-divider qt-daystamp">${esc(st)}</div>`; };
-        const priorHtml = ctx.prior.map(l => stampRow(l.stamp) + bubbleRow(ownerKey, { cfg: charById(l.sid), time: l.time }, `<div class="qt-text">${esc(l.text)}</div>`, 'qt-bubble--old')).join('');
-        const hasDayEv = msgs.some(m => m.kind === 'event' && m.ev === 'DAY');
+        const safePrior = ctx.prior.filter(isPlain);
+        const priorHtml = safePrior.map(l => {
+            const pTxt = typeof l.text === 'string' ? scrubNeverText(l.text, CUR_MEMBERS) : l.text;
+            const pb = renderInlineMessageBody(pTxt, inlineHelpersFor(l.sid));
+            return stampRow(l.stamp) + (pb.kind === 'unsent' ? sysRow(pb.html) : bubbleRow(ownerKey, { cfg: charById(l.sid), time: l.time }, pb.html, ['qt-bubble--old', pb.cls].filter(Boolean).join(' ')));
+        }).join('');
+        const hasDayEv = msgs.some(m => isPlain(m) && m.kind === 'event' && m.ev === 'DAY');
         const topStamp = !hasDayEv && ctx.stamp && ctx.stamp !== lastStamp ? `<div class="qt-divider qt-daystamp">${esc(ctx.stamp)}</div>` : '';
-        const hiddenCount = ctx.prior.length + firstVisible;
+        const hiddenCount = safePrior.length + firstVisible;
         const live = ctx.live && S.liveReveal && !th.txBlocks.length;
         const liveFrom = live ? Math.max(firstVisible, chunks.length - S.liveRevealCount) : chunks.length;
-        const threadHtml = (hiddenCount ? `<button class="qt-older" data-act="older">▲ Show ${hiddenCount} earlier message${hiddenCount > 1 ? 's' : ''}</button>` : '') +
+        const threadHtml = (hiddenCount ? `<button type="button" class="qt-older" data-act="older">▲ Show ${hiddenCount} earlier message${hiddenCount > 1 ? 's' : ''}</button>` : '') +
             (priorHtml ? `<div class="qt-oldwrap">${priorHtml}</div>` : '') + (topStamp || (priorHtml && !hasDayEv ? `<div class="qt-divider">${esc(dotw)} · ${esc(headerTime)}</div>` : '')) +
             chunks.map((c, k) => k < firstVisible ? `<div class="qt-oldwrap">${c.html}</div>` : k >= liveFrom ? `<div class="qt-live" data-side="${c.side || 'left'}" data-buzz="${c.buzz ? 1 : 0}">${c.html}</div>` : c.html).join('\n');
 
-        const overlayHtml = ctx.noFx ? '' : [...active].filter(m => OVERLAY_FILES[m]).map(m => `<div class="qt-overlay qt-overlay-${m.toLowerCase()}" style="background-image:url('${esc(FIND('shared', ['overlay', String(OVERLAY_FILES[m]).toLowerCase()], []) || imgUrl(fill(PATH.overlay, OVERLAY_FILES[m])))}')"></div>`).join('');
+        const overlayHtml = ctx.noFx ? '' : [...active].filter(m => OVERLAY_FILES[m]).map(m => { const of = FIND('shared', ['overlay', String(OVERLAY_FILES[m]).toLowerCase()], [], CUR_VIEWER); const u = of === IMG_BLOCKED ? '' : cssUrl(safeImgSrc(of || imgUrl(fill(PATH.overlay, OVERLAY_FILES[m])))); const cls = String(m).toLowerCase().replace(/[^a-z0-9_-]/g, ''); return u ? `<div class="qt-overlay qt-overlay-${cls}" style="background-image:url('${esc(u)}')"></div>` : ''; }).join('');
         const fxTokens = ctx.noFx ? '' : [...active].filter(m => FX_TAGS.includes(m)).join(' ');
 
-        const chats = buildChatList(th, ctx);
-        const liHtml = chats.map((c, i) => { const ch = c.cid ? charById(c.cid) : null;
-            const go = c.cur ? 'chat' : (ctx.interactive && c.story ? '' : 'convo-' + i);
-            return `<div class="qt-li glass" data-fitem ${go ? `data-go="${go}" data-ckey="${esc(c.ckey || '')}"` : `data-act="openchat" data-ckey="${esc(c.ckey)}"`} data-chatname="${esc(c.name)}" ${c.cid ? `data-cid="${esc(c.cid)}"` : ''}>${ch ? ava(ch, 'qt-li-ava') : '<div class="qt-li-ava">👥</div>'}
-    <div class="qt-li-main"><div class="qt-li-name">${esc(c.name)}</div><div class="qt-li-prev">${esc(c.preview)}</div></div><div class="qt-li-time">${esc(c.time || '')}${c.cur ? '<span class="qt-dot"></span>' : c.unread ? `<span class="qt-unread">${c.unread}</span>` : ''}</div></div>`; }).join('');
-        const convoHtml = chats.map((c, i) => c.cur ? '' : `<div class="qt-screen" data-screen="convo-${i}"><div class="qt-appbar glass"><span data-go="back">‹</span>${(() => { if (c.cid) return ava(charById(c.cid), 'qt-header-avatar-main'); const ids = [...new Set(c.lines.map(l => l.sid).filter(x => x && x !== owner.id))].slice(0, 5); return ids.length ? `<span class="qt-appbar-avas">${ids.map(x => ava(charById(x), 'qt-header-avatar-circle')).join('')}</span>` : ''; })()}<b>${esc(c.name)}</b><small>${esc(c.tag || '')}</small></div>
-    <div class="qt-pane qt-pane--chat">${(() => { let ls = null; return c.lines.map(l => { const me = l.sid === owner.id, who = charById(l.sid); const sep = l.stamp && l.stamp !== ls ? (ls = l.stamp, `<div class="qt-divider qt-daystamp">${esc(l.stamp)}</div>`) : ''; const tm = l.time ? `<i class="qt-mini-time">${esc(l.time)}</i>` : ''; return sep + (me ? `<div class="qt-mini qt-mini--me">${esc(l.text)}${tm}</div>` : `<div class="qt-mrow">${ava(who, 'qt-avatar-bubble')}<div class="qt-mini qt-mini--them">${c.cid ? '' : `<small>${esc(who.handle)}</small>`}${esc(l.text)}${tm}</div></div>`); }).join(''); })()}<div class="qt-hint">— older messages archived —</div></div></div>`).join('');
-        const contacts = buildContacts(th, chats);
-        let lastL = ''; const contactList = contacts.map((x, i) => { const L = String(x.name || '#').trim().charAt(0).toUpperCase(); const h = L !== lastL ? `<div class="qco-letter">${esc(lastL = L)}</div>` : ''; return h + `<div class="qt-li glass" data-fitem data-go="contact-${i}">${ava(x.c, 'qt-li-ava')}<div class="qt-li-main"><div class="qt-li-name">${esc(x.name)}</div><div class="qt-li-prev">${esc(x.rel || x.c.name)}</div></div></div>`; }).join('');
-        const contactScreens = contacts.map((x, i) => `<div class="qt-screen qx qx-contacts" data-screen="contact-${i}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>Contact</b></div><div class="qt-pane qt-ccard">
-    ${ava(x.c, 'qt-ccard-ava')}<div class="qt-ccard-name">${esc(x.name)}</div><div class="qt-ccard-sub">${esc(x.c.name)}${x.rel ? ' · ' + esc(x.rel) : ''}</div>${x.c.bio ? `<div class="qt-ccard-bio">${esc(x.c.bio)}</div>` : ''}
-    <div class="qt-ccard-btns"><button ${x.chatIdx >= 0 ? `data-go="${chats[x.chatIdx].cur ? 'chat' : (ctx.interactive && chats[x.chatIdx].story ? '' : 'convo-' + x.chatIdx)}"` + (ctx.interactive && chats[x.chatIdx].story ? ` data-act="openchat" data-ckey="${esc(chats[x.chatIdx].ckey)}"` : '') : (ctx.interactive ? `data-act="newchat" data-cid="${esc(x.c.id)}"` : 'disabled')}>💬<small>Message</small></button><button data-act="dial" data-cid="${esc(x.c.id)}" data-name="${esc(x.name)}" data-ava="${esc(avatarUrl(x.c))}">📞<small>Call</small></button><button data-act="block" data-cid="${esc(x.c.id)}">🚫<small>Block</small></button></div></div></div>`).join('');
-        const socials = th.messages.filter(m => m.kind === 'social' && m.social && m.social.type === 'IMAGE').map(m => m.social.trigger);
-        const ownerApps = (ctx.customApps || []).filter(a => a && a.id).map(a => (a.html || a.js) ? Object.assign({ icon: '✨', color: '#8b5cf6' }, a, { custom: true, id: 'x-' + slug(a.id) }) : Object.assign({ icon: '📱', color: '#64748b', type: 'feed' }, a, { id: slug(a.id) })).filter(a => !APPS.some(b => b.id === a.id));
-        const hidden = new Set(ctx.hiddenApps || []); const allApps0 = [...APPS.filter(a => !hidden.has(a.id)), ...ownerApps, ...(!APPS.some(a => a.type === 'camera') && !hidden.has('camera') && !ownerApps.some(a => a.id === 'camera') ? [{ id: 'camera', label: 'Camera', icon: '📷', color: '#374151', type: 'camera' }] : []), ...(ctx.plotModel ? [{ id: 'phxplot', label: 'Plot', icon: '🎬', color: '#b45309', type: 'plot' }] : []), ...(ctx.settingsModel ? [{ id: 'phxsettings', label: 'Settings', icon: '⚙️', color: '#636366', type: 'settings' }] : [])];
-        const SK = story.appSkins || {}; const allApps = allApps0.map(a => SK[a.id] ? Object.assign({}, a, Object.fromEntries(Object.entries(SK[a.id]).filter(([, v]) => v))) : a);
-        const appLabel = (id, d) => { const a = allApps.find(x => x.id === id || x.type === id); return (a && a.label) || (SK[id] && SK[id].label) || d; };
-        const totalOf = id => id === 'chats' ? 0 : id === 'gallery' ? (Array.isArray(ctx.photoRoll) ? ctx.photoRoll.filter(p => p.tag !== 'Saved').length : socials.length) : id === 'phone' ? th.messages.filter(m => m.kind === 'event' && m.ev === 'CALL' && /missed|voicemail/.test(m.state)).length : ((ctx.extraFeeds || {})[id] || []).length + (ctx.seen ? 0 : (th.feeds[id] || []).length);
-        // v4.31: badges count only what is new since this phone last opened the app (ctx.seen[appId] = how many it had then)
-        const badge = id => id === 'chats' ? chats.reduce((s, c) => s + (c.unread || 0), 0) : Math.max(0, totalOf(id) - ((ctx.seen || {})[id] || 0));
-        const tileHtml = a => { const b = badge(a.id); return `<div class="qt-app" data-go="${esc(a.id)}" data-hid="a:${esc(a.id)}" data-badge="${b || 0}" data-seen="${esc(a.id)}" data-total="${a.id === 'chats' ? '' : totalOf(a.id)}"><div class="qt-app-ic" style="background:${esc(a.color)}">${esc(a.icon)}</div><div class="qt-app-lb">${esc(a.label)}</div>${b ? `<span class="qt-badge">${b}</span>` : ''}</div>`; };
-        const home = homeModel(allApps); const byId = new Map(allApps.map(a => [a.id, a]));
-        const folderHtml = (f, i) => { const n = f.apps.reduce((s0, id) => s0 + (badge(id) || 0), 0); return `<div class="qt-app qt-folder" data-folder="${i}" data-hid="f:${i}"><div class="qt-app-ic qt-folder-ic">${f.apps.slice(0, 9).map(id => byId.get(id)).map(a => `<i style="background:${esc(a.color)}">${esc(a.icon)}</i>`).join('')}</div><div class="qt-app-lb">${esc(f.name)}</div>${n ? `<span class="qt-badge">${n}</span>` : ''}</div>`; };
-        const appsHtml = `<div class="qt-home-time">${esc(headerTime)}</div><div class="qt-home-date">${esc(dateLabel(day))}${loc ? ' · ' + esc(loc) : ''}</div><div class="qt-grid" data-home="${esc(JSON.stringify(home))}">${home.map((x, i) => typeof x === 'string' ? tileHtml(byId.get(x)) : folderHtml(x, i)).join('')}</div><div class="qt-tiles" hidden>${allApps.map(tileHtml).join('')}</div>`;
-        const appScreens = allApps.filter(a => !['chats', 'contacts'].includes(a.type)).map(a => { CUR_APP = [a.id, a.type].filter(Boolean).join(' ').toLowerCase(); try { return renderApp(a, th, rnd, socials, ctx.extraFeeds, ctx); } finally { CUR_APP = ''; } }).join('');
-
-        let lockHtml = '';
-        const notes = [];
-        {
-            msgs.forEach(m => {
-                if (m.kind === 'event' && m.ev === 'ALERT' && m.alert) notes.push({ app: m.alert.app, title: m.alert.app, text: m.alert.text, icon: '🔔' });
-                else if (m.kind === 'event' && m.ev === 'CALL' && m.other && m.other.key !== ownerKey) notes.push({ app: 'Phone', title: m.other.handle, text: m.state === 'voicemail' ? 'New voicemail' : 'Missed call', icon: '📞' });
-                else if (m.kind !== 'event' && m.kind !== 'typing' && m.cfg && m.cfg.key !== ownerKey) notes.push({ app: 'Messages', title: chat.kind === 'group' ? chat.title : m.cfg.handle, text: (chat.kind === 'group' ? m.cfg.handle + ': ' : '') + (m.kind === 'text' ? m.text : m.kind === 'meme' ? 'sent a meme' : m.kind === 'loc' ? 'shared a location' : m.kind === 'unsent' ? 'unsent a message' : 'sent a photo'), icon: '💬', time: m.time });
-            });
+        const blockedSet = new Set(device.blocked || []);
+        const chatsLockKey = snoopLockKey(chatsApp || 'chats') || snoopLockKey('chats') || snoopLockKey('chat');
+        const contactsLockKey = snoopLockKey(contactsApp || 'contacts') || snoopLockKey('contacts');
+        const cluesLockKey = snoopLockKey('clues');
+        const chatsLocked = !!chatsLockKey;
+        const contactsLocked = !!contactsLockKey;
+        const cluesLocked = !!cluesLockKey;
+        const typeLocked = tp => isSnoopLocked(tp) || allAppsSkinned.some(a => !a.custom && a.type === tp && isSnoopLocked(a));
+        const notesLocked = typeLocked('notes');
+        const galleryLocked = typeLocked('gallery');
+        const weatherLocked = typeLocked('weather');
+        const calLocked = typeLocked('calendar');
+        const musicLocked = typeLocked('music');
+        const phoneLocked = typeLocked('phone');
+        const mailLocked = typeLocked('mail');
+        const workLocked = typeLocked('login') || isSnoopLocked('work');
+        const socialLocked = typeLocked('social');
+        const forumLocked = typeLocked('forum');
+        const newsLocked = typeLocked('news');
+        const jobsLocked = typeLocked('board') || isSnoopLocked('jobs');
+        const browserLocked = typeLocked('browser');
+        const stripScopedPrefix = (val, pre) => {
+            if (Array.isArray(val)) return val.filter(k => typeof k !== 'string' || !k.startsWith(pre));
+            if (!isPlain(val)) return val;
+            const out = {};
+            for (const k of Object.keys(val)) if (!k.startsWith(pre)) out[k] = val[k];
+            return out;
+        };
+        const collectPhotoKeys = (...lists) => {
+            const out = new Set();
+            for (const list of lists) {
+                if (!Array.isArray(list)) continue;
+                for (const x of list) {
+                    if (typeof x === 'string' && x.trim()) out.add(x.trim());
+                    else if (isPlain(x)) {
+                        for (const k of [x.id, x.img, x.key, x.assetId]) {
+                            if (typeof k === 'string' && k.trim()) out.add(k.trim());
+                            else if (typeof k === 'number' && Number.isFinite(k)) out.add(String(k));
+                        }
+                    }
+                }
+            }
+            return [...out];
+        };
+        let safeContactsModel = ctx.contactsModel;
+        if (contactsLocked) {
+            safeContactsModel = null;
+        } else if ((chatsLocked || galleryLocked || phoneLocked) && isPlain(ctx.contactsModel)) {
+            safeContactsModel = {
+                ...ctx.contactsModel,
+                ...(Array.isArray(ctx.contactsModel.items) ? {
+                    items: ctx.contactsModel.items.map(it => isPlain(it) ? {
+                        ...it,
+                        ...(chatsLocked ? { sharedGroups: [] } : {}),
+                        ...(galleryLocked ? { sharedPhotos: [] } : {}),
+                        ...(phoneLocked ? { recentCalls: [] } : {}),
+                    } : it),
+                } : {}),
+            };
         }
-        if (active.has('LOCK')) {
-            const shown = notes.slice(-4), more = notes.length - shown.length;
-            const d = day || 1;
-            lockHtml = `<div class="qt-screen qt-lock-screen is-active" data-screen="lock"><div class="qt-lock-ic">🔒</div><div class="qt-lock-date">${esc((story.clock || {}).dateText || (story.clock || {}).date ? dateLabel(d) : `${WEEKDAYS[(d - 1 + W.startWeekday) % 7]}, ${MONTHS[(3 + Math.floor((d - 1) / 30)) % 12]} ${((d - 1) % 30) + 1}`)}</div><div class="qt-lock-time">${esc(headerTime)}</div>
-      <div class="qt-lock-notes">${shown.map(n => `<div class="qt-lock-note glass"><small>${n.icon} ${esc(n.app)}${n.time ? ' · ' + esc(n.time) : ''}</small><b>${esc(n.title)}</b><div>${esc(n.text)}</div></div>`).join('')}${more > 0 ? `<div class="qt-hint">+${more} more notification${more > 1 ? 's' : ''}</div>` : ''}</div>
-      <div class="qt-lock-hint" data-act="unlock">Tap to unlock</div></div>`;
+        let safeInter = ctx.interactions;
+        if (snoopLockedSet.size && (isPlain(ctx.interactions) || (galleryLocked && isPlain(ctx.photoAlbums)))) {
+            safeInter = isPlain(ctx.interactions) ? { ...ctx.interactions } : {};
+            if (galleryLocked) {
+                const prevP = isPlain(safeInter.photos) ? safeInter.photos : null;
+                const prevA = isPlain(ctx.photoAlbums) ? ctx.photoAlbums : null;
+                safeInter.photos = {
+                    favorites: [],
+                    hidden: collectPhotoKeys(prevP && prevP.hidden, prevA && prevA.hidden),
+                    deleted: collectPhotoKeys(prevP && prevP.deleted, prevA && prevA.deleted),
+                    purged: collectPhotoKeys(prevP && prevP.purged),
+                    captions: {},
+                };
+            }
+            if (notesLocked) safeInter.notes = { items: [], deleted: [] };
+            if (contactsLocked) { safeInter.contacts = {}; safeInter.customContacts = []; }
+            if (phoneLocked) {
+                safeInter.voicemails = []; safeInter.deletedVoicemails = [];
+                safeInter.callLogs = []; safeInter.discoveredHotlines = [];
+                safeInter.read = stripScopedPrefix(safeInter.read, 'voicemail:');
+            }
+            if (chatsLocked) { safeInter.chats = {}; safeInter.reactions = {}; }
+            if (mailLocked) {
+                safeInter.mail = { meta: {}, drafts: [], sent: [], replyTo: {}, unsubscribed: [] };
+                safeInter.read = stripScopedPrefix(safeInter.read, 'mail:');
+            }
+            if (workLocked) {
+                safeInter.work = { signedIn: false, signedInAt: null, tasks: [], taskDone: {}, shifts: [] };
+                safeInter.read = stripScopedPrefix(safeInter.read, 'work:');
+            }
+            if (socialLocked) {
+                safeInter.mutedAuthors = []; safeInter.pinnedPosts = []; safeInter.reportedPosts = [];
+                safeInter.likes = stripScopedPrefix(safeInter.likes, 'social:');
+                safeInter.follows = stripScopedPrefix(safeInter.follows, 'social:');
+                safeInter.saves = stripScopedPrefix(safeInter.saves, 'social:');
+            }
+            if (forumLocked) { safeInter.votes = {}; safeInter.saves = stripScopedPrefix(safeInter.saves, 'forum:'); }
+            if (newsLocked) safeInter.saves = stripScopedPrefix(safeInter.saves, 'news:');
+            if (jobsLocked) safeInter.jobs = {};
+            if (browserLocked) safeInter.browser = { bookmarks: [], tabs: [], history: [], incognito: false };
+            if (weatherLocked) { safeInter.weatherUnit = ''; safeInter.weatherArea = ''; }
         }
+        let safeExtraApps = ctx.extraApps;
+        if (snoopLockedSet.size && isPlain(ctx.extraApps)) {
+            let eaCopy = null;
+            const mutEa = () => { if (!eaCopy) eaCopy = { ...ctx.extraApps }; return eaCopy; };
+            for (const tp of EXTRA_APP_TYPES) {
+                if (typeLocked(tp) && hasOwn(ctx.extraApps, tp)) mutEa()[tp] = { locked: true, appId: snoopLockKey(tp) || tp };
+            }
+            if (calLocked && !typeLocked('clock') && isPlain(ctx.extraApps.clock) && Array.isArray(ctx.extraApps.clock.countdowns)) {
+                mutEa().clock = { ...ctx.extraApps.clock, countdowns: ctx.extraApps.clock.countdowns.filter(c => !isPlain(c) || (typeof c.source === 'string' ? c.source.trim().toLowerCase() : '') !== 'calendar') };
+            }
+            if (chatsLocked && !typeLocked('maps') && isPlain(ctx.extraApps.maps) && Array.isArray(ctx.extraApps.maps.places)) {
+                mutEa().maps = { ...ctx.extraApps.maps, places: ctx.extraApps.maps.places.filter(p => !isPlain(p) || (typeof p.source === 'string' ? p.source.trim().toLowerCase() : '') !== 'chat') };
+            }
+            if (eaCopy) safeExtraApps = eaCopy;
+        }
+        let safeAppData = ctx.appData;
+        if (snoopLockedSet.size && isPlain(ctx.appData)) {
+            safeAppData = {
+                ...ctx.appData,
+                ...(safeInter !== ctx.interactions ? { interactions: safeInter } : {}),
+                ...(galleryLocked ? { photoAlbums: null } : {}),
+                ...(notesLocked ? { notes: null } : {}),
+                ...(calLocked ? { calendarItems: [] } : {}),
+                ...(weatherLocked ? { weather: null } : {}),
+                ...(phoneLocked ? { hotlines: [], activeCall: null } : {}),
+                ...(safeContactsModel !== ctx.contactsModel ? { contacts: safeContactsModel } : {}),
+                ...(mailLocked ? { mail: null } : {}),
+                ...(workLocked ? { work: null } : {}),
+                ...(socialLocked ? { socialStories: [] } : {}),
+                ...(cluesLocked ? { clues: [] } : {}),
+                ...(safeExtraApps !== ctx.extraApps ? { extraApps: safeExtraApps } : {}),
+            };
+        }
+        const safeCtx = (snoopLockedSet.size || ctx.startScreen !== safeStart)
+            ? {
+                ...ctx,
+                startScreen: safeStart,
+                ...(galleryLocked ? { photoRoll: [], photoAlbums: null } : {}),
+                ...(notesLocked ? { notesModel: null } : {}),
+                ...(calLocked ? { calendarItems: [], calendarModel: null } : {}),
+                ...(weatherLocked ? { weatherModel: null } : {}),
+                ...(phoneLocked ? { phoneModel: null, hotlines: [] } : {}),
+                ...(chatsLocked ? { history: [], prior: [] } : {}),
+                ...(safeContactsModel !== ctx.contactsModel ? { contactsModel: safeContactsModel } : {}),
+                ...(mailLocked ? { mailModel: null } : {}),
+                ...(workLocked ? { workModel: null } : {}),
+                ...(socialLocked ? { socialStories: [] } : {}),
+                ...(browserLocked ? { browserModel: null } : {}),
+                ...(cluesLocked ? { clues: [] } : {}),
+                ...(safeInter !== ctx.interactions ? { interactions: safeInter } : {}),
+                ...(safeExtraApps !== ctx.extraApps ? { extraApps: safeExtraApps } : {}),
+                ...(safeAppData !== ctx.appData ? { appData: safeAppData } : {}),
+            }
+            : ctx;
+        const homeStory = isPlain(ctx.weatherModel) ? { ...story, weather: ctx.weatherModel } : story;
+        const safeHomeStory = snoopLockedSet.size ? {
+            ...homeStory,
+            ...(weatherLocked ? { weather: null } : {}),
+            ...(calLocked ? { appSchedule: [] } : {}),
+            ...(musicLocked ? { nowPlaying: null } : {}),
+        } : homeStory;
+        const safeHomeDevice = (snoopLockedSet.size && musicLocked) ? { ...device, nowPlaying: null } : device;
+        const lockedScreenOf = (scrId, appId, label, acc, isAct = false) => `<div class="qt-screen qx${isAct ? ' is-active' : ''}" data-screen="${esc(scrId)}" data-snoop-locked="1" style="${acc}"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(label)}</b></div><div class="qt-pane" style="padding:0">${renderSnoopLockedGate({ appId, label, snoop, interactive: !!ctx.interactive, hasSpoiler: HAS_SPOILER })}</div></div>`;
+        const chats = buildChatList(th, safeCtx);
+        const contacts = (passLocked || contactsLocked) ? [] : buildContacts(th, chatsLocked ? [] : chats, safeCtx, { chatsLocked, galleryLocked, phoneLocked });
+        const appTermFn = (aid, k, fb) => appTerm(thTheme, aid, k, fb);
+        const wantChats = !strictDefer || activeScreen === 'chats' || activeScreen === 'chats-new' || activeScreen.startsWith('convo-');
+        const chatsRendered = (passLocked || !wantChats)
+            ? { listScreen: '', convoScreens: '' }
+            : (chatsLocked
+                ? { listScreen: lockedScreenOf('chats', chatsLockKey, appLabel('chats', 'Messages'), chatsAccent, !isLocked && activeScreen === 'chats'), convoScreens: '' }
+                : renderChatsListAndConvos({
+                    ctx: safeCtx, owner, chats, contacts: contactsLocked ? [] : contacts, groups: GROUPS, isLocked, chatsAccent, blockedSet,
+                    appLabel, ava, charById, vibeLabel: VIBE_LABEL, groupVibes: GROUP_VIBES,
+                    inlineHelpers: inlineHelpersFor(owner.id, []), appTermFn,
+                }));
+        const wantContacts = !strictDefer || activeScreen === 'contacts' || activeScreen === 'contact-new' || activeScreen.startsWith('contact-');
+        const contactsRendered = (passLocked || !wantContacts)
+            ? { listScreen: '', detailScreens: '' }
+            : (contactsLocked
+                ? { listScreen: lockedScreenOf('contacts', contactsLockKey, appLabel('contacts', 'Contacts'), contactsAccent, !isLocked && activeScreen === 'contacts'), detailScreens: '' }
+                : renderContactsScreens({
+                    ctx: safeCtx, story: safeHomeStory, owner, chats: chatsLocked ? [] : chats, contacts, groups: chatsLocked ? [] : GROUPS, contactsAccent, blockedSet, allApps,
+                    appLabel, ava, avatarUrl, photoUrl, isNeverFor, isSnoopLocked, snoop,
+                }));
+        const socials = msgs.filter(m => isPlain(m) && m.kind === 'social' && m.social && m.social.type === 'IMAGE').map(m => m.social.trigger);
+        const hasOwnB = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+        const totalOf = id => {
+            if (id === 'chats') return 0;
+            if (id === 'phone') return msgs.filter(m => isPlain(m) && m.kind === 'event' && m.ev === 'CALL' && /missed|voicemail/.test(m.state)).length;
+            if (hasOwnB(ctx.badges, id) && ctx.badges[id] && typeof ctx.badges[id] === 'object' && Number.isFinite(ctx.badges[id].total)) return Math.max(0, ctx.badges[id].total);
+            if (id === 'gallery') return Array.isArray(ctx.photoRoll) ? ctx.photoRoll.filter(p => isPlain(p) && p.tag !== 'Saved').length : socials.length;
+            const efArr = (hasOwnB(ctx.extraFeeds, id) && Array.isArray(ctx.extraFeeds[id])) ? ctx.extraFeeds[id] : [];
+            const tfArr = (!ctx.seen && hasOwnB(th.feeds, id) && Array.isArray(th.feeds[id])) ? th.feeds[id] : [];
+            return efArr.length + tfArr.length;
+        };
+        // Monotonic badges from ctx.badges when provided (with personal/shared split); legacy ctx.seen fallback for inline phones.
+        const badgeInfo = id => {
+            if (id !== 'phone' && hasOwnB(ctx.badges, id)) {
+                const v = ctx.badges[id];
+                if (v && typeof v === 'object') {
+                    const p = Math.max(0, Number(v.personal) || 0);
+                    const sh = Math.max(0, Number(v.shared) || 0);
+                    const u = Number.isFinite(v.unread) ? Math.max(0, v.unread) : p + sh;
+                    return { unread: u, personal: p, shared: sh };
+                }
+                const u = Math.max(0, Number(v) || 0);
+                return { unread: u, personal: u, shared: 0 };
+            }
+            if (id === 'chats') { const u = chats.reduce((s, c) => s + (c.unread || 0), 0); return { unread: u, personal: u, shared: 0 }; }
+            const seenN = hasOwnB(ctx.seen, id) ? (Number(ctx.seen[id]) || 0) : 0;
+            const u = Math.max(0, totalOf(id) - seenN);
+            return { unread: u, personal: u, shared: 0 };
+        };
+        const rawLayout = ctx.homeLayout !== undefined ? ctx.homeLayout : (story.homeLayouts && typeof story.homeLayouts === 'object' && Object.prototype.hasOwnProperty.call(story.homeLayouts, owner.id) ? story.homeLayouts[owner.id] : null);
+        const homeLayout = resolveHomeLayout(allApps, rawLayout, story.homeLayout);
+        const effNotesModel = isPlain(ctx.notesModel) ? ctx.notesModel : (isPlain(ctx.interactions) && isPlain(ctx.interactions.notes) ? ctx.interactions.notes : null);
+        const effBlockedNoteIds = (Array.isArray(ctx.blockedNoteIds) || ctx.blockedNoteIds instanceof Set) ? ctx.blockedNoteIds : null;
+        const isAppBlocked = x => isSnoopLocked(x) || isDisabledOptIn(x);
+        const hasScopeFilter = snoopLockedSet.size > 0 || disabledOptIn.size > 0;
+        const hasNever = Object.keys(CUR_NEVER).length > 0;
+        const isCameraFeed = k => k === 'camera' || allAppsSkinned.some(a => !a.custom && a.id === k && a.type === 'camera');
+        const filterFeedsForSnoop = feedsObj => {
+            if (!hasScopeFilter || !isPlain(feedsObj)) return feedsObj;
+            const out = Object.create(null);
+            for (const k of Object.keys(feedsObj)) {
+                if (isAppBlocked(k) || allAppsSkinned.some(a => a.id === k && isAppBlocked(a))) continue;
+                if (galleryLocked && isCameraFeed(k)) continue;
+                out[k] = feedsObj[k];
+            }
+            return out;
+        };
+        const hasCbText = Array.isArray(th.messages) && th.messages.some(m => isPlain(m) && m.kind === 'text' && typeof m.text === 'string' && /\[callback/i.test(m.text));
+        const scrubMsgForRender = m => {
+            if ((!hasNever && !hasCbText) || !isPlain(m)) return m;
+            if (m.kind === 'text') {
+                let nt = (hasNever && typeof m.text === 'string') ? scrubNeverText(m.text, CUR_MEMBERS) : m.text;
+                let ns = (hasNever && typeof m.src === 'string') ? scrubNeverText(m.src, CUR_MEMBERS) : m.src;
+                if (typeof nt === 'string' && /\[callback/i.test(nt)) {
+                    const p = parseInlineMessage(nt.trim());
+                    if (p.kind === 'callback' && !safeCallbackRaw(p.callback, null, m.cfg && m.cfg.id)) {
+                        nt = '↩ Throwback unavailable';
+                        ns = '';
+                    }
+                }
+                return (nt !== m.text || ns !== m.src) ? { ...m, text: nt, src: ns } : m;
+            }
+            if (!hasNever) return m;
+            if (m.kind === 'unsent' && typeof m.ghost === 'string') {
+                const ng = scrubNeverText(m.ghost, CUR_MEMBERS);
+                return ng !== m.ghost ? { ...m, ghost: ng } : m;
+            }
+            if (m.kind === 'social' && m.social && m.social.trigger && isNeverForAny(m.social.trigger, CUR_MEMBERS)) {
+                return { ...m, social: { type: 'EVENT', trigger: '' }, text: '', src: '' };
+            }
+            if (m.kind === 'callback' && m.callback) {
+                if (m.callback.id && isNeverForAny(m.callback.id, CUR_MEMBERS)) {
+                    return { ...m, callback: { blocked: true }, text: '', src: '' };
+                }
+                const nc = scrubCallbackObj(m.callback, CUR_MEMBERS);
+                const nt = typeof m.text === 'string' ? scrubNeverText(m.text, CUR_MEMBERS) : m.text;
+                const ns = typeof m.src === 'string' ? scrubNeverText(m.src, CUR_MEMBERS) : m.src;
+                return (nc !== m.callback || nt !== m.text || ns !== m.src) ? { ...m, callback: nc, text: nt, src: ns } : m;
+            }
+            if (m.kind === 'event' && m.ev === 'ALERT' && isPlain(m.alert) && typeof m.alert.text === 'string') {
+                const na = scrubNeverText(m.alert.text, CUR_MEMBERS);
+                return na !== m.alert.text ? { ...m, alert: { ...m.alert, text: na } } : m;
+            }
+            return m;
+        };
+        const safeExtraFeeds = filterFeedsForSnoop(ctx.extraFeeds);
+        const safeTh = (hasScopeFilter || hasNever || hasCbText) ? {
+            ...th,
+            chat: (chatsLocked && isPlain(th.chat)) ? { ...th.chat, members: [owner.id].filter(Boolean), title: '', contact: null } : th.chat,
+            draft: chatsLocked ? null : ((hasNever && typeof th.draft === 'string') ? scrubNeverText(th.draft, CUR_MEMBERS) : th.draft),
+            feeds: filterFeedsForSnoop(th.feeds),
+            messages: chatsLocked ? [] : (Array.isArray(th.messages) ? th.messages.filter(m => !(hasScopeFilter && isPlain(m) && m.kind === 'event' && ((m.ev === 'ALERT' && m.alert && isAppBlocked(m.alert.app)) || (phoneLocked && m.ev === 'CALL')))).map(scrubMsgForRender) : []),
+            alerts: Array.isArray(th.alerts) ? th.alerts.filter(a => !hasScopeFilter || !a || !isAppBlocked(a.app)).map(a => (hasNever && isPlain(a) && typeof a.text === 'string') ? { ...a, text: scrubNeverText(a.text, CUR_MEMBERS) } : a) : [],
+        } : th;
+        const safePhotoRoll = galleryLocked ? [] : ctx.photoRoll;
+        const safeNotesModel = notesLocked ? null : effNotesModel;
+        const safeChats = chatsLocked ? [] : chats;
+        const safeHistory = chatsLocked ? [] : (hasNever && Array.isArray(ctx.history) ? ctx.history.map(s => {
+            if (!isPlain(s) || !Array.isArray(s.lines)) return s;
+            const aud = uniq([owner.id, ...(Array.isArray(s.members) ? s.members : [])].filter(Boolean));
+            return { ...s, lines: s.lines.map(l => (isPlain(l) && typeof l.text === 'string' && l.text.includes('[')) ? { ...l, text: scrubNeverText(l.text, aud) } : l) };
+        }) : ctx.history);
+        const safeSearchApps = snoopLockedSet.size ? allApps.filter(a => !isSnoopLocked(a)) : allApps;
+        const homeRendered = (passLocked || (strictDefer && activeScreen !== 'apps')) ? { paneHtml: '', dockHtml: '' } : renderHomeScreen({
+            allApps, layout: homeLayout, badgeInfo, totalOf, iconUrlOf: a => iconUrlOf(a),
+            interactive: !!ctx.interactive, time: headerTime, dateText: dateLabel(day), loc,
+            story: safeHomeStory, owner, extraFeeds: safeExtraFeeds, th: safeTh, photoRoll: safePhotoRoll, device: safeHomeDevice,
+            canSee: CAN_SEE, isNeverFor, photoUrl, hasSpoiler: HAS_SPOILER,
+            notesModel: safeNotesModel, blockedNoteIds: effBlockedNoteIds,
+        });
+        const isActiveForApp = id => activeScreen === id || activeScreen.startsWith(id + '-');
+        const hasInlineAppData = a => {
+            if (a.custom) return true;
+            if (hasOwnB(ctx.extraFeeds, a.id) && Array.isArray(ctx.extraFeeds[a.id]) && ctx.extraFeeds[a.id].length) return true;
+            if (hasOwnB(th.feeds, a.id) && Array.isArray(th.feeds[a.id]) && th.feeds[a.id].length) return true;
+            if (Array.isArray(a.pool) && a.pool.length) return true;
+            if (EXTRA_APP_TYPES.has(a.type)) return !!(isPlain(ctx.extraApps) && hasOwnB(ctx.extraApps, a.type) && ctx.extraApps[a.type] != null);
+            if (a.type === 'settings') return !!(ctx.settingsModel || (!snooping && Array.isArray(ctx.snoopLog) && ctx.snoopLog.length));
+            if (a.type === 'notes') return !!effNotesModel;
+            if (a.type === 'gallery') return !!(Array.isArray(ctx.photoRoll) || isPlain(ctx.photoAlbums) || socials.length);
+            if (a.type === 'calendar' || a.type === 'weather') return true;
+            if (a.type === 'login') return isPlain(ctx.workModel);
+            if (a.type === 'phone') return isPlain(ctx.phoneModel) || msgs.some(m => isPlain(m) && m.kind === 'event' && m.ev === 'CALL');
+            if (a.type === 'mail') return isPlain(ctx.mailModel);
+            if (a.type === 'browser') return isPlain(ctx.browserModel);
+            if (a.type === 'social') return Array.isArray(ctx.socialStories) && ctx.socialStories.length > 0;
+            return false;
+        };
+        const appShared = { contacts: contactsLocked ? [] : contacts, groups: chatsLocked ? [] : GROUPS, allApps, device: safeHomeDevice, story: safeHomeStory, isLocked, blockedSet, snoop, snooping, isSnoopLocked, snoopLockKey, activeScreen };
+        const appScreens = passLocked ? '' : allApps.filter(a => a.custom || !['chats', 'contacts'].includes(a.type)).map(a => {
+            const isAct = isActiveForApp(a.id);
+            if (strictDefer && !isAct) {
+                return `<div class="qt-screen" data-screen="${esc(a.id)}" data-deferred="1"><div class="qt-hint">Open the pop-out phone to view ${esc(a.label)}.</div></div>`;
+            }
+            if (softDefer && !isAct && !isSnoopLocked(a) && !hasInlineAppData(a) && (a.type === 'camera' || a.type === 'settings' || EXTRA_APP_TYPES.has(a.type) || DEFER_EMPTY_TYPES.has(a.type))) {
+                return `<div class="qt-screen" data-screen="${esc(a.id)}" data-deferred="1"><div class="qt-hint">Open the pop-out phone to view ${esc(a.label)}.</div></div>`;
+            }
+            CUR_APP = [a.id, a.type].filter(Boolean).join(' ').toLowerCase(); CUR_APP_ID = a.id;
+            let html = '';
+            try { html = renderApp(a, safeTh, rnd, (galleryLocked || chatsLocked) ? [] : socials, safeExtraFeeds, safeCtx, appShared); } finally { CUR_APP = ''; CUR_APP_ID = ''; CUR_ACCENT = ''; CUR_VARIANT = ''; }
+            if (softDefer && !isAct && html) return `<template data-lazy-screen="${esc(a.id)}">${html}</template>`;
+            return html;
+        }).join('');
+        const eagerSearch = !passLocked && (!softDefer || activeScreen === 'phxsearch' || (!strictDefer && activeScreen === 'apps'));
+        const lazySearch = !passLocked && !eagerSearch && !strictDefer;
+        const wantSearch = eagerSearch || lazySearch;
+        const rawSearchIdx = !wantSearch ? [] : ((allApps.length && !safeSearchApps.length) ? [] : buildSearchIndex({
+            ownerId: owner.id, th: safeTh, chats: safeChats, history: safeHistory, hiddenChats: ctx.hiddenChats,
+            extraFeeds: safeExtraFeeds, photoRoll: safePhotoRoll, allApps: safeSearchApps, appLabelFn: appLabel,
+            canSee: CAN_SEE, isNeverFor, hasSpoiler: HAS_SPOILER, interactive: !!ctx.interactive,
+            notesModel: safeNotesModel, blockedNoteIds: effBlockedNoteIds,
+            lockedApps: [...snoopLockedSet], snoop,
+        }));
+        const safeSearchIdx = hasScopeFilter
+            ? rawSearchIdx.filter(e => e && !isAppBlocked(e.appId) && !isAppBlocked(e.go))
+            : rawSearchIdx;
+        const searchHtml = passLocked
+            ? ''
+            : (eagerSearch
+                ? renderSearchScreen({ index: safeSearchIdx })
+                : (lazySearch
+                    ? `<template data-lazy-screen="phxsearch">${renderSearchScreen({ index: safeSearchIdx })}</template>`
+                    : '<div class="qt-screen" data-screen="phxsearch" data-deferred="1"><div class="qt-hint">Open the pop-out phone to search.</div></div>'));
+        const safeSharedUpdates = (hasScopeFilter && Array.isArray(ctx.sharedUpdates))
+            ? ctx.sharedUpdates.filter(u => !u || (!isAppBlocked(u.appId) && !isAppBlocked(u.app) && !isAppBlocked(u.go)))
+            : ctx.sharedUpdates;
+        const notifs0 = buildNotifications({
+            ownerKey, ownerId: owner.id, th: safeTh, chat: chatsLocked ? safeTh.chat : chat, chats: safeChats, extraFeeds: safeExtraFeeds, sharedUpdates: safeSharedUpdates,
+            badges: ctx.badges, allApps: safeSearchApps, theme: thTheme, dismissed: device.dismissed,
+            appLabelFn: appLabel, hasSpoiler: HAS_SPOILER, canSee: CAN_SEE, isNeverFor, interactive: !!ctx.interactive,
+        });
+        const keepNotif = n => !!n && !isAppBlocked(n.appId) && !isAppBlocked(n.go) && !isAppBlocked(n.goScreen);
+        const notifs = hasScopeFilter ? {
+            all: (Array.isArray(notifs0.all) ? notifs0.all : []).filter(keepNotif),
+            personal: (Array.isArray(notifs0.personal) ? notifs0.personal : []).filter(keepNotif),
+            shared: (Array.isArray(notifs0.shared) ? notifs0.shared : []).filter(keepNotif),
+        } : notifs0;
+        const noSig = active.has('NOSIGNAL') || device.airplane || device.signal === 0;
+        const effDevice = Object.assign({}, device, { battery: bat, signal: noSig ? 0 : device.signal });
+        const rawHint = snoop
+            ? (typeof snoop.passcodeHint === 'string' ? snoop.passcodeHint.trim() : '')
+            : (typeof effDevice.passcodeHint === 'string' ? effDevice.passcodeHint.trim() : '');
+        const lockDevice = Object.assign({}, effDevice, { passcodeHint: (rawHint && !HAS_SPOILER(rawHint)) ? rawHint : '' });
+        const scStr = v => (typeof v === 'string' ? v : (typeof v === 'number' && Number.isFinite(v) ? String(v) : ''));
+        const ownerIdClean = (owner && typeof owner.id === 'string') ? owner.id.trim() : '';
+        const matchesOwner = t => typeof t === 'string' && (t.trim() === ownerIdClean || slug(t) === ownerIdClean);
+        const rawAlerts = ctx.alerts !== undefined ? ctx.alerts : story.alerts;
+        const safeAlerts = (Array.isArray(rawAlerts) ? rawAlerts : []).filter(a => {
+            if (!isPlain(a) || a.hideFromMe === true || a.hidden === true || a.active === false || a.dismissed === true) return false;
+            if (hasOwn(a, 'targets') && a.targets != null) {
+                if (!Array.isArray(a.targets)) return false;
+                if (a.targets.length > 0 && (!ownerIdClean || !a.targets.some(matchesOwner))) return false;
+            }
+            if (ownerIdClean && Array.isArray(a.dismissedBy) && a.dismissedBy.some(matchesOwner)) return false;
+            const txt = `${scStr(a.issuer)} ${scStr(a.title)} ${scStr(a.body)} ${scStr(a.area)}`;
+            return !HAS_SPOILER(txt);
+        });
+        const safeLockAlerts = safeAlerts.filter(a => a.showOnLock !== false && !(passLocked && (a.isTargeted === true || (Array.isArray(a.targets) && a.targets.length > 0))));
+        const snoopHasPass = !!(snoop && (snoop.hasPasscode === true || !!device.passcode));
+        const lockHtml = snoop
+            ? ((isLocked || ctx.interactive) ? renderSnoopDeviceGate({
+                snoop, owner, interactive: !!ctx.interactive, hasSpoiler: HAS_SPOILER,
+                active: isLocked, hasPasscode: snoopHasPass,
+                time: headerTime, dateText: dateLabel(day), carrier: effDevice.airplane ? 'Airplane' : carrier,
+                alertsHtml: renderLockScreenAlerts(safeLockAlerts, { passLocked: passLocked || snoopHasPass }),
+                theme: thTheme,
+            }) : '')
+            : ((isLocked || ctx.interactive) ? renderLockScreen({
+                active: isLocked, time: headerTime, clock: story.clock || {}, day, startWeekday: W.startWeekday,
+                carrier, notes: notifs.all, alerts: safeLockAlerts, device: lockDevice, theme: thTheme, hasSpoiler: HAS_SPOILER,
+            }) : '');
+        const ncHtml = ctx.interactive ? renderNotificationCenter({
+            personal: (passLocked || (isLocked && device.dnd)) ? [] : notifs.personal,
+            shared: (passLocked || (isLocked && device.dnd)) ? [] : notifs.shared,
+            device: effDevice, look: story.look || {}, launcher: homeLayout.launcher, theme: thTheme,
+            carrier, signalLabel: thTheme.signalLabel || '', locked: isLocked,
+        }) : '';
+        const banners = (device.dnd || passLocked) ? '' : (Array.isArray(safeTh.alerts) ? safeTh.alerts : []).filter(a => {
+            if (!a || a.hideFromMe || isAppBlocked(a.app)) return false;
+            const lbl = appLabel(a.app, a.app);
+            return !HAS_SPOILER(`${a.app || ''} ${lbl || ''} ${a.text || ''}`);
+        }).map(a => `<div class="qt-banner glass"><small>🔔 ${esc(appLabel(a.app, a.app))}</small><div>${esc(a.text)}</div></div>`).join('');
+        const statusHtml = renderStatusBar({
+            time: headerTime, carrier, signalLabel: thTheme.signalLabel || '',
+            signal: effDevice.signal, noSig, airplane: device.airplane, dnd: device.dnd,
+            battery: bat, charging: device.charging, interactive: !!ctx.interactive,
+            noServiceLabel: appTerm(thTheme, 'lock', 'noService', 'No Service'),
+        });
+        const ringCall = (ctx.noAutoRing || passLocked || device.dnd || phoneLocked || chatsLocked) ? null : [...msgs].reverse().find(m => isPlain(m) && m.kind === 'event' && m.ev === 'CALL' && m.state === 'ring');
+        const activeCall = (ctx.interactive && !passLocked && !phoneLocked && ctx.appData && isPlain(ctx.appData.activeCall)) ? ctx.appData.activeCall : null;
+        const soundsOn = !!(story.look && story.look.sounds === true);
+        const bank = emojiBankFor(thTheme);
+        const timestampText = [(story.clock || {}).dateText || (story.clock || {}).date ? dateLabel(day, true) : dotw, headerTime, loc].filter(Boolean).join(' · ');
+        const chatScreenHtml = (passLocked || (strictDefer && activeScreen !== 'chat'))
+            ? ''
+            : (chatsLocked
+                ? lockedScreenOf('chat', chatsLockKey, appLabel('chats', 'Messages'), chatsAccent, !isLocked && activeScreen === 'chat')
+                : renderChatScreen({
+                    th: safeTh, ctx: safeCtx, owner, chat, isLocked, chatsAccent, leftAva, hSub, strip,
+                    timestampText, threadHtml, loc, contacts: contactsLocked ? [] : contacts, blockedSet, theme: thTheme,
+                    ava, avatarUrl, isNeverFor, appTermFn,
+                }));
+        const shareSheetHtml = passLocked ? '' : renderShareSheet({ ctx: safeCtx, owner, theme: thTheme, allApps, contacts: contactsLocked ? [] : contacts, groups: chatsLocked ? [] : GROUPS, blockedSet, hasSpoiler: HAS_SPOILER, isSnoopLocked, story: safeHomeStory });
+        const callScreenHtml = renderCallScreen({ ringCall, activeCall, owner, dmTitle, avatarUrl, passLocked, interactive: !!ctx.interactive });
+        const snoopBannerHtml = snoop ? renderSnoopBanner({ snoop, owner, viewerName, interactive: !!ctx.interactive, isLocked }) : '';
+        const discSheetHtml = (snoop && !passLocked && ctx.interactive) ? renderDiscoverySheet({ snoop, owner, viewerName, contacts: contactsLocked ? [] : contacts }) : '';
+        const alertsOverlayHtml = renderAlertsOverlay(safeAlerts, { interactive: !!ctx.interactive, isLocked, passLocked, hasSpoiler: HAS_SPOILER });
+        const hasVisibleClues = !cluesLocked && Array.isArray(ctx.clues) && ctx.clues.some(c => isVisibleClue(c, HAS_SPOILER));
+        const wantClues = !passLocked && (!strictDefer || activeScreen === 'phxclues') && (ctx.interactive || hasVisibleClues || activeScreen === 'phxclues');
+        const cluesAccent = accentStyle('#f59e0b', '#f59e0b', 'clues', resTheme);
+        const cluesScreenHtml = !wantClues ? '' : (cluesLocked
+            ? lockedScreenOf('phxclues', cluesLockKey, 'Case Folder', cluesAccent, !isLocked && activeScreen === 'phxclues')
+            : renderCluesScreen({ ctx: safeCtx, owner, story: safeHomeStory, snoop, snooping, isLocked, photoUrl, isNeverFor, hasSpoiler: HAS_SPOILER, accent: cluesAccent, viewerName, active: !isLocked && activeScreen === 'phxclues' }));
+        const validBurners = (!passLocked && !snooping && Array.isArray(ctx.burners))
+            ? ctx.burners.filter(b => isPlain(b) && b.active !== false && !b.hideFromMe && !b.hidden
+                && typeof b.id === 'string' && b.id.trim() && !isBadKey(b.id.trim())
+                && (b.channels == null || (Array.isArray(b.channels) && b.channels.length > 0))
+                && (b.ownerId == null || b.ownerId === '' || (typeof b.ownerId === 'string' && b.ownerId.trim() === ownerIdClean)))
+            : [];
+        const hasExplicitActiveBurner = typeof ctx.activeBurnerId === 'string';
+        const explicitBurnerId = hasExplicitActiveBurner ? ctx.activeBurnerId.trim() : '';
+        const selBurner = hasExplicitActiveBurner
+            ? (explicitBurnerId ? validBurners.find(b => b.id.trim() === explicitBurnerId) : null)
+            : validBurners.find(b => b.selected === true);
+        const activeBurnerId = selBurner ? selBurner.id.trim() : '';
+        const snoopAttrs = snoop
+            ? ` data-snoop-active="1" data-snoop-trace="${snoop.leaveTrace === true ? 1 : 0}" data-snoop-viewer="${esc(viewerName)}" data-snoop-locked-apps="${safeJsonAttr([...snoopLockedSet])}"`
+            : (snoopLockedSet.size ? ` data-snoop-locked-apps="${safeJsonAttr([...snoopLockedSet])}"` : '');
+        const burnerAttrs = validBurners.length
+            ? ` data-has-burners="1" data-active-burner="${esc(activeBurnerId)}"`
+            : '';
+        const disabledForRuntime = [...disabledOptIn].filter(id => !enabledAppIds.has(id));
+        const disabledAttrs = disabledForRuntime.length
+            ? ` data-disabled-apps="${safeJsonAttr(disabledForRuntime)}"`
+            : '';
+        const appsScreenHtml = (strictDefer && activeScreen !== 'apps')
+            ? '<div class="qt-screen" data-screen="apps" data-deferred="1"><div class="qt-hint">Open the pop-out phone to view the home screen.</div></div>'
+            : `<div class="qt-screen${!isLocked && safeStart === 'apps' ? ' is-active' : ''}" data-screen="apps"><div class="qt-pane">${homeRendered.paneHtml}</div>${homeRendered.dockHtml}</div>`;
+        const unlockedScreens = passLocked
+            ? '<div class="qt-screen" data-screen="chat"></div><div class="qt-screen" data-screen="apps"></div>'
+            : `${chatScreenHtml}
+      ${chatsRendered.listScreen}
+      ${contactsRendered.listScreen}
+      ${appsScreenHtml}
+      ${searchHtml}${cluesScreenHtml}${chatsRendered.convoScreens}${contactsRendered.detailScreens}${appScreens}`;
 
-        // notification center: tap the status bar (interactive phones)
-        const ncHtml = ctx.interactive ? `<div class="qt-nc" data-nc><div class="qt-nc-head"><b>Notifications</b><span data-act="nc">✕</span></div><div class="qt-nc-list">${notes.slice().reverse().slice(0, 60).map(n => `<div class="qt-lock-note glass"><small>${n.icon} ${esc(n.app)}${n.time ? ' · ' + esc(n.time) : ''}</small><b>${esc(n.title)}</b><div>${esc(n.text)}</div></div>`).join('') || '<div class="qt-hint">No notifications</div>'}</div></div>` : '';
-        const banners = th.alerts.map(a => `<div class="qt-banner glass"><small>🔔 ${esc(a.app)}</small><div>${esc(a.text)}</div></div>`).join('');
-        const bat = th.battery, low = bat <= 15, noSig = active.has('NOSIGNAL');
-        const ringCall = ctx.noAutoRing ? null : [...msgs].reverse().find(m => m.kind === 'event' && m.ev === 'CALL' && m.state === 'ring');
-        const inputHtml = ctx.interactive
-            ? `<input class="qt-input-real" type="text" placeholder="Text ${esc(chat.title)}…" maxlength="500"><button class="qt-send" data-act="send" title="Send">➤</button>`
-            : '<span class="qt-input-placeholder">Message</span><span class="qt-input-typed"></span>';
-
-        return `<div class="qt-phone-frame${ctx.interactive ? ' is-interactive' : ''}${ctx.actAs ? ' is-actas' : ''}" data-nofx="${ctx.noFx ? 1 : 0}" data-owner="${esc(ownerKey)}" data-ckey="${esc(th.ckey)}" data-start="${esc(ctx.startScreen || '')}" data-mode="${esc(th.mode)}" data-fx="${esc(fxTokens)}" data-live="${live ? 1 : 0}" style="${esc(style)}">
+        return `<div class="qt-phone-frame${ctx.interactive ? ' is-interactive' : ''}${ctx.actAs ? ' is-actas' : ''}" data-nofx="${ctx.noFx ? 1 : 0}" data-owner="${esc(ownerKey)}" data-owner-id="${esc(owner.id || '')}"${(passLocked || chatsLocked) ? '' : ` data-ckey="${esc(th.ckey)}"`} data-snooping="${snooping ? 1 : 0}"${snoopAttrs}${burnerAttrs}${disabledAttrs} data-start="${esc(safeStart)}" data-mode="${esc(th.mode)}" data-fx="${esc(fxTokens)}" data-live="${live ? 1 : 0}" data-pack="${esc(thTheme.pack || '')}" data-surface="${esc(thTheme.surfaceMode)}" data-bezel="${esc(thTheme.bezel)}" data-icon-shape="${esc(thTheme.iconShape)}" data-bubble="${esc(thTheme.bubbleStyle)}" data-launcher="${esc(homeLayout.launcher)}" data-themed="${resTheme.surfaceOverridden ? 1 : 0}" data-dnd="${device.dnd ? 1 : 0}" data-airplane="${device.airplane ? 1 : 0}" data-sounds="${soundsOn ? 1 : 0}" data-tld="${esc(thTheme.tld || '.com')}" data-emoji-bank="${esc(bank.id)}" data-reactions="${safeJsonAttr(bank.reactions || [])}" style="${esc(style)}">
   <div class="qt-phone-shell qt-phone-shell--${isNight ? 'night' : 'day'}">
     <div class="qt-notch"></div>
-    <div class="qt-status-bar"${ctx.interactive ? ' data-act="nc" title="Notifications"' : ''}><div class="qt-status-side"><div class="qt-signal${noSig ? ' is-off' : ''}"><span></span><span></span><span></span><span></span></div><span>${noSig ? 'No Service' : esc(W.networkName)}</span></div>
-      <div>${esc(headerTime)}</div>
-      <div class="qt-status-side"><div class="qt-battery"><div class="qt-battery-body"><div class="qt-battery-level${low ? ' is-low' : ''}" style="width:${bat}%;"></div></div><div class="qt-battery-tip"></div><div class="qt-battery-text${low ? ' is-low' : ''}">${bat}%</div></div></div></div>
-    <div class="qt-banners">${banners}</div>${ncHtml}
+    ${statusHtml}${snoopBannerHtml}
+    <div class="qt-banners">${banners}</div>${ncHtml}${alertsOverlayHtml}
     <div class="qt-screens">
       ${lockHtml}
-      <div class="qt-screen${lockHtml || (ctx.startScreen && ctx.startScreen !== 'chat') ? '' : ' is-active'}" data-screen="chat">
-        <div class="qt-header glass"><div class="qt-header-mainbar"><div class="qt-header-left"><div class="qt-header-back" data-go="chats">‹</div><div class="qt-header-left-body">${leftAva}<div class="qt-header-text"><div class="qt-header-main">${esc(chat.title)}</div><div class="qt-header-sub">${esc(hSub)}</div></div></div></div>
-          <div class="qt-header-right">${chat.kind === 'group' && ctx.interactive ? `<span class="qt-hbtn" data-act="editgroup" data-title="${esc(chat.title)}" title="Group info">ⓘ</span>` : ''}${chat.kind === 'dm' ? `<span class="qt-hbtn" data-act="dial" data-cid="${esc(chat.contact.id)}" data-name="${esc(chat.title)}" data-ava="${esc(avatarUrl(chat.contact))}">📞</span>` : ''}<div class="qt-header-owner glass">${ava(owner, 'qt-header-owner-avatar')}<div class="qt-header-owner-name">${esc(owner.name)}</div></div></div></div>
-          ${strip ? `<div class="qt-header-participants">${strip}</div>` : ''}</div>
-        <div class="qt-timestamp glass">${esc([(story.clock || {}).dateText || (story.clock || {}).date ? dateLabel(day, true) : dotw, headerTime, loc].filter(Boolean).join(' · '))}</div>
-        <div class="qt-thread-scroll">${threadHtml}</div>
-        <div class="qt-input-bar"><div class="qt-input-plus">+</div><div class="qt-input-field"${th.draft ? ` data-draft="${esc(th.draft)}"` : ''}>${inputHtml}</div>${ava(owner, 'qt-input-avatar')}</div>
-      </div>
-      <div class="qt-screen qx qx-chats${!lockHtml && ctx.startScreen === 'chats' ? ' is-active' : ''}" data-screen="chats"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(appLabel('chats', 'Messages'))}</b><small>${esc(owner.handle)}</small></div><div class="qt-pane">${chats.length > 4 ? `<div class="qx-search">⌕<input data-filter placeholder="Search"></div>` : ''}${liHtml}</div></div>
-      <div class="qt-screen qx qx-contacts" data-screen="contacts"><div class="qt-appbar glass"><span data-go="back">‹</span><b>${esc(appLabel('contacts', 'Contacts'))}</b><small>${contacts.length}</small></div><div class="qt-pane"><div class="qco-me">${ava(owner, 'qt-li-ava')}<div><b>${esc(owner.name)}</b><small>My card · ${esc(owner.handle)}</small></div></div>${contacts.length > 5 ? `<div class="qx-search">⌕<input data-filter placeholder="Search contacts"></div>` : ''}${contactList || '<div class="qt-hint">No contacts.</div>'}</div></div>
-      <div class="qt-screen${!lockHtml && ctx.startScreen === 'apps' ? ' is-active' : ''}" data-screen="apps"><div class="qt-pane">${appsHtml}</div></div>
-      ${convoHtml}${contactScreens}${appScreens}
+      ${unlockedScreens}
     </div>
     <div class="qt-nav"><span data-go="back">‹</span><span data-go="apps">⬤</span><span data-go="chats">💬</span></div>
-    <div class="qt-callscreen" data-state="off"${ringCall ? ` data-autoring="1" data-name="${esc(dmTitle(owner, ringCall.other))}" data-ava="${esc(avatarUrl(ringCall.other))}" data-transcript="${esc(ringCall.transcript || '')}"` : ''}>
-      <div class="qt-cs-top"><div class="qt-cs-ava"><b></b><img alt="" ${hideImg}></div><div class="qt-cs-name"></div><div class="qt-cs-status"></div></div>
-      <div class="qt-cs-caption"></div>
-      <div class="qt-cs-btns"><button class="qt-btn qt-btn--red" data-act="decline">✕<small>Decline</small></button><button class="qt-btn qt-btn--green" data-act="answer">✆<small>Accept</small></button><button class="qt-btn qt-btn--red qt-cs-hang" data-act="hangup">✕<small>End</small></button></div></div>
+    ${shareSheetHtml}${discSheetHtml}
+    ${callScreenHtml}
     <div class="qt-fx"></div>${overlayHtml}
     <div class="qt-dead"><div>🔋</div><small>Battery empty</small></div>
   </div></div>`;
+        } finally { CUR_VIEWER = prevViewer; CUR_SNOOP_VIEWER = prevSnoopViewer; CUR_NEVER = prevNever; CUR_THEME = prevTheme; CUR_RES_THEME = prevResTheme; CUR_APP_LABEL = prevAppLabel; CUR_CKEY = prevCkey; CUR_MEMBERS = prevMembers; CUR_REACTS = prevReacts; CUR_INTERACTIVE = prevInter; CUR_CB_BADGE = prevCbBadge; CUR_TH_EMOJI_BANK = prevThBank; CUR_TH_SEED = prevThSeed; }
     }
 
     /* ---------------- H – INTERNAL "mind dossier" cards ---------------- */
@@ -971,33 +2431,54 @@ export function createEngine(story, opts = {}) {
         const fields = []; let cur = null;
         m[2].split(/\r?\n/).forEach(line => {
             if (/^```/.test(line.trim())) return;
-            const t = line.match(/^\s*\[([^\]]+)\]\s*(.*)$/);
+            const isCbLine = !!parseCallbackToken(line, { allowQuotePrefix: false }) || /^\s*\[callback[:\-]/i.test(line);
+            const t = isCbLine ? null : line.match(/^\s*\[([^\]]+)\]\s*(.*)$/);
             if (t) { cur = { tag: t[1].trim().toUpperCase(), lines: t[2] ? [t[2]] : [] }; fields.push(cur); }
             else { if (!cur) { cur = { tag: 'NOTE', lines: [] }; fields.push(cur); } cur.lines.push(line); }
         });
+        const prevViewer = CUR_VIEWER, prevNever = CUR_NEVER;
+        CUR_VIEWER = cfg.id || null;
+        CUR_NEVER = buildNeverMap(story.photoNever);
+        const intAud = cfg.id ? [cfg.id] : [];
+        const intCbBadge = story.callbackBadge !== false && !(isPlain(story.photoCallbacks) && story.photoCallbacks.badge === false);
         const lineHtml = l => {
             const meme = detectMeme(l); if (meme) return `<div class="ms-embed">${innerMeme(meme)}</div>`;
             const mech = detectMech(l); if (mech) return `<div class="ms-embed">${innerMech(mech)}</div>`;
-            const soc = detectSocial(l); if (soc && soc.type === 'IMAGE') return `<div class="ms-embed">${innerSocial(soc.trigger)}</div>`;
-            return l.trim() ? `<div class="ms-line">${esc(applyEmoji(l))}</div>` : '';
+            const soc = detectSocial(l); if (soc && soc.type === 'IMAGE') return isNeverFor(soc.trigger, cfg.id) ? '' : `<div class="ms-embed">${innerSocial(soc.trigger, cfg.id)}</div>`;
+            const cb = parseCallbackToken(l, { allowQuotePrefix: false }); if (cb) return (cb.id && isNeverFor(cb.id, cfg.id)) ? '' : `<div class="ms-embed">${renderCallbackCard(scrubCallbackObj(cb, intAud), { callbackUrls, photoUrls, photoUrl, isNeverFor, viewer: cfg.id, ownerId: cfg.id, interactive: false, callbackBadge: intCbBadge, hasSpoiler: HAS_SPOILER })}</div>`;
+            const safeL = scrubNeverText(l, intAud);
+            return safeL.trim() ? `<div class="ms-line">${esc(applyEmoji(safeL))}</div>` : '';
         };
-        const secs = fields.map(f => `<section class="ms-sec"><div class="ms-sec-h">${esc(f.tag)}</div>${f.lines.map(lineHtml).join('')}</section>`).join('');
+        let secs = '', cfgAva = '';
+        try {
+            secs = fields.map(f => `<section class="ms-sec"><div class="ms-sec-h">${esc(f.tag)}</div>${f.lines.map(lineHtml).join('')}</section>`).join('');
+            cfgAva = avatarUrl(cfg, cfg.id);
+        } finally { CUR_VIEWER = prevViewer; CUR_NEVER = prevNever; }
         const ac = INTERNAL_MOODS[mood];
-        return `<style>.ms-frame{color:#eee;width:min(520px,100%);margin:6px auto 10px;border-radius:22px;border:1px solid rgba(${ac},.55);overflow:hidden;background:linear-gradient(180deg,rgba(18,18,22,.78),rgba(18,18,22,.94));box-shadow:0 18px 60px rgba(0,0,0,.55),0 0 0 1px rgba(${ac},.18) inset}
-.ms-header{display:flex;gap:12px;padding:14px 14px 10px;border-bottom:1px solid rgba(255,255,255,.1)}.ms-avatar{width:42px;height:42px;border-radius:14px;overflow:hidden;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);position:relative;flex:0 0 auto}.ms-avatar img{width:100%;height:100%;object-fit:cover;display:block;position:relative}.ms-avatar b{position:absolute;inset:0;display:grid;place-items:center;color:rgba(255,255,255,.8)}
-.ms-title{font-weight:800}.ms-sub{margin-top:4px;font-size:12px;opacity:.7}.ms-badges{margin-top:8px;display:flex;gap:6px;flex-wrap:wrap}.ms-badge{font-size:11px;font-weight:800;letter-spacing:.7px;padding:5px 9px;border-radius:99px;border:1px solid rgba(${ac},.7);background:rgba(255,255,255,.06)}
-.ms-body{padding:12px 14px 14px}.ms-sec{margin:10px 0;padding:10px 12px;border-radius:16px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);box-shadow:0 0 0 1px rgba(${ac},.15) inset}.ms-sec-h{font-size:12px;font-weight:900;letter-spacing:.8px;margin-bottom:6px;opacity:.9}.ms-line{font-size:14px;line-height:1.35;margin:6px 0;white-space:pre-wrap}.ms-embed{margin:10px 0}
-.qt-meme-card,.qt-social-card{position:relative;border-radius:14px;overflow:hidden;background:#000;margin:0}.qt-meme-img,.qt-social-img{display:block;width:100%}.qt-social-card figcaption{display:none}.qt-meme-caption-top,.qt-meme-caption-bottom{position:absolute;left:50%;transform:translateX(-50%);width:92%;text-align:center;font-family:Impact,sans-serif;text-transform:uppercase;color:#fff;text-shadow:0 0 4px #000,0 0 10px #000}.qt-meme-caption-top{top:6%}.qt-meme-caption-bottom{bottom:5%}.qt-mech-chip{display:inline-flex;gap:6px;padding:2px 8px;border-radius:99px;border:1px solid rgba(255,255,255,.25);font-size:12px}</style>
-<div class="ms-frame"><div class="ms-header"><div class="ms-avatar"><b>◈</b><img src="${esc(avatarUrl(cfg))}" alt="" onerror="this.style.display='none'"></div><div><div class="ms-title">${esc(flags.TITLE || 'Internal Snapshot')}</div><div class="ms-sub">${esc(cfg.name)} • ${esc(mood)}</div>
+        return `<style>.ms-frame{color:var(--phx-ink,var(--qx-fg,#eee));font-family:var(--phx-font-body,system-ui,sans-serif);width:min(520px,100%);margin:6px auto 10px;border-radius:calc(var(--phx-radius,14px) + 6px);border:1px solid rgba(${ac},.55);overflow:hidden;background:linear-gradient(180deg,color-mix(in srgb,var(--phx-surface,#121216) 86%,transparent),color-mix(in srgb,var(--phx-bg,#121216) 96%,transparent));box-shadow:0 18px 60px rgba(0,0,0,.45),0 0 0 1px rgba(${ac},.18) inset}
+.ms-header{display:flex;gap:12px;padding:14px 14px 10px;border-bottom:1px solid var(--phx-border,rgba(255,255,255,.1))}.ms-avatar{width:42px;height:42px;border-radius:var(--phx-radius,14px);overflow:hidden;background:var(--phx-surface2,rgba(255,255,255,.08));border:1px solid var(--phx-border,rgba(255,255,255,.12));position:relative;flex:0 0 auto}.ms-avatar img{width:100%;height:100%;object-fit:cover;display:block;position:relative}.ms-avatar b{position:absolute;inset:0;display:grid;place-items:center;color:var(--phx-muted,rgba(255,255,255,.8))}
+.ms-title{font-weight:800;font-family:var(--phx-font-heading,inherit)}.ms-sub{margin-top:4px;font-size:12px;color:var(--phx-muted,inherit);opacity:.85}.ms-badges{margin-top:8px;display:flex;gap:6px;flex-wrap:wrap}.ms-badge{font-size:11px;font-weight:800;letter-spacing:.7px;padding:5px 9px;border-radius:99px;border:1px solid rgba(${ac},.7);background:var(--phx-surface2,rgba(255,255,255,.06));color:var(--phx-ink,#eee)}
+.ms-body{padding:12px 14px 14px}.ms-sec{margin:10px 0;padding:10px 12px;border-radius:var(--phx-radius,16px);border:1px solid var(--phx-border,rgba(255,255,255,.12));background:var(--phx-card,rgba(255,255,255,.05));box-shadow:0 0 0 1px rgba(${ac},.15) inset}.ms-sec-h{font-size:12px;font-weight:900;font-family:var(--phx-font-heading,inherit);letter-spacing:.8px;margin-bottom:6px;opacity:.9}.ms-line{font-size:14px;line-height:1.35;margin:6px 0;white-space:pre-wrap}.ms-embed{margin:10px 0}
+.qt-meme-card,.qt-social-card{position:relative;border-radius:var(--phx-radius,14px);overflow:hidden;background:var(--phx-bg,#000);margin:0}.qt-meme-img,.qt-social-img{display:block;width:100%}.qt-social-card figcaption{display:none}.qt-meme-caption-top,.qt-meme-caption-bottom{position:absolute;left:50%;transform:translateX(-50%);width:92%;text-align:center;font-family:Impact,sans-serif;text-transform:uppercase;color:#fff;text-shadow:0 0 4px #000,0 0 10px #000}.qt-meme-caption-top{top:6%}.qt-meme-caption-bottom{bottom:5%}.qt-cb-wrap{position:relative;display:flex;flex-direction:column;gap:4px;max-width:100%}.qt-cb-card{position:relative}.qt-cb-chip{position:absolute;top:6px;left:6px;z-index:2;display:inline-block;max-width:calc(100% - 16px);padding:2px 7px;border-radius:99px;background:rgba(12,14,22,.74);color:#f8fafc;border:1px solid rgba(255,255,255,.24);font-size:11px;font-weight:700;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.qt-cb-card.is-meme .qt-cb-chip{top:auto;bottom:6px;opacity:.88}.qt-cb-card.is-meme.has-cb-badge .qt-meme-caption-bottom{bottom:24px}.qt-cb-cap{padding:5px 9px;border-radius:var(--phx-radius-sm,10px);background:var(--phx-surface2,rgba(255,255,255,.08));color:var(--phx-ink,#eee);border:1px solid var(--phx-border,rgba(255,255,255,.14));font-size:12px;line-height:1.35;word-break:break-word}.qt-cb-missing{padding:6px 10px;border-radius:var(--phx-radius-sm,10px);border:1px dashed var(--phx-border,rgba(255,255,255,.24));color:var(--phx-muted,rgba(255,255,255,.72));font-size:12px;font-style:italic}.qt-mech-chip{display:inline-flex;gap:6px;padding:2px 8px;border-radius:99px;border:1px solid var(--phx-border,rgba(255,255,255,.25));font-size:12px}</style>
+<div class="ms-frame"><div class="ms-header"><div class="ms-avatar"><b>◈</b><img src="${esc(safeImgSrc(cfgAva))}" alt="" data-fallback-hide="1"></div><div><div class="ms-title">${esc(flags.TITLE || 'Internal Snapshot')}</div><div class="ms-sub">${esc(cfg.name)} • ${esc(mood)}</div>
 <div class="ms-badges"><span class="ms-badge">${esc(mood)}</span>${overlays.map(o => `<span class="ms-badge">${esc(o)}</span>`).join('')}</div></div></div><div class="ms-body">${secs}</div></div>`;
     }
 
     const IFRAME_READY_EVENT = 'phx_iframe_ready';
-    const BASE_CSS = '*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent!important}body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:rgba(250,250,255,.96);-webkit-font-smoothing:antialiased}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.3);border-radius:99px}';
+    const BASE_CSS = '*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent!important}body{font-family:var(--phx-font-body,system-ui,-apple-system,"Segoe UI",sans-serif);color:var(--phx-ink,rgba(250,250,255,.96));-webkit-font-smoothing:antialiased}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:rgba(128,128,128,.35);border-radius:99px}';
     const lookCss = () => { const l = story.look || {}; const fs = Math.min(1.8, Math.max(0.8, Number(l.textSize) || 1.15)); const fr = Math.min(0.9, Math.max(0, Number(l.frost ?? 0.55))); return `:root{--phx-fs:${fs};--phx-frost:${fr};--phx-blur:${Math.round(8 + fr * 14)}px}`; };
-    function buildSrcdoc(type, html, frameId) {
-        if (type === 'INTERNAL') return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}</style></head><body>${html}<script>try{parent.postMessage({type:${JSON.stringify(IFRAME_READY_EVENT)},id:${JSON.stringify(frameId || '')},h:document.body.scrollHeight},'*')}catch(e){}<\/script></body></html>`;
-        return `<!doctype html><html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,500;1,600&display=swap"><style>${BASE_CSS}${PHONE_CSS_FN()}${lookCss()}</style></head><body>${html}<script>window.__PHX__=${JSON.stringify({ ready: IFRAME_READY_EVENT, id: frameId || '' })};(${iframeMain.toString()})();<\/script></body></html>`;
+    function buildSrcdoc(type, html, frameId, docOpts = {}) {
+        const o = (docOpts && typeof docOpts === 'object') ? docOpts : {};
+        const frameCsp = '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'">';
+        const efRaw = o.externalFonts ?? (story.look ? story.look.externalFonts : undefined) ?? story.externalFonts;
+        const fonts = isExternalFontsEnabled(efRaw) ? GOOGLE_FONTS_LINK : '';
+        const res = o.theme ? themeFor(o.ownerId || '', o.theme) : (o.ownerId ? themeFor(o.ownerId) : (type === 'PHONE' && LAST_THEME ? LAST_THEME : themeFor('')));
+        const themeStyle = res && res.cssText ? `<style data-phx-theme>${String(res.cssText).replace(/</g, '').replace(/-->/g, '')}</style>` : '';
+        const safeCustom = (type !== 'INTERNAL' && res && res.customCss) ? sanitizeCustomCss(res.customCss, { scope: '.qt-phone', maxBytes: MAX_STACKED_CUSTOM_CSS_BYTES }).css : '';
+        const customStyle = safeCustom ? `<style data-phx-custom>${safeCustom}</style>` : '';
+        if (type === 'INTERNAL') return `<!doctype html><html><head><meta charset="utf-8">${frameCsp}${fonts}<style>${BASE_CSS}</style>${themeStyle}</head><body class="qt-phone">${html}<script>(function(){function h(t){if(!t||t.tagName!=='IMG'||!t.dataset)return;if(t.dataset.fb){var u=t.dataset.fb;t.dataset.fb='';t.src=u;}else if(t.dataset.fba&&!t.dataset.a){t.dataset.a='1';t.src=t.dataset.fba;}else if(t.dataset.fbb&&!t.dataset.b){t.dataset.b='1';t.src=t.dataset.fbb;}else if(t.dataset.fallbackHide||t.dataset.socialImg){t.style.display='none';}}document.addEventListener('error',function(e){h(e&&e.target);},true);var imgs=document.getElementsByTagName('img');for(var i=0;i<imgs.length;i++){var im=imgs[i];if(im.complete&&im.naturalWidth===0)h(im);}})();try{parent.postMessage({type:${jsJson(IFRAME_READY_EVENT)},id:${jsJson(frameId || '')},h:document.body.scrollHeight},'*')}catch(e){}<\/script></body></html>`;
+        const boot = { ready: IFRAME_READY_EVENT, id: frameId || '', sounds: !!(story.look && story.look.sounds === true), tld: (res && res.theme && res.theme.tld) || '.com' };
+        return `<!doctype html><html><head><meta charset="utf-8">${frameCsp}${fonts}<style>${BASE_CSS}${PHONE_CSS_FN()}${lookCss()}</style>${themeStyle}${customStyle}</head><body class="qt-phone">${html}<script>window.__PHX__=${jsJson(boot)};(${iframeMain.toString()})();<\/script></body></html>`;
     }
 
     /** Character list for prompts: one compact line each. */
@@ -1025,7 +2506,7 @@ export function createEngine(story, opts = {}) {
     }
 
     return {
-        story, settings: S, parseThread, renderPhone, forumFavsFor, homeModel, dateLabel, buildSrcdoc, expandInternal, summarize, resolveChat, getChar, getCharKnown, charById,
+        story, settings: S, parseThread, renderPhone, customAppDoc, forumFavsFor, homeModel, dateLabel, buildSrcdoc, expandInternal, summarize, resolveChat, getChar, getCharKnown, charById,
         avatarUrl, bgUrls, dmTitle, castSheet, applyEmoji, CHARACTERS, GROUPS, CHAR_BY_KEY, IFRAME_READY_EVENT, SYSTEM_IDS, INTRUDER_IDS,
         emojiKeys: () => Object.keys(EMOJI_TRIGGERS), reactionKeys: () => Object.keys(REACTIONS), imgUrl, photoUrl,
     };

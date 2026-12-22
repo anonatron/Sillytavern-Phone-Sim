@@ -34,10 +34,11 @@ const isPath = v => /[/.]/.test(String(v || ''));
  * Photo slots in parsed threads + feeds that have no picture yet.
  * threads: [{ owner, lines:[{ kind, social, text, cfg }] }] (engine parse output), feeds: { owner: { app: [items] } }
  */
-export function findSlots({ threads = [], feeds = {}, images = {}, uses = {} }) {
+export function findSlots({ threads = [], feeds = {}, images = {}, uses = {}, exists = null }) {
     const out = new Map();
+    const hasOwn = (o, k) => !!(o && Object.prototype.hasOwnProperty.call(o, k) && o[k]);
     const add = (id, use, owner, near) => {
-        const k = String(id || '').trim().toLowerCase(); if (!k || isPath(k) || images[k] || out.has(k) || !uses[use]) return;
+        const k = String(id || '').trim().toLowerCase(); if (!k || isPath(k) || hasOwn(images, k) || (exists && exists(k, owner)) || out.has(k) || !uses[use]) return;
         out.set(k, { id: k, use, owner, desc: idToWords(k), near: String(near || '').slice(0, 400) });
     };
     for (const th of threads) {
@@ -52,7 +53,7 @@ export function findSlots({ threads = [], feeds = {}, images = {}, uses = {} }) 
         for (const [app, items] of Object.entries(apps || {})) {
             (items || []).forEach(it => {
                 if (!it || typeof it !== 'object' || !it.img) return;
-                const use = app === 'social' ? 'posts' : 'news';
+                const use = app === 'social' ? 'posts' : (app === 'gallery' || app === 'camera' ? 'photos' : 'news');
                 add(it.img, use, it.by || owner, [it.title, it.text, it.body, it.caption].filter(Boolean).join(' · '));
             });
         }
@@ -72,8 +73,26 @@ export function underCaps(log, s, { turn, day }) {
     return (!s.perTurn || t < s.perTurn) && (!s.perDay || d < s.perDay);
 }
 
-/** /imagine is a slash command; keep the prompt from breaking the command line. */
-export const slashSafe = t => String(t || '').replace(/[|]/g, ',').replace(/\{\{|\}\}/g, '').replace(/"/g, "'").replace(/\s+/g, ' ').trim();
+/** /imagine is a slash command; keep the prompt from breaking the command line or injecting leading named args. */
+export function slashSafe(t) {
+    const s = String(t || '').replace(/\\/g, ' ').replace(/[|]/g, ',').replace(/\{/g, '(').replace(/\}/g, ')').replace(/"/g, "'").replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    const parts = s.split(' ');
+    for (let i = 0; i < parts.length; i++) {
+        if (/^[a-zA-Z0-9_.-]+=/.test(parts[i])) {
+            const bareEq = /^[a-zA-Z0-9_.-]+=$/.test(parts[i]);
+            parts[i] = parts[i].replace(/=/g, ':');
+            if (bareEq && parts[i + 1] && !/^[a-zA-Z0-9_.-]+=/.test(parts[i + 1])) i++;
+        } else if (parts[i + 1] && parts[i + 1].startsWith('=') && /^[a-zA-Z0-9_.-]+$/.test(parts[i])) {
+            const bareEq = parts[i + 1] === '=';
+            parts[i + 1] = parts[i + 1].replace(/=/g, ':');
+            i += (bareEq && parts[i + 2] && !/^[a-zA-Z0-9_.-]+=/.test(parts[i + 2])) ? 2 : 1;
+        } else {
+            break;
+        }
+    }
+    return parts.join(' ');
+}
 
 export function customEndpoint(url) {
     const u = String(url || '').trim().replace(/\/+$/, '');

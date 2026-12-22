@@ -17,6 +17,7 @@ INSIDE A MESSAGE:
   emoji tag [happy] [sad] [angry] [love] [joke] [teasing] [tired] [panic] [awk] [aware] [embarrassed] [comfort] [hug] [dead] … (turns into a random kaomoji/emoji from that mood bank)
   meme as the whole message: [MEME-id] "top text" "bottom text"
   photo as the whole message: [SOCIAL:short-id]
+  throwback photo as the whole message: [CALLBACK:id], [CALLBACK:id] "caption" (or "top" "bottom"), [CALLBACK:tag], or [CALLBACK] (reuses an existing photo from the sender's Photo bank or shared-with-them photos; never invents a new image)
   reaction to the previous text, as the whole message: [+love] [+joke] [+sad] [+angry] [+wow] [+fire]
   [UNSENT:"what they deleted"]  [LOC:"place"]  [DRAFT:"what the POV types then deletes"]
   dramatic typing pause: [senderid] HH:MM:SS** [TXTT] then 2-7 more lines (SS = seconds before next appears)
@@ -49,7 +50,7 @@ Reply with ONLY one JSON object, no prose, no code fence:
 }
 Each group chat keeps its own voice: follow its vibe, description and house rules. Open and interest groups also have believable strangers with usernames.
 "cast" only lists characters that are NEW or whose details you learned now. Leave arrays empty when nothing changes.{{imageRule}}
-KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out.`;
+KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out. Never name a mystery character's real identity or alter ego, or an unrevealed secret name, in "summary" or "notes".`;
 
 export const EXPAND_USER = `STORY SO FAR (most recent last):
 {{context}}
@@ -103,7 +104,7 @@ export const REPLY_SYSTEM = `You are the PHONE ENGINE of an interactive story. {
 
 Reply with ONLY JSON: { "script": "[[PHONE:POVID]]\\n[id] HH:MM** text ...", "summary": "one sentence for the narrator about what was said", "notes": [] }
 The script must NOT repeat the texts already sent; start with the reply lines.
-KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out.`;
+KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out. Never name a mystery character's real identity or alter ego, or an unrevealed secret name, in "summary" or "notes".`;
 
 export const REPLY_USER = `STORY SO FAR (most recent last):
 {{context}}
@@ -121,21 +122,36 @@ CHAT "{{chatTitle}}" ({{members}}), latest texts:
 Write the JSON now.`;
 
 export const CALL_SYSTEM = `You are the PHONE ENGINE of an interactive story. {{povName}} is calling {{calleeName}}. Decide in character whether they pick up (based on the story right now) and, if they do, write what they say in the first few seconds (1-4 short spoken sentences, no stage directions).
+KNOWLEDGE BOUNDARIES (strict): {{calleeName}} only knows what they personally witnessed, were told, or read in messages shared with them. If they are away from the current scene, they know nothing about it until {{povName}} tells them. Never reveal unrevealed secret names, hidden motives, or mystery alter egos in "transcript" or "summary".
 Reply with ONLY JSON: { "answered": true, "transcript": "what they say", "summary": "one sentence for the narrator" }`;
 
-export const SEARCH_SYSTEM = `You are a search engine inside a story's phone. The setting: {{setting}}. Return results that exist IN the story world (in-world sites, news, forums), consistent with the story so far. Reply with ONLY JSON: { "answer": "one-line summary box, optional", "results": [ { "title": "", "url": "in-world domain/path", "snippet": "" } ] } with 3-5 results.`;
+export const SEARCH_SYSTEM = `You are a search engine inside a story's phone. The setting: {{setting}}. Return results that exist IN the story world (in-world sites, news, forums), consistent with the story so far.
+KNOWLEDGE BOUNDARIES (strict): return ONLY publicly available in-world information. Never expose private conversations, unrevealed secret identities, mystery alter egos, hidden plot twists, or things only a few characters know; if a query asks about a private secret, return ordinary, inconclusive, or unrelated public results.
+Reply with ONLY JSON: { "answer": "one-line summary box, optional", "results": [ { "title": "", "url": "in-world domain/path", "snippet": "" } ] } with 3-5 results.`;
 
-const APP_API = `- window.PHX gives { owner:{id,name,handle}, app:{id,label}, state, clock:{day,date,time}, cast:[{id,name,handle,aliases,savedAs,kind,emoji,avatar}], scheduled:[what this app has booked: {id,title,day,date,time,with,status}] }.
+export const PHX_V2_DOC = `- Optional async PHX v2 capabilities (return Promises; wrap in try/catch because permissions default to Ask/Off; list used keys in ===META=== "capabilities"):
+  - images: PHX.images.list({ kind, tag, owner, appOnly }), PHX.images.get(idOrKey) -> data URL, PHX.images.pick({ kind, tag, owner, appOnly }) -> { id, key, desc, kind, url }|null (click-only). Or add data-phx-img="<idOrKey>" to <img> (sets src) or any element (sets background-image).
+  - images.generate (click-only): PHX.images.generate({ prompt, desc, kind, owner, share }) -> { id, key, url }.
+  - lore: PHX.lore.upsert({ key, title, content, keys, knowers }) (stages/updates only this app's own Lore inbox draft).
+  - automations: PHX.automations.createEvent(spec), .createRule(spec), .cancel(id), .list() (own items only, token-capped).
+  - subscribe: PHX.subscribe({ id, name, channel:"mail"|"app", prompt, every, unit:"turns"|"days", maxTokens, target }), PHX.unsubscribe(idOrName), PHX.subscriptions(). Dispatches sent to channel:"app" are exposed at boot in PHX.feed (up to 40 items: { id, from, subject, title, body, kind, tag, time, subId, at }).
+  - reply (click-only): PHX.reply({ from, channel:"in-app"|"dm"|"mail", subject, context, prompt, maxTokens }) -> { from, text, delivered }.
+  - web: PHX.web.adjust({ a, b, rel, feelDelta:{trust,warmth,tension}, note, thread }) (clamped ±15; returns { ok, applied, clamped, lockedSkipped }).
+  - flags: PHX.flags.get("app:"+PHX.app.id+":key"), PHX.flags.set(name, primitiveOrNull).
+  - notify: PHX.notify({ title, body, badge }) (or string; rate-limited).
+  - ai (click-only): PHX.ai.ask({ prompt, system, maxTokens, json }) -> { text, json?, tokens }.
+  - PHX.capabilities() -> { permissions, limits, registered }. Never call AI/image methods on load or in timers; only inside user click/key handlers.`;
+const APP_API = `- window.PHX gives { owner:{id,name,handle,avatar}, app:{id,label}, state, clock:{day,date,time}, cast:[{id,name,handle,aliases,savedAs,kind,emoji,avatar}], scheduled:[what this app has booked: {id,title,day,date,time,with,status}], feed:[in-app subscription dispatches: {id,from,subject,title,body,kind,tag,time,subId,at}] }.
 - PHX.save(stateObject) persists the user's changes (per phone). Keep ALL the app's data in that one object.
-- PHX.act("short description") reports a story-relevant action to the narrator, e.g. PHX.act("transferred $500 to Alex").
-- PHX.schedule({ id, title, day | date | inDays, time, with:[cast ids], where:"phone"|"story", details }) books something for a future story day (an appointment, a session, a meeting, a reminder). When that day comes it plays out as a phone event (reminders, confirmations, last-minute messages). day = story day number; date = "YYYY-MM-DD"; inDays = days from today (PHX.clock.day). Use the same id again to move it.
-- PHX.unschedule(id) cancels it. PHX.schedule returns the id. Keep your own copy in PHX.save too, so the app can show it right away.
+- PHX.act("short description", { story: true }) reports an action to the narrator (omit { story: true } for minor actions).
+- PHX.schedule({ id, title, day | date | inDays, time, with:[cast ids], where:"phone"|"story", details }) books a future story day (capability: schedule). Returns a Promise resolving to { id, status, ... } (with .id also set synchronously). Use the same id to move it; PHX.unschedule(id) cancels only this app's booking.
 - Use PHX.clock for "today" in calendars and planners, and PHX.cast for pickers of people.
 - People's pictures: PHX.avatar(idOrName) returns the URL of that character's profile picture ("" if unknown), PHX.person(idOrName) returns their cast entry; both match the id, name, handle, any other name, what the owner saved them as, or a single first/last name, so store whatever name the story uses and look people up through these. Use them in <img src> with an onerror fallback to initials or emoji. Never guess image file paths yourself.
-- Apps made from a kit (forum, game, shop) also read PHX.data (shared data), PHX.levers and PHX.names, and report with PHX.send("post"|"score"|"order", data). Keep those calls working.`;
+- Apps made from a kit (forum, game, shop) also read PHX.data (shared data), PHX.levers and PHX.names, and report with PHX.send("post"|"score"|"order", data). Keep those calls working.
+${PHX_V2_DOC}`;
 const APP_FORMAT = `Reply in this exact format (sections in this order, nothing before or after):
 ===META===
-{ "id": "short-id", "label": "App Name", "icon": "one emoji", "color": "#hex", "about": "one line" }
+{ "id": "short-id", "label": "App Name", "icon": "one emoji", "color": "#hex", "about": "one line", "capabilities": [] }
 ===HTML===
 (body content)
 ===CSS===
@@ -143,11 +159,11 @@ const APP_FORMAT = `Reply in this exact format (sections in this order, nothing 
 ===JS===
 (vanilla js)
 ===END===`;
-export const APP_SYSTEM = `You design a phone app that belongs on a specific story character's phone. It must look and behave like a REAL mobile app (not a chat log): proper header, tabs or sections, cards, buttons, inputs, small animations, believable data from the story world. Personalise it to the character's personality, job, secrets and current plot.
+export const APP_SYSTEM = `You design a phone app that belongs on a specific story character's phone. It must look and behave like a REAL mobile app (not a chat log): proper header, tabs or sections, cards, buttons, inputs, small animations, believable data from the story world. Personalise it to the character's personality, job, and current plot (never expose hidden secrets or unrevealed identities).
 
 Technical rules:
-- HTML body content, CSS and vanilla JS. No external resources, no fetch, no images from the internet (use emoji, CSS gradients, inline SVG).
-- It renders in a 327x560 px sandboxed frame. Dark, glassy, mobile UI. Root font 13px. Scroll inside your own containers.
+- HTML body content, CSS and vanilla JS. No external resources/fonts, no fetch, no eval/new Function, no images from the internet (use emoji, CSS gradients, inline SVG, or local images via PHX.images / data-phx-img). Never write literal </script> in JS or </style> in CSS.
+- It renders in a 327x560 px sandboxed frame. Root font 13px. Scroll inside your own containers. Follow the WORLD DESIGN BRIEF and app vibe when provided; reuse the pre-injected --phx-* variables and .phx-* helper classes instead of repeating boilerplate CSS or defaulting to generic dark-purple cards.
 ${APP_API}
 - Keep it under ~{{appKB}} KB total.
 
@@ -156,14 +172,15 @@ ${APP_FORMAT}`;
 export const APP_USER = `CHARACTER:
 {{character}}
 
-STORY SO FAR (most recent last):
+{{design}}STORY SO FAR (most recent last):
 {{context}}
 
-REQUEST: {{request}}
+{{blueprint}}REQUEST: {{request}}
 
-Write the JSON now.`;
+Write the app now using the exact ===META=== ... ===END=== format.`;
 
-export const APP_CONTENT_SYSTEM = `You fill a story character's phone apps with fresh, story-relevant content (as of right now in the story). Each built-in app gets 2-5 items. Content must fit the setting, the character's job/interests and current plot threads; mix big plot hints with mundane everyday items.
+export const APP_CONTENT_SYSTEM = `You fill a story character's phone apps with fresh, story-relevant content (as of right now in the story). Each built-in app gets 2-5 items. Content must fit the setting, the character's job/interests and everyday life; keep most items mundane and grounded, with at most faint, deniable nods to what is already open in the story (never big plot hints or reveals).
+KNOWLEDGE BOUNDARIES (strict): the phone owner only knows what they personally witnessed, were told, or read. Public apps (news, forum, jobs, social) hold only public knowledge. Never put another character's private secrets, unrevealed secret names, or mystery alter egos in any app item.
 Apps and item shapes:
 - news: { "title", "body", "source", "tag", "area": "optional: city or region for local stories" } (news is ONE shared feed on every phone: public world events and everyday world flavor, never private things only this character knows)
 - forum (shared discussion boards): { "community": "board name", "title", "body", "by": "username or character id", "votes", "comments": [ { "by", "text" } ] }
@@ -191,7 +208,7 @@ export const ACTION_SYSTEM = `You are the PHONE ENGINE of an interactive story. 
 {{dsl}}
 
 Reply with ONLY JSON: { "phones": [ { "script": "..." } ], "apps": [ { "owner": "id", "app": "id", "items": [] } ], "summary": "one sentence for the narrator", "notes": [] }
-KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out.`;
+KNOWLEDGE BOUNDARIES (strict): each character only knows what they saw, were told, or read in chats they are a member of. Never let anyone text, react or search as if they knew something they could not know. ENGINE-ONLY notes are hidden truths for consistency: never state or hint them on screen unless the story shows the character finding out. Never name a mystery character's real identity or alter ego, or an unrevealed secret name, in "summary" or "notes".`;
 
 export const ACTION_USER = `STORY SO FAR (most recent last):
 {{context}}
@@ -244,6 +261,7 @@ Rules:
 - KNOWLEDGE BOUNDARIES (strict): characters only react to what they could know. Never reveal ENGINE-ONLY facts on screen.
 - Keep it proportionate: a few strong beats, not a flood. Respect the story clock (timestamps continue from it).
 - Only use the requested outputs.
+- Never name a mystery character's real identity or alter ego, or any unrevealed secret name, in "summary", "notes", or on-screen text.
 
 {{dsl}}
 
@@ -331,8 +349,15 @@ CONFIRMED FACTS:
 {{facts}}
 
 Write the JSON now.`;
-export const QUEST_BRIEF_SYSTEM = `You help an author plan SUBTLE foreshadowing for a long-running story. Given a hidden premise, write 3-5 stages. Each stage has a "brief": a vague, oblique description of the kind of background detail that could hint at the premise WITHOUT revealing it (e.g. "ads for a security firm nobody has heard of", "the same anonymous handle liking old posts"). Briefs must never name the secret, the culprit or the twist. Escalate gently from faint to noticeable.
-Reply with ONLY JSON: { "stages": [ { "name": "", "brief": "", "obviousness": "faint|noticeable|pointed", "every": 6-12, "advance": "comma-separated story words that would mean the story itself has moved this thread forward" } ] }`;
+export const QUEST_BRIEF_SYSTEM = `You help an author plan SUBTLE foreshadowing for a long-running story. Given a hidden premise, write 3-5 planned beats (stages). Each beat has a "brief": a vague, oblique description of the kind of background detail that could hint at the premise WITHOUT revealing it (e.g. "ads for a security firm nobody has heard of", "the same anonymous handle liking old posts"). Briefs must never name the secret, the culprit or the twist. Escalate gently from faint to noticeable (and only use "climax" phase for an optional final beat that stays locked until the author unlocks it).
+Reply with ONLY JSON: { "stages": [ { "name": "", "brief": "", "kind": "both|phone|narrative", "phase": "seeding|breadcrumbing|active|climax", "obviousness": "faint|noticeable|pointed", "every": 6-12, "advance": "comma-separated story words that would mean the story itself has moved this thread forward" } ] }`;
+
+export const ARC_LOCK_LABEL_SYSTEM = `You write a short, strictly non-spoiler lock label (3 to 8 words) for a hidden plot arc so a story AI knows to keep the thread open and unresolved without ever learning the twist.
+Rules:
+- Name only the vague, already-public surface topic or question (e.g. "the missing harbor ledger", "who owns the east warehouse", "the quiet merger rumors").
+- NEVER name the culprit, secret identity, hidden motive, twist, answer, or outcome, and never copy revealing phrases from the premise.
+- No quotes, no trailing period, no explanation.
+Reply with ONLY JSON: { "label": "..." }`;
 
 export function fillTemplate(tpl, vars) {
     return String(tpl).replace(/\{\{(\w+)\}\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : ''));
@@ -370,7 +395,7 @@ PICTURES TO WRITE PROMPTS FOR:
 export const PROFILE_FILL_SYSTEM = `You fill in ONE profile for an interactive story's phone simulation from the sources given. Only use what the sources support or strongly imply; for anything else, make a fitting, modest choice and mark it in "unsure". Base it on who this person is in the world (their lore and card), not on passing moments in one chat unless those sources are given. Never reveal hidden facts in any field except "secrets".
 Reply with ONLY JSON:
 { "fields": { only the requested fields:
-   "name": "", "handle": "chat username", "aliases": ["other names"], "kind": "character|npc|entity", "bio": "one line: who they are to the story",
+   "name": "", "handle": "chat username", "aliases": ["other names"], "kind": "character|npc|entity|mystery", "bio": "one line: who they are to the story",
    "texting": "how they text: caps, punctuation, emoji/kaomoji habits (entities: house style)", "look": "appearance for pictures", "emoji": "one emoji",
    "rel": { "other id": "what that person is TO this person, from this person's side: close|friend|family|parent|child|partner|crush|ex|work|rival|teacher|student|mentor|boss|employee|enemy" }, "num": { "other id": true }, (true = they have that person's phone number; false = they know them but cannot text or call them)
    "nick": { "other id": "how they saved that person in their phone (only people they have the number of)" },
@@ -382,8 +407,8 @@ Reply with ONLY JSON:
    "secrets": "narrative guidance that must never be revealed or hinted at directly: a hidden agenda, a true identity, what they really want or did. Take it from the sources; if they have none, suggest one subtle, story-rich possibility and list \"secrets\" in unsure",
    "beliefs": ["things they hold true about themselves, others or the world; mark a misunderstanding with a leading '(mistaken) '"],
    "bubbles": { "own": "#hex for the texts THEY send (their signature colour: favourite colour, aesthetic, personality, powers, team colours)", "theirs": "#hex for texts others send them, a colour that pairs with theirs and fits their taste", "why": "a few words" } },
-Bubble colours: mid-tone or darker so white text stays readable (no pastels or near-white), the two clearly different, and not the same as other cast members' when avoidable.
-  "unsure": ["field names you guessed"], "why": "one line on what you based it on" }`;
+  "unsure": ["field names you guessed"], "why": "one line on what you based it on" }
+Bubble colours: mid-tone or darker so white text stays readable (no pastels or near-white), the two clearly different, and not the same as other cast members' when avoidable.`;
 
 export const CONTACTS_SYSTEM = `You invent background contacts for an interactive story's phone simulation: businesses, organisations, admin accounts, services, group identities and minor NPCs that would plausibly text, email, post or send newsletters to the characters. They must fit the setting and current plot, add texture, and never steal focus from the main cast. No duplicates of existing ids.
 Reply with ONLY JSON:
@@ -420,24 +445,50 @@ export const KIT_FILL_SYSTEM = `You fill a ready-made story phone app with conte
 Reply with ONLY JSON for the app's kit:
 - forum: { "boards": [ { "id": "", "name": "", "about": "", "threads": [ { "id": "", "title": "", "by": "id", "pinned": false, "posts": [ { "by": "id", "text": "", "time": "e.g. 2d, 3h, Day 2 21:10" } ] } ] } ]  (new threads or new posts in existing threads; older history is fine)
 - shop: { "catalog": [ { "name": "", "price": 12.5, "desc": "", "emoji": "", "cat": "" } ] }
-- game: { "scores": [ { "by": "character id", "score": 0, "when": "" } ] }  (believable scores for characters who'd play it)`;
-export const APP_EDIT_SYSTEM = `You extend or change an existing phone app for an interactive story. Apply the requested change fully (new screens, features and logic, not just labels) and keep every existing feature and the user's saved data working: read SAVED DATA to see the shape of PHX.state and stay compatible with it (add new fields, never rename old ones).
-Technical rules: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame.
+- game: { "scores": [ { "by": "character id", "score": 0, "when": "" } ] }  (believable scores for characters who'd play it)
+- wiki: { "categories": [""], "entries": [ { "id": "", "title": "", "cat": "", "meta": "", "summary": "", "body": "", "tags": [""], "emoji": "📖" } ] }  (concise in-world reference entries; skip duplicates)
+- tracker: { "meters": [ { "id": "", "label": "", "value": 80, "min": 0, "max": 100, "step": 5, "unit": "", "color": "accent|ok|warn|danger", "status": "", "invert": false } ], "logs": [ { "tag": "", "text": "", "when": "" } ] }
+- bookings: { "services": [ { "id": "", "title": "", "desc": "", "location": "", "price": 0, "emoji": "📅", "slots": ["18:00", "19:30"] } ], "bookings": [ { "serviceId": "", "title": "", "date": "YYYY-MM-DD", "day": null, "time": "18:00", "party": 1, "note": "" } ] }  (bookings optional; leave [] when only adding services)`;
+export const APP_EDIT_SYSTEM = `You surgically patch an existing phone app for an interactive story. Apply the requested change fully (new screens, features and logic, not just labels) and keep every existing feature and the user's saved data working: read SAVED DATA SHAPE for PHX.state and stay compatible (add new fields, never rename old ones).
+Technical rules: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame. Never write literal </script> in JS or </style> in CSS. Reuse pre-injected --phx-* variables and .phx-* classes when present.
+${APP_API}
+- Keep the full app under ~{{appKB}} KB total.
+
+STRICT SURGICAL PATCH MODE — send ONLY minimal diff hunks, never the whole app. Do NOT emit full ===HTML===, ===CSS===, or ===JS=== sections (they are rejected for any non-empty section; only use them if that section is currently empty).
+Replace lines (optional @L<line> or @L<start>-<end> anchor to disambiguate repeated lines):
+===PATCH JS===
+${'<'.repeat(7)} SEARCH @L12
+(exact current lines to replace, enough context to match uniquely; omit any "N| " display prefix)
+${'='.repeat(7)}
+(new lines; leave empty to delete)
+${'>'.repeat(7)} REPLACE
+
+Other supported patch blocks:
+- Append to the end of a section: ===APPEND HTML=== / ===APPEND CSS=== / ===APPEND JS=== (or <<<<<<< APPEND ... >>>>>>> END inside a ===PATCH=== section).
+- Insert relative to a unique anchor inside ===PATCH X===: <<<<<<< INSERT BEFORE (or INSERT AFTER, optional @L<line>) / (anchor lines) / ======= / (new lines) / >>>>>>> INSERT.
+- Insert at a 1-based line: <<<<<<< INSERT AT LINE 12 / (new lines) / >>>>>>> INSERT (or ===INSERT JS AT LINE 12===).
+- Use ===PATCH HTML===, ===PATCH CSS===, and ===PATCH JS=== as needed (multiple hunks per section are allowed).
+- Add ===META=== with JSON fields only if name, icon, colour, vibe, or description changes.
+- Nothing before the first section or after ===END===. Always end with ===END===.`;
+export const APP_REWRITE_SYSTEM = `You perform a full rewrite of an existing phone app for an interactive story. Apply the requested overhaul cleanly while keeping the user's saved data compatible: read SAVED DATA SHAPE for PHX.state (add new fields, never rename old ones unless asked).
+Technical rules: HTML body content, CSS and vanilla JS only, no external resources, 327x560 sandboxed frame. Never write literal </script> in JS or </style> in CSS. Reuse pre-injected --phx-* variables and .phx-* classes and follow the WORLD DESIGN BRIEF.
 ${APP_API}
 - Keep it under ~{{appKB}} KB total.
 
-Edit surgically, like a code diff: send only the lines that change, never the whole app. For each change, write a patch under the section it belongs to:
-===PATCH JS===
-<<<<<<< SEARCH
-(the exact current lines to replace, copied character for character, with enough lines to be unique)
-=======
-(the new lines)
->>>>>>> REPLACE
-- Use as many SEARCH/REPLACE blocks as needed, in one ===PATCH HTML===, ===PATCH CSS=== or ===PATCH JS=== section each.
-- To add code, SEARCH a nearby line and REPLACE it with that line plus the new code.
-- Only when a section changes almost completely, send it whole as ===HTML===, ===CSS=== or ===JS=== instead.
-- Add ===META=== with the JSON fields only if the name, icon, colour or description change.
-- Nothing before the first section or after ===END===. Always end with ===END===.`;
+Send the complete rewritten sections using ===META=== (only if metadata changes), ===HTML===, ===CSS===, and ===JS=== (omit any section that stays unchanged). Nothing before the first section or after ===END===. Always end with ===END===.`;
+export const WORLD_DESIGN_SYSTEM = `You derive a compact, reusable World Design Brief for the phone UI and apps of an interactive story, using ONLY public world facts. Never include secrets, hidden identities, spoilers, real-world trademarks, or external URLs/fonts. Avoid generic dark-purple SaaS defaults unless the setting genuinely calls for them.
+Choose cohesive, high-contrast colors (hex or rgba/hsla) that feel native to the world's era, materials, and culture.
+Reply with ONLY JSON:
+{ "era": "", "techLevel": "", "motif": "short aesthetic phrase", "surfaceMode": "dark|light|frosted",
+  "palette": { "bg": "#hex", "surface": "#hex", "surface2": "#hex", "ink": "#hex", "muted": "#hex", "accent": "#hex", "border": "#hex or rgba", "danger": "#hex", "ok": "#hex" },
+  "fonts": { "heading": "geometric|humanist|serif|mono|display|rounded", "body": "geometric|humanist|serif|mono|display|rounded", "mono": "mono" },
+  "shape": { "radius": 0-24, "borderWidth": 0-3, "elevation": "flat|low|medium|high|crisp|glow", "texture": "none|paper|grain|scanlines|grid|glass|brushed" },
+  "idioms": { "currency": "", "units": "", "dateFormat": "", "tld": ".ext", "brandRegister": "", "microcopyTone": "" },
+  "avoid": ["2-5 short clichés or anachronisms to avoid"] }`;
+export const APP_BLUEPRINT_SYSTEM = `You draft a concise, editable blueprint for a custom in-world phone app before a coding model builds it. Fit the story world, World Design Brief, and requested vibe. Never expose hidden secrets, spoilers, or real trademarks. Keep it focused and practical for a 327x560 mobile screen.
+Request ONLY capabilities the app genuinely needs from: schedule, lore, automations, subscribe, images, images.generate, reply, web, flags, notify, ai (omit all if local PHX.save/PHX.act is enough).
+Reply with ONLY JSON:
+{ "label": "max 18 chars", "icon": "one emoji", "color": "#hex", "vibe": "short motif", "summary": "1-2 sentences", "screens": ["2-5 short screen names/roles"], "features": ["3-6 concrete interactions"], "stateShape": { "key": "type/purpose" }, "capabilities": [], "designNotes": "1-2 short visual/layout cues" }`;
 export const KIT_EDIT_SYSTEM = `You adjust a built-in phone app kit (forum, game or shop) for an interactive story. You can change its description, its story context and its levers (the kit's settings). Apply the requested change as far as these allow.
 Reply with ONLY JSON: { "label": "", "icon": "", "about": "", "context": "", "levers": { ... }, "note": "one line on anything the kit cannot do" }`;
 
@@ -476,12 +527,12 @@ export const WATCHER_SYSTEM = `You keep the cast records of an interactive story
 - rel: what A now is TO B (one or two words, e.g. "friend", "ex", "rival", "mentor"; if A is B's teacher, type is "teacher"). Add typeBA only when B's side is not the plain reverse.
 - num: A got (value "yes") or lost (value "no") B's phone number.
 - nick: what A saved B as in their phone, or a new pet name A uses for B.
-- detail: a profile fact that changed for A. field is one of bio (who they are: job, role, situation), texting (how they text), look (appearance), aliases (a new name), kind (character, npc or entity), emoji. For bio, texting and look give the whole updated text, keeping what is still true.
+- detail: a profile fact that changed for A. field is one of bio (who they are: job, role, situation), texting (how they text), look (appearance), aliases (a new name), kind (character, npc, entity or mystery), emoji. For bio, texting and look give the whole updated text, keeping what is still true.
 - network: A joined or left a network from the NETWORKS list (net = its id, value "join" or "leave").
 - person: a new named person who matters and is not on the sheet (value = name, bio = one line, npc = true unless they are central).
 - feel: how A's feelings toward B moved, as small changes: "trust", "warmth", "tension", each a number from -15 to 15 (leave out what did not move). Only for a real moment between them on screen.
 - know: A learned a fact or secret about B (value = the fact, with = ids of others who also know it).
-- thread: something unresolved between A and B opened (action "open": an unanswered confession, a debt, a promise, a fight not settled) or was resolved (action "close", value = which one).
+- thread: something unresolved between A and B (or 3+ people: pass "parties": [ids]) opened (action "open": an unanswered confession, a debt, a promise, a fight not settled; optional "knowers": [ids] if only some people know) or was resolved (action "close", value = which one).
 - met: A and B were together in this scene (place = where).
 - flag: a possible continuity slip worth a look, for example a character acting on something they never learned, or contradicting the sheet (a = who, value = what looks off). Never a style note.
 Rules:
@@ -496,14 +547,30 @@ If nothing changed: {"changes":[]}`;
 export const WATCHER_PSYCH = `
 Psychology layer is on:
 - belief: what A now believes (value), about B when it concerns someone, and "wrong": true when the story shows the belief is mistaken (a misunderstanding). Core beliefs change only after repeated evidence; a single moment is at most a new suspicion.`;
-export const WATCHER_USER = `CAST SHEET:
+export const WATCHER_USER = `ACTIVE POV: {{pov}}
+PRESENT IN SCENE: {{present}}
+LOCKED PLOT THREADS (labels only; flag if a message prematurely resolves or exposes one): {{locked}}
+
+CAST SHEET:
 {{cast}}
 
 LINKS (current feelings 0-100, open threads, what each knows):
 {{links}}
 
+PHONE KNOWLEDGE (facts each character learned on their phone):
+{{minds}}
+
 NEW STORY MESSAGES:
 {{messages}}`;
+
+export const SECRET_BRIEF_SYSTEM = `You turn a character's hidden secret (or a mystery's hidden truth) into a SAFE, NON-SPOILER behavioural brief for a story-writing AI.
+The brief lets the AI portray realistic, subtle, deniable restraint and subtext WITHOUT knowing the actual secret (so it can never blurt it out or let other characters guess it).
+Hard rules:
+- Write 1-2 short sentences (under 45 words).
+- Describe ONLY observable habits, avoidance triggers, emotional posture, or vague boundaries (e.g. "Changes the subject when old harbour contracts come up; keeps a second phone out of sight; tense around uniformed officers.").
+- NEVER name the secret fact, culprit, crime, real identity, alter ego, twist, or exact outcome.
+- If a word in the secret would give it away, generalize it (e.g. "a specific past employer" instead of the company name, "someone close" instead of the person's name).
+Reply with ONLY JSON: { "brief": "..." }`;
 
 /* ---------- home screen theming (v4.24) ---------- */
 export const APP_THEME_SYSTEM = `You rename the built-in apps on story characters' phones so the home screen fits the story's world, era and tone, like the real apps people in that world would use (brand-like names, 1-2 words, max 14 characters). For each app keep its purpose; pick one emoji icon and a hex colour that suits the brand. Keep everyday names when the world is the real present day, but still make them feel specific (a local news brand, the social network people there use). The "plot" app is the author's out-of-world tool: keep its purpose obvious. Never use real trademarks.
@@ -523,7 +590,7 @@ export const CONFLICT_SYSTEM = `You check an interactive story's notes for contr
 - "past": true if the TEXT describes history (what happened before, a summary of earlier events). History stays true even after things change, so past text is never a conflict.
 - "why": one short sentence.
 - "fix": for a conflict, ONE short sentence stating the current fact in the TEXT's own style, usable as a lorebook override line (e.g. "Since Day 14, Alex and Sam are no longer together.").
-- "rewrite": for a conflict in a lorebook TEXT, the full TEXT rewritten with only the outdated part changed (keep everything else word for word).
+- "rewrite": for a conflict in a lorebook TEXT, rewrite ONLY the exact TEXT passage shown above with only the outdated part changed (keep everything else in that passage word for word; it may be an excerpt spliced back into a longer entry).
 Reply with ONLY JSON: { "results": [ { "id": "p0", "conflict": false, "past": false, "why": "", "fix": "", "rewrite": "" } ] }`;
 
 /* v4.29: off-screen life for absent core characters (Immersive) */

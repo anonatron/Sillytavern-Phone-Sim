@@ -1,5 +1,7 @@
 // Profiles (v4.9): every person or thing in the phone world is a profile with a kind, network memberships,
 // activity levels and optional outreach rules. Pure logic here; the AI calls and wiring live in index.js.
+import { contrastInk } from './ui-helpers.js';
+import { normalizeNarrativeProfile, NARRATIVE_FIELDS, NARRATIVE_FIELD_KEYS } from './narrative-handoff.js';
 
 export const KINDS = [
     ['character', '👤 Character', 'A main or recurring person with their own phone.'],
@@ -57,6 +59,15 @@ export function normalizeProfile(c) {
     if (c.outreach) { c.outreach = Object.assign(defaultOutreach(), c.outreach); c.outreach.state = Object.assign(defaultOutreach().state, c.outreach.state || {}); }
     if (c.activity) c.activity = Object.assign(defaultActivity(), c.activity);
     if (c.kind === 'mystery') c.mystery = Object.assign(defaultMystery(), c.mystery || {});
+    if (Object.prototype.hasOwnProperty.call(c, 'narrative') && c.narrative !== undefined) {
+        if (c.kind === 'entity') {
+            delete c.narrative;
+        } else {
+            const nn = normalizeNarrativeProfile(c.narrative);
+            if (nn) c.narrative = nn;
+            else delete c.narrative;
+        }
+    }
     return c;
 }
 
@@ -105,10 +116,11 @@ export function inQuiet(o, clock) {
  */
 export function outreachDue(c, env, matchKeywords) {
     const o = c && c.outreach; if (!o || !o.enabled) return { due: false, why: 'off' };
-    const st = o.state || (o.state = defaultOutreach().state);
+    const st = o.state || defaultOutreach().state;
+    if (st.delayedUntil != null && env.turn < st.delayedUntil) return { due: false, why: 'delayed' };
     const day = env.clock && env.clock.day != null ? env.clock.day : 'real-' + new Date().toDateString();
-    if (st.day !== day) { st.day = day; st.today = 0; }
-    if (Number(o.perDay) > 0 && st.today >= Number(o.perDay)) return { due: false, why: 'daily limit reached' };
+    const today = st.day === day ? (st.today || 0) : 0;
+    if (Number(o.perDay) > 0 && today >= Number(o.perDay)) return { due: false, why: 'daily limit reached' };
     if (o.schedule === 'every') { const n = Math.max(1, Number(o.every) || 6); if (st.lastTurn != null && env.turn - st.lastTurn < n) return { due: false, why: `next in ${n - (env.turn - st.lastTurn)} turn${n - (env.turn - st.lastTurn) === 1 ? '' : 's'}` }; }
     else if (st.lastTurn != null && env.turn - st.lastTurn < (Number(o.cooldownTurns) || 0)) return { due: false, why: 'cooling down' };
     if (inQuiet(o, env.clock)) return { due: false, why: 'quiet hours' };
@@ -119,7 +131,10 @@ export function outreachDue(c, env, matchKeywords) {
     return { due: true, why: '' };
 }
 export function markOutreach(c, env) {
-    const st = c.outreach.state; st.lastTurn = env.turn; st.today = (st.today || 0) + 1; st.runs = (st.runs || 0) + 1; st.lastAt = Date.now();
+    const st = c.outreach.state || (c.outreach.state = defaultOutreach().state);
+    const day = env.clock && env.clock.day != null ? env.clock.day : 'real-' + new Date().toDateString();
+    if (st.day !== day) { st.day = day; st.today = 0; }
+    st.lastTurn = env.turn; st.today = (st.today || 0) + 1; st.runs = (st.runs || 0) + 1; st.lastAt = Date.now(); st.delayedUntil = null;
 }
 
 /** Who an outreach goes to. */
@@ -132,8 +147,9 @@ export function outreachTargets(c, cast, { pov, scene }) {
         const nets = (o.nets && o.nets.length ? o.nets : Object.keys(c.networks || {}));
         ids = Object.values(cast).filter(x => x.id !== c.id && nets.some(n => x.networks && x.networks[n])).map(x => x.id);
     }
-    // only people who have a phone can receive anything
-    return [...new Set(ids)].filter(id => id && id !== c.id && cast[id] && cast[id].hasPhone !== false && !['entity', 'mystery'].includes(kindOf(cast[id])));
+    // only people who have a phone can receive anything; a mystery profile never texts its own alter ego
+    const selfLink = kindOf(c) === 'mystery' && c.mystery && c.mystery.linkedTo ? c.mystery.linkedTo : '';
+    return [...new Set(ids)].filter(id => id && id !== c.id && id !== selfLink && cast[id] && cast[id].hasPhone !== false && !['entity', 'mystery'].includes(kindOf(cast[id])));
 }
 
 /** Short activity hint for the cast sheet. */
@@ -145,11 +161,16 @@ export function activityHint(c) {
 
 /** Fields the AI can fill per profile (key, label, kind of value) */
 export const FILL_FIELDS = [
-    ['name', 'Name'], ['handle', 'Chat handle'], ['aliases', 'Other names'], ['kind', 'Kind'], ['bio', 'Who they are'], ['texting', 'How they text'],
+    ['name', 'Name'], ['handle', 'Chat handle'], ['aliases', 'Other names'], ['kind', 'Kind'], ['bio', 'Who they are'], ['texting', 'Txt Voice (how they text)'],
     ['look', 'Look (for pictures)'], ['emoji', 'Icon emoji'], ['rel', 'Relationships (what each person is to them)'], ['num', 'Has their number'], ['nick', 'Saved in their phone as'], ['networks', 'Networks'],
     ['activity', 'Activity levels'], ['outreach', 'Outreach (entities and NPCs)'], ['tags', 'BunnyMo tags'], ['bubbles', 'Bubble colours'],
     ['outer', '🧠 Outer persona'], ['inner', '🧠 Inner world'], ['secrets', '🧠 Secrets'], ['beliefs', '🧠 Beliefs'],
+    ['role', 'Role'], ['places', 'Hangs out at (places)'], ['area', 'Lives in / based in (area)'], ['work', 'Secure work portal'],
+    ['entity', '🏢 Entity details'], ['secret', '🔒 Secret real name(s)'], ['memories', '🧠 Character memories'], ['offLifeOff', '🌒 Exclude from off-screen life'],
 ];
+export const NARRATIVE_FILL_FIELDS = NARRATIVE_FIELDS.map(f => [f.key, f.label]);
+export { NARRATIVE_FIELD_KEYS };
+export const ALL_FILL_FIELDS = [...FILL_FIELDS, ...NARRATIVE_FILL_FIELDS];
 export const PSYCH_FIELDS = ['outer', 'inner', 'secrets', 'beliefs'];
 export const FILL_SOURCES = [['messages', 'Recent story messages (this chat)'], ['card', 'Character card'], ['lore', 'Lorebook entries about them'], ['world', 'World sheet'], ['phone', 'Phone history (their texts)'], ['tags', 'BunnyMo tags found in lore and chat']];
 
@@ -157,14 +178,34 @@ export const FILL_SOURCES = [['messages', 'Recent story messages (this chat)'], 
 const HEX_RE = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i;
 export function hexColor(v) { const m = HEX_RE.exec(String(v || '').trim()); if (!m) return ''; let h = m[1]; if (h.length === 3) h = h.split('').map(x => x + x).join(''); return '#' + h.toLowerCase(); }
 const rgbaOf = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
-export function paletteFrom(l, r) { return { leftBg: rgbaOf(l, .55), leftBorder: l, leftText: '#fafdff', rightBg: rgbaOf(r, .6), rightBorder: r, rightText: '#fff8fd' }; }
+export function paletteFrom(l, r) {
+    const lh = hexColor(l) || '#5aa9ff';
+    const rh = hexColor(r) || '#f070d2';
+    return {
+        leftBg: rgbaOf(lh, .55),
+        leftBorder: lh,
+        leftText: contrastInk(lh, { light: '#fafdff', dark: '#111827' }),
+        rightBg: rgbaOf(rh, .6),
+        rightBorder: rh,
+        rightText: contrastInk(rh, { light: '#fff8fd', dark: '#111827' }),
+    };
+}
 export function bubblesOf(c) { return c && c.colors && c.colors.leftBorder ? { own: c.colors.rightBorder, theirs: c.colors.leftBorder } : null; }
 
 /* ---------- people & contacts (v4.18) ---------- */
 export const REL_TYPES = ['close', 'friend', 'family', 'parent', 'child', 'partner', 'crush', 'ex', 'work', 'classmate', 'neighbour', 'rival', 'teacher', 'student', 'mentor', 'mentee', 'boss', 'employee', 'enemy', 'acquaintance'];
-export const REL_REVERSE = { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' };
+export const REL_REVERSE = Object.assign(Object.create(null), { teacher: 'student', student: 'teacher', boss: 'employee', employee: 'boss', parent: 'child', child: 'parent', mentor: 'mentee', mentee: 'mentor', guardian: 'ward', ward: 'guardian' });
+/** One-sided relationship labels that must not be automatically mirrored onto the other person's profile. */
+export const REL_ONE_WAY = new Set(['crush', 'enemy', 'stalker', 'admirer', 'idol', 'suspect', 'nemesis', 'threat']);
+export function mirrorRel(type) {
+    const t = String(type || '').trim().toLowerCase();
+    if (!t) return '';
+    if (Object.hasOwn(REL_REVERSE, t)) return REL_REVERSE[t];
+    if (REL_ONE_WAY.has(t)) return '';
+    return t;
+}
 /** v4.36: c.rel[other] = what other is TO c, from c's side ("Leo is Maya's teacher" = maya.rel.leo = 'teacher'). */
-export const relOf = (c, other, otherProfile) => (c.rel || {})[other] || (otherProfile && (REL_REVERSE[(otherProfile.rel || {})[c.id]] || (otherProfile.rel || {})[c.id])) || '';
+export const relOf = (c, other, otherProfile) => (c.rel || {})[other] || (otherProfile ? mirrorRel((otherProfile.rel || {})[c.id]) : '') || '';
 /** Relationship types where people usually do NOT swap numbers (new rows start with "has their number" off). */
 export const REL_NO_NUMBER = ['enemy', 'rival', 'acquaintance'];
 /** Does `c` have `otherId`'s number? Explicit switch first; older profiles (before v4.18) treated every relationship and nickname as a contact. */
@@ -188,12 +229,14 @@ export function peopleRows(c) {
  * fills in every member of that network; a row for one person always wins over the network row.
  * Returns { rel, num, via } where via[id] = network id that supplied the link.
  */
+const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 export function effectiveLinks(c, cast) {
     const rel = Object.assign({}, c.rel || {}); const num = Object.assign({}, c.num || {}); const via = {};
     const own = new Set([...Object.keys(c.rel || {}), ...Object.keys(c.num || {}), ...Object.keys(c.nick || {})]);
     for (const [nid, v] of Object.entries(c.netRel || {})) {
+        if (!nid || BAD_KEYS.has(nid)) continue;
         for (const o of Object.values(cast || {})) {
-            if (!o || o.id === c.id || !o.networks || !o.networks[nid] || own.has(o.id) || via[o.id]) continue;
+            if (!o || !o.id || BAD_KEYS.has(String(o.id)) || o.id === c.id || !o.networks || !Object.hasOwn(o.networks, nid) || !o.networks[nid] || own.has(o.id) || Object.hasOwn(via, o.id)) continue;
             if (v && v.type) rel[o.id] = v.type;
             num[o.id] = !!(v && v.number); via[o.id] = nid;
         }
@@ -204,10 +247,17 @@ export function effectiveLinks(c, cast) {
 export function setPeopleRows(c, rows) {
     c.rel = {}; c.nick = {}; c.num = {}; c.netRel = {};
     for (const r of rows || []) {
-        if (!r || !r.id || r.id === c.id) continue;
-        if (String(r.id).startsWith('net:')) { c.netRel[r.id.slice(4)] = { type: String(r.type || '').trim().toLowerCase(), number: !!r.number }; continue; }
-        if (r.type) c.rel[r.id] = String(r.type).trim().toLowerCase();
-        c.num[r.id] = !!r.number;
-        if (r.number && r.savedAs && String(r.savedAs).trim()) c.nick[r.id] = String(r.savedAs).trim();
+        if (!r || !r.id) continue;
+        const rid = String(r.id);
+        if (rid === c.id || rid === '__new' || rid.startsWith('grp:') || BAD_KEYS.has(rid)) continue;
+        if (rid.startsWith('net:')) {
+            const nid = rid.slice(4);
+            if (!nid || BAD_KEYS.has(nid)) continue;
+            c.netRel[nid] = { type: String(r.type || '').trim().toLowerCase(), number: !!r.number };
+            continue;
+        }
+        if (r.type) c.rel[rid] = String(r.type).trim().toLowerCase();
+        c.num[rid] = !!r.number;
+        if (r.number && r.savedAs && String(r.savedAs).trim()) c.nick[rid] = String(r.savedAs).trim();
     }
 }
