@@ -642,6 +642,28 @@ export function iframeMain() {
       });
     };
     try { fix(document.body); } catch (e) {}
+    // v4.55: emoji cues ([OK], [happy]) typed inside app text become the same emoji the chat bubbles use
+    const emo = (window.__PHX__ && window.__PHX__.emojis) || {};
+    const EMO_RE = /\[([A-Za-z][\w -]{0,30})\]/g;
+    const ESKIP = 'textarea,input,script,style,code,pre,[contenteditable],.qt-bubble,.qt-msgmenu,.qt-emo';
+    const fixEmo = root => {
+      if (!Object.keys(emo).length) return;
+      const tw = document.createTreeWalker(root || document.body, NodeFilter.SHOW_TEXT, { acceptNode: n => (n.nodeValue && n.nodeValue.indexOf('[') >= 0 && !(n.parentElement && n.parentElement.closest(ESKIP))) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT });
+      const nodes = []; while (tw.nextNode()) nodes.push(tw.currentNode);
+      nodes.forEach(node => {
+        const txt = node.nodeValue; let last = 0, mt, hit = false; const frag = document.createDocumentFragment(); EMO_RE.lastIndex = 0;
+        while ((mt = EMO_RE.exec(txt))) {
+          const k = mt[1].trim().toLowerCase(); if (!Object.prototype.hasOwnProperty.call(emo, k)) continue;
+          hit = true;
+          if (mt.index > last) frag.appendChild(document.createTextNode(txt.slice(last, mt.index)));
+          frag.appendChild(mk('span', 'qt-emo', emo[k])); last = EMO_RE.lastIndex;
+        }
+        if (!hit) return;
+        if (last < txt.length) frag.appendChild(document.createTextNode(txt.slice(last)));
+        if (node.parentNode) node.parentNode.replaceChild(frag, node);
+      });
+    };
+    try { fixEmo(document.body); } catch (e) {}
     // app pictures whose photo id has no file yet (a tag lifted into the item's picture): offer to make it
     const missChip = img => {
       if (!img || img.dataset.tagpicDone) return; const id = img.dataset.photoImg || img.dataset.photoId; if (!id || !/^[\w-]{1,80}$/.test(id)) return;
@@ -652,7 +674,7 @@ export function iframeMain() {
     document.addEventListener('error', e => { const t = e.target; if (t && t.tagName === 'IMG' && (t.dataset.photoId || t.dataset.photoImg) && !(t.closest && t.closest('.qt-bubble, .qt-social-card'))) schedule(() => { if (!t.dataset.fb) missChip(t); }, 60); }, true);
     try { $$('img[data-photo-id], img[data-photo-img]').forEach(im => { if (im.complete && !im.naturalWidth && !im.dataset.fb && !(im.closest('.qt-bubble, .qt-social-card'))) missChip(im); }); } catch (e) {}
     let pend = null;
-    try { const mo = new MutationObserver(recs => { if (pend) return; if (!recs.some(r => r.addedNodes && r.addedNodes.length)) return; pend = schedule(() => { pend = null; try { fix(document.body); } catch (e) {} }, 120); }); mo.observe(document.body, { childList: true, subtree: true }); cleanupFns.push(() => mo.disconnect()); } catch (e) {}
+    try { const mo = new MutationObserver(recs => { if (pend) return; if (!recs.some(r => r.addedNodes && r.addedNodes.length)) return; pend = schedule(() => { pend = null; try { fix(document.body); } catch (e) {} try { fixEmo(document.body); } catch (e) {} }, 120); }); mo.observe(document.body, { childList: true, subtree: true }); cleanupFns.push(() => mo.disconnect()); } catch (e) {}
     window.addEventListener('click', e => {
       const b = e.target.closest && e.target.closest('[data-tagpic]'); if (!b || !interactive) return;
       e.preventDefault(); e.stopPropagation();

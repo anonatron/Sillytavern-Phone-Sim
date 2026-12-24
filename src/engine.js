@@ -2492,6 +2492,20 @@ export function createEngine(story, opts = {}) {
         }
         return out;
     }
+    /** v4.55: emoji cues written inside app text ([OK], [happy]) -> the emoji the chat bubbles would use. */
+    function emojiCueMap(html, res) {
+        const out = {}; const re = /\[([A-Za-z][\w -]{0,30})\]/g; let mt, n = 0;
+        while ((mt = re.exec(String(html || ''))) && n < 120) {
+            const k = mt[1].trim(); const lk = k.toLowerCase(); if (!k || hasOwn(out, lk)) continue; n++;
+            try {
+                const u = k.toUpperCase();
+                if (/^(MEME-|MECH-|SOCIAL[:-]|EMOJI:|GIF:|CALLBACK|SHARE:|QUOTE:|VOICE:|LOC:|DRAFT:|UNSENT|\+)/.test(u) || ['TXTT', 'TYPING', 'SOCEVT'].includes(u) || getCharKnown(k)) continue;
+                const e = emojiForTrigger(k, seeded('emo:' + lk), res && res.theme, res);
+                if (e) out[lk] = e;
+            } catch (e) { /* leave the cue as typed */ }
+        }
+        return out;
+    }
     function buildSrcdoc(type, html, frameId, docOpts = {}) {
         const o = (docOpts && typeof docOpts === 'object') ? docOpts : {};
         const frameCsp = '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'">';
@@ -2502,7 +2516,7 @@ export function createEngine(story, opts = {}) {
         const safeCustom = (type !== 'INTERNAL' && res && res.customCss) ? sanitizeCustomCss(res.customCss, { scope: '.qt-phone', maxBytes: MAX_STACKED_CUSTOM_CSS_BYTES }).css : '';
         const customStyle = safeCustom ? `<style data-phx-custom>${safeCustom}</style>` : '';
         if (type === 'INTERNAL') return `<!doctype html><html><head><meta charset="utf-8">${frameCsp}${fonts}<style>${BASE_CSS}</style>${themeStyle}</head><body class="qt-phone">${html}<script>(function(){function h(t){if(!t||t.tagName!=='IMG'||!t.dataset)return;if(t.dataset.fb){var u=t.dataset.fb;t.dataset.fb='';t.src=u;}else if(t.dataset.fba&&!t.dataset.a){t.dataset.a='1';t.src=t.dataset.fba;}else if(t.dataset.fbb&&!t.dataset.b){t.dataset.b='1';t.src=t.dataset.fbb;}else if(t.dataset.fallbackHide||t.dataset.socialImg){t.style.display='none';}}document.addEventListener('error',function(e){h(e&&e.target);},true);var imgs=document.getElementsByTagName('img');for(var i=0;i<imgs.length;i++){var im=imgs[i];if(im.complete&&im.naturalWidth===0)h(im);}})();try{parent.postMessage({type:${jsJson(IFRAME_READY_EVENT)},id:${jsJson(frameId || '')},h:document.body.scrollHeight},'*')}catch(e){}<\/script></body></html>`;
-        const boot = { ready: IFRAME_READY_EVENT, id: frameId || '', sounds: !!(story.look && story.look.sounds === true), tld: (res && res.theme && res.theme.tld) || '.com', tagpics: type === 'PHONE' ? tagPicMap(html, o.ownerId || ((/data-owner="([^"]+)"/.exec(String(html || '')) || [])[1]) || '') : {} };
+        const boot = { ready: IFRAME_READY_EVENT, id: frameId || '', sounds: !!(story.look && story.look.sounds === true), tld: (res && res.theme && res.theme.tld) || '.com', tagpics: type === 'PHONE' ? tagPicMap(html, o.ownerId || ((/data-owner="([^"]+)"/.exec(String(html || '')) || [])[1]) || '') : {}, emojis: type === 'PHONE' ? emojiCueMap(html, res) : {} };
         return `<!doctype html><html><head><meta charset="utf-8">${frameCsp}${fonts}<style>${BASE_CSS}${PHONE_CSS_FN()}${lookCss()}</style>${themeStyle}${customStyle}</head><body class="qt-phone">${html}<script>window.__PHX__=${jsJson(boot)};(${iframeMain.toString()})();<\/script></body></html>`;
     }
 
