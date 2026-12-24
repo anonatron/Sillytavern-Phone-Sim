@@ -86,6 +86,7 @@ test('canon.js: words, isMemoryEntry, excerptSpan, canonBlock direction', () => 
     assert.ok(!CANON.words('the cat ran to an inn').includes('the'));
     assert.equal(CANON.isMemoryEntry('chat', { comment: 'Day 3 09:15: Maya remembers the fire', content: '' }), true);
     assert.equal(CANON.isMemoryEntry('chat', { comment: '2026-04-02: Sam remembers losing the key', content: '' }), true);
+    assert.equal(CANON.isMemoryEntry('chat', { comment: 'Sam remembers losing the key as of Apr 2, 2026 09:15 (Day 3)', content: '' }), true);
     assert.equal(CANON.isMemoryEntry('chat', { comment: 'Maya profile', content: 'She lives downtown.' }), false);
 
     const long = 'A'.repeat(500) + ' Maya lost her badge in the subway. ' + 'B'.repeat(900);

@@ -45,6 +45,7 @@ export function isMemoryEntry(book, e) {
     return /memory|memories|summary|recap|chronicle/i.test(String(book || ''))
         || /^\s*(\[?\s*(memory|summary|recap)\b)/i.test(comment)
         || /^\s*(?:\d{4}-\d{2}-\d{2}|Day\s+\d+)(?:\s+\d{1,2}:\d{2})?:\s+.+\s+remembers\s+/i.test(comment)
+        || /^\s*\S.*\s+remembers\s+.+\s+as of\s+\S/i.test(comment)
         || !!(e && e.extensions && (e.extensions.memoryBooks || e.extensions.memory_books || e.extensions.stmb));
 }
 const mentions = (text, names) => { const t = ' ' + low(text).replace(/[^a-z0-9']+/g, ' ') + ' '; return names.some(n => n && n.length > 1 && t.includes(' ' + low(n).replace(/[^a-z0-9']+/g, ' ').trim() + ' ')); };

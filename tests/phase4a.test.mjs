@@ -2295,7 +2295,7 @@ test('20. L1-L10 & Nits 6/8: profiles, calendar/guild, merge, shareFeeds, secret
         m.memCursor = 0;
         m.memoryInbox = [];
         assert.equal(await IDX.runMemories({ force: true, manual: true, ids: ['alice'] }), 1);
-        assert.ok(m.memoryInbox[0].entry.comment.startsWith(`2026-08-01 ${expected}:`), m.memoryInbox[0].entry.comment);
+        assert.ok(m.memoryInbox[0].entry.comment.endsWith(`remembers walked as of Aug 1, 2026 ${expected} (Day 1)`), m.memoryInbox[0].entry.comment);
     }
 
     // L10: saveAppProfile includes SYSTEM_HOME_APPS, trims custom fields, and guards blank label.

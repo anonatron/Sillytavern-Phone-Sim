@@ -636,6 +636,8 @@ export function S() {
         }
         if (s.narrator && !isPlain(s.narrator.povHandoff)) { s.narrator.povHandoff = NH.defaultPovHandoff(); changed = true; }
         if (OB.migrateOnboardingSettings(s)) changed = true;
+        // v4.56: secondary keywords on for every kind of lore entry
+        if ((s.loreKeysV || 0) < 1 && s.lore && isPlain(s.lore.sources)) { for (const src of Object.values(s.lore.sources)) if (isPlain(src)) src.secondary = true; s.loreKeysV = 1; changed = true; }
         if (changed && typeof ctx().saveSettingsDebounced === 'function') saveSettings();
     }
     return settingsView(s);
@@ -3660,6 +3662,25 @@ function memNames(id, { includeNicks = true } = {}) {
     if (includeNicks) Object.values(m.cast).forEach(o => { if (o && o.nick && o.nick[id]) out.push(o.nick[id]); });
     return [...new Set(out.map(x => String(x || '').trim()).filter(x => x.length > 1 && !NAMES.isSecretName(c, x) && !NAMES.containsSecretName(c, x)))].slice(0, 12);
 }
+/** v4.56: story date and time for lorebook entry titles: "Nov 18, 2026 10:00 (Day 1)". */
+const MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function loreStampText() {
+    const m = mem(); const c = (m && m.clock) || {}; const parts = [];
+    const d = storyDate(); if (d) parts.push(`${MON3[+d.slice(5, 7) - 1]} ${+d.slice(8, 10)}, ${d.slice(0, 4)}`);
+    const t = /^(\d{1,2}):(\d{2})(?:\s*(am|pm)\b)?/i.exec(String(c.time || '').trim());
+    if (t) { let h = Number(t[1]); const ap = t[3] ? t[3].toLowerCase() : ''; h = ap === 'am' ? h % 12 : ap === 'pm' ? (h % 12) + 12 : h % 24; parts.push(`${String(h).padStart(2, '0')}:${t[2]}`); }
+    if (c.day) parts.push(d || t ? `(Day ${c.day})` : `Day ${c.day}`);
+    return parts.join(' ');
+}
+const LORE_STAMP_RE = /\s+as of (?:[A-Z][a-z]{2} \d{1,2}, \d{4}|\d{1,2}:\d{2}|\(?Day \d+\)?)(?: \d{1,2}:\d{2})?(?: \(Day \d+\))?\s*$/;
+export const stripLoreStamp = t => String(t || '').replace(LORE_STAMP_RE, '').trim();
+/** Title with " as of {story date time (Day N)}" at the end; a title that already has one keeps it. */
+export function stampLoreTitle(title, prev = '') {
+    const raw = String(title || '').trim(); if (LORE_STAMP_RE.test(raw)) return raw;
+    const base = stripLoreStamp(raw);
+    if (prev && LORE_STAMP_RE.test(String(prev)) && stripLoreStamp(prev) === base) return String(prev).trim(); // an update keeps the date it was created
+    const st = loreStampText(); return st ? `${base} as of ${st}` : base;
+}
 function memoryDate() { const m = mem(); const c = (m && m.clock) || {}; return storyDate() || (c.day ? 'Day ' + c.day : new Date().toISOString().slice(0, 10)); }
 function memoryStamp() {
     const m = mem(); const c = (m && m.clock) || {}; const d = memoryDate();
@@ -3678,11 +3699,13 @@ function memoryStamp() {
 }
 function memoryEntry(x, stamp) {
     const m = mem(); const who = x.who; const whoName = nameOf(who); const about = (x.about || []).filter(id => m.cast[id] && id !== who);
-    const secondary = [...about.flatMap(id => memNames(id, { includeNicks: false })), ...(x.topics || []).map(String)].map(t => t.trim()).filter(Boolean);
+    const ck = (m.clock || {}); const sd = storyDate();
+    const dateKeys = [sd ? `${MON3[+sd.slice(5, 7) - 1]} ${+sd.slice(8, 10)}` : '', ck.day ? `Day ${ck.day}` : ''];
+    const secondary = [...about.flatMap(id => memNames(id, { includeNicks: false })), ...(x.topics || []).map(String), ...dateKeys].map(t => String(t).trim()).filter(Boolean);
     const body = String(x.content || '').trim();
     const content = `[Private memory of ${whoName} only — nobody else knows this unless told, and it reflects ${whoName}'s own perspective: ${body}]`;
     return {
-        key: memNames(who, { includeNicks: false }), keysecondary: [...new Set(secondary)].slice(0, 20), comment: `${stamp}: ${whoName} remembers ${String(x.summary || 'that moment').trim()}`.slice(0, 120), content,
+        key: memNames(who, { includeNicks: false }), keysecondary: [...new Set(secondary)].slice(0, 20), comment: stampLoreTitle(`${whoName} remembers ${String(x.summary || 'that moment').trim()}`.slice(0, 100)), content,
         constant: false, vectorized: false, selective: true, selectiveLogic: 0, addMemo: true, order: 100, position: 0, depth: 4, disable: false, ignoreBudget: false,
         excludeRecursion: true, preventRecursion: true, matchWholeWords: true, delayUntilRecursion: false, probability: 100, useProbability: true, sticky: 0, cooldown: 0, delay: 0,
     };
@@ -4499,7 +4522,7 @@ export async function draftLore(source, facts, { charId = null, knowers = ['publ
         const j = parseJsonLoose(await callPhoneAI({ system: P.LORE_SYSTEM, user: P.fillTemplate(P.LORE_USER, { kind: kindText, knowers: who, defaults: defaultsText(d), facts }) }, s, { maxTokens: 1500, kind: 'lore', label: `lore: ${source}`, manual, deferredCount }));
         if (epoch !== state.chatEpoch || mem() !== m) return [];
         const book = loreBookFor(source, charId);
-        const items = (j.entries || []).filter(x => x && x.content).map(x => ({ id: 'lo' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), source, charId, book, entry: tvEntry(toEntry(x, d)), knowers, ref, at: Date.now() }));
+        const items = (j.entries || []).filter(x => x && x.content).map(x => ({ id: 'lo' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), source, charId, book, entry: tvEntry(fillLoreKeys(toEntry(x, d), { charId, knowers, d })), knowers, ref, at: Date.now() }));
         if (d.autoApprove === true) { for (const it of items) { if (epoch !== state.chatEpoch || mem() !== m) return []; await writeLore(it); } }
         else { m.loreInbox.push(...items); m.loreInbox = m.loreInbox.slice(-100); if (items.length) toastr.info(`${items.length} lorebook draft${items.length > 1 ? 's' : ''} in the Lore inbox.`, 'Phone Sim', { timeOut: 3000 }); }
         if (epoch !== state.chatEpoch || mem() !== m) return [];
@@ -4509,6 +4532,18 @@ export async function draftLore(source, facts, { charId = null, knowers = ['publ
         if (err && err.budget) { if (!manual && epoch === state.chatEpoch && mem() === m) deferJob({ type: 'lore', kind: 'lore', dedupeKey: `lore:${source}:${ref || charId || hash32(String(facts))}`, label: `Lore draft (${source})`, est: err.est, charId: charId || '', payload: { source, facts: String(facts).slice(0, 8000), charId, knowers, ref } }); return []; }
         if (isChatAbort(err) || epoch !== state.chatEpoch) return []; console.error('[Phone Sim] lore', err); toastr.warning(String(err.message || err), 'Phone Sim: lorebook draft failed'); return [];
     }
+}
+/** v4.56: a keyword entry always gets primary keys (title, or the character), and secondary keys when they are on (who knows it, who it is about). */
+function fillLoreKeys(e, { charId = null, knowers = [], d = {} } = {}) {
+    if (!e || e.constant) return e;
+    const title = stripLoreStamp(String(e.comment || '').replace(/^\[PhoneSim\]\s*/, '')).trim();
+    if (!Array.isArray(e.key) || !e.key.length) e.key = [...new Set([...(charId ? memNames(charId, { includeNicks: false }) : []), title].filter(Boolean))].slice(0, 12);
+    if (d.secondary && (!Array.isArray(e.keysecondary) || !e.keysecondary.length)) {
+        const ppl = (knowers || []).filter(id => id && id !== 'public' && id !== charId && mem() && mem().cast[id]).flatMap(id => memNames(id, { includeNicks: false }));
+        const sec = [...new Set([...ppl, ...(charId ? [] : title.split(/[^\w'-]+/).filter(w => w.length > 3))])].slice(0, 12);
+        if (sec.length) { e.keysecondary = sec; e.selective = true; }
+    }
+    return e;
 }
 let WI = null;
 async function wiModule() { if (!WI) { try { WI = await import('/scripts/world-info.js'); } catch (e) { WI = {}; } } return WI; }
@@ -4583,7 +4618,10 @@ export async function writeLore(item, patch = null) {
             if (W.createWorldInfoEntry) entry = W.createWorldInfoEntry(book, data);
             else { const uid = Math.max(-1, ...Object.keys(data.entries || {}).map(Number).filter(Number.isFinite)) + 1; entry = { uid }; (data.entries = data.entries || {})[uid] = entry; }
         }
+        try { const src = typeof snap.source === 'string' && S().lore.sources[snap.source] ? snap.source : null; fillLoreKeys(snap.entry, { charId: snap.charId || null, knowers: snap.knowers || [], d: src ? loreCfg(src, snap.charId) : { secondary: true } }); } catch (e) { /* keep the entry as drafted */ }
+        const prevComment = typeof entry.comment === 'string' ? entry.comment : '';
         Object.assign(entry, snap.entry, { uid: entry.uid });
+        entry.comment = stampLoreTitle(entry.comment || '', prevComment);
         await c.saveWorldInfo(book, data, true);
         if (epoch !== state.chatEpoch || mem() !== m) return null;
         const chatId = snap.chatId !== undefined ? snap.chatId : curChatId;
@@ -6690,12 +6728,12 @@ export async function conflictAction(id, act, opts = {}) {
             const W0 = await wiModule(); if (!alive()) return false;
             const data = await c.loadWorldInfo(book); if (!alive()) return false;
             if (!data) throw new Error('Could not open the chat lorebook');
-            let e = Object.values(data.entries || {}).find(x => x && x.comment === `Phone Sim canon: ${it.fact}`);
+            let e = Object.values(data.entries || {}).find(x => x && stripLoreStamp(x.comment) === `Phone Sim canon: ${it.fact}`);
             const wasNew = !e;
             const prevEntry = e ? AM.cloneSanitized(e) : null;
             if (!e) { if (W0.createWorldInfoEntry) e = W0.createWorldInfoEntry(book, data); else { const uid = Math.max(-1, ...Object.keys(data.entries || {}).map(Number).filter(Number.isFinite)) + 1; e = { uid }; (data.entries = data.entries || {})[uid] = e; } }
             const content = `[Current fact${it.day ? ` (since Day ${it.day})` : ''}; older notes that say otherwise are out of date: ${it.fix}]`;
-            Object.assign(e, { comment: `Phone Sim canon: ${it.fact}`, content, constant: true, key: [], keysecondary: [], selective: false, disable: false, order: 900, position: 1, depth: 4 });
+            Object.assign(e, { comment: stampLoreTitle(`Phone Sim canon: ${it.fact}`, prevEntry ? prevEntry.comment : ''), content, constant: true, key: [], keysecondary: [], selective: false, disable: false, order: 900, position: 1, depth: 4 });
             await c.saveWorldInfo(book, data, true);
             if (!alive()) return false;
             const wEntry = it.wid ? (W.watchState(m).log || []).find(x => x.id === it.wid) : null;

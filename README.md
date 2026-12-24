@@ -114,6 +114,7 @@ Each character's **Identity & Voice** tab includes eight editable narrative fiel
 * **NPCs and scene privacy.** Scenes are rated public, semi-public, or private so nearby NPCs only surface where they fit.
 * **Continuity Watcher and Canon.** Periodically track story changes with a review queue and undo. Rank canon sources (story, Phone Sim, DES, lorebooks, card) to catch and resolve conflicting facts.
 * **Character Memories.** Optionally write short, biased, first-hand lorebook memories for characters who were physically in the scene.
+* **Dated, keyed lorebook entries.** Every lorebook entry Phone Sim writes ends its title with the story date and time it was created ("… as of Nov 18, 2026 10:00 (Day 1)"); updates keep the original date. Keyword entries always get primary keys, and secondary keys (who knows it, who or what it is about) are on by default.
 
 ### Plot arcs, automations, and off-screen life
 

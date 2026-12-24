@@ -60,7 +60,7 @@ const parseTri = v => {
 };
 
 export function defaultLoreSettings() {
-    const d = () => ({ on: false, book: '', autoApprove: false, strategy: 'auto', position: 'auto', depth: '', order: '', recursion: 'auto', sticky: '', cooldown: '', delay: '', probability: '', scanDepth: '', wholeWords: 'auto', caseSensitive: 'auto', secondary: false, logic: 'auto' });
+    const d = () => ({ on: false, book: '', autoApprove: false, strategy: 'auto', position: 'auto', depth: '', order: '', recursion: 'auto', sticky: '', cooldown: '', delay: '', probability: '', scanDepth: '', wholeWords: 'auto', caseSensitive: 'auto', secondary: true, logic: 'auto' });
     return { gate: true, sources: { world: d(), events: d(), quests: d(), characters: d() } };
 }
 /** Merge defaults: character override -> source settings. Blank / 'auto' means "AI decides". */
