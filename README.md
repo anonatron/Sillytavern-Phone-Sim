@@ -82,6 +82,7 @@ Build story-specific apps styled to your world's lore and motif, either from a p
 * **Visibility rules and triggers.** Hold event photos until a trigger fires (event, story words, location, time, weather, or story day), set never-show lists, and check who can see each photo.
 * **Pictures for missing photo tags.** When a `[SOCIAL:id]` or `[EMOJI:id]` tag has no matching picture, Phone Sim can write a prompt, generate the picture and show it in place of the tag (off by default; set a per-message limit). This covers chats, feeds and app content (notes, news, social posts and other app text). Tap a photo tag in a chat and choose **Generate this picture**, or tap the 📷 chip shown where an app's picture is missing, to make one on demand. Custom apps' own code is not scanned.
 * **Emoji cues in apps.** Cues like `[OK]` or `[happy]` turn into the phone theme's emoji in app text too (notes, mail, posts, news), not only in chat bubbles.
+* **Timestamps stay on the bubble.** A time written at the start of a text ("Alex: 11:35 seen.", or a new line starting "11:36 …") becomes that bubble's timestamp instead of showing inside the message.
 * **Photo-bank callbacks.** Characters can reuse eligible photos from their own or shared Photo bank as casual callbacks in chats and social posts.
 * **Storage Health.** Inspect sizes and duplicates, migrate older layouts safely, export or import with ZIP support, and clean up orphaned folders. Phone Sim only moves or deletes files inside its own folders.
 
