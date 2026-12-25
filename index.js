@@ -1083,20 +1083,11 @@ export function tagToScript(b, prevTime) {
     let [h, mi] = String(a.time || prevTime || '20:00').split(':').map(n => parseInt(n, 10) || 0);
     const tick = () => { mi += 1 + (Math.random() < .3 ? 1 : 0); if (mi >= 60) { mi -= 60; h = (h + 1) % 24; } return String(h).padStart(2, '0') + ':' + String(mi).padStart(2, '0'); };
     const lines = [`[[PHONE:${pov.toUpperCase()}${tags.length ? ':' + tags.join(':') : ''}]]`];
-    let lastId = '';
     for (const raw of String(b.body).split(/\r?\n/)) {
         const l = raw.trim(); if (!l || /^>/.test(l)) continue;
-        if (/^\[/.test(l)) { const dm = /^\[([^\[\]]+)\]\s*\d{1,2}:\d{2}\*\*/.exec(l); if (dm) lastId = dm[1].trim(); lines.push(l); continue; }
-        // v4.57: a time written at the start of the text ("Name: 11:35 seen." or a bare "11:36 next text") is the bubble's timestamp, not part of the text
-        const lt = /^\(?(\d{1,2}:\d{2})\)?\s*[-–—|]?\s+(\S[\s\S]*)$/.exec(l);
-        if (lt && lastId) { [h, mi] = lt[1].split(':').map(Number); lines.push(`[${lastId}] ${lt[1]}** ${lt[2]}`); continue; }
+        if (/^\[/.test(l)) { lines.push(l); continue; }
         const m = l.match(/^\**([^:*\d][^:*]{0,39}?)\**\s*(?:\((\d{1,2}:\d{2})\))?\s*:\s*(.+)$/);
-        if (m) {
-            let tm = m[2] || ''; let body = m[3];
-            const it = /^\(?(\d{1,2}:\d{2})\)?\s*[-–—|]?\s+(\S[\s\S]*)$/.exec(body); if (it) { tm = it[1]; body = it[2]; }
-            if (tm) { [h, mi] = tm.split(':').map(Number); }
-            lastId = e.getChar(m[1]).id; lines.push(`[${lastId}] ${tm || tick()}** ${body}`);
-        }
+        if (m) { if (m[2]) { [h, mi] = m[2].split(':').map(Number); } lines.push(`[${e.getChar(m[1]).id}] ${m[2] || tick()}** ${m[3]}`); }
         else if (lines.length > 1) lines[lines.length - 1] += ' ' + l;
     }
     return lines.join('\n');
@@ -2283,7 +2274,7 @@ export function updateInjection(opt = {}) {
     const m = mem();
     const r = scene(); const presentIds = r.present || r.top || [];
     // Static tier (deep, cache-friendly): direction, style, secret-name rules
-    if (s.narrator.inject) add('static', 'direction', s.narrator.direction || P.DEFAULT_NARRATOR_DIRECTION);
+    if (s.narrator.inject) { const dir = s.narrator.direction || P.DEFAULT_NARRATOR_DIRECTION; add('static', 'direction', dir.includes('Name (11:35):') ? dir : dir + '\n' + P.PHONE_TIME_RULE); }
     const lockedTxt = narratorLocks(m, view, presentIds);
     if (s.style.inject) add('static', 'style', styleBlock(view, lockedTxt));
     else if (lockedTxt) add('static', 'locks', '[Locked plot lines (keep them open; do not resolve or reveal them): ' + lockedTxt + ']');

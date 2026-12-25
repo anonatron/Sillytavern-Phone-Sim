@@ -1,18 +1,19 @@
 // All prompt text in one place. {{placeholders}} are filled by fillTemplate().
 
 /** Short direction injected into the MAIN narrative prompt (kept tiny on purpose). */
+export const PHONE_TIME_RULE = `[Phone tag format: one line per text as "Name (11:35): text". The time goes only in the brackets after the name; never put a time inside the text itself.]`;
 export const DEFAULT_NARRATOR_DIRECTION = `[Phone scenes: everyone in this story carries a smartphone. When characters who are apart need to talk, someone hides a conversation from people in the room, or a phone event (text, call, alert, post, news) would raise the stakes, write it as a phone tag inside your reply instead of describing the screen:
 <phone pov="WHOSE PHONE WE SEE" mood="optional: LOCK RAIN TEARS BROKEN HACK LOWBATT DEAD NOSIGNAL">
-Name: what they text
-Name: the reply
+Name (11:35): what they text
+Name (11:36): the reply
 > optional direction for the phone screen (missed call, voicemail, unsent text, a meme, a breaking-news alert, a hacker cutting in…)
 </phone>
-Texts are secret: only people in that chat know what was said. Keep 2-8 lines, in-character spelling and emoji. Phone moments must matter to the plot; the narration continues around them.]`;
+Texts are secret: only people in that chat know what was said. Keep 2-8 lines, in-character spelling and emoji. The time goes only in the brackets after the name ("Name (11:35): text"), one line per text; never write a time inside the text itself. Phone moments must matter to the plot; the narration continues around them.]`;
 
 /** Reference for the phone script format (the v3 phone language). Shown to the PHONE AI only. */
 export const PHONE_DSL = `PHONE SCRIPT FORMAT (one script per phone screen):
 [[PHONE:POVID:TAGS]]            header. POVID = id of whose phone it is. TAGS optional, ":"-separated: LOCK RAIN SNOW TEARS BROKEN HACK GLITCH EMO FIGHT LOWBATT DEAD NOSIGNAL, GROUP=Chat Name (forces a group chat), LOC=Place, DAY=12, SHOW=all
-[senderid] HH:MM** message      one line per text. senderid = character id (lowercase). Times rise realistically.
+[senderid] HH:MM** message      one line per text. senderid = character id (lowercase). Times rise realistically. The time goes ONLY before "**": the message itself never starts with or contains its own timestamp, and every text (even a quick follow-up) gets its own [senderid] HH:MM** line.
 INSIDE A MESSAGE:
   emoji tag [happy] [sad] [angry] [love] [joke] [teasing] [tired] [panic] [awk] [aware] [embarrassed] [comfort] [hug] [dead] … (turns into a random kaomoji/emoji from that mood bank)
   meme as the whole message: [MEME-id] "top text" "bottom text"

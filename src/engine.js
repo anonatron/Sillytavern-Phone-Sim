@@ -600,13 +600,6 @@ export function createEngine(story, opts = {}) {
         const d = m[3] != null ? parseInt(m[3], 10) : null;
         return { time: pad2(h) + ':' + pad2(mi), hour: h, delayMs: d != null && d >= 0 ? d * 1000 : null, rest: (m[4] || '').trim() };
     }
-    /** v4.57: "11:35 seen." / "(11:35) seen." -> a time the writer put at the start of the text; it belongs on the bubble, not in it. */
-    function innerTime(text) {
-        const m = String(text || '').trim().match(/^\(?(\d{1,2}):(\d{2})\)?\s*[-–—|]?\s+(\S[\s\S]*)$/);
-        if (!m || +m[1] > 23 || +m[2] > 59) return null;
-        const h = parseInt(m[1], 10), mi = parseInt(m[2], 10);
-        return { time: pad2(h) + ':' + pad2(mi), hour: h, delayMs: null, rest: m[3].trim() };
-    }
     function parseHeader(headerRaw) {
         let h = String(headerRaw || '');
         if (h.indexOf(':') === -1 && h.indexOf('-') !== -1) h = h.split('-').map(s => s.trim()).filter(Boolean).join(':');
@@ -712,20 +705,13 @@ export function createEngine(story, opts = {}) {
             const soc0 = detectSocial(line); if (soc0) { pushMsg({ cfg: lastSpeaker, time: null, kind: 'social', social: soc0 }); continue; }
             const cb0 = parseCallbackToken(line, { allowQuotePrefix: false }); if (cb0) { pushMsg({ cfg: lastSpeaker, time: null, kind: 'callback', callback: cb0, src: line, text: line }); continue; }
 
-            let m = line.match(/^\[([^\]]+)\]\s*([\s\S]*)$/); let useLast = false;
-            if (!m) {
-                const last = messages[messages.length - 1];
-                // a new line that starts with a time is the same person's next text, with that time on its bubble
-                if (innerTime(line) && last && last.kind === 'text' && lastSpeaker) { m = [line, '', line]; useLast = true; }
-                else { if (last && last.kind === 'text') { last.text += '\n' + line; last._cont = true; } continue; }
-            }
-            const speakerRaw = useLast ? '' : m[1].trim(), body = m[2].trim(); let tp = parseTimePrefix(body);
-            if (tp) { const it = innerTime(tp.rest); if (it) tp = Object.assign({}, tp, { time: it.time, hour: it.hour, rest: it.rest }); }
-            else if (useLast || getCharKnown(speakerRaw)) tp = innerTime(body);
-            if (!useLast && speakerRaw.toUpperCase() === 'TXTT') { newBlock(lastSpeaker, tp && tp.delayMs); continue; }
-            if (!useLast && !tp && !getCharKnown(speakerRaw)) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') { last.text += '\n' + line; last._cont = true; } continue; }
+            const m = line.match(/^\[([^\]]+)\]\s*([\s\S]*)$/);
+            if (!m) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') { last.text += '\n' + line; last._cont = true; } continue; }
+            const speakerRaw = m[1].trim(), body = m[2].trim(); const tp = parseTimePrefix(body);
+            if (speakerRaw.toUpperCase() === 'TXTT') { newBlock(lastSpeaker, tp && tp.delayMs); continue; }
+            if (!tp && !getCharKnown(speakerRaw)) { const last = messages[messages.length - 1]; if (last && last.kind === 'text') { last.text += '\n' + line; last._cont = true; } continue; }
 
-            const speaker = useLast ? lastSpeaker : getChar(speakerRaw); lastSpeaker = speaker; if (!SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id);
+            const speaker = getChar(speakerRaw); lastSpeaker = speaker; if (!SYSTEM_IDS.has(speaker.id)) senders.push(speaker.id);
             const time = tp ? tp.time : null; let text = tp ? tp.rest : body;
             if (/^\[TXTT\]$/i.test(text)) { newBlock(speaker, tp && tp.delayMs); continue; }
             const ev = detectEvent(text); if (ev) { handleEvent(ev, speaker, time); continue; }
