@@ -3699,15 +3699,18 @@ function memoryStamp() {
     }
     return `${d} ${String(h).padStart(2, '0')}:${mm}`;
 }
+/** The name a character is called in prose (their display name; secret names never). */
+function c0Name(id) { const n = memNames(id, { includeNicks: false }); const c = mem() && mem().cast[id]; return (c && c.name && n.includes(String(c.name).trim()) ? String(c.name).trim() : n[0]) || ''; }
 function memoryEntry(x, stamp) {
     const m = mem(); const who = x.who; const whoName = nameOf(who); const about = (x.about || []).filter(id => m.cast[id] && id !== who);
-    const ck = (m.clock || {}); const sd = storyDate();
-    const dateKeys = [sd ? `${MON3[+sd.slice(5, 7) - 1]} ${+sd.slice(8, 10)}` : '', ck.day ? `Day ${ck.day}` : ''];
-    const secondary = [...about.flatMap(id => memNames(id, { includeNicks: false })), ...(x.topics || []).map(String), ...dateKeys].map(t => String(t).trim()).filter(Boolean);
+    // Chey's rule: ONE primary keyword (the character the memory belongs to); secondary = natural prose triggers, never the primary
+    const primary = String(c0Name(who) || whoName || who).trim();
+    const pl = primary.toLowerCase(); const own = new Set([pl, ...memNames(who).map(t => t.toLowerCase())]);
+    const secondary = [...(x.triggers || x.topics || []).map(String), ...about.map(id => c0Name(id))].map(t => String(t || '').trim()).filter(t => t && !own.has(t.toLowerCase()));
     const body = String(x.content || '').trim();
     const content = `[Private memory of ${whoName} only — nobody else knows this unless told, and it reflects ${whoName}'s own perspective: ${body}]`;
     return {
-        key: memNames(who, { includeNicks: false }), keysecondary: [...new Set(secondary)].slice(0, 20), comment: stampLoreTitle(`${whoName} remembers ${String(x.summary || 'that moment').trim()}`.slice(0, 100)), content,
+        key: [primary], keysecondary: [...new Map(secondary.map(t => [t.toLowerCase(), t])).values()].slice(0, 12), comment: stampLoreTitle(`${whoName} remembers ${String(x.summary || 'that moment').trim()}`.slice(0, 100)), content,
         constant: false, vectorized: false, selective: true, selectiveLogic: 0, addMemo: true, order: 100, position: 0, depth: 4, disable: false, ignoreBudget: false,
         excludeRecursion: true, preventRecursion: true, matchWholeWords: true, delayUntilRecursion: false, probability: 100, useProbability: true, sticky: 0, cooldown: 0, delay: 0,
     };
@@ -4676,7 +4679,7 @@ export async function writeLore(item, patch = null) {
             if (W.createWorldInfoEntry) entry = W.createWorldInfoEntry(book, data);
             else { const uid = Math.max(-1, ...Object.keys(data.entries || {}).map(Number).filter(Number.isFinite)) + 1; entry = { uid }; (data.entries = data.entries || {})[uid] = entry; }
         }
-        try { const src = typeof snap.source === 'string' && S().lore.sources[snap.source] ? snap.source : null; fillLoreKeys(snap.entry, { charId: snap.charId || null, knowers: snap.knowers || [], d: src ? loreCfg(src, snap.charId) : { secondary: true } }); } catch (e) { /* keep the entry as drafted */ }
+        if (snap.source !== 'memories') try { const src = typeof snap.source === 'string' && S().lore.sources[snap.source] ? snap.source : null; fillLoreKeys(snap.entry, { charId: snap.charId || null, knowers: snap.knowers || [], d: src ? loreCfg(src, snap.charId) : { secondary: true } }); } catch (e) { /* keep the entry as drafted */ }
         const prevComment = typeof entry.comment === 'string' ? entry.comment : '';
         Object.assign(entry, snap.entry, { uid: entry.uid });
         entry.comment = stampLoreTitle(entry.comment || '', prevComment);

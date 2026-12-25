@@ -612,5 +612,6 @@ RULES
 - Never bleed in anything they did not perceive: no facts from other characters' points of view, no narration they could not see, no hidden guidance.
 - Each memory: 1-3 sentences, starting with the character's name and "remembers" (e.g. "Sam remembers ..."), written close to their own voice and perspective.
 - "summary": 2-3 words naming the memory (e.g. "the rooftop argument").
-- "about": the ids of the other characters it is about (may be empty for a theme). "topics": 1-4 short words or phrases (places, objects, themes) that would naturally bring this memory back later.
-Return ONLY JSON: {"memories":[{"who":"character id","about":["id"],"topics":["..."],"summary":"2-3 words","content":"..."}]}. If nobody listed would remember anything new, return {"memories":[]}.`;
+- "about": the ids of the other characters it is about (may be empty for a theme).
+- "triggers": 3-6 natural phrases that would really appear in story prose when this memory becomes relevant again: the name or nickname of who it is about, the place, an object, the action or topic in everyday wording ("the rooftop", "her old jacket", "talking about the transfer"). Never the remembering character's own name.
+Return ONLY JSON: {"memories":[{"who":"character id","about":["id"],"triggers":["..."],"summary":"2-3 words","content":"..."}]}. If nobody listed would remember anything new, return {"memories":[]}.`;
