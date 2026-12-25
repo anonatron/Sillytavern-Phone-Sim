@@ -24,6 +24,7 @@ export function defaultImageSettings() {
         folder: 'PhoneSim',
         autoMissing: false,         // v4.52: make a picture for any [SOCIAL:id] / [EMOJI:id] tag that has none
         autoMissingMax: 2,          // most missing pictures made per message
+        adultNameTag: true,         // v4.59: "1girl"/"1boy" is followed by "adult <name>" in picture prompts
         queue: false,               // add "a photo was generated" to the Story Queue (off: the photo's text already is)
     };
 }

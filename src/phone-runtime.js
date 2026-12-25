@@ -244,6 +244,10 @@ export function iframeMain() {
       if (ds.fb) { const next = safeImg(ds.fb); ds.fb = ''; if (next) { t.src = next; return; } }
       const b = t.closest && t.closest('.qt-bubble, .qt-mini');
       if (b && b.classList) b.classList.add('qt-photo-missing');
+      // v4.59: say plainly that the picture doesn't exist yet, and offer to make it (instead of an empty grey box)
+      const fig = t.closest && t.closest('.qt-social-card');
+      const pid = fig && fig.dataset ? (fig.dataset.photoId || '') : '';
+      if (fig && pid && /^[\w-]{1,80}$/.test(pid) && !fig.querySelector('.qt-tagpic-miss')) { const btn = mk('button', 'qt-tagpic-miss', '📷 No picture yet · tap to make it'); btn.type = 'button'; btn.dataset.tagpic = '[SOCIAL:' + pid + ']'; fig.appendChild(btn); }
       if (typeof t.remove === 'function') t.remove();
       return;
     }
