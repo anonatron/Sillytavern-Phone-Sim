@@ -698,7 +698,7 @@ export function automationsSettingsHtml(s, api, { simple = false, openMap = null
     const limPaths = ['automations.combinedMax', 'events.perTurn', 'events.perDay', 'events.tokens', 'events.mode', 'events.chance', 'events.chanceStep', 'outreach.perTurn', 'outreach.tokens', 'outreach.mode', 'outreach.contactsCount', 'outreach.fillMessages', 'rules.perTurn', 'rules.tokens', 'rules.mode'];
     const feedKeys = [['news', '📰 News'], ['forum', '🗨️ Forum'], ['social', '📸 Social'], ['calendar', '🗓️ Calendar'], ['jobs', '💼 Jobs']];
     const feedPaths = feedKeys.flatMap(([k]) => ['mode', 'every', 'tokens', 'focus'].map(f => `feeds.schedule.${k}.${f}`));
-    const offPaths = ['offscreenLife.enabled', 'offscreenLife.every', 'offscreenLife.maxPeople', 'offscreenLife.minAbsent', 'offscreenLife.tokens', 'offscreenLife.networks', 'offscreenLife.images', 'npcs.offscreen', 'npcs.offscreenMax'];
+    const offPaths = ['offscreenLife.enabled', 'offscreenLife.every', 'offscreenLife.maxPeople', 'offscreenLife.minAbsent', 'offscreenLife.tokens', 'offscreenLife.networks', 'offscreenLife.images', 'offscreenLife.photoPosts', 'npcs.offscreen', 'npcs.offscreenMax'];
     const sched = (s.feeds && s.feeds.schedule) || {};
     const runDis = hasChat ? '' : ' disabled title="Open a chat first"';
     return `<div data-settings-pane="automations" style="margin-bottom:8px">
@@ -735,11 +735,12 @@ export function automationsSettingsHtml(s, api, { simple = false, openMap = null
           ${chk(`<input type="checkbox" data-s="offscreenLife.enabled" ${ol.enabled ? 'checked' : ''}>`, 'Enable live off-screen phone activity', rst('offscreenLife.enabled'))}
           <div class="phx-grid2">
             ${fld(pfx, 'offscreenLife.every', 'Every N messages', `<input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.every" value="${esc(ol.every ?? 6)}">`, rst('offscreenLife.every'))}
-            ${fld(pfx, 'offscreenLife.maxPeople', 'People per run', `<input class="text_pole" type="number" min="1" max="6" data-s="offscreenLife.maxPeople" value="${esc(ol.maxPeople ?? 2)}">`, rst('offscreenLife.maxPeople'))}
+            ${fld(pfx, 'offscreenLife.maxPeople', 'People per run', `<input class="text_pole" type="number" min="1" max="6" data-s="offscreenLife.maxPeople" value="${esc(ol.maxPeople ?? 4)}">`, rst('offscreenLife.maxPeople'))}
             ${fld(pfx, 'offscreenLife.minAbsent', 'Away at least (messages)', `<input class="text_pole" type="number" min="1" max="200" data-s="offscreenLife.minAbsent" value="${esc(ol.minAbsent ?? 4)}">`, rst('offscreenLife.minAbsent'))}
             ${fld(pfx, 'offscreenLife.tokens', 'Max tokens', `<input class="text_pole" type="number" min="300" max="20000" step="100" data-s="offscreenLife.tokens" value="${esc(ol.tokens ?? 1500)}">`, rst('offscreenLife.tokens'))}
             <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.networks" ${ol.networks ? 'checked' : ''}> Their networks join in</label>
-            <label class="checkbox_label"><input type="checkbox" data-s="offscreenLife.images" ${ol.images ? 'checked' : ''}> Allow a picture</label>
+            <label class="checkbox_label" title="Each photo post is made on its own after the run: post and picture prompt, then the picture, then it goes up with the post."><input type="checkbox" data-s="offscreenLife.images" ${ol.images ? 'checked' : ''}> Photo posts</label>
+            ${fld(pfx, 'offscreenLife.photoPosts', 'Photo posts per run', `<input class="text_pole" type="number" min="0" max="4" data-s="offscreenLife.photoPosts" value="${esc(ol.photoPosts ?? 1)}">`, rst('offscreenLife.photoPosts'))}
           </div>
           <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="offrun" data-est-title="offscreen-life"${runDis || ` title="${esc(estTitle(api, 'offscreen-life'))}"`}>▶ Run live off-screen phones now</button>${estBadge(api, 'offscreen-life', { liveKey: 'offscreen-life' })}<small data-offwho class="phx-dim"></small></div>
         </div>

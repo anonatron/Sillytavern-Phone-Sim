@@ -156,7 +156,7 @@ const DEFAULTS = {
     automations: { combine: true, combinedMax: 2400, afterReply: false },
     // v4.37 off-screen life: every N messages, a few people who are away from the scene live their own lives on their phones (no knowledge of the scene)
     memories: { enabled: false, every: 6, approve: false, maxMessages: 16, timeFormat: '24', perChar: false },
-    offscreenLife: { enabled: false, every: 6, maxPeople: 2, minAbsent: 4, tokens: 1500, images: false, networks: true }, // v4.34 one call for everything due on the same message (0 = no cap)
+    offscreenLife: { enabled: false, every: 6, maxPeople: 4, minAbsent: 4, tokens: 1500, images: false, photoPosts: 1, networks: true }, // v4.34 one call for everything due on the same message (0 = no cap)
     budget: { perMessage: 0, maxCallsPerTurn: 0, retryInBudget: true, overflow: 'defer', horizon: 12, dayTurns: 10 }, // v4.33/v4.41 Cost Center: 0 = no ceiling
     weather: { enabled: true, every: 1, units: 'C', climate: 'auto', hemisphere: 'north', multiDayStorms: false, autoWeatherAlerts: false, inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
     names: { tellReal: false, leakToast: true }, // v4.30 secret names: default off so real names stay out of prompts (existing saves keep their value)
@@ -636,6 +636,8 @@ export function S() {
         }
         if (s.narrator && !isPlain(s.narrator.povHandoff)) { s.narrator.povHandoff = NH.defaultPovHandoff(); changed = true; }
         if (OB.migrateOnboardingSettings(s)) changed = true;
+        // v4.58: off-screen life is a community run: a few more people by default
+        if ((s.offLifeV || 0) < 1 && isPlain(s.offscreenLife)) { if (Number(s.offscreenLife.maxPeople) === 2) s.offscreenLife.maxPeople = 4; s.offLifeV = 1; changed = true; }
         // v4.56: secondary keywords on for every kind of lore entry
         if ((s.loreKeysV || 0) < 1 && s.lore && isPlain(s.lore.sources)) { for (const src of Object.values(s.lore.sources)) if (isPlain(src)) src.secondary = true; s.loreKeysV = 1; changed = true; }
         if (changed && typeof ctx().saveSettingsDebounced === 'function') saveSettings();
@@ -3793,16 +3795,16 @@ export async function runOffscreenLife({ force = false, ids = null, manual = fal
     m.offLifeLast = m.offLifeLast ?? m.turn ?? 0;
     if (!force && (m.turn || 0) - m.offLifeLast < Math.max(1, Number(o.every) || 6)) return false;
     if (!force && !manual && hasDeferred('offscreen-life:all')) return false;
-    const pick = (ids || offscreenCandidates().map(x => x.id)).filter(id => m.cast[id]).slice(0, Math.max(1, Number(o.maxPeople) || 2)); if (!pick.length) return false;
+    const pick = (ids || communityPick(Math.max(1, Number(o.maxPeople) || 2))).filter(id => m.cast[id]); if (!pick.length) return false;
     const turn = m.turn || 0;
     const e = E();
     const circles = pick.map(id => { const c = m.cast[id]; const nets = Object.keys(c.networks || {}).map(n => ((m.networks || []).find(x => x.id === n) || {}).name || n); const grps = (e.GROUPS || []).filter(g => (g.real || [...(g.set || [])]).includes(id)).map(g => g.name); return `${nameOf(id)} (${id}): networks ${nets.join(', ') || 'none'}; group chats ${grps.join(', ') || 'none'}`; }).join('\n');
     const ev = { id: 'offlife:' + pick.join('+'), routine: true, isolated: true, offscreenLife: true, knowIds: pick, name: `Off-screen: ${pick.map(nameOf).join(', ')}`, type: 'social', mode: 'surprise', reach: 'private',
         targets: o.networks !== false ? [...pick, ...pick.flatMap(id => Object.keys(m.cast[id].networks || {}).map(n => 'net:' + n))] : pick,
-        outputs: ['dm', 'group', 'social'], tokens: Number(o.tokens) || 1500, state: {}, conditions: {}, timing: {},
-        media: o.images ? { generate: true, where: 'ai', prompt: '' } : undefined,
-        prompt: `OFF-SCREEN LIFE. These people are away from the main story right now, living their own lives:\n${circles}\nFor each person: what they are doing today because of THEIR OWN motivations, situation and priorities (their profile, inner world and secret agenda), and how it shows on phones: texts with people in their own circles, their group chats (members reply in their own voices), and at most one social post. Their networks may be active too. They know only what is listed for them under WHAT THEY KNOW and public news: they never mention, react to or hint at the main characters' current scene, places they are not at, or anything they could not know. Small, natural steps that develop their own threads; no big reveals and no resolving plot lines. Main characters who are not listed above may RECEIVE messages, but they do not reply in this content.\nAlso add to your JSON: "offscreen": [ { "id": "person id", "did": "one or two plain sentences of what they did (for continuity)" } ].` };
-    try { const ok = await fireEvent(ev, { prompt: ev.prompt, quiet: !manual, noBatch: true, manual, deferredCount, onDone: () => { m.offLifeLast = turn; }, deferItem: { type: 'offscreen-life', kind: 'offscreen-life', dedupeKey: 'offscreen-life:all', label: ev.name, payload: { ids: pick } } }); return ok ? pick.length : 0; } catch (e) { console.warn('[Phone Sim] off-screen life', e); return 0; }
+        outputs: ['group', 'social', 'app', 'dm'], apps: ['mail', 'work'], tokens: Number(o.tokens) || 1500, state: {}, conditions: {}, timing: {},
+        media: { generate: false, where: 'ai', prompt: '' }, noMediaGenerate: true,
+        prompt: `OFF-SCREEN LIFE. These people are away from the main story right now, living their own lives:\n${circles}\nShow what they are doing today because of THEIR OWN motivations, situation and priorities (their profile, inner world and secret agenda) as a small slice of a LIVING SOCIAL COMMUNITY across the phone's app spaces, not a batch of texts:\n- 4-8 items in all, spread over at least 3 different spaces: group chats (several members talking to each other), social posts with comments from other people, forum threads with replies ("public" app "forum"), a newsletter or announcement from an organisation (app "mail", kind "newsletter"), a work-portal notice or task (app "work").\n- Items answer and react to each other: people reply, comment, disagree, joke, pick up a thread someone else started. No one person writes more than 2 items, and nobody sends the same news to several people one by one.\n- At most ONE short private text exchange (2-4 lines) in the whole run.\n- No new photos in this content (photo posts are made separately). Their networks may be active too. They know only what is listed for them under WHAT THEY KNOW and public news: they never mention, react to or hint at the main characters' current scene, places they are not at, or anything they could not know. Small, natural steps that develop their own threads; no big reveals and no resolving plot lines. Main characters who are not listed above may RECEIVE messages, but they do not reply in this content.\nAlso add to your JSON: "offscreen": [ { "id": "person id", "did": "one or two plain sentences of what they did (for continuity)" } ].` };
+    try { const ok = await fireEvent(ev, { prompt: ev.prompt, quiet: !manual, noBatch: true, manual, deferredCount, onDone: () => { m.offLifeLast = turn; }, deferItem: { type: 'offscreen-life', kind: 'offscreen-life', dedupeKey: 'offscreen-life:all', label: ev.name, payload: { ids: pick } } }); if (ok) await communityPhotoPosts(pick); return ok ? pick.length : 0; } catch (e) { console.warn('[Phone Sim] off-screen life', e); return 0; }
 }
 function notifyArcStep(q, res) {
     if (!res) return false;
@@ -3841,6 +3843,30 @@ function runQuestTriggers() {
         if (notifyArcStep(q, res)) dirty = true;
     }
     if (dirty) { state.memory.save(); updateInjection(); }
+}
+/** v4.58: who takes part in a community run: a mix of off-screen main characters and NPCs/entities with presence on, never all from one pool. */
+function communityPick(n) {
+    const m = mem(); if (!m) return [];
+    const r = scene(); const present = new Set(r.present || r.top || []); const pov = activePovNow();
+    const mains = offscreenCandidates().map(x => x.id);
+    const npcs = Object.values(m.cast).filter(c => c && !c.pending && ['npc', 'entity'].includes(c.kind) && c.outreach && c.outreach.enabled && !present.has(c.id) && c.id !== pov && c.hideFromMe !== true).map(c => c.id).sort(() => Math.random() - 0.5);
+    const out = []; let i = 0, j = 0;
+    while (out.length < n && (i < mains.length || j < npcs.length)) { if (i < mains.length) out.push(mains[i++]); if (out.length < n && j < npcs.length) out.push(npcs[j++]); }
+    return out;
+}
+/** v4.58: photo posts from a community run, one at a time: the post and its picture prompt, then the picture, then the post goes up with it. */
+async function communityPhotoPosts(ids) {
+    const s = S(); const o = s.offscreenLife || {}; const m = mem(); const im = s.images || {};
+    if (!m || !o.images || !im.enabled || im.backend === 'off') return 0;
+    const who = ids.filter(id => m.cast[id] && m.cast[id].kind !== 'entity' && m.cast[id].hasPhone !== false).sort(() => Math.random() - 0.5).slice(0, Math.max(0, Number(o.photoPosts ?? 1)));
+    let n = 0;
+    for (const id of who) {
+        const env = { turn: m.turn, day: (m.clock && m.clock.day) || 0 };
+        if (!underCaps(m.imageLog || [], im, env)) break;
+        try { if (await socialPost(id, 'social', 'a photo from their own day right now (their own life, away from the main story)', { background: true })) n++; } catch (e) { console.warn('[Phone Sim] community photo post', e); }
+        if (mem() !== m) break;
+    }
+    return n;
 }
 async function runEvents() {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !s.events.enabled || !(m.events || []).length) return;
@@ -6028,17 +6054,19 @@ export async function socialPost(pov, appId, text, opts = {}) {
     const bId = brn.ident;
     const snap = PAA.capturePop(ah, pov); const e = E(); const name = bId ? bId.handle : e.charById(pov).name;
     const pics = !!(s.images && s.images.enabled && s.images.backend !== 'off');
-    const t = toastr.info(pics ? 'Writing the post and taking the picture…' : 'Writing the post…', '📸 Phone Sim', { timeOut: 0 });
+    const bg = !!(isPlain(opts) && opts.background);
+    const t = bg ? null : toastr.info(pics ? 'Writing the post and taking the picture…' : 'Writing the post…', '📸 Phone Sim', { timeOut: 0 });
     let j = null;
     try {
         try {
-            const user = `CHARACTER:\n${bId ? `Anonymous alt/burner handle "${bId.handle}" (never reveal or hint at the real owner).` : charSheetFor(pov)}${bId ? '' : `\n\nWHAT THEY KNOW:\n${mindSheet(pov)}`}\n\nWORLD:\n${worldFor('social', { includeHidden: false })}\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages), null, { viewer: bId ? 'public' : [pov], kind: 'actions' })}\n\nPICTURES: ${pics ? 'on' : 'off (text post only, keep it short)'}\nTHE POST IS ABOUT: ${text}\n\nWrite the JSON now.`;
-            j = parseJsonLoose(await callPhoneAI({ system: P.SOCIAL_POST_SYSTEM, user }, s, { maxTokens: 900, label: `post by ${name}`, kind: 'actions', manual: true, noPhotos: true, isPublic: true, noPsyche: true, ids: bId ? [] : [pov], viewer: bId ? 'public' : undefined, pov: bId ? undefined : pov, voiceChannel: 'public', noVoiceGuidance: !!bId, redactLog: !!bId }));
+            const user = `CHARACTER:\n${bId ? `Anonymous alt/burner handle "${bId.handle}" (never reveal or hint at the real owner).` : charSheetFor(pov)}${bId ? '' : `\n\nWHAT THEY KNOW:\n${mindSheet(pov)}`}\n\nWORLD:\n${worldFor('social', { includeHidden: false })}${bg ? '\n\nThey are away from the main story: they know nothing of its current scene.' : `\n\nSTORY SO FAR (most recent last):\n${storyContext(Math.min(6, s.ai.contextMessages), null, { viewer: bId ? 'public' : [pov], kind: 'actions' })}`}\n\nPICTURES: ${pics ? 'on' : 'off (text post only, keep it short)'}\nTHE POST IS ABOUT: ${text}\n\nWrite the JSON now.`;
+            j = parseJsonLoose(await callPhoneAI({ system: P.SOCIAL_POST_SYSTEM, user }, s, { maxTokens: 900, label: `post by ${name}`, kind: 'actions', manual: !bg, noPhotos: true, isPublic: true, noPsyche: true, ids: bId ? [] : [pov], viewer: bId ? 'public' : undefined, pov: bId ? undefined : pov, voiceChannel: 'public', noVoiceGuidance: !!bId, redactLog: !!bId }));
         } catch (err) {
             if (isChatAbort(err) || epoch !== state.chatEpoch || mem() !== m) return null;
             toastr.warning(redactSecrets(String((err && err.message) || err), s), 'Phone Sim: post written as typed', { escapeHtml: true });
         }
         if (epoch !== state.chatEpoch || mem() !== m) return null;
+        if (bg && !(j && j.text)) return null; // a background post is never posted as the bare request
         if (!PEH.recheckBurner(eh, pov, 'social', bId)) { toastr.warning('Burner unavailable.', 'Phone Sim', { escapeHtml: true }); return null; }
         const cap = String((j && j.text) || text).trim();
         if (PAA.hasPublicPostSpoiler(ah, m, cap)) { toastr.warning('Post contains restricted content.', 'Phone Sim', { escapeHtml: true }); return null; }
@@ -6055,7 +6083,7 @@ export async function socialPost(pov, appId, text, opts = {}) {
         if (!bId) queueStory({ kind: 'post', by: pov, text: `${name} posted on social media: "${cap}"${item.img ? ' (with a photo)' : ''}.`, chars: [pov], knowers: ['public'] });
         state.memory.save(); rebuildEngine(); if (isPopoutOpen() && PAA.samePop(ah, snap)) state.pop.screen = k; refreshPopout();
         return item;
-    } finally { toastr.clear(t); }
+    } finally { if (t) toastr.clear(t); }
 }
 export async function runCustomAction(i, povOverride, requestOverride, opt = {}) {
     const epoch = state.chatEpoch; const m = mem(); const s = S(); const a = s.actions[i] || { label: 'Phone event', prompt: requestOverride || '' }; if (!m) return;
@@ -6877,7 +6905,9 @@ export async function sendOutreach(id, { env, prompt, onDone = null, manual = fa
     env = env || outreachEnv();
     const o = Object.assign(c.outreach, Object.assign(defaultOutreach(), c.outreach)); const kind = kindOf(c);
     const etype = kind === 'entity' && c.entity && ENTITY_TYPES.find(t => t[0] === c.entity.type);
-    const channels = (o.channels && o.channels.length ? o.channels : etype ? etype[2] : ['text']);
+    const allChannels = (o.channels && o.channels.length ? o.channels : etype ? etype[2] : ['text']);
+    // v4.58: one channel per outreach (a different one each time), so a person's presence is varied, not a bulk send
+    const channels = allChannels.length > 1 && !prompt ? [allChannels[Math.floor(Math.random() * allChannels.length)]] : allChannels;
     const publicOnly = channels.every(ch => PUBLIC_CHANNELS.has(ch));
     const r = scene(); const present = r.present || r.top || []; const ap = activePovNow();
     const rawTargets = outreachTargets(c, m.cast, { pov: ap || defaultPov(), scene: present });
@@ -6906,7 +6936,7 @@ export async function sendOutreach(id, { env, prompt, onDone = null, manual = fa
         isolated: isAppOwned || offScene, knowIds: isAppOwned ? [id] : (offScene ? [id, ...(linkedTo && sentEffHints !== 'none' && (s.web || {}).rawSecrets ? [linkedTo] : [])] : undefined),
         excludeKnowers: linkedTo && !targets.includes(linkedTo) ? [linkedTo] : undefined, presence: offScene,
         redactLog: !!(kind === 'mystery' && c.mystery && !c.mystery.revealed && c.mystery.hideFromMe),
-        prompt: `${P.fillTemplate(base, { from: c.name || id })}\nSENDER: ${id} (${kind}${kind === 'entity' ? ', writes as the organisation' : ''}). CHANNEL: ${chText}.${entText} ${targets.length ? `RECIPIENTS (one message per recipient's phone, or one group message): ${targets.join(', ')}.` : 'PUBLIC: no private recipients; it appears in the public feed.'}${offScene ? ' The sender is NOT in the current scene: they act from their own life, plans and motivations, and know only what is listed for them.' : ''} Keep it routine-sized: one beat, not a storyline.`,
+        prompt: `${P.fillTemplate(base, { from: c.name || id })}\nSENDER: ${id} (${kind}${kind === 'entity' ? ', writes as the organisation' : ''}). CHANNEL: ${chText}.${entText} ${targets.length ? `POSSIBLE RECIPIENTS: ${targets.join(', ')}. Reach ONE of them (two at most) or one group chat, whoever fits best right now; never send the same message to several people one by one.` : 'PUBLIC: no private recipients; it appears in the public feed.'}${offScene ? ' The sender is NOT in the current scene: they act from their own life, plans and motivations, and know only what is listed for them.' : ''} Keep it routine-sized: one beat, not a storyline.`,
     };
     let approvedPrompt = null;
     if (rawPrompt && prompt) { ev.prompt = prompt; approvedPrompt = prompt; }
