@@ -3702,16 +3702,36 @@ function memoryStamp() {
 }
 /** The name a character is called in prose (their display name; secret names never). */
 function c0Name(id) { const n = memNames(id, { includeNicks: false }); const c = mem() && mem().cast[id]; return (c && c.name && n.includes(String(c.name).trim()) ? String(c.name).trim() : n[0]) || ''; }
+/** Every name a character goes by in prose, plus the single words of multi-word names ("Sam Rivera" -> Sam, Rivera). */
+function proseNames(id) {
+    const out = new Set();
+    for (const n of memNames(id, { includeNicks: false })) { const t = String(n).trim(); if (!t) continue; out.add(t); t.split(/[\s.]+/).filter(w => w.length > 2 && /^[\p{L}][\p{L}'-]*$/u.test(w)).forEach(w => out.add(w)); }
+    return [...out].sort((x, y) => y.length - x.length);
+}
+const reEsc = t => String(t).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+/** ONE keyword that matches a character by any name they go by, as a SillyTavern regex key. */
+function nameKey(id) { const ns = proseNames(id); return ns.length > 1 ? `/\\b(?:${ns.map(reEsc).join('|')})\\b/i` : (ns[0] || c0Name(id)); }
+/** "[Day 2, 11:36]" from the story clock (the stamp the narrator reads in the entry itself). */
+function memoryStampTag() {
+    const m = mem(); const c = (m && m.clock) || {};
+    const t = /^(\d{1,2}):(\d{2})(?:\s*(am|pm)\b)?/i.exec(String(c.time || '').trim());
+    let hm = ''; if (t) { let h = Number(t[1]); const ap = t[3] ? t[3].toLowerCase() : ''; h = ap === 'am' ? h % 12 : ap === 'pm' ? (h % 12) + 12 : h % 24; hm = `${String(h).padStart(2, '0')}:${t[2]}`; }
+    const parts = [c.day ? `Day ${c.day}` : (storyDate() || ''), hm].filter(Boolean);
+    return parts.length ? `[${parts.join(', ')}] ` : '';
+}
 function memoryEntry(x, stamp) {
     const m = mem(); const who = x.who; const whoName = nameOf(who); const about = (x.about || []).filter(id => m.cast[id] && id !== who);
-    // ONE primary keyword (the character the memory belongs to); secondary = natural prose triggers, never the primary
-    const primary = String(c0Name(who) || whoName || who).trim();
-    const pl = primary.toLowerCase(); const own = new Set([pl, ...memNames(who).map(t => t.toLowerCase())]);
-    const secondary = [...(x.triggers || x.topics || []).map(String), ...about.map(id => c0Name(id))].map(t => String(t || '').trim()).filter(t => t && !own.has(t.toLowerCase()));
+    // One primary keyword: the character the memory belongs to, matched by any name they go by in prose.
+    // Secondary keywords: natural prose triggers (and whoever it is about), never one of the primary's names.
+    const primary = nameKey(who);
+    const own = proseNames(who).map(t => t.toLowerCase());
+    const isOwn = t => { const l = t.toLowerCase(); return own.some(n => l === n || new RegExp(`\\b${reEsc(n)}\\b`, 'i').test(t)); };
+    const trig = (x.triggers || x.topics || []).map(t => String(t || '').trim()).filter(t => t && !isOwn(t));
+    const secondary = [...new Map(trig.map(t => [t.toLowerCase(), t])).values()].slice(0, 10).concat(about.map(nameKey).filter(Boolean)).slice(0, 12);
     const body = String(x.content || '').trim();
-    const content = `[Private memory of ${whoName} only — nobody else knows this unless told, and it reflects ${whoName}'s own perspective: ${body}]`;
+    const content = `${memoryStampTag()}[Private memory of ${whoName} only — nobody else knows this unless told, and it reflects ${whoName}'s own perspective: ${body}]`;
     return {
-        key: [primary], keysecondary: [...new Map(secondary.map(t => [t.toLowerCase(), t])).values()].slice(0, 12), comment: stampLoreTitle(`${whoName} remembers ${String(x.summary || 'that moment').trim()}`.slice(0, 100)), content,
+        key: [primary], keysecondary: secondary, comment: stampLoreTitle(`${whoName} remembers ${String(x.summary || 'that moment').trim()}`.slice(0, 100)), content,
         constant: false, vectorized: false, selective: true, selectiveLogic: 0, addMemo: true, order: 100, position: 0, depth: 4, disable: false, ignoreBudget: false,
         excludeRecursion: true, preventRecursion: true, matchWholeWords: true, delayUntilRecursion: false, probability: 100, useProbability: true, sticky: 0, cooldown: 0, delay: 0,
     };
