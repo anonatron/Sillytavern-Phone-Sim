@@ -3703,7 +3703,7 @@ function memoryStamp() {
 function c0Name(id) { const n = memNames(id, { includeNicks: false }); const c = mem() && mem().cast[id]; return (c && c.name && n.includes(String(c.name).trim()) ? String(c.name).trim() : n[0]) || ''; }
 function memoryEntry(x, stamp) {
     const m = mem(); const who = x.who; const whoName = nameOf(who); const about = (x.about || []).filter(id => m.cast[id] && id !== who);
-    // Chey's rule: ONE primary keyword (the character the memory belongs to); secondary = natural prose triggers, never the primary
+    // ONE primary keyword (the character the memory belongs to); secondary = natural prose triggers, never the primary
     const primary = String(c0Name(who) || whoName || who).trim();
     const pl = primary.toLowerCase(); const own = new Set([pl, ...memNames(who).map(t => t.toLowerCase())]);
     const secondary = [...(x.triggers || x.topics || []).map(String), ...about.map(id => c0Name(id))].map(t => String(t || '').trim()).filter(t => t && !own.has(t.toLowerCase()));
