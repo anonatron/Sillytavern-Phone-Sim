@@ -10,6 +10,8 @@ import { advGroup, captureUiState, restoreUiState } from './ui-helpers.js';
 import { isHiddenMystery, hiddenMysteryIds, hostAliveGuard } from './ui-studio.js';
 import { parseNumericInput, isHiddenCharId, hasOwn } from './ui-propose-fields.js';
 import { hasOverriddenApiMethod, makeAlive, readMem, safeToast, safeText, hasTextSpoiler, REDACTED_TEXT } from './ui-propose.js';
+const LORE_OP_LABEL = { patch: '✏️ Patch', prepend: '⤴ Prepend to', append: '⤵ Append to', edit: '📝 Rewrite', delete: '🗑 Delete' };
+const loreOpNote = (it, red = x => x) => { const op = it && it.op; if (!op || !op.action || op.action === 'add') return ''; return `${LORE_OP_LABEL[op.action] || op.action} existing entry #${op.uid}${op.title ? ` “${red(String(op.title).slice(0, 60))}”` : ''}${op.anchor ? ` · anchor “${red(op.anchor)}”` : ''}${op.canon ? ' · ⚓ CANON' : ''}`; };
 export { renderQuestsTab } from './ui-arcs.js';
 
 const opt = (v, cur, label) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
@@ -393,7 +395,8 @@ export function renderLoreTab(host, api, ui) {
         const red = v => safeText(m, v, { aboutIds: about, includeSecretNames: true });
         return `<div class="phx-wsec" data-li="${esc(it.id)}">
         <div class="phx-row"><b>${esc(red(String((it.entry && it.entry.comment) || '').replace('[PhoneSim] ', '')))}</b><small>→ ${esc(red(it.book))} · ${esc(knLabel(lv, about))}</small></div>
-        ${loreDraftLeversHtml(it, api, { dkeyPrefix: 'lore-wi', idPrefix: `phx-lw${idSuffix}-${idx}`, warnings: warnMap.get(it.id) || [] })}
+        ${loreOpNote(it, red) ? `<small>${esc(loreOpNote(it, red))}</small>` : ''}${it.why ? `<small class="phx-dim">💬 ${esc(red(it.why))}</small>` : ''}
+        ${loreDraftLeversHtml(it, api, { dkeyPrefix: 'lore-wi', idPrefix: `phx-lw${idSuffix}-${idx}`, warnings: [...(warnMap.get(it.id) || []), ...(Array.isArray(it.warnings) ? it.warnings : [])] })}
         <div class="phx-row"><button type="button" class="menu_button" data-lo="approve">✔ Approve &amp; write</button><button type="button" class="menu_button" data-lo="reject">✕ Reject</button></div></div>`;
       }).join('') || '<small>Nothing waiting.</small>'}
       ${Object.keys(m.loreMap || {}).length ? `<details data-dkey="lore-written"><summary>Written by Phone Sim (${Object.keys(m.loreMap).length})</summary><pre class="phx-pre">${esc(Object.entries(m.loreMap).map(([k, v]) => {

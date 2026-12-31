@@ -10,6 +10,8 @@ import { conflictRewriteHtml, readConflictRewrite } from './ui-canon.js';
 import { loreDraftLeversHtml, applyLoreDraftInput, restoreLoreDraftInput, approveLoreDraftFromCard } from './ui-lore.js';
 import { makeAlive, safeToast } from './ui-propose.js';
 import { setupBannerHtml, handleSetupBannerClick } from './ui-setup.js';
+const LORE_OP_LABEL = { patch: '✏️ Patch', prepend: '⤴ Prepend to', append: '⤵ Append to', edit: '📝 Rewrite', delete: '🗑 Delete' };
+const loreOpNote = (it, red = x => x) => { const op = it && it.op; if (!op || !op.action || op.action === 'add') return ''; return `${LORE_OP_LABEL[op.action] || op.action} existing entry #${op.uid}${op.title ? ` “${red(String(op.title).slice(0, 60))}”` : ''}${op.anchor ? ` · anchor “${red(op.anchor)}”` : ''}${op.canon ? ' · ⚓ CANON' : ''}`; };
 
 const hasOwn = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 const REDACTED = '[Hidden — spoiler-safe mystery]';
@@ -222,7 +224,7 @@ export function overviewHtml(api, { idSuffix = '' } = {}) {
             return `<div class="phx-witem"><div class="phx-row"><span style="flex:1"><b>${esc(v.title)}</b> <small class="phx-dim">${esc(nm(it.who))}</small></span>
               <button type="button" class="menu_button phx-mini" data-ix="mem-ok" data-id="${esc(it.id)}">✓ Approve</button>
               <button type="button" class="menu_button phx-mini" data-ix="mem-drop" data-id="${esc(it.id)}">✕ Discard</button></div>
-              <small class="phx-dim">${esc(v.content.slice(0, 200))}</small></div>`;
+              ${loreOpNote(it) && !v.redacted ? `<small>${esc(loreOpNote(it))}</small>` : ''}<small class="phx-dim">${esc(v.content.slice(0, 200))}</small></div>`;
         }).join(''));
 
     const arcSec = sec('arcs', '🧩 Pending arc beat advances', arcPend.length,

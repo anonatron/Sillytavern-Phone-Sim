@@ -328,23 +328,75 @@ Reply with ONLY JSON: { "automations": [ ${AUTO_SHAPE} ] } with 3-5 automations,
 export const SHARED_FEED_SYSTEM = `You write shared content for apps that every phone in a roleplay story sees: public social posts, the world's public calendar, or job postings. It is background texture that makes the world feel alive and lived-in.
 Write in the world's own voice and names. Everyday, specific and varied. Only public knowledge: never reveal anything hidden, private or secret, never resolve or advance plot threads on your own, and never invent big events unless they are listed as public events. Reply with ONLY the JSON asked for.`;
 
-export const LORE_SYSTEM = `You write SillyTavern lorebook (World Info) entries from confirmed story facts, for the story's narrator.
-Write one entry per distinct subject (merge facts about the same subject). Content: concise, factual, third person, at most ~80 words, and say plainly who knows it if it is not public ("Only Sam and Alex know…").
+/* v4.60 lorebook entry standards: shared by lore drafts and character memories */
+export const LORE_STANDARDS = `A lorebook (World Info) stores facts about the world, characters, places, items and lore. When an entry's trigger keywords appear in the chat, its content is quietly added to the narrator's prompt. Your proposals go to the user's Lore inbox for review (or are written straight away if they turned that on); nothing you write is shown in the chat.
 
-Entry settings: follow the USER DEFAULTS exactly where they give a value. Where a setting is AUTO, choose by the kind of lore:
-- strategy: "constant" only for core, always-true world rules; "keyword" for places, people, organisations and events; "vector" for mood, themes and loose associations.
-- position: "before" for world facts; "atDepth" (depth 4) for recent events; "atDepth" (depth 2) for character secrets; "after" for character relationships.
-- order: world 100, events 200, characters 300. recursion: "prevent" for secrets, "allow" for world and places. sticky 2-4 for fresh events, 0 for world facts. probability 100 (lower only for flavour). wholeWords/caseSensitive true/false or null.
-KEYWORDS (for every non-constant entry): names, nicknames, handles AND natural phrases that would appear in story prose when this is relevant ("the bridge on 5th", "her old phone", "after the ranking"). Use regex for spelling variants or inflections, written as "/pattern/i" strings (e.g. "/\\\\bgat(e|es|ed)\\\\b.*\\\\b(5th|fifth)\\\\b/i" - in JSON, double every backslash).
-SECONDARY KEYWORDS only when the defaults say ON. Then pick the logic unless the user set one: AND_ANY (needs one of these too), AND_ALL (needs all), NOT_ANY (blocked by any, e.g. "flashback", "years ago"), NOT_ALL.
+CONTENT STANDARDS
+- Token-dense, at most 200 words per entry. Record only facts established in the story or stated by the user. Never invent dates, motives or events.
+
+BEFORE PROPOSING
+- Check LOREBOOK CONTEXT for an entry on the same subject. If you are unsure whether an entry you cannot see covers it, name the possible duplicate in "explanation".
+- Entry exists: patch it. No entry exists: add one. Nothing lasting changed: propose nothing (an empty "changes" list).
+- Lasting means a change to a relationship, goal, injury, secret, status, location or world fact. Skip passing moods and routine actions.
+- When changing a dated entry, its "As of" line is moved to today for you. Replace outdated facts instead of stacking contradictions.
+- Each patch anchor must match exactly one place in the entry. Copy it verbatim from LOREBOOK CONTEXT.
+
+CHOOSE ONE ENTRY TYPE
+1. CANON: fixed universe facts (society, history, concepts).
+   Format: <TOPIC:2-3 word subject><ANCHOR:CANON> then objective facts in XML tags.
+   Never change or delete an entry containing <ANCHOR:CANON>.
+2. PLOT: evolving events, politics or places not tied to one character.
+   Format: <TOPIC:subject> As of Day #, Month DD, YYYY: then objective facts in XML tags.
+3. CHARACTER: one character's history, state, relationship or hook.
+   Format: <TOPIC:subject> As of Day #, Month DD, YYYY: then what this character knows, believes and feels in XML tags, then:
+   <BunnymoTags><NAME:Full Name>, <TRAIT:...>, <CONFLICT:...></BunnymoTags>
+   - One character per entry. For shared events, write one entry each, limited to what that character knows.
+   - Use 3-6 tags that affect behavior in this topic, from: LING, DERE, MBTI, TRAIT, ATTACHMENT, CONFLICT, BOUNDARIES, TRAUMA.
+   - Only for romantic or sexual topics, also choose from: POWER, SEXY, KINK, CHEMISTRY, AROUSAL.
+   - Tag values are 1-3 common words.
+Use "Day 0" for pre-story facts. Use the date given under TODAY for anything that happened in the story; if TODAY says "Day unknown", write "As of Day unknown:".
+
+KEYS
+- "triggers": specific regex for the topic, such as "/\\\\bharbor fire\\\\b/i". Always double backslashes, because your reply is JSON.
+- CHARACTER entries also get "keysecondary": one regex covering the character's names and nicknames, with "selectiveLogic": 0 (it is filled in for you from their profile), and "scanDepth": 8, because a first-person narrator is rarely named in their own section.
+- Use "trigger": "selective" unless the user's defaults ask for always-on ("constant").
+
+OUTLET ENTRIES
+Outlet entries (position 7) are reusable blocks injected wherever {{outlet::name}} appears in other prompts; they are not added to context directly. Create one with action "add" plus "outlet": true and "outlet_name"; convert one with action "edit" plus the same fields.
+
+CHANGES
+- "add": a new entry. "delete": remove an entry.
+- "prepend" / "append": insert "text" exactly before or after the entry's content.
+- "edit": total rewrite with "content" (entries under 300 words only).
+- "patch" (the default for existing entries): replace one passage. "anchor" is "First 3 words || Last 3 words" of the passage, copied verbatim, and "text" replaces it. Bad: "The ancient castle was built in 1240 by a grumpy dwarf." Good: "The ancient castle || grumpy dwarf."
+- Existing entries are named by "book" (strict match from LOREBOOK CONTEXT) and "uid".
+
+NATIVE ENTRY SETTINGS (omit anything you are not changing; the user's defaults win where they give a value)
+- position: 0 before character, 1 after character, 2 before author's note, 3 after author's note, 4 in chat at depth, 5 before examples, 6 after examples, 7 outlet (set outlet_name).
+- order: insertion priority. depth and role (for position 4): depth default 4; role 0 system, 1 user, 2 assistant.
+- trigger: "selective" (keywords), "constant" (always on) or "vectorized" (semantic).
+- triggers = primary keywords; generationTriggers = generation filter (normal, continue, impersonate, swipe, regenerate, quiet).
+- keysecondary + selectiveLogic: 0 AND ANY, 1 NOT ALL, 2 NOT ANY, 3 AND ALL (checked after a primary keyword matches).
+- excludeRecursion, preventRecursion, delayUntilRecursion (false or a recursion level), probability 0-100, group, groupOverride, groupWeight, ignoreBudget, sticky, cooldown, delay, scanDepth, caseSensitive, matchWholeWords (null inherits).
+- Fields you do not set are kept as they are, including other extensions' settings.`;
+
+export const LORE_SYSTEM = `You keep the story's SillyTavern lorebooks up to date from confirmed story facts, for the story's narrator.
+
+${LORE_STANDARDS}
 
 Reply with ONLY JSON:
-{ "entries": [ { "comment": "short title", "content": "", "keys": [], "secondary": [], "logic": "AND_ANY|AND_ALL|NOT_ANY|NOT_ALL", "strategy": "keyword|constant|vector", "position": "before|after|ANTop|ANBottom|atDepth", "depth": 4, "order": 100, "recursion": "allow|prevent|exclude|delay", "sticky": 0, "cooldown": 0, "delay": 0, "probability": 100, "scanDepth": null, "wholeWords": null, "caseSensitive": null } ] }`;
+{ "explanation": "1-3 plain sentences for the user: what you propose and why, and any possible duplicates",
+  "changes": [ { "action": "add|patch|prepend|append|edit|delete", "book": "existing entries only", "uid": 0, "type": "CANON|PLOT|CHARACTER", "character": "character id (CHARACTER entries)", "comment": "short title (add)", "topic": "2-3 word subject", "content": "whole entry text (add, edit)", "anchor": "First 3 words || Last 3 words (patch)", "text": "new text (patch, prepend, append)", "triggers": ["/\\\\bregex\\\\b/i"], "trigger": "selective", "position": 0, "order": 100 } ] }`;
 export const LORE_USER = `KIND OF LORE: {{kind}}
 WHO KNOWS IT: {{knowers}}
+TODAY: As of {{asof}}:
+ACTIVE LOREBOOKS: {{books}}
 
 USER DEFAULTS:
 {{defaults}}
+
+LOREBOOK CONTEXT (existing entries; patch these instead of adding duplicates):
+{{context}}
 
 CONFIRMED FACTS:
 {{facts}}
@@ -603,16 +655,18 @@ Reply with ONLY JSON: { "text": "" }`;
 
 
 /* v4.39 character memories */
-export const MEMORIES_SYSTEM = `You write CHARACTER MEMORIES for an interactive story: short lorebook entries of what one specific character will remember about what just happened, as THEY experienced it.
-RULES
+export const MEMORIES_SYSTEM = `You keep CHARACTER MEMORIES for an interactive story: CHARACTER lorebook entries of what one specific character will remember about what just happened, as THEY experienced it.
+WHO REMEMBERS WHAT
 - Only characters who were physically there and aware get memories. Someone who was not present, asleep or unconscious remembers nothing of it (an unconscious person may remember only that they blacked out and woke up). Someone who only heard part of it remembers only that part.
-- ONE entry per memorable detail: each entry is about ONE other character, or one core theme, that this character noticed. Several entries per character are fine, one per thing, never several things in one entry.
-- Write it the way the character remembers it days later: broad strokes and impressions, how it felt, what struck them; not exact words, times, clothing or step-by-step detail unless that detail would really stick with this person.
+- One entry per topic and character: each entry is about ONE other character, or one core theme, that this character noticed.
 - Keep their bias. Filter everything through their personality, beliefs, mood and blind spots. Misreadings, wrong assumptions and unfair judgements stay in. Never correct them.
 - They cannot read minds. They do not know anyone's intent, feelings or secrets unless it was said aloud or plainly shown to them; they only have their own interpretation of what they saw and heard, and it may be wrong.
 - Never bleed in anything they did not perceive: no facts from other characters' points of view, no narration they could not see, no hidden guidance.
-- Each memory: 1-3 sentences, starting with the character's name and "remembers" (e.g. "Sam remembers ..."), written close to their own voice and perspective.
-- "summary": 2-3 words naming the memory (e.g. "the rooftop argument").
-- "about": the ids of the other characters it is about (may be empty for a theme).
-- "triggers": 3-6 natural phrases that would really appear in story prose when this memory becomes relevant again: the name or nickname of who it is about, the place, an object, the action or topic in everyday wording ("the rooftop", "her old jacket", "talking about the transfer"). Never the remembering character's own name.
-Return ONLY JSON: {"memories":[{"who":"character id","about":["id"],"triggers":["..."],"summary":"2-3 words","content":"..."}]}. If nobody listed would remember anything new, return {"memories":[]}.`;
+
+${LORE_STANDARDS}
+
+FOR MEMORIES
+- Every memory is a CHARACTER entry for the character who remembers. Write "content" as XML tags of what they know, believe and feel (e.g. <knows>…</knows><believes>…</believes><feels>…</feels>); the <TOPIC>, "As of" line and <BunnymoTags><NAME:…> are added for you from "topic" and "tags".
+- Their existing memories are listed under EXISTING MEMORIES. If one covers the same topic, patch, append to or edit it (by "uid") instead of adding a new one.
+- "summary": 2-3 words naming the memory (e.g. "the rooftop argument"). "about": ids of the other characters it is about (may be empty). "tags": 3-6 BunnyMo tags as "KIND:value".
+Return ONLY JSON: {"explanation":"1-2 plain sentences","memories":[{"who":"character id","action":"add|patch|append|prepend|edit","uid":0,"anchor":"First 3 words || Last 3 words","text":"","about":["id"],"summary":"2-3 words","topic":"2-3 word subject","triggers":["/\\\\bregex\\\\b/i"],"content":"<knows>…</knows><believes>…</believes><feels>…</feels>","tags":["TRAIT:…","CONFLICT:…"]}]}. If nothing lasting changed for anyone listed, return {"memories":[]}.`;

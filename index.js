@@ -38,6 +38,7 @@ import * as NAMES from './src/names.js';
 import * as WX from './src/weather.js';
 import { defaultLoreSettings, effectiveDefaults, bookName, defaultsText, toEntry, gateEntries, applyLoreDraftPatch, readLoreDraftLevers, LORE_ROLES, LORE_LEVER_FIELDS } from './src/lore.js';
 import * as EPI from './src/epistemic.js';
+import * as LS from './src/lore-spec.js';
 import * as BUD from './src/budget.js';
 import * as NOTIF from './src/notifications.js';
 import * as AP from './src/app-patch.js';
@@ -3703,38 +3704,55 @@ function memoryStamp() {
 /** The name a character is called in prose (their display name; secret names never). */
 function c0Name(id) { const n = memNames(id, { includeNicks: false }); const c = mem() && mem().cast[id]; return (c && c.name && n.includes(String(c.name).trim()) ? String(c.name).trim() : n[0]) || ''; }
 /** Every name a character goes by in prose, plus the single words of multi-word names ("Sam Rivera" -> Sam, Rivera). */
-function proseNames(id) {
+function proseNames(id, { nicks = false } = {}) {
     const out = new Set();
-    for (const n of memNames(id, { includeNicks: false })) { const t = String(n).trim(); if (!t) continue; out.add(t); t.split(/[\s.]+/).filter(w => w.length > 2 && /^[\p{L}][\p{L}'-]*$/u.test(w)).forEach(w => out.add(w)); }
+    for (const n of memNames(id, { includeNicks: nicks })) { const t = String(n).trim(); if (!t) continue; out.add(t); t.split(/[\s.]+/).filter(w => w.length > 2 && /^[\p{L}][\p{L}'-]*$/u.test(w)).forEach(w => out.add(w)); }
     return [...out].sort((x, y) => y.length - x.length);
 }
 const reEsc = t => String(t).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 /** ONE keyword that matches a character by any name they go by, as a SillyTavern regex key. */
-function nameKey(id) { const ns = proseNames(id); return ns.length > 1 ? `/\\b(?:${ns.map(reEsc).join('|')})\\b/i` : (ns[0] || c0Name(id)); }
-/** "[Day 2, 11:36]" from the story clock (the stamp the narrator reads in the entry itself). */
-function memoryStampTag() {
-    const m = mem(); const c = (m && m.clock) || {};
-    const t = /^(\d{1,2}):(\d{2})(?:\s*(am|pm)\b)?/i.exec(String(c.time || '').trim());
-    let hm = ''; if (t) { let h = Number(t[1]); const ap = t[3] ? t[3].toLowerCase() : ''; h = ap === 'am' ? h % 12 : ap === 'pm' ? (h % 12) + 12 : h % 24; hm = `${String(h).padStart(2, '0')}:${t[2]}`; }
-    const parts = [c.day ? `Day ${c.day}` : (storyDate() || ''), hm].filter(Boolean);
-    return parts.length ? `[${parts.join(', ')}] ` : '';
-}
-function memoryEntry(x, stamp) {
-    const m = mem(); const who = x.who; const whoName = nameOf(who); const about = (x.about || []).filter(id => m.cast[id] && id !== who);
-    // One primary keyword: the character the memory belongs to, matched by any name they go by in prose.
-    // Secondary keywords: natural prose triggers (and whoever it is about), never one of the primary's names.
-    const primary = nameKey(who);
-    const own = proseNames(who).map(t => t.toLowerCase());
-    const isOwn = t => { const l = t.toLowerCase(); return own.some(n => l === n || new RegExp(`\\b${reEsc(n)}\\b`, 'i').test(t)); };
-    const trig = (x.triggers || x.topics || []).map(t => String(t || '').trim()).filter(t => t && !isOwn(t));
-    const secondary = [...new Map(trig.map(t => [t.toLowerCase(), t])).values()].slice(0, 10).concat(about.map(nameKey).filter(Boolean)).slice(0, 12);
-    const body = String(x.content || '').trim();
-    const content = `${memoryStampTag()}[Private memory of ${whoName} only — nobody else knows this unless told, and it reflects ${whoName}'s own perspective: ${body}]`;
+function nameKey(id, { nicks = false } = {}) { const ns = proseNames(id, { nicks }); return ns.length > 1 ? `/\\b(?:${ns.map(reEsc).join('|')})\\b/i` : (ns[0] || c0Name(id)); }
+const fixKeyStr = k => String(k == null ? '' : k).replace(/\x08/g, '\\b').trim();
+/** v4.60: a memory is a CHARACTER entry: "<TOPIC:x> As of Day #, Month DD, YYYY: <knows/believes/feels>" + BunnyMo tags;
+ *  primary keywords = the topic regex, secondary = ONE regex of the character's names and nicknames (AND ANY), scan depth 8. */
+function memoryEntry(x) {
+    const m = mem(); const who = x.who; const whoName = nameOf(who);
+    const topic = String(x.topic || x.summary || 'that moment').trim();
+    const content = LS.formatEntryContent({ type: 'CHARACTER', topic, content: x.content, clock: m.clock, name: c0Name(who) || whoName, tags: x.tags });
+    let key = (Array.isArray(x.triggers) ? x.triggers : []).map(fixKeyStr).filter(Boolean).slice(0, 12);
+    if (!key.length) key = [LS.topicRegex(topic)].filter(Boolean);
     return {
-        key: [primary], keysecondary: secondary, comment: stampLoreTitle(`${whoName} remembers ${String(x.summary || 'that moment').trim()}`.slice(0, 100)), content,
+        key, keysecondary: [nameKey(who, { nicks: true }) || whoName].filter(Boolean), comment: stampLoreTitle(`${whoName} remembers ${String(x.summary || topic).trim()}`.slice(0, 100)), content,
         constant: false, vectorized: false, selective: true, selectiveLogic: 0, addMemo: true, order: 100, position: 0, depth: 4, disable: false, ignoreBudget: false,
-        excludeRecursion: true, preventRecursion: true, matchWholeWords: true, delayUntilRecursion: false, probability: 100, useProbability: true, sticky: 0, cooldown: 0, delay: 0,
+        excludeRecursion: true, preventRecursion: true, matchWholeWords: true, delayUntilRecursion: false, probability: 100, useProbability: true, sticky: 0, cooldown: 0, delay: 0, scanDepth: LS.CHARACTER_SCAN_DEPTH,
     };
+}
+/** This character's memories already in the chat lorebook (the ones Phone Sim wrote for them). */
+async function existingMemories(ids, book) {
+    const m = mem(); if (!book) return [];
+    let data = null; try { data = await ctx().loadWorldInfo(book); } catch (e) { return []; }
+    const out = [];
+    for (const [k, v] of Object.entries(m.loreMap || {})) {
+        if (!v || v.source !== 'memories' || !ids.includes(v.charId) || loreBookOf(k) !== book) continue;
+        const uid = k.slice(book.length + 2); const en = data && data.entries && Object.prototype.hasOwnProperty.call(data.entries, uid) ? data.entries[uid] : null;
+        if (en && !en.disable) out.push(Object.assign({}, en, { world: book, who: v.charId }));
+    }
+    return out;
+}
+/** A proposed change to an existing entry -> an inbox item holding the whole changed entry (every other field kept). */
+async function loreChangeItem(ch, { book, allowed = null, clock = null } = {}) {
+    const tb = String(ch.book || book || '').trim(); const uid = String(ch.uid ?? '').trim();
+    if (!tb || !uid || BAD_KEYS.has(uid) || (allowed && !allowed.has(tb))) return { error: `No entry "${tb}" #${uid} in the lorebook context.` };
+    let data = null; try { data = await ctx().loadWorldInfo(tb); } catch (e) { /* missing */ }
+    const cur = data && data.entries && Object.prototype.hasOwnProperty.call(data.entries, uid) ? data.entries[uid] : null;
+    if (!cur) return { error: `Entry "${tb}" #${uid} was not found.` };
+    const action = String(ch.action || '').toLowerCase();
+    const canon = LS.isCanonEntry(cur);
+    const res = LS.applyLoreOp(cur, ch, { clock, allowCanon: true });
+    if (!res.ok) return { error: `${cur.comment || '#' + uid}: ${res.error}` };
+    const op = { action, uid, base: hash32(String(cur.content || '')), canon, anchor: ch.anchor != null ? String(ch.anchor) : undefined, text: ch.text != null ? String(ch.text) : undefined, content: ch.content != null ? String(ch.content) : undefined, native: LS.nativeFields(ch), title: String(cur.comment || '') };
+    const entry = AM.cloneSanitized(res.entry); delete entry.world; delete entry.who;
+    return { book: tb, entry, op, warnings: [...(res.warnings || []), ...(canon ? ['This entry is marked <ANCHOR:CANON>: approve only if you asked for this change.'] : [])] };
 }
 /** Batched (or per-character when memories.perChar is on) memory extraction; writes the chat's lorebook or approval inbox. */
 export async function runMemories({ force = false, ids = null, manual = false, deferredCount = 0, upTo = null, fromIdx = null } = {}) {
@@ -3758,6 +3776,8 @@ export async function runMemories({ force = false, ids = null, manual = false, d
     const doneState = o.perChar && !ids ? ((m.memDone && m.memDone.from === from && m.memDone.end === end && Array.isArray(m.memDone.ids)) ? m.memDone : (m.memDone = { from, end, ids: [] })) : null;
     const batches = o.perChar ? people.filter(c => !doneState || !doneState.ids.includes(c.id)).map(c => [c]) : [people];
     const items = []; let allOk = true; let doneDirty = false; const failedIds = [];
+    const memBook = await chatLoreBook(); if (epoch !== state.chatEpoch || mem() !== m) return 0;
+    const memWarn = []; const memWhy = [];
     for (let bi = 0; bi < batches.length; bi++) {
         const grp = batches[bi];
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
@@ -3765,7 +3785,9 @@ export async function runMemories({ force = false, ids = null, manual = false, d
         const recent = grp.length === 1 ? storyContext(span, uptoIdx, { viewer: [grp[0].id], kind: 'memories' }) : storyContext(span, uptoIdx, { viewer: 'public', kind: 'memories' });
         const sheet = grp.map(c => { const p = c.persona || {}; const bel = Array.isArray(c.beliefs) ? c.beliefs.map(b => typeof b === 'string' ? b : (b && b.text) || '').filter(Boolean).join('; ') : String(c.beliefs || ''); const pubAliases = (c.aliases || []).filter(a => !NAMES.isSecretName(c, a) && !NAMES.containsSecretName(c, a)); return `- ${c.id}: ${c.name || c.id}${pubAliases.length ? ' (aka ' + pubAliases.join(', ') + ')' : ''}${c.bio ? ' | ' + String(c.bio).slice(0, 240) : ''}${p.outer ? ' | comes across as: ' + p.outer : ''}${includeInner && p.inner ? ' | inside: ' + p.inner : ''}${bel ? ' | believes: ' + bel.slice(0, 200) : ''} | memory budget: about ${Math.max(40, Math.round((Number(c.memories.tokens) || 400) * 0.7))} words in total`; }).join('\n');
         const others = Object.values(m.cast).filter(c => c && !grp.includes(c) && (c.kind || 'character') !== 'entity' && c.kind !== 'mystery' && memNames(c.id).some(n => EPI.wordMatch(recent, n))).slice(0, 12).map(c => `- ${c.id}: ${c.name || c.id}`).join('\n');
-        const user = `WHEN: ${stamp} (${clockText()})\n\nWHO MAY REMEMBER (write memories only for these, and only if they were physically there and aware):\n${sheet}\n\nOTHER PEOPLE WHO APPEAR (ids for "about"; they get no memories here):\n${others || '(none)'}\n\nWHAT HAPPENED (the story text since the last memories; the narration knows more than any one character did):\n${recent}`;
+        const had = await existingMemories(grp.map(c => c.id), memBook); if (epoch !== state.chatEpoch || mem() !== m) return 0;
+        const hadTxt = had.length ? had.slice(-30).map(e => `[uid ${e.uid}] ${e.who}: ${String(e.comment || '').slice(0, 100)}\n${String(e.content || '').slice(0, 1500)}`).join('\n\n') : '(none yet)';
+        const user = `TODAY: As of ${LS.asOfText(m.clock)}: (${stamp}, ${clockText()})\n\nEXISTING MEMORIES (update these by uid instead of adding a duplicate):\n${hadTxt}\n\nWHO MAY REMEMBER (write memories only for these, and only if they were physically there and aware):\n${sheet}\n\nOTHER PEOPLE WHO APPEAR (ids for "about"; they get no memories here):\n${others || '(none)'}\n\nWHAT HAPPENED (the story text since the last memories; the narration knows more than any one character did):\n${recent}`;
         let j;
         try { j = parseJsonLoose(await callPhoneAI({ system: P.MEMORIES_SYSTEM, user }, s, { maxTokens: memoryTokens(grp.map(c => c.id)), label: 'memories', kind: 'memories', noPhotos: true, noPsyche: true, ids: grp.map(c => c.id), audience: grp.map(c => c.id), manual, deferredCount })); }
         catch (err) {
@@ -3784,12 +3806,25 @@ export async function runMemories({ force = false, ids = null, manual = false, d
         }
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const okIds = new Set(grp.map(c => c.id));
-        const list = ((j && j.memories) || []).filter(x => x && x.content && okIds.has(state.memory.resolveId(x.who) || x.who)).map(x => Object.assign(x, { who: state.memory.resolveId(x.who) || x.who, about: (x.about || []).map(a => state.memory.resolveId(a) || a) }));
-        for (const x of list) items.push({ id: 'mm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), who: x.who, entry: memoryEntry(x, stamp), at: Date.now(), mesId, fromMesId: from, chatId: curChatId });
+        const list = ((j && j.memories) || []).filter(x => x && (x.content || (x.action && String(x.action).toLowerCase() !== 'add' && x.uid != null)) && okIds.has(state.memory.resolveId(x.who) || x.who)).map(x => Object.assign(x, { who: state.memory.resolveId(x.who) || x.who, about: (x.about || []).map(a => state.memory.resolveId(a) || a) }));
+        if (j && j.explanation) memWhy.push(String(j.explanation).trim());
+        for (const x of list) {
+            const act = String(x.action || 'add').toLowerCase(); const base = { id: 'mm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), who: x.who, at: Date.now(), mesId, fromMesId: from, chatId: curChatId };
+            if (act === 'add' || !LS.LORE_ACTIONS.includes(act) || act === 'delete') { if (act === 'delete') continue; items.push(Object.assign(base, { entry: memoryEntry(x) })); continue; }
+            const own = had.find(e => String(e.uid) === String(x.uid) && e.who === x.who);
+            if (!own) { memWarn.push(`${nameOf(x.who)}: memory #${x.uid} not found`); continue; }
+            const r = await loreChangeItem(Object.assign({}, x, { book: memBook }), { book: memBook, allowed: new Set([memBook]), clock: m.clock });
+            if (epoch !== state.chatEpoch || mem() !== m) return 0;
+            if (r.error) { memWarn.push(r.error); continue; }
+            items.push(Object.assign(base, { entry: r.entry, op: r.op, warnings: r.warnings }));
+        }
         if (doneState && !doneState.ids.includes(grp[0].id)) { doneState.ids.push(grp[0].id); doneDirty = true; }
     }
     if (!allOk && !items.length) { if (doneDirty) state.memory.save(); return 0; }
     if (allOk) { m.memCursor = Math.max(m.memCursor || 0, end); m.memDone = null; }
+    if (memWarn.length) toastr.warning(memWarn.slice(0, 4).join('\n'), '🧠 Phone Sim: some memory updates were skipped', { timeOut: 6000 });
+    if (!LS.dateKnown(m.clock) && items.length) toastr.warning('The story day is unknown, so these memories say "As of Day unknown". Set the story clock to date them.', '🧠 Phone Sim', { timeOut: 6000 });
+    if (memWhy.length) items.forEach(it => { it.why = memWhy.join(' '); });
     if (o.approve) { m.memoryInbox = [...(m.memoryInbox || []), ...items].slice(-200); if (items.length) toastr.info(`${items.length} memor${items.length === 1 ? 'y' : 'ies'} waiting in the Memory tab.`, '🧠 Phone Sim', { timeOut: 3000 }); }
     else { for (const it of items) { if (epoch !== state.chatEpoch || mem() !== m) return 0; try { await writeMemory(it); } catch (err) { if (!isChatAbort(err)) console.warn('[Phone Sim] memory write', err); } } }
     if (epoch !== state.chatEpoch || mem() !== m) return 0;
@@ -3800,7 +3835,7 @@ export async function writeMemory(it) {
     const epoch = state.chatEpoch; const book = await chatLoreBook(); const m = mem();
     if (epoch !== state.chatEpoch || !m || !book) return;
     const chatId = it.chatId || m.chatId || (state.memory && state.memory.chatId) || '';
-    const entry = await writeLore({ id: it.id, book, entry: it.entry, source: 'memories', charId: it.who, knowers: [it.who], ref: null, mesId: it.mesId ?? null, fromMesId: it.fromMesId ?? null, chatId });
+    const entry = await writeLore({ id: it.id, book, entry: it.entry, op: it.op || null, source: 'memories', charId: it.who, knowers: [it.who], ref: null, mesId: it.mesId ?? null, fromMesId: it.fromMesId ?? null, chatId });
     if (epoch !== state.chatEpoch || mem() !== m) return;
     const loreKey = entry && entry.uid != null ? `${book}::${entry.uid}` : '';
     m.memoryInbox = (m.memoryInbox || []).filter(x => x.id !== it.id);
@@ -4601,12 +4636,39 @@ export async function draftLore(source, facts, { charId = null, knowers = ['publ
     try {
         const kindText = { world: 'world facts (setting)', events: 'something that happened (an event)', quests: 'faint foreshadowing texture for the narrator (never a reveal)', characters: `facts about ${charId ? nameOf(charId) : 'a character'}` }[source];
         const who = knowers.includes('public') ? 'public / common knowledge' : knowers.map(nameOf).join(', ');
-        const j = parseJsonLoose(await callPhoneAI({ system: P.LORE_SYSTEM, user: P.fillTemplate(P.LORE_USER, { kind: kindText, knowers: who, defaults: defaultsText(d), facts }) }, s, { maxTokens: 1500, kind: 'lore', label: `lore: ${source}`, manual, deferredCount }));
-        if (epoch !== state.chatEpoch || mem() !== m) return [];
         const book = loreBookFor(source, charId);
-        const items = (j.entries || []).filter(x => x && x.content).map(x => ({ id: 'lo' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), source, charId, book, entry: tvEntry(fillLoreKeys(toEntry(x, d), { charId, knowers, d })), knowers, ref, at: Date.now() }));
-        if (d.autoApprove === true) { for (const it of items) { if (epoch !== state.chatEpoch || mem() !== m) return []; await writeLore(it); } }
-        else { m.loreInbox.push(...items); m.loreInbox = m.loreInbox.slice(-100); if (items.length) toastr.info(`${items.length} lorebook draft${items.length > 1 ? 's' : ''} in the Lore inbox.`, 'Phone Sim', { timeOut: 3000 }); }
+        const pool = await loreContextPool([book], knowers); if (epoch !== state.chatEpoch || mem() !== m) return [];
+        const books = [...new Set(pool.map(x => x.world))];
+        const user = P.fillTemplate(P.LORE_USER, { kind: kindText, knowers: who, asof: LS.asOfText(m.clock), books: books.length ? books.map(b => `"${b}"`).join(', ') : '(none yet)', defaults: defaultsText(d), context: LS.lorebookContext(pool, facts), facts });
+        const j = parseJsonLoose(await callPhoneAI({ system: P.LORE_SYSTEM, user }, s, { maxTokens: 2000, kind: 'lore', label: `lore: ${source}`, manual, deferredCount }));
+        if (epoch !== state.chatEpoch || mem() !== m) return [];
+        const changes = Array.isArray(j.changes) ? j.changes : (j.entries || []).map(x => Object.assign({ action: 'add' }, x));
+        const why = String(j.explanation || '').trim();
+        const items = []; const skipped = [];
+        const newId = () => 'lo' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+        for (const ch of changes) {
+            if (!ch || typeof ch !== 'object') continue;
+            const action = String(ch.action || 'add').toLowerCase();
+            if (action === 'add') {
+                if (!ch.content) continue;
+                items.push({ id: newId(), source, charId, book, entry: loreAddEntry(ch, { source, charId, d }), op: { action: 'add', type: LS.entryTypeOf(ch.content, ch.type || (source === 'characters' ? 'CHARACTER' : '')) }, knowers, ref, at: Date.now(), why });
+                continue;
+            }
+            if (!LS.LORE_ACTIONS.includes(action)) continue;
+            const r = await loreChangeItem(ch, { book, allowed: new Set([...books, book]), clock: m.clock });
+            if (epoch !== state.chatEpoch || mem() !== m) return [];
+            if (r.error) { skipped.push(r.error); continue; }
+            const rec = (m.loreMap || {})[`${r.book}::${r.op.uid}`];
+            items.push({ id: newId(), source, charId, book: r.book, entry: r.entry, op: r.op, knowers: rec && Array.isArray(rec.knowers) ? rec.knowers.slice() : ['public'], ref, at: Date.now(), why, warnings: r.warnings });
+        }
+        if (skipped.length) toastr.warning(skipped.slice(0, 4).join('\n'), 'Phone Sim: some lorebook changes were skipped', { timeOut: 6000 });
+        if (!LS.dateKnown(m.clock) && items.some(it => it.op.action === 'add' && it.op.type !== 'CANON')) toastr.warning('The story day is unknown, so new entries say "As of Day unknown". Set the story clock to date them.', 'Phone Sim', { timeOut: 6000 });
+        // deletes and CANON changes always wait for the user; the rest follow the auto-approve setting
+        const waits = it => it.op.action === 'delete' || it.op.canon;
+        const auto = d.autoApprove === true ? items.filter(it => !waits(it)) : [];
+        const held = items.filter(it => !auto.includes(it));
+        for (const it of auto) { if (epoch !== state.chatEpoch || mem() !== m) return []; try { await writeLore(it); } catch (err) { if (!isChatAbort(err)) { console.warn('[Phone Sim] lore write', err); held.push(it); } } }
+        if (held.length) { m.loreInbox.push(...held); m.loreInbox = m.loreInbox.slice(-100); toastr.info(`${held.length} lorebook change${held.length > 1 ? 's' : ''} in the Lore inbox.${why ? ' ' + why.slice(0, 200) : ''}`, 'Phone Sim', { timeOut: 4000 }); }
         if (epoch !== state.chatEpoch || mem() !== m) return [];
         state.memory.save();
         return items;
@@ -4615,15 +4677,48 @@ export async function draftLore(source, facts, { charId = null, knowers = ['publ
         if (isChatAbort(err) || epoch !== state.chatEpoch) return []; console.error('[Phone Sim] lore', err); toastr.warning(String(err.message || err), 'Phone Sim: lorebook draft failed'); return [];
     }
 }
-/** v4.56: a keyword entry always gets primary keys (title, or the character), and secondary keys when they are on (who knows it, who it is about). */
-function fillLoreKeys(e, { charId = null, knowers = [], d = {} } = {}) {
+/** Existing entries the lore AI may check and patch: the active lorebooks plus the target book. Entries Phone Sim gated to
+ *  other people are left out, so a private fact never reaches a draft for someone who does not know it. */
+async function loreContextPool(extraBooks = [], knowers = ['public']) {
+    const c = ctx(); const m = mem(); const out = []; const seen = new Set(); const names = c.getWorldInfoNames ? (c.getWorldInfoNames() || []) : [];
+    const kn = new Set(knowers || []);
+    const visible = (w, uid) => { const rec = (m.loreMap || {})[`${w}::${uid}`]; if (!rec || !Array.isArray(rec.knowers)) return true; if (rec.knowers.includes('__none__')) return false; return rec.knowers.includes('public') || (!kn.has('public') && rec.knowers.some(k => kn.has(k))); };
+    const push = (e, w) => { const k = `${w}::${e.uid}`; if (seen.has(k) || !visible(w, e.uid)) return; seen.add(k); out.push(Object.assign({}, e, { world: w })); };
+    for (const e of state.activeLore || []) if (e && e.world) push(e, e.world);
+    for (const b of [...new Set((extraBooks || []).filter(Boolean))]) {
+        if (!names.includes(b)) continue;
+        try { const data = await c.loadWorldInfo(b); Object.values((data && data.entries) || {}).forEach(e => e && push(e, b)); } catch (e) { /* skip */ }
+    }
+    return out;
+}
+/** A proposed new entry -> a World Info entry: typed header and "As of" line, topic-regex primary keys, and for CHARACTER
+ *  entries one regex of the character's names as the secondary key (AND ANY) with scan depth 8. User defaults win. */
+function loreAddEntry(ch, { source, charId, d }) {
+    const m = mem();
+    const type = LS.entryTypeOf(ch.content, ch.type || (source === 'characters' ? 'CHARACTER' : ''));
+    const who = type === 'CHARACTER' ? ((ch.character && (state.memory.resolveId(ch.character) || (m.cast[ch.character] ? ch.character : ''))) || charId || '') : '';
+    const content = LS.formatEntryContent({ type, topic: ch.topic || ch.comment, content: ch.content, clock: m.clock, name: who ? (c0Name(who) || nameOf(who)) : '', tags: ch.tags });
+    const t = String(ch.trigger || ch.strategy || '').toLowerCase();
+    const entry = toEntry(Object.assign({}, ch, { content, keys: ch.triggers || ch.keys || [], secondary: ch.keysecondary || ch.secondary || [], strategy: t === 'constant' ? 'constant' : (t === 'vectorized' || t === 'vector') ? 'vector' : 'keyword', position: typeof ch.position === 'string' ? ch.position : undefined }), d);
+    const nat = LS.nativeFields(ch);
+    for (const k of ['position', 'outletName', 'role', 'triggers', 'group', 'groupOverride', 'groupWeight', 'ignoreBudget']) {
+        if (nat[k] === undefined) continue;
+        if ((k === 'position' || k === 'outletName') && d.position && d.position !== 'auto' && !(ch.outlet === true)) continue;
+        entry[k] = nat[k];
+    }
+    if (nat.keysecondary && nat.keysecondary.length) { entry.keysecondary = nat.keysecondary; entry.selective = true; }
+    if (who) Object.assign(entry, { keysecondary: [nameKey(who, { nicks: true }) || nameOf(who)], selective: true, selectiveLogic: 0, scanDepth: d.scanDepth !== '' && d.scanDepth != null ? entry.scanDepth : LS.CHARACTER_SCAN_DEPTH });
+    return tvEntry(fillLoreKeys(entry, { charId: who || null }));
+}
+/** v4.60: a keyword entry without keys gets a topic regex as its primary key; a CHARACTER entry for a known character gets
+ *  one regex of their names as its secondary key. */
+function fillLoreKeys(e, { charId = null } = {}) {
     if (!e || e.constant) return e;
     const title = stripLoreStamp(String(e.comment || '').replace(/^\[PhoneSim\]\s*/, '')).trim();
-    if (!Array.isArray(e.key) || !e.key.length) e.key = [...new Set([...(charId ? memNames(charId, { includeNicks: false }) : []), title].filter(Boolean))].slice(0, 12);
-    if (d.secondary && (!Array.isArray(e.keysecondary) || !e.keysecondary.length)) {
-        const ppl = (knowers || []).filter(id => id && id !== 'public' && id !== charId && mem() && mem().cast[id]).flatMap(id => memNames(id, { includeNicks: false }));
-        const sec = [...new Set([...ppl, ...(charId ? [] : title.split(/[^\w'-]+/).filter(w => w.length > 3))])].slice(0, 12);
-        if (sec.length) { e.keysecondary = sec; e.selective = true; }
+    if (!Array.isArray(e.key) || !e.key.length) e.key = [LS.topicRegex(LS.topicOf(e.content) || title)].filter(Boolean);
+    if (charId && LS.entryTypeOf(e.content) === 'CHARACTER' && (!Array.isArray(e.keysecondary) || !e.keysecondary.length)) {
+        Object.assign(e, { keysecondary: [nameKey(charId, { nicks: true }) || nameOf(charId)], selective: true, selectiveLogic: 0 });
+        if (e.scanDepth == null) e.scanDepth = LS.CHARACTER_SCAN_DEPTH;
     }
     return e;
 }
@@ -4696,11 +4791,13 @@ export async function writeLore(item, patch = null) {
                 }
             }
         }
+        const op = snap.op && snap.op.action && snap.op.action !== 'add' ? snap.op : null;
+        if (op) return await applyLoreChange(snap, op, { book, data, epoch, m, c });
         if (!entry) {
             if (W.createWorldInfoEntry) entry = W.createWorldInfoEntry(book, data);
             else { const uid = Math.max(-1, ...Object.keys(data.entries || {}).map(Number).filter(Number.isFinite)) + 1; entry = { uid }; (data.entries = data.entries || {})[uid] = entry; }
         }
-        if (snap.source !== 'memories') try { const src = typeof snap.source === 'string' && S().lore.sources[snap.source] ? snap.source : null; fillLoreKeys(snap.entry, { charId: snap.charId || null, knowers: snap.knowers || [], d: src ? loreCfg(src, snap.charId) : { secondary: true } }); } catch (e) { /* keep the entry as drafted */ }
+        if (snap.source !== 'memories') try { fillLoreKeys(snap.entry, { charId: snap.source === 'characters' ? (snap.charId || null) : null }); } catch (e) { /* keep the entry as drafted */ }
         const prevComment = typeof entry.comment === 'string' ? entry.comment : '';
         Object.assign(entry, snap.entry, { uid: entry.uid });
         entry.comment = stampLoreTitle(entry.comment || '', prevComment);
@@ -4717,6 +4814,35 @@ export async function writeLore(item, patch = null) {
     } finally {
         _loreWriteBusy.delete(busyKey);
     }
+}
+/** Write an approved change to an existing entry: patch/prepend/append/edit keep every field they do not set (and the
+ *  entry's title); delete removes it. If the entry changed since the proposal, the change is applied again to the new text. */
+async function applyLoreChange(snap, op, { book, data, epoch, m, c }) {
+    const uid = String(op.uid ?? '');
+    const cur = !BAD_KEYS.has(uid) && data.entries && Object.prototype.hasOwnProperty.call(data.entries, uid) ? data.entries[uid] : null;
+    if (!cur) throw new Error('The lorebook entry to change no longer exists.');
+    const key = `${book}::${cur.uid}`;
+    if (op.action === 'delete') {
+        delete data.entries[uid];
+        await c.saveWorldInfo(book, data, true);
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
+        if (isPlain(m.loreMap)) delete m.loreMap[key];
+    } else {
+        let next = snap.entry;
+        if (op.base != null && hash32(String(cur.content || '')) !== op.base) {
+            const r = LS.applyLoreOp(cur, Object.assign({}, op.native || {}, { action: op.action, anchor: op.anchor, text: op.text, content: op.content }), { clock: m.clock, allowCanon: true });
+            if (!r.ok) throw new Error('The entry changed since this was proposed: ' + r.error);
+            next = r.entry;
+        }
+        const title = cur.comment;
+        Object.assign(cur, next, { uid: cur.uid });
+        if (title != null) cur.comment = title;
+        await c.saveWorldInfo(book, data, true);
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
+    }
+    m.loreInbox = (Array.isArray(m.loreInbox) ? m.loreInbox : []).filter(x => x && x.id !== snap.id);
+    state.memory.save();
+    return op.action === 'delete' ? Object.assign({}, cur, { deleted: true }) : cur;
 }
 const loreBookOf = k => { const s = String(k || ''); const i = s.lastIndexOf('::'); return i > 0 ? s.slice(0, i) : s; };
 const loreChatAllowed = (m, info, curChatId) => { if (!info || !info.chatId || !curChatId) return true; if (info.chatId === curChatId) return true; return Array.isArray(m && m.ancestorChatIds) && m.ancestorChatIds.includes(info.chatId); };
@@ -10095,7 +10221,7 @@ export async function attachBunnyTags() {
 }
 /** With TunnelVision, the main model browses lorebooks itself: skip keyword triggers and keep entries well titled. */
 function tvEntry(entry) {
-    if (!skipKeywords(S())) return entry;
+    const s = S(); if (!(s.integrations && s.integrations.tunnel && s.integrations.tunnel.mode === 'on') || !skipKeywords(s)) return entry;
     return Object.assign(entry, { key: [], keysecondary: [], selective: false, constant: false, vectorized: false });
 }
 /** Pull Doom's Enhancement Suite's scene tracker (time, date, weather, location, who is present). Returns true when something changed. */
