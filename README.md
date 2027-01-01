@@ -154,9 +154,9 @@ Use your main chat API, a SillyTavern Connection Manager profile, or any OpenAI-
 
 ## Optional integrations
 
-* **BunnyMo:** Coordinate character tags with profiles, prompts, and narrative AI fill.
+* **BunnyMo:** Coordinate character tags with profiles, prompts, and narrative AI fill. Character memories reuse a character's existing BunnyMo tags for their `<BunnymoTags>` block instead of inventing new ones.
 * **Doom's Enhancement Suite (DES):** Sync story clock, scene, weather, and location.
-* **TunnelVision:** Configure lorebook keyword handling for compatibility.
+* **TunnelVision:** Configure lorebook keyword handling for compatibility. When TunnelVision's post-turn processor is on, Phone Sim reuses its after-each-reply pass: character memories and the Continuity Watcher wait for it, skip their AI call when it found no lasting change (no new facts, tracker updates, scene archives or arc changes), and are shown the facts it already stored so they don't extract them again. Turn this off under Integrations if you want Phone Sim to check every stretch itself.
 * **SillyTavern Image Generation:** Power the Camera app and optional generated photos.
 
 ## Slash commands

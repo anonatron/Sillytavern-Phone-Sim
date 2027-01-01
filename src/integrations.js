@@ -11,7 +11,7 @@ const val = v => (v && typeof v === 'object' && 'value' in v ? v.value : v);
 export function defaultIntegrationSettings() {
     return {
         bunnymo: { enabled: true, autoAttach: true, useInPrompts: true, writeForNew: true },
-        tunnel: { mode: 'auto', titles: true }, // mode: auto (when TunnelVision is installed) | on | off – skip keyword writing
+        tunnel: { mode: 'auto', titles: true, share: 'auto' }, // mode: on = skip keyword writing (auto/off keep keywords since 4.60); share: reuse TunnelVision's post-turn pass (auto | on | off)
         des: { enabled: true, clock: true, scene: true, weather: true, location: true },
     };
 }

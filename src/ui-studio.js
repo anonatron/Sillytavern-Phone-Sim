@@ -661,6 +661,7 @@ export const SETTINGS_CATALOG = [
     cat('integrations.bunnymo.useInPrompts', 'BunnyMo: use in prompts', 'settings', 'integrations', 'Pass tags to the phone AI for voice, outreach, and fills'),
     cat('integrations.bunnymo.writeForNew', 'BunnyMo: write for new contacts', 'settings', 'integrations', 'Generate tags for newly generated contacts'),
     cat('integrations.tunnel.mode', 'TunnelVision keyword mode', 'settings', 'integrations', 'Skip lorebook keywords automatically, always, or never'),
+    cat('integrations.tunnel.share', 'Reuse TunnelVision turn pass', 'settings', 'integrations', 'Memories and watcher only call the AI when TunnelVision found a lasting change'),
     cat('integrations.des.enabled', 'Doom’s Enhancement Suite (DES)', 'settings', 'integrations', 'Read the DES scene tracker'),
     cat('integrations.des.clock', 'DES: drive story clock', 'settings', 'integrations', 'Use DES time and date for the story clock'),
     cat('integrations.des.scene', 'DES: scene presence', 'settings', 'integrations', 'Characters listed by DES count as present'),

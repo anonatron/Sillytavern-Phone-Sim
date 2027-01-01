@@ -591,7 +591,8 @@ export function integrationsSettingsHtml(s, api, { hasChat = true, idSuffix = ''
         </div>
       </div>
       <div class="phx-sec">
-        ${fld(pfx, 'integrations.tunnel.mode', '<b>🔭 TunnelVision</b>: skip lorebook keywords', `<select class="text_pole" data-s="integrations.tunnel.mode">${opt('auto', tv.mode, 'Automatically when TunnelVision is installed')}${opt('on', tv.mode, 'Always')}${opt('off', tv.mode, 'Never (always write keywords)')}</select>`, rst('integrations.tunnel.mode'))}
+        ${fld(pfx, 'integrations.tunnel.mode', '<b>🔭 TunnelVision</b>: skip lorebook keywords', `<select class="text_pole" data-s="integrations.tunnel.mode">${opt('auto', tv.mode, 'No (keywords are kept)')}${opt('on', tv.mode, 'Always')}${opt('off', tv.mode, 'Never (always write keywords)')}</select>`, rst('integrations.tunnel.mode'))}
+        ${fld(pfx, 'integrations.tunnel.share', 'Reuse TunnelVision’s after-each-reply pass (memories and the Continuity Watcher only call the AI when it found a lasting change, and see the facts it stored)', `<select class="text_pole" data-s="integrations.tunnel.share">${opt('auto', tv.share || 'auto', 'Automatically when its post-turn processor is on')}${opt('off', tv.share || 'auto', 'Off (Phone Sim checks every stretch itself)')}</select>`, rst('integrations.tunnel.share'))}
       </div>
       <div class="phx-sec">
         ${chk(`<input type="checkbox" data-s="integrations.des.enabled" ${des.enabled ? 'checked' : ''}>`, '<b>💀 Doom’s Enhancement Suite</b>: read its scene tracker', rst('integrations.des.enabled'))}

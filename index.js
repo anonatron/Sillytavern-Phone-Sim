@@ -39,6 +39,7 @@ import * as WX from './src/weather.js';
 import { defaultLoreSettings, effectiveDefaults, bookName, defaultsText, toEntry, gateEntries, applyLoreDraftPatch, readLoreDraftLevers, LORE_ROLES, LORE_LEVER_FIELDS } from './src/lore.js';
 import * as EPI from './src/epistemic.js';
 import * as LS from './src/lore-spec.js';
+import * as TS from './src/tunnel-share.js';
 import * as BUD from './src/budget.js';
 import * as NOTIF from './src/notifications.js';
 import * as AP from './src/app-patch.js';
@@ -3754,6 +3755,36 @@ async function loreChangeItem(ch, { book, allowed = null, clock = null } = {}) {
     const entry = AM.cloneSanitized(res.entry); delete entry.world; delete entry.who;
     return { book: tb, entry, op, warnings: [...(res.warnings || []), ...(canon ? ['This entry is marked <ANCHOR:CANON>: approve only if you asked for this change.'] : [])] };
 }
+/* ---- v4.61 TunnelVision hand-off: reuse its post-turn pass instead of paying for a second one */
+const tvShareOn = () => { try { return TS.tvSharing(S(), ctx().extensionSettings); } catch (e) { return false; } };
+function tvHarvest() { const m = mem(); if (!m) return false; if (!isPlain(m.tvShare)) m.tvShare = {}; try { return TS.harvest(m.tvShare, ctx().chatMetadata); } catch (e) { return false; } }
+/** Wait (bounded) until TunnelVision has processed the latest message, so its results for this turn can be reused. */
+async function tvCaughtUp(upTo, { timeoutMs = 90000 } = {}) {
+    const epoch = state.chatEpoch; const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+        if (epoch !== state.chatEpoch) return false;
+        if (TS.tvProcessedIdx(ctx().chatMetadata) >= upTo) { tvHarvest(); return true; }
+        await new Promise(r => setTimeout(r, 1500));
+    }
+    tvHarvest(); return false;
+}
+/** The facts TunnelVision stored since this consumer last ran (entries read from its lorebook). */
+async function tvNewFacts(consumer) {
+    const m = mem(); const p = TS.pending(m.tvShare, consumer); const out = [];
+    const byBook = {}; for (const r of p.refs || []) { const i = r.lastIndexOf('::'); if (i > 0) (byBook[r.slice(0, i)] = byBook[r.slice(0, i)] || []).push(r.slice(i + 2)); }
+    for (const [b, uids] of Object.entries(byBook)) { try { const d = await ctx().loadWorldInfo(b); for (const u of uids) { const e = d && d.entries && Object.prototype.hasOwnProperty.call(d.entries, u) ? d.entries[u] : null; if (e && !e.disable) out.push(Object.assign({}, e, { world: b })); } } catch (e) { /* skip */ } }
+    return out;
+}
+/** With TunnelVision sharing on: returns { skip: true } when it found nothing lasting since this consumer's last run,
+ *  otherwise { facts } (what it already stored). Without sharing: null (run as usual). */
+async function tvGate(consumer, upTo) {
+    if (!tvShareOn()) return null;
+    const ok = await tvCaughtUp(upTo);
+    if (!ok) return { skip: true, defer: true };
+    const m = mem(); if (!m) return { skip: true };
+    if (!TS.hasChanges(m.tvShare, consumer)) return { skip: true };
+    return { facts: TS.factsBlock(await tvNewFacts(consumer)) };
+}
 /** Batched (or per-character when memories.perChar is on) memory extraction; writes the chat's lorebook or approval inbox. */
 export async function runMemories({ force = false, ids = null, manual = false, deferredCount = 0, upTo = null, fromIdx = null } = {}) {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); const o = s.memories || {}; if (!m) return 0;
@@ -3770,6 +3801,10 @@ export async function runMemories({ force = false, ids = null, manual = false, d
     const recentAll = storyContext(span, uptoIdx, { kind: 'memories' });
     const people = memoryPeople().filter(c => ids ? ids.includes(c.id) : (top.has(c.id) || memNames(c.id).some(n => EPI.wordMatch(recentAll, n)))).slice(0, 8);
     if (!people.length) { m.memCursor = Math.max(m.memCursor || 0, end); state.memory.save(); return 0; }
+    const tv = manual ? null : await tvGate('memories', end - 1);
+    if (epoch !== state.chatEpoch || mem() !== m) return 0;
+    if (tv && tv.skip) { if (!tv.defer) { m.memCursor = Math.max(m.memCursor || 0, end); state.memory.save(); } return 0; }
+    const tvFacts = tv && tv.facts ? `\n\nALREADY RECORDED BY TUNNELVISION (objective facts from this stretch; do not restate them, add only what each character perceived, believes and feels about lasting changes):\n${tv.facts}` : '';
     const stamp = memoryStamp();
     const curChatId = m.chatId || (state.memory && state.memory.chatId) || '';
     const mesId = Math.max(0, end - 1);
@@ -3783,11 +3818,11 @@ export async function runMemories({ force = false, ids = null, manual = false, d
         if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const includeInner = !!o.perChar || grp.length === 1;
         const recent = grp.length === 1 ? storyContext(span, uptoIdx, { viewer: [grp[0].id], kind: 'memories' }) : storyContext(span, uptoIdx, { viewer: 'public', kind: 'memories' });
-        const sheet = grp.map(c => { const p = c.persona || {}; const bel = Array.isArray(c.beliefs) ? c.beliefs.map(b => typeof b === 'string' ? b : (b && b.text) || '').filter(Boolean).join('; ') : String(c.beliefs || ''); const pubAliases = (c.aliases || []).filter(a => !NAMES.isSecretName(c, a) && !NAMES.containsSecretName(c, a)); return `- ${c.id}: ${c.name || c.id}${pubAliases.length ? ' (aka ' + pubAliases.join(', ') + ')' : ''}${c.bio ? ' | ' + String(c.bio).slice(0, 240) : ''}${p.outer ? ' | comes across as: ' + p.outer : ''}${includeInner && p.inner ? ' | inside: ' + p.inner : ''}${bel ? ' | believes: ' + bel.slice(0, 200) : ''} | memory budget: about ${Math.max(40, Math.round((Number(c.memories.tokens) || 400) * 0.7))} words in total`; }).join('\n');
+        const sheet = grp.map(c => { const p = c.persona || {}; const bel = Array.isArray(c.beliefs) ? c.beliefs.map(b => typeof b === 'string' ? b : (b && b.text) || '').filter(Boolean).join('; ') : String(c.beliefs || ''); const pubAliases = (c.aliases || []).filter(a => !NAMES.isSecretName(c, a) && !NAMES.containsSecretName(c, a)); return `- ${c.id}: ${c.name || c.id}${pubAliases.length ? ' (aka ' + pubAliases.join(', ') + ')' : ''}${c.bio ? ' | ' + String(c.bio).slice(0, 240) : ''}${p.outer ? ' | comes across as: ' + p.outer : ''}${includeInner && p.inner ? ' | inside: ' + p.inner : ''}${bel ? ' | believes: ' + bel.slice(0, 200) : ''}${c.tags && S().integrations.bunnymo.useInPrompts !== false ? ' | BunnyMo tags (reuse these values where they fit): ' + String(c.tags).slice(0, 300) : ''} | memory budget: about ${Math.max(40, Math.round((Number(c.memories.tokens) || 400) * 0.7))} words in total`; }).join('\n');
         const others = Object.values(m.cast).filter(c => c && !grp.includes(c) && (c.kind || 'character') !== 'entity' && c.kind !== 'mystery' && memNames(c.id).some(n => EPI.wordMatch(recent, n))).slice(0, 12).map(c => `- ${c.id}: ${c.name || c.id}`).join('\n');
         const had = await existingMemories(grp.map(c => c.id), memBook); if (epoch !== state.chatEpoch || mem() !== m) return 0;
         const hadTxt = had.length ? had.slice(-30).map(e => `[uid ${e.uid}] ${e.who}: ${String(e.comment || '').slice(0, 100)}\n${String(e.content || '').slice(0, 1500)}`).join('\n\n') : '(none yet)';
-        const user = `TODAY: As of ${LS.asOfText(m.clock)}: (${stamp}, ${clockText()})\n\nEXISTING MEMORIES (update these by uid instead of adding a duplicate):\n${hadTxt}\n\nWHO MAY REMEMBER (write memories only for these, and only if they were physically there and aware):\n${sheet}\n\nOTHER PEOPLE WHO APPEAR (ids for "about"; they get no memories here):\n${others || '(none)'}\n\nWHAT HAPPENED (the story text since the last memories; the narration knows more than any one character did):\n${recent}`;
+        const user = `TODAY: As of ${LS.asOfText(m.clock)}: (${stamp}, ${clockText()})\n\nEXISTING MEMORIES (update these by uid instead of adding a duplicate):\n${hadTxt}\n\nWHO MAY REMEMBER (write memories only for these, and only if they were physically there and aware):\n${sheet}\n\nOTHER PEOPLE WHO APPEAR (ids for "about"; they get no memories here):\n${others || '(none)'}${tvFacts}\n\nWHAT HAPPENED (the story text since the last memories; the narration knows more than any one character did):\n${recent}`;
         let j;
         try { j = parseJsonLoose(await callPhoneAI({ system: P.MEMORIES_SYSTEM, user }, s, { maxTokens: memoryTokens(grp.map(c => c.id)), label: 'memories', kind: 'memories', noPhotos: true, noPsyche: true, ids: grp.map(c => c.id), audience: grp.map(c => c.id), manual, deferredCount })); }
         catch (err) {
@@ -3821,7 +3856,7 @@ export async function runMemories({ force = false, ids = null, manual = false, d
         if (doneState && !doneState.ids.includes(grp[0].id)) { doneState.ids.push(grp[0].id); doneDirty = true; }
     }
     if (!allOk && !items.length) { if (doneDirty) state.memory.save(); return 0; }
-    if (allOk) { m.memCursor = Math.max(m.memCursor || 0, end); m.memDone = null; }
+    if (allOk) { m.memCursor = Math.max(m.memCursor || 0, end); m.memDone = null; if (tv) TS.clearPending(m.tvShare, 'memories'); }
     if (memWarn.length) toastr.warning(memWarn.slice(0, 4).join('\n'), '🧠 Phone Sim: some memory updates were skipped', { timeOut: 6000 });
     if (!LS.dateKnown(m.clock) && items.length) toastr.warning('The story day is unknown, so these memories say "As of Day unknown". Set the story clock to date them.', '🧠 Phone Sim', { timeOut: 6000 });
     if (memWhy.length) items.forEach(it => { it.why = memWhy.join(' '); });
@@ -6535,14 +6570,21 @@ const watchText = raw => {
 function watcherTick(mesId) {
     const s = S(), m = mem(); if (!m || !bgAllowed(s)) return;
     const ws = s.watcher || {}; if ((ws.mode || 'auto') === 'off') return;
-    const w = W.watchState(m); w.since++;
-    if (w.since >= Math.max(1, Number(ws.every) || 5) && !hasDeferred('watcher:all')) runWatcher({ upTo: mesId, quiet: true }); else state.memory.save();
+    const w = W.watchState(m); w.since++; tvHarvest();
+    if (w.since >= Math.max(1, Number(ws.every) || 5) && !hasDeferred('watcher:all')) runWatcher({ upTo: mesId, quiet: true, tvCheck: true }); else state.memory.save();
 }
 /** Reads the story since the last check and updates relationships/profiles. Returns { applied, asked } or null. */
-export async function runWatcher({ upTo, quiet = false, manual = false, deferredCount = 0, _status = null } = {}) {
+export async function runWatcher({ upTo, quiet = false, manual = false, deferredCount = 0, _status = null, tvCheck = false } = {}) {
     const epoch = state.chatEpoch; const s = S(), m = mem();
     if (!m || (!manual && !bgAllowed(s))) return null;
     if (state.watching) { if (_status) _status.busy = true; return null; }
+    let tvWatch = null;
+    if (tvCheck && !manual && tvShareOn()) {
+        const hiIdx = Math.min(upTo == null ? (ctx().chat || []).length - 1 : Number(upTo), (ctx().chat || []).length - 1);
+        state.watching = true; try { tvWatch = await tvGate('watcher', hiIdx); } finally { if (epoch === state.chatEpoch) state.watching = false; }
+        if (epoch !== state.chatEpoch || mem() !== m) return null;
+        if (tvWatch && tvWatch.skip) { if (!tvWatch.defer) { const w0 = W.watchState(m); w0.lastMes = Math.max(w0.lastMes, hiIdx); w0.since = 0; state.memory.save(); } return null; }
+    }
     const chat = ctx().chat || []; const w = W.watchState(m);
     const hi = Math.min(upTo == null ? chat.length - 1 : Number(upTo), chat.length - 1);
     const lo = Math.max(w.lastMes + 1, hi - 11, 0);
@@ -6564,6 +6606,7 @@ export async function runWatcher({ upTo, quiet = false, manual = false, deferred
         const j = parseJsonLoose(out);
         const res = W.intake(state.memory, W.normalizeChanges(j.changes, state.memory, [lo, hi]), (s.watcher || {}).mode || 'auto');
         w.lastMes = hi; w.since = 0; w.lastRun = Date.now();
+        if (tvWatch) TS.clearPending(m.tvShare, 'watcher');
         state.memory.save();
         if (res.applied.length) { rebuildEngine(); refreshPopout(); if (CANON.canonSettings(s).check && (styleOf(s).world || '') !== 'whimsical' && (manual || bgAllowed(s))) checkConflicts(res.applied, { quiet: true, manual }); }
         const fl = Number(res.flagged) || 0;
