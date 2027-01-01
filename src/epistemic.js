@@ -5,7 +5,7 @@ import { slug } from './engine.js';
 import { secretOf, containsSecretName } from './names.js';
 
 const THINK_RE = /<think\b[^>]*>[\s\S]*?(?:<\/think>|$)/gi;
-const NOTES_RE = /<filter\s*=?\s*["']?notes["']?\s*\/>|<filter\s*=?\s*["']?notes["']?\s*>[\s\S]*?(?:<\/filter>|$)/gi;
+const NOTES_RE = /<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*\/>|<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*>[\s\S]*?(?:<\/filter>|$)/gi;
 const PHONE_RE = /<phone\b([^>]*)>([\s\S]*?)(?:<\/phone>|$)/gi;
 const LEGACY_PHONE_RE = /```[^\n]*\n\s*\[\[(?:PHONE|INTERNAL):[\s\S]*?(?:```|$)/gi;
 const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

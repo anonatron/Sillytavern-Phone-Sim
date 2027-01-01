@@ -373,7 +373,7 @@ export function styleNarratorHtml(s, api, { simple = false, openMap = null, hasC
     const ph = normalizePovHandoffSettings(nr.povHandoff);
     const phL = POV_HANDOFF_LIMITS;
     const tierLbls = povTierLabels(nr);
-    const storyAdv = ['story.countMinor', 'story.holdOffScene', 'story.desStrict', 'story.sceneWindow', 'story.sceneTopK', 'story.recapScope'];
+    const storyAdv = ['story.countMinor', 'story.holdOffScene', 'story.desStrict', 'story.notesMarks', 'story.sceneWindow', 'story.sceneTopK', 'story.recapScope'];
     return `<div data-settings-pane="style">
       <div class="phx-row"><h4 style="margin:0;flex:1">🎭 Narrative style</h4><button type="button" class="menu_button phx-mini" data-ui="detectstyle" ${hasChat ? 'title="Propose narrative style dials from this story"' : 'disabled title="Open a chat first"'}>✨ Detect style</button></div>
       <small>Shapes the compact style guide sent to the narrator and aligns recommended defaults with Cost Center presets.</small>
@@ -452,6 +452,7 @@ export function styleNarratorHtml(s, api, { simple = false, openMap = null, hasC
         ${chk(`<input type="checkbox" data-s="story.countMinor" ${sy.countMinor ? 'checked' : ''}>`, 'Likes, shares, searches always count (else only with 🎭 Act as character)', rst('story.countMinor'))}
         ${chk(`<input type="checkbox" data-s="story.holdOffScene" ${sy.holdOffScene ? 'checked' : ''}>`, 'Hold off-scene queue items until a participant is present', rst('story.holdOffScene'))}
         ${chk(`<input type="checkbox" data-s="story.desStrict" ${sy.desStrict ? 'checked' : ''}>`, 'Strict DES presence (only DES-listed + pinned + POV)', rst('story.desStrict'))}
+        ${chk(`<input type="checkbox" data-s="story.notesMarks" ${sy.notesMarks !== false ? 'checked' : ''}>`, 'Read POV, day, time and date from hidden notes (&lt;filter="notes"&gt;)', rst('story.notesMarks'))}
         <div class="phx-grid2">
           ${fld(pfx, 'story.sceneWindow', 'Scene window (messages read)', `<input class="text_pole" type="number" min="1" max="30" data-s="story.sceneWindow" value="${esc(sy.sceneWindow)}">`, rst('story.sceneWindow'))}
           ${fld(pfx, 'story.sceneTopK', 'Characters ranked into context', `<input class="text_pole" type="number" min="1" max="15" data-s="story.sceneTopK" value="${esc(sy.sceneTopK)}">`, rst('story.sceneTopK'))}

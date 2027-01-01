@@ -16,7 +16,7 @@ import { ImageStore, chatKeyFor, folderFor } from './src/imagestore.js';
 import * as V from './src/vault.js';
 import { MediaLibrary, MEDIA_KINDS, SHAREABLE, SCHEMA_TYPES, schemaName } from './src/media.js';
 import { PhoneMemory, sanitizeJsonObject } from './src/memory.js';
-import { STYLE_DEFAULTS, psychologyOn, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, TIER_LABEL, TIER_SET, CONTEXT_PRESETS, SETTING_LABEL } from './src/style.js';
+import { STYLE_DEFAULTS, psychologyOn, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, readNoteMarks, TIER_LABEL, TIER_SET, CONTEXT_PRESETS, SETTING_LABEL } from './src/style.js';
 import { callPhoneAI as callPhoneAIRaw, parseJsonLoose, callVisionAI, visionStatus, testVision as testVisionRaw, redactSecrets } from './src/ai.js';
 import * as P from './src/prompts.js';
 import * as W from './src/watcher.js';
@@ -145,7 +145,7 @@ const DEFAULTS = {
     actions: DEFAULT_ACTIONS,
     defaultPov: '',
     // story awareness + Story Queue (every value here is a user-adjustable default)
-    story: { queue: true, countTexts: true, countMinor: false, queueStyle: 'compact', queueBudget: 6, sceneWindow: 6, sceneTopK: 5, recapScope: 'scene', badge: true, holdOffScene: true, desStrict: false },
+    story: { queue: true, countTexts: true, countMinor: false, queueStyle: 'compact', queueBudget: 6, sceneWindow: 6, sceneTopK: 5, recapScope: 'scene', badge: true, holdOffScene: true, desStrict: false, notesMarks: true },
     events: { enabled: true, perTurn: 1, perDay: 2, tokens: 1200, mode: 'approve', chance: 25, chanceStep: 10 },
     rules: { enabled: true, perTurn: 1, tokens: 900, mode: 'surprise' }, // IF/THEN rules (Rules tab)
     integrations: defaultIntegrationSettings(), // BunnyMo, TunnelVision, Doom's Enhancement Suite
@@ -2200,6 +2200,29 @@ function readStyleFrom(mesId, msg) {
     if (changed) state.memory.save();
     return changed;
 }
+/** v4.62: POV, story day, time and date written in hidden notes (<filter="notes">) drive the phone's POV and clock. */
+function notePovId(mes) { const mk = readNoteMarks(NH.stripReasoningBlocks(mes || '')); const id = mk.pov ? state.memory.resolveId(mk.pov) : ''; return id && mem().cast[id] ? id : ''; }
+function applyNoteMarks(mesId) {
+    const s = S(); const m = mem(); if (!m || (s.story || {}).notesMarks === false) return false;
+    const msg = (ctx().chat || [])[mesId]; if (!msg || msg.is_system) return false;
+    const mk = readNoteMarks(NH.stripReasoningBlocks(msg.mes || ''));
+    let changed = false;
+    if (mk.day || mk.time || mk.date || mk.dateText) {
+        const before = JSON.stringify(m.clock || {});
+        state.memory.tick(Object.assign({ day: mk.day || null, time: mk.time || null, date: mk.date || null }, mk.dateText ? { dateText: mk.dateText } : (mk.date ? { dateText: null } : {})));
+        changed = JSON.stringify(m.clock || {}) !== before;
+    }
+    if (mk.pov && !m.povLocked) {
+        const id = state.memory.resolveId(mk.pov);
+        if (id && m.cast[id]) {
+            if (m.currentPov !== id || m.povFromMesId !== mesId) { m.currentPov = id; m.povFromMesId = mesId; changed = true; }
+            const c0 = m.cast[id];
+            if (!PAA.isSnooping(state) && c0.hasPhone !== false && c0.kind !== 'mystery' && c0.kind !== 'entity' && state.pop.pov !== id) { PAA.switchPovTransient(state, id); state.pop.ckey = null; state.pop.screen = null; state.pop.activeScreen = null; state.pop.pov = id; }
+        }
+    }
+    if (changed) { state.sceneCache = null; state.memory.save(); }
+    return changed;
+}
 /** Recompute narratorNotes and (unless locked) marker-derived currentPov after edit, swipe, or delete. */
 function syncStyleFromChat(fromMesId = null) {
     const m = mem(); if (!m) return false;
@@ -2220,6 +2243,7 @@ function syncStyleFromChat(fromMesId = null) {
             const x = chat[i]; if (!x || x.is_system || x.is_user) continue;
             const { povs } = NH.readSafeStyleMarks(x.mes || '', readStyleMarks, m.cast, S(), { resolveId: r => state.memory.resolveId(r) });
             if (povs.length) { const raw = povs[povs.length - 1]; found = { id: state.memory.resolveId(raw) || raw, mesId: i }; break; }
+            const np = (S().story || {}).notesMarks === false ? '' : notePovId(x.mes); if (np) { found = { id: np, mesId: i }; break; }
         }
         if (m.povFromMesId == null) {
             if (!m.currentPov && found && found.mesId >= start) { m.currentPov = found.id; m.povFromMesId = found.mesId; }
@@ -6447,6 +6471,7 @@ function onRendered(mesId) {
     if (!mem()) { decorateMessage(mesId); return; }
     const blocks = extractBlocks(msg.mes);
     if (blocks.some(b => b.kind === 'phone')) { syncRecords(); }
+    if (mesId >= ctx().chat.length - 1) { try { if (applyNoteMarks(mesId)) { refreshPopout(); updateInjection(); } } catch (e) { console.warn('[Phone Sim] note marks', e); } }
     decorateMessage(mesId);
     // keep inline window = newest N
     const n = ctx().chat.length; const old = n - S().inlineLast - 1; if (old >= 0) decorateMessage(old);

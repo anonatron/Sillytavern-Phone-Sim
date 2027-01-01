@@ -599,6 +599,7 @@ export const SETTINGS_CATALOG = [
     cat('story.queue', 'Story Queue hand-off', 'settings', 'style', 'Hand phone activity to the narrator before your next turn'),
     cat('story.holdOffScene', 'Hold off-scene queue items', 'settings', 'style', 'Wait until a participant is present in the scene before handing off'),
     cat('story.desStrict', 'Strict DES presence', 'settings', 'style', 'Only DES-listed, pinned, and POV characters count as present'),
+    cat('story.notesMarks', 'Read hidden notes', 'settings', 'style', 'POV, day, time and date in <filter="notes"> drive the phone'),
     cat('story.queueStyle', 'Hand-off style', 'settings', 'style', 'Compact notes (no extra call) or Woven prose (one small AI call)', 'Woven prose spends one small phone AI call when the queue changes.'),
     cat('story.queueBudget', 'Hand-off budget', 'settings', 'style', 'Maximum Story Queue items handed off per turn'),
     cat('story.sceneWindow', 'Scene window', 'settings', 'style', 'Recent messages scanned to rank who is in the scene'),

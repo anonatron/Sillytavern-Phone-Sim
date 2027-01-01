@@ -43,8 +43,83 @@ export const STYLE_DIALS = {
 export const STYLE_DEFAULTS = { perspective: 'second', plot: 'novel', narrator: 'limited', world: 'concentrated', strictPov: false };
 
 export const POV_MARK_RE = /<pov>\s*([^<\n]{1,60}?)\s*<\/pov>/gi;
-export const NOTES_RE = /<filter\s*=?\s*["']?notes["']?\s*>([\s\S]*?)<\/filter>|<filter\s*=?\s*["']?notes["']?\s*\/>/gi;
-const NOTES_OPEN_RE = /<filter\s*=?\s*["']?notes["']?\s*>[\s\S]*$/i; // still streaming
+// v4.62: a notes tag may carry attributes (<filter="notes" pov="Sam" time="11:35">)
+export const NOTES_RE = /<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*>([\s\S]*?)<\/filter>|<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*\/>/gi;
+const NOTES_OPEN_RE = /<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*>[\s\S]*$/i; // still streaming
+const MONTHS3 = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const pad2 = n => String(n).padStart(2, '0');
+/** "2026-11-19", "Nov 19, 2026", "November 19 2026", "19 November 2026" -> ISO; anything else -> null. */
+export function noteDateIso(t) {
+    const s = String(t || '').trim(); let m;
+    if ((m = /^(\d{4})-(\d{1,2})-(\d{1,2})\b/.exec(s))) return `${m[1]}-${pad2(m[2])}-${pad2(m[3])}`;
+    const mon = w => MONTHS3.indexOf(String(w).slice(0, 3).toLowerCase()) + 1;
+    if ((m = /\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/.exec(s)) && mon(m[1]) > 0) return `${m[3]}-${pad2(mon(m[1]))}-${pad2(m[2])}`;
+    if ((m = /\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})\b/.exec(s)) && mon(m[2]) > 0) return `${m[3]}-${pad2(mon(m[2]))}-${pad2(m[1])}`;
+    return null;
+}
+/** "11:35", "11:35 PM", "9pm" -> 24h "HH:MM"; else null. */
+export function noteTime(t) {
+    const m = /\b(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?\b|\b(\d{1,2}):(\d{2})\b/i.exec(String(t || ''));
+    if (!m) return null;
+    let h; let mm;
+    if (m[3]) { h = Number(m[1]) % 12 + (m[3].toLowerCase() === 'p' ? 12 : 0); mm = m[2] || '00'; } else { h = Number(m[4]); mm = m[5]; }
+    return h < 24 && Number(mm) < 60 ? `${pad2(h)}:${mm}` : null;
+}
+// tags whose attributes are markup, not story notes
+const NOT_NOTE_TAGS = new Set(['phone', 'pov', 'a', 'img', 'span', 'div', 'p', 'font', 'b', 'i', 'u', 's', 'em', 'strong', 'small', 'br', 'hr', 'table', 'tr', 'td', 'th', 'ul', 'ol', 'li', 'details', 'summary', 'audio', 'video', 'source', 'iframe', 'style', 'script', 'link', 'meta', 'input', 'button', 'label', 'svg', 'path', 'q', 'blockquote', 'code', 'pre', 'center', 'mark', 'sub', 'sup', 'section', 'article', 'header', 'footer', 'figure', 'figcaption', 'picture', 'canvas', 'select', 'option', 'textarea', 'form']);
+const ATTR_TAG_RE = /<([A-Za-z][\w-]*)((?:\s*=\s*(?:"[^"]*"|'[^']*')|\s+[\w-]+\s*=\s*(?:"[^"]*"|'[^']*'))+)\s*(\/?)>/g;
+const ATTR_RE = /(?:^|\s+)([\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+/** Parse one piece of note text ("POV: Sam | Day 2, 11:35 | Nov 19, 2026") into got. */
+function notePiece(text, got) {
+    for (const part of String(text || '').split(/\r?\n|\||;/)) {
+        const seg = part.trim().replace(/^[-•*]+\s*/, ''); if (!seg) continue;
+        let x;
+        if ((x = /^(?:\*\*)?(?:pov|point of view|perspective)(?:\*\*)?\s*[:=-]\s*(.{1,60})$/i.exec(seg))) got.pov = x[1].replace(/[*_]+/g, '').trim();
+        else if ((x = /^(?:\*\*)?day(?:\*\*)?\s*[:=#-]?\s*(\d{1,4})\b(.*)$/i.exec(seg))) { got.day = Number(x[1]); const rest = x[2] || ''; const t2 = noteTime(rest); if (t2) got.time = t2; const d2 = noteDateIso(rest); if (d2) got.date = d2; }
+        else if ((x = /^(?:\*\*)?(?:time|clock)(?:\*\*)?\s*[:=-]\s*(.+)$/i.exec(seg))) { const t2 = noteTime(x[1]); if (t2) got.time = t2; }
+        else if ((x = /^(?:\*\*)?date(?:\*\*)?\s*[:=-]\s*(.+)$/i.exec(seg))) { const d2 = noteDateIso(x[1]); if (d2) got.date = d2; else got.dateText = x[1].trim().slice(0, 60); }
+        else if (seg.length <= 40) {
+            if (/^\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?$/i.test(seg)) { const t2 = noteTime(seg); if (t2) got.time = t2; }
+            else { const d2 = noteDateIso(seg); if (d2) { got.date = d2; const t2 = noteTime(seg.replace(/\d{4}/, '')); if (t2) got.time = t2; } }
+        }
+    }
+}
+/**
+ * POV, story day, time and date written in hidden note tags. The tag and attribute names do not matter
+ * (<filter="notes" pov="Sam">, <tracker="Day 2, 11:35, Nov 19, 2026" who="POV: Sam"/>, …): the quoted values are read.
+ * An attribute named pov / time / date / day is read as that; any other value is read as text
+ * ("POV: Sam | Day 2 | 11:35 | Nov 19, 2026"). The body of a <…="notes">…</…> block is read the same way.
+ * The last value found wins. Returns { pov, day, time, date (ISO), dateText } with only the parts found.
+ */
+export function readNoteMarks(text) {
+    const src = String(text || ''); const out = {};
+    ATTR_TAG_RE.lastIndex = 0; let m;
+    while ((m = ATTR_TAG_RE.exec(src)) !== null) {
+        const tag = m[1].toLowerCase(); if (NOT_NOTE_TAGS.has(tag)) continue;
+        const got = {}; let isNotes = false;
+        ATTR_RE.lastIndex = 0; let a;
+        while ((a = ATTR_RE.exec(m[2])) !== null) {
+            const key = (a[1] || '').toLowerCase(); const val = (a[2] ?? a[3] ?? '').trim(); if (!val) continue;
+            if (/^notes?$/i.test(val)) { isNotes = true; continue; }
+            if (key === 'pov' || key === 'perspective') got.pov = val.replace(/^pov\s*[:=-]\s*/i, '');
+            else if (key === 'day' && /^\d+$/.test(val)) got.day = Number(val);
+            else if (key === 'time' || key === 'clock') { const t2 = noteTime(val); if (t2) got.time = t2; }
+            else if (key === 'date') { const iso = noteDateIso(val); if (iso) got.date = iso; else got.dateText = val.slice(0, 60); }
+            else notePiece(val, got);
+        }
+        if (isNotes && !m[3]) {
+            const close = src.indexOf(`</${m[1]}>`, ATTR_TAG_RE.lastIndex);
+            if (close > 0) {
+                const body = src.slice(ATTR_TAG_RE.lastIndex, close);
+                const pm = /<pov>\s*([^<\n]{1,60}?)\s*<\/pov>/i.exec(body); if (pm && !got.pov) got.pov = pm[1].trim();
+                notePiece(body.replace(/<pov>[\s\S]*?<\/pov>/gi, ' | ').replace(/<[^>]*>/g, ' | '), got);
+            }
+        }
+        Object.assign(out, got);
+    }
+    return out;
+}
+
 
 const GUIDE = {
     perspective: {
