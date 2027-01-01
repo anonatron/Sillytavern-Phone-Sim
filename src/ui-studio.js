@@ -697,6 +697,7 @@ export const SETTINGS_CATALOG = [
     cat('outreach.fillMessages', 'AI fill: story messages to read', 'plot', 'events', 'Messages read when filling a profile from the story', '', { globalSub: 'api' }),
     ...[['news', 'News'], ['forum', 'Forum'], ['social', 'Social'], ['calendar', 'Calendar'], ['jobs', 'Jobs']].map(([k, l]) =>
         cat(`feeds.schedule.${k}.mode`, `Shared feed: ${l}`, 'plot', 'events', `Schedule, interval, max tokens, and focus for the shared ${l} feed`, 'Runs off, once per story day, or every N messages.', { globalSub: 'api' })),
+    cat('worldVoice.enabled', 'World voice (living world)', 'plot', 'events', 'Ambient public posts from the society around the story: news, forum, social, newsletters, faction channels, story apps', 'One background call per run, public knowledge only.', { globalSub: 'api' }),
     cat('offscreenLife.enabled', 'Live off-screen phone activity', 'plot', 'events', 'Absent characters send isolated texts, group replies, and posts', 'Separate from Daily off-screen summary. One background call per run.', { globalSub: 'api' }),
     cat('offscreenLife.every', 'Live off-screen: every N messages', 'plot', 'events', 'Interval between live off-screen phone runs', '', { globalSub: 'api' }),
     cat('offscreenLife.maxPeople', 'Live off-screen: people per run', 'plot', 'events', 'Maximum absent characters per run', '', { globalSub: 'api' }),

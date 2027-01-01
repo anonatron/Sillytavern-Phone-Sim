@@ -937,7 +937,7 @@ const KIND_TO_CHANNEL = Object.assign(Object.create(null), {
     call: 'audio', calls: 'audio', voicemail: 'audio',
     voicememo: 'voicememo', voicememos: 'voicememo',
     notes: 'personal', internal: 'personal', personal: 'personal',
-    'feed:social': 'public', socialpost: 'public', social: 'public', forum: 'public', news: 'public',
+    'feed:social': 'public', 'feed:world': 'public', socialpost: 'public', social: 'public', forum: 'public', news: 'public',
     music: 'public-audio',
 });
 

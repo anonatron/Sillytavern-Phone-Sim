@@ -5,6 +5,7 @@ import { DEFAULT_NARRATOR_DIRECTION } from './prompts.js';
 import { IMAGE_USES, IMAGE_BACKENDS, IMAGE_APPROVAL } from './images.js';
 import { STYLE_DIALS } from './style.js';
 import { NPC_DEFAULTS } from './npcs.js';
+import { WORLD_VOICE_DEFAULTS, WORLD_SPACES, DEFAULT_WORLD_PROMPT } from './world-voice.js';
 import { AI_TIERS, defaultTierConfig, resolveAiRoute } from './budget.js';
 import { DEFAULT_APP_LIMITS, APP_LIMIT_BOUNDS, normalizeAllowedFlags, appSourceIdOf, isSubscriptionCadence } from './app-bridge.js';
 import { DEFAULT_PHONE_LOOK, isExternalFontsEnabled } from './phone-theme.js';
@@ -757,6 +758,22 @@ export function automationsSettingsHtml(s, api, { simple = false, openMap = null
           <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="offdayrun" data-est-title="offscreen"${runDis || ` title="${esc(estTitle(api, 'offscreen'))}"`}>▶ Run daily summary now</button>${estBadge(api, 'offscreen', { liveKey: 'offscreen' })}<small data-offdaywho class="phx-dim"></small></div>
         </div>
       `, { changed: countChanged(s, D, offPaths), openMap, simple: false })}
+      ${(() => { const wv = Object.assign({}, WORLD_VOICE_DEFAULTS, s.worldVoice || {}); const sp = Object.assign({}, WORLD_VOICE_DEFAULTS.spaces, wv.spaces || {}); const wvPaths = ['enabled', 'every', 'items', 'tokens', 'factions', 'images', 'photoPosts', 'prompt', ...WORLD_SPACES.map(([k]) => 'spaces.' + k)].map(k => 'worldVoice.' + k); return advGroup('auto-world', '🌍 World voice (living world)', `
+        <small>A wild-card voice for the society around the story. Every N messages one call, using public knowledge only, fills public spaces with ambient posts from many different people and accounts: randos, working people, public figures, background NPCs, entities and the factions your characters belong to. It never moves the plot or touches secrets.</small>
+        ${chk(`<input type="checkbox" data-s="worldVoice.enabled" ${wv.enabled ? 'checked' : ''}>`, 'Enable the World voice', rst('worldVoice.enabled'))}
+        <div class="phx-grid2">
+          ${fld(pfx, 'worldVoice.every', 'Every N messages', `<input class="text_pole" type="number" min="1" max="200" data-s="worldVoice.every" value="${esc(wv.every ?? 4)}">`, rst('worldVoice.every'))}
+          ${fld(pfx, 'worldVoice.items', 'Items per run', `<input class="text_pole" type="number" min="1" max="12" data-s="worldVoice.items" value="${esc(wv.items ?? 6)}">`, rst('worldVoice.items'))}
+          ${fld(pfx, 'worldVoice.tokens', 'Max tokens', `<input class="text_pole" type="number" min="300" max="20000" step="100" data-s="worldVoice.tokens" value="${esc(wv.tokens ?? 1800)}">`, rst('worldVoice.tokens'))}
+          ${fld(pfx, 'worldVoice.photoPosts', 'Photos per run', `<input class="text_pole" type="number" min="0" max="4" data-s="worldVoice.photoPosts" value="${esc(wv.photoPosts ?? 1)}">`, rst('worldVoice.photoPosts'))}
+          <label class="checkbox_label" title="News photos and slice-of-life public posts. Each is painted on its own before its post goes up. Needs pictures on."><input type="checkbox" data-s="worldVoice.images" ${wv.images !== false ? 'checked' : ''}> Photos</label>
+          <label class="checkbox_label" title="Admin, PR or work channels of the networks your characters belong to post routine, low-stakes things."><input type="checkbox" data-s="worldVoice.factions" ${wv.factions !== false ? 'checked' : ''}> Factions can speak</label>
+        </div>
+        <div>Where it posts <div class="phx-chipsrow">${WORLD_SPACES.map(([k, l]) => `<label class="checkbox_label"><input type="checkbox" data-s="worldVoice.spaces.${esc(k)}" ${sp[k] !== false ? 'checked' : ''}>${esc(l)}</label>`).join('')}</div>
+          <small class="phx-dim">Group chats need an NPC or entity member to speak in them. Story apps are the ones you made.</small></div>
+        ${fld(pfx, 'worldVoice.prompt', 'The World brief <small>(who the world is and how it sounds; blank = the default)</small>', `<textarea class="text_pole" rows="8" data-s="worldVoice.prompt" placeholder="${esc(DEFAULT_WORLD_PROMPT)}">${esc(wv.prompt || '')}</textarea>`, rst('worldVoice.prompt'))}
+        <div class="phx-row"><button type="button" class="menu_button phx-mini" data-ui="wvtailor"${runDis}>✨ Tailor to this story</button><button type="button" class="menu_button phx-mini" data-ui="wvdefault">Start from the default</button><button type="button" class="menu_button phx-mini" data-ui="wvrun" data-est-title="feed:world"${runDis}>▶ Run now</button>${estBadge(api, 'feed:world', { liveKey: 'feed:world' })}<small data-wvwho class="phx-dim"></small></div>
+      `, { changed: countChanged(s, D, wvPaths), openMap, simple: false }); })()}
       ${advGroup('auto-limits', 'Advanced: automation limits & defaults', `
         ${fld(pfx, 'automations.combinedMax', 'Max tokens for a shared call <small>(0 = their total)</small>', `<input class="text_pole" type="number" min="0" max="200000" step="100" data-s="automations.combinedMax" value="${esc(au.combinedMax ?? 2400)}">`, rst('automations.combinedMax'))}
         <b>📣 Events</b>
@@ -2194,6 +2211,17 @@ export function bindSettingsEvents(wrap, api, { onSync = () => {}, syncToken = n
             const w = wrap.querySelector('[data-offwho]');
             if (w) w.textContent = n ? `Ran for ${n}.` : 'Nobody is off-screen long enough yet.';
             if (api.redrawBudget) api.redrawBudget();
+            return;
+        }
+        if (u === 'wvrun' || u === 'wvtailor' || u === 'wvdefault') {
+            e.preventDefault();
+            const ta = wrap.querySelector('[data-s="worldVoice.prompt"]'); const w = wrap.querySelector('[data-wvwho]');
+            if (u === 'wvdefault') { if (ta) { ta.value = DEFAULT_WORLD_PROMPT; ta.dispatchEvent(new Event('change', { bubbles: true })); } return; }
+            const epoch = api.state.chatEpoch; const m0 = api.state.memory && api.state.memory.mem; const b = e.target.closest('button'); if (b) b.disabled = true;
+            try {
+                if (u === 'wvrun') { const n = await api.runWorldVoice({ manual: true }); if (api.state.chatEpoch !== epoch || (api.state.memory && api.state.memory.mem) !== m0) return; if (w) w.textContent = n ? `${n} new.` : 'Nothing new this time.'; if (api.redrawBudget) api.redrawBudget(); }
+                else { const v = await api.tailorWorldVoicePrompt(ta ? ta.value : ''); if (api.state.chatEpoch !== epoch || (api.state.memory && api.state.memory.mem) !== m0) return; if (v && ta) { ta.value = v; ta.dispatchEvent(new Event('change', { bubbles: true })); if (w) w.textContent = 'Brief tailored; edit it as you like.'; } else if (w) w.textContent = 'No brief came back.'; }
+            } finally { if (b) b.disabled = false; }
             return;
         }
         if (u === 'offdayrun') {

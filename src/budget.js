@@ -70,6 +70,7 @@ export const CALL_KIND_LIST = [
     K('offscreen', 'Daily off-screen summary', 400, 1200, 'fast', true, 70, 'Once per story day: 1 short summary line per absent core character (no phone screens).', { photoCall: true }),
     K('news', 'News feed', 1800, 2500, 'fast', true, 75, 'Shared public news articles.', { settingsPath: 'feeds.schedule.news.tokens', isPublic: true }),
     K('forum', 'Forum feed', 2600, 2500, 'fast', true, 75, 'Shared public forum threads and comments.', { settingsPath: 'feeds.schedule.forum.tokens', isPublic: true }),
+    K('feed:world', 'World voice', 1800, 2500, 'fast', true, 78, 'Every N turns: ambient public posts from the world around the story (news, forum, social, newsletters, group and story apps).', { settingsPath: 'worldVoice.tokens', isPublic: true, photoCall: true }),
     K('feed:social', 'Social feed', 1200, 2500, 'fast', true, 80, 'Shared public social media posts.', { settingsPath: 'feeds.schedule.social.tokens', isPublic: true }),
     K('feed:calendar', 'Calendar feed', 900, 2200, 'fast', true, 80, 'Shared public world dates and events.', { settingsPath: 'feeds.schedule.calendar.tokens', isPublic: true }),
     K('feed:jobs', 'Jobs feed', 1000, 2200, 'fast', true, 80, 'Shared public job and task postings.', { settingsPath: 'feeds.schedule.jobs.tokens', isPublic: true }),
@@ -1221,6 +1222,13 @@ export function buildBudgetModel({
             const op = Math.max(1, Number(ol.every) || 6);
             add('offscreen-life', `Live off-screen phones (${ol.maxPeople || 2} away)`, op, 1, getKindCap(s, 'offscreen-life', 0, { m }), {
                 feedOff: true, nextDueIn: dueFromLast(op, m && m.offLifeLast, turn, true), periodPath: 'offscreenLife.every', schedKind: 'last', last: m ? m.offLifeLast : null,
+            });
+        }
+        const wv = s.worldVoice || {};
+        if (wv.enabled) {
+            const wp = Math.max(1, Number(wv.every) || 4);
+            add('feed:world', 'World voice', wp, 1, getKindCap(s, 'feed:world', 0, { m }), {
+                feedOff: true, nextDueIn: dueFromLast(wp, m && m.worldLast, turn, true), periodPath: 'worldVoice.every', schedKind: 'last', last: m ? m.worldLast : null,
             });
         }
         const sched = (s.feeds && s.feeds.schedule) || {};

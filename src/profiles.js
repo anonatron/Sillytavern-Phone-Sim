@@ -37,8 +37,21 @@ export const ENTITY_TYPES = [
 export const PUBLIC_CHANNELS = new Set(['social', 'forum', 'news', 'appupdate']);
 export const TARGET_MODES = [['networks', 'Members of its networks'], ['pov', 'The POV character'], ['scene', 'Whoever is in the scene'], ['picked', 'People I pick']];
 
+/** v4.65: a Background NPC is an NPC (kind 'npc') flagged background: a face in the crowd. It only appears in public spaces,
+ *  as a recurring voice the World voice can speak through; no phone screen, memories, psychology, off-screen life or narrator direction. */
+export const BG_NPC = ['bgnpc', '🫥 Background NPC', 'A face in the crowd: a recurring public voice (a reporter handle, a regular poster, a guild clerk). Appears only in public spaces, where the World voice can speak as them. No phone screen, memories or narrator direction.'];
+export const isBackgroundNpc = c => !!(c && c.kind === 'npc' && c.background === true);
+/** The Kind menu: KINDS with Background NPC after NPC. */
+export const KIND_CHOICES = [...KINDS.slice(0, 2), BG_NPC, ...KINDS.slice(2)];
+/** Set a profile's kind from a Kind menu value (handles 'bgnpc'). */
+export function setKindChoice(c, v) {
+    if (!c) return;
+    if (v === 'bgnpc') { c.kind = 'npc'; c.background = true; c.hasPhone = false; if (c.memories) c.memories.on = false; c.offLifeOff = true; return; }
+    delete c.background; c.kind = v;
+}
+export const kindChoiceOf = c => (isBackgroundNpc(c) ? 'bgnpc' : kindOf(c));
 export const kindOf = c => (c && KINDS.some(k => k[0] === c.kind) ? c.kind : 'character');
-export const kindIcon = c => ({ character: '👤', npc: '🧍', entity: '🏢', mystery: '🎭' })[kindOf(c)];
+export const kindIcon = c => (isBackgroundNpc(c) ? '🫥' : ({ character: '👤', npc: '🧍', entity: '🏢', mystery: '🎭' })[kindOf(c)]);
 
 export function defaultOutreach() {
     return {

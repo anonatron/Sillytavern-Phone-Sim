@@ -3,7 +3,7 @@ import { esc, safeColor } from './engine.js';
 import { isSafeKey, normalizeProposal } from './ai-propose.js';
 import { readProfileField } from './ai-generators.js';
 import { estBadge } from './ui-budget.js';
-import { HINT_LEVELS, defaultMystery, ENTITY_TYPES, KINDS, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, ALL_FILL_FIELDS, NARRATIVE_FIELD_KEYS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks } from './profiles.js';
+import { HINT_LEVELS, defaultMystery, ENTITY_TYPES, KINDS, KIND_CHOICES, kindChoiceOf, setKindChoice, isBackgroundNpc, NETWORK_TYPES, CHANNELS, TARGET_MODES, FILL_FIELDS, ALL_FILL_FIELDS, NARRATIVE_FIELD_KEYS, FILL_SOURCES, defaultOutreach, defaultActivity, kindOf, kindIcon, sharedNetworks } from './profiles.js';
 import { isNarrativeMasked } from './narrative-handoff.js';
 import { effectiveMysteryHints, arcsForMystery, arcStatus } from './arcs.js';
 import { captureUiState, restoreUiState } from './ui-helpers.js';
@@ -22,9 +22,9 @@ const chip = (attr, val, on, label) => `<label><input type="checkbox" ${attr}="$
 
 /** Kind selector + AI fill button (shown in the Character editor header). */
 export function profileKindBar(c) {
-    const kind = kindOf(c);
-    return `<div class="phx-row"><label>Kind <select class="text_pole" data-f="kind">${KINDS.map(([k, l]) => `<option value="${esc(k)}" ${kind === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
-      <small style="flex:1">${esc((KINDS.find(k => k[0] === kind) || [])[2] || '')}</small>
+    const kind = kindChoiceOf(c);
+    return `<div class="phx-row"><label>Kind <select class="text_pole" data-f="kind">${KIND_CHOICES.map(([k, l]) => `<option value="${esc(k)}" ${kind === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
+      <small style="flex:1">${esc((KIND_CHOICES.find(k => k[0] === kind) || [])[2] || '')}</small>
       <button type="button" class="menu_button phx-mini" data-act="newmystery" title="Create a new mystery profile (with optional spoiler-safe sealing)">✨ Create mystery</button>
       <button type="button" class="menu_button" data-act="aifill" title="Fill or update this profile from the story, card, lorebooks and more">✨ AI fill / update</button></div>`;
 }
@@ -100,7 +100,7 @@ export function profileAutonomyBlocks(c, m, api) {
     const quests = m.quests || [], events = m.events || [];
     const slider = (k, label) => `<label>${label} <input type="range" min="0" max="100" step="5" data-actlvl="${k}" value="${esc(act[k])}"> <small data-actval="${k}">${esc(act[k])}%</small></label>`;
     return `
-      ${['character', 'npc'].includes(kind) ? (() => { const mm = Object.assign({ on: false, tokens: 400 }, c.memories || {}); return `<details class="phx-sec" data-dkey="prof-mem:${esc(id)}" ${mm.on ? 'open' : ''}><summary><b>🧠 Memories</b> <small>${mm.on ? 'on · up to ' + esc(mm.tokens) + ' tokens a run' : 'off'}</small></summary>
+      ${['character', 'npc'].includes(kind) && !isBackgroundNpc(c) ? (() => { const mm = Object.assign({ on: false, tokens: 400 }, c.memories || {}); return `<details class="phx-sec" data-dkey="prof-mem:${esc(id)}" ${mm.on ? 'open' : ''}><summary><b>🧠 Memories</b> <small>${mm.on ? 'on · up to ' + esc(mm.tokens) + ' tokens a run' : 'off'}</small></summary>
         <small>Writes short lorebook entries of what ${esc(c.name || id)} remembers about scenes they were physically in, in their own biased view (works even without a phone). Timing and approvals live in <button type="button" class="phx-sw-link" data-jump="continuity:memories">Continuity &amp; Lore → Character Memories</button>.</small>
         <div class="phx-grid2"><label class="checkbox_label"><input type="checkbox" data-mem="on" ${mm.on ? 'checked' : ''}> Remember scenes for ${esc(c.name || id)}</label>
         <label>Token limit per run <input class="text_pole" type="number" min="100" max="3000" step="50" data-mem="tokens" value="${esc(mm.tokens)}"></label></div>
@@ -199,7 +199,7 @@ export function profileChange(t, c, M, api) {
     if (t.hasAttribute && t.hasAttribute('data-offlife')) { c.offLifeOff = !t.checked; return true; }
     if (t.dataset.onet !== undefined) { const set = new Set(o().nets || []); t.checked ? set.add(t.dataset.onet) : set.delete(t.dataset.onet); c.outreach.nets = [...set]; return true; }
     if (t.dataset.opick !== undefined) { const set = new Set(o().picked || []); t.checked ? set.add(t.dataset.opick) : set.delete(t.dataset.opick); c.outreach.picked = [...set]; return true; }
-    if (t.dataset.f === 'kind') { c.kind = t.value; if (t.value === 'entity' || t.value === 'mystery') c.hasPhone = false; if (t.value === 'mystery') { c.mystery = Object.assign(defaultMystery(), c.mystery || {}); if (!c.outreach) c.outreach = Object.assign(defaultOutreach(), { target: 'pov' }); } return 'redraw'; }
+    if (t.dataset.f === 'kind') { setKindChoice(c, t.value); if (t.value === 'bgnpc') return 'redraw'; if (t.value === 'entity' || t.value === 'mystery') c.hasPhone = false; if (t.value === 'mystery') { c.mystery = Object.assign(defaultMystery(), c.mystery || {}); if (!c.outreach) c.outreach = Object.assign(defaultOutreach(), { target: 'pov' }); } return 'redraw'; }
     return false;
 }
 

@@ -30,7 +30,8 @@ import { newEvent, isDue, roll, armRandom, afterFire, EVENT_TEMPLATES, matchKeyw
 import { newQuest, pickSeed, seedBlock, recordSeed } from './src/quests.js';
 import * as ARCS from './src/arcs.js';
 import { defaultImageSettings, findSlots, templatePrompt, underCaps, slashSafe, customEndpoint, fileSafe, idToWords } from './src/images.js';
-import { KINDS, FILL_FIELDS, NARRATIVE_FILL_FIELDS, ALL_FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf, ENTITY_TYPES, PUBLIC_CHANNELS, defaultMystery } from './src/profiles.js';
+import * as WV from './src/world-voice.js';
+import { KINDS, isBackgroundNpc, FILL_FIELDS, NARRATIVE_FILL_FIELDS, ALL_FILL_FIELDS, normalizeProfile, hasNumber, effectiveLinks, hexColor, paletteFrom, bubblesOf, outreachDue, markOutreach, outreachTargets, networksSheet, defaultOutreach, defaultActivity, newNetwork, kindOf, ENTITY_TYPES, PUBLIC_CHANNELS, defaultMystery } from './src/profiles.js';
 import { newRule, ruleHolds, markRule, scopeIds, ruleSummary, ruleUsesAi, PHOTO_WHERE } from './src/rules.js';
 import { KITS, KIT_LEVERS, kitDefaults, kitCode } from './src/appkits.js';
 import { defaultIntegrationSettings, tagsFor, skipKeywords, tunnelVisionInstalled, desInstalled, desTracker, DES_EVENT } from './src/integrations.js';
@@ -158,6 +159,7 @@ const DEFAULTS = {
     automations: { combine: true, combinedMax: 2400, afterReply: false },
     // v4.37 off-screen life: every N messages, a few people who are away from the scene live their own lives on their phones (no knowledge of the scene)
     memories: { enabled: false, every: 6, approve: false, maxMessages: 16, timeFormat: '24', perChar: false },
+    worldVoice: JSON.parse(JSON.stringify(WV.WORLD_VOICE_DEFAULTS)),
     offscreenLife: { enabled: false, every: 6, maxPeople: 4, minAbsent: 4, tokens: 1500, images: false, photoPosts: 1, networks: true }, // v4.34 one call for everything due on the same message (0 = no cap)
     budget: { perMessage: 0, maxCallsPerTurn: 0, retryInBudget: true, overflow: 'defer', horizon: 12, dayTurns: 10 }, // v4.33/v4.41 Cost Center: 0 = no ceiling
     weather: { enabled: true, every: 1, units: 'C', climate: 'auto', hemisphere: 'north', multiDayStorms: false, autoWeatherAlerts: false, inject: true, ahead: 3, askStart: true }, // v4.32 weather app + narrator note
@@ -2393,7 +2395,7 @@ export function updateInjection(opt = {}) {
         add('now', 'handoff', HANDOFF_HEAD + '\n' + body + ']');
     }
     const pl = povLead(view);
-    const nhOpts = { activePov: view.activePov, present: presentIds, personaId: personaIdNow(), mode, scrub: scrubNarrCreds };
+    const nhOpts = { activePov: view.activePov, present: presentIds.filter(id => !isBackgroundNpc(m && m.cast && m.cast[id])), personaId: personaIdNow(), mode, scrub: scrubNarrCreds };
     let nh = NH.buildNarrativeInjection(m, s, nhOpts);
     if (nh.text && (pl.lead || pl.candidates.length)) nh = NH.buildNarrativeInjection(m, s, Object.assign({}, nhOpts, { lead: pl.lead, switchTo: pl.candidates }));
     if (nh.text && pl.text && !nh.povId) nh = Object.assign({}, nh, { text: nh.text.replace('[Narrative voice & POV:\n', '[Narrative voice & POV:\n' + pl.text + '\n') });
@@ -3472,6 +3474,9 @@ async function executeDeferredItem(item, { manual = false } = {}) {
         case 'offscreen-life':
             if (!manual && !(s.offscreenLife && s.offscreenLife.enabled)) return true;
             return await runOffscreenLife({ force: true, ids: p.ids || null, manual, deferredCount: dc });
+        case 'world-voice':
+            if (!manual && !(s.worldVoice && s.worldVoice.enabled)) return true;
+            return await runWorldVoice({ force: true, manual, deferredCount: dc });
         case 'memories':
             if (!manual && !(s.memories && s.memories.enabled)) return true;
             return await runMemories({ force: true, ids: p.ids || null, fromIdx: p.fromIdx ?? null, upTo: p.upTo ?? null, manual, deferredCount: dc });
@@ -3582,6 +3587,8 @@ export async function runAfterReplyAutomations({ onDrained = null } = {}) {
         if (!alive()) return;
         try { await runOffscreenLife(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] off-screen life', e); }
         if (!alive()) return;
+        try { await runWorldVoice(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] world voice', e); }
+        if (!alive()) return;
         try { await runMemories(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] memories', e); }
         if (!alive()) return;
         try { await autoMissingPictures(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] missing pictures', e); }
@@ -3619,6 +3626,8 @@ async function runAutomations() {
         state.pendingAfterReply = true;
     } else {
         try { await runOffscreenLife(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] off-screen life', e); }
+        if (!alive()) return;
+        try { await runWorldVoice(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] world voice', e); }
         if (!alive()) return;
         try { sceneSeenTick(); } catch (e) { /* */ }
         try { await runMemories(); } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] memories', e); }
@@ -3698,7 +3707,7 @@ export function offscreenCandidates() {
 }
 /* ------------------------------------------------------------------ v4.39 character memories */
 /** Characters whose memories are on (c.memories.on). */
-function memoryPeople() { const m = mem(); return m ? Object.values(m.cast).filter(c => c && c.memories && c.memories.on && !c.pending) : []; }
+function memoryPeople() { const m = mem(); return m ? Object.values(m.cast).filter(c => c && c.memories && c.memories.on && !c.pending && !isBackgroundNpc(c)) : []; }
 function memoryTokens(ids) { const list = memoryPeople().filter(c => !ids || ids.includes(c.id)); return Math.min(8000, list.reduce((a, c) => a + (Number(c.memories.tokens) || 400), 0) + 150); }
 /** Every public name someone could be called (secret names scrubbed; nicknames optional). */
 function memNames(id, { includeNicks = true } = {}) {
@@ -3984,7 +3993,7 @@ function communityPick(n) {
     const m = mem(); if (!m) return [];
     const r = scene(); const present = new Set(r.present || r.top || []); const pov = activePovNow();
     const mains = offscreenCandidates().map(x => x.id);
-    const npcs = Object.values(m.cast).filter(c => c && !c.pending && ['npc', 'entity'].includes(c.kind) && c.outreach && c.outreach.enabled && !present.has(c.id) && c.id !== pov && c.hideFromMe !== true).map(c => c.id).sort(() => Math.random() - 0.5);
+    const npcs = Object.values(m.cast).filter(c => c && !c.pending && ['npc', 'entity'].includes(c.kind) && !isBackgroundNpc(c) && c.outreach && c.outreach.enabled && !present.has(c.id) && c.id !== pov && c.hideFromMe !== true).map(c => c.id).sort(() => Math.random() - 0.5);
     const out = []; let i = 0, j = 0;
     while (out.length < n && (i < mains.length || j < npcs.length)) { if (i < mains.length) out.push(mains[i++]); if (out.length < n && j < npcs.length) out.push(npcs[j++]); }
     return out;
@@ -4034,6 +4043,103 @@ async function communityPhotoItem(id, { where: forceWhere = '' } = {}) {
     }
     state.memory.save(); rebuildEngine(); refreshPopout();
     return pid;
+}
+/* ------------------------------------------------------------------ v4.65 World voice */
+/** Public voices the World may speak as: NPCs (background ones included) and entities with nothing secret about them. */
+function worldVoices(m) {
+    return Object.values(m.cast).filter(c => c && !c.pending && (c.kind === 'npc' || c.kind === 'entity') && !NAMES.secretOf(c) && c.hideFromMe !== true)
+        .slice(0, 40).map(c => ({ id: c.id, line: `${c.id} = ${c.name || c.id}${c.background ? ' (background)' : c.kind === 'entity' ? ' (' + ((c.entity && c.entity.type) || 'entity') + ')' : ' (npc)'}${(c.publicBio || (c.kind === 'entity' ? c.bio : '')) ? ': ' + String(c.publicBio || c.bio).slice(0, 80) : ''}` }));
+}
+/** Group chats the World may post in: not secret, with at least one NPC/entity member to speak. */
+function worldGroups(m) {
+    const e = E(); const out = [];
+    for (const g of (e.GROUPS || [])) {
+        if (!g || !g.name || g.vibe === 'secret') continue;
+        const members = g.real || g.members || [...(g.set || [])];
+        const voices = members.filter(id => m.cast[id] && (m.cast[id].kind === 'npc' || m.cast[id].kind === 'entity') && !NAMES.secretOf(m.cast[id]));
+        if (voices.length) out.push({ name: g.name, voices, members });
+    }
+    return out.slice(0, 12);
+}
+/** One isolated, public-only call: the World posts a varied batch across the public spaces; photo items are painted one at a time. */
+export async function runWorldVoice({ force = false, manual = false, deferredCount = 0 } = {}) {
+    const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m) return 0;
+    const o = WV.worldVoiceSettings(s);
+    if (!force && !manual && (!o.enabled || !bgAllowed(s))) return 0;
+    m.worldLast = m.worldLast ?? m.turn ?? 0;
+    if (!force && !manual && (m.turn || 0) - m.worldLast < Math.max(1, Number(o.every) || 4)) return 0;
+    if (!force && !manual && hasDeferred('world-voice')) return 0;
+    if (state.worldBusy) return 0; state.worldBusy = true;
+    const t = manual ? toastr.info('The world is talking…', '🌍 Phone Sim', { timeOut: 0 }) : null;
+    try {
+        const spaces = Object.assign({}, o.spaces);
+        const newsId = sharedAppId('news'), forumId = sharedAppId('forum'), socialId = sharedAppId('social');
+        if (!appEnabled(newsId)) spaces.news = false; if (!appEnabled(forumId)) spaces.forum = false; if (!appEnabled(socialId)) spaces.social = false;
+        const groups = spaces.group ? worldGroups(m) : []; if (!groups.length) spaces.group = false;
+        const profs = appProfiles();
+        const apps = spaces.app ? storyApps().filter(a => { const p = profs.find(x => x.id === a.id); return p && !p.kit && NOTIF.isSafeKey(a.id) && (p.installedOn || []).some(ow => hasOwnKey(m.cast, ow) && !state.memory.noPhoneContent(ow)); }) : [];
+        if (!apps.length) spaces.app = false;
+        const nets = o.factions !== false ? (m.networks || []).filter(n => n && n.id && !n.secret && n.vibe !== 'secret') : [];
+        const on = Object.keys(spaces).filter(k => spaces[k]); if (!on.length) return 0;
+        const voices = worldVoices(m);
+        const prevOf = id => ((m.publicFeeds || {})[id] || []).slice(-6).map(x => `- ${(x && (x.by ? '@' + x.by + ': ' : '') + (x.title || x.text || '')) || x}`.slice(0, 160));
+        const already = [...prevOf(newsId), ...prevOf(forumId), ...prevOf(socialId)].join('\n') || '(none yet)';
+        const im = s.images || {}; const photos = o.images && im.enabled && im.backend !== 'off' ? Math.max(0, Math.min(4, Number(o.photoPosts ?? 1))) : 0;
+        const user = `THE WORLD:\n${WV.worldBrief(o)}\n\nWORLD:\n${worldFor('news', { includeHidden: false })}\n\nCLOCK: ${clockText()}${storyDate() ? ' · date ' + storyDate() : ''}\n\nPUBLIC EVENTS SO FAR:\n${publicEventsSheet()}\n\nVOICES (public accounts and background people you may speak as; anyone else can be a new handle):\n${voices.map(v => v.line).join('\n') || '(none: invent them)'}\n\n${nets.length ? 'FACTIONS (their admin, PR or work channels may post routine, low-stakes things):\n' + nets.map(n => `${n.id} = ${n.name}${n.type ? ' (' + n.type + ')' : ''}`).join('\n') + '\n\n' : ''}${spaces.forum ? 'FORUM BOARDS: ' + ((m.forumBoards || []).map(b => b.name).join(', ') || '(none yet: invent fitting ones)') + '\n\n' : ''}${groups.length ? 'GROUP CHATS (name: voice ids that may post there):\n' + groups.map(g => `${g.name}: ${g.voices.join(', ')}`).join('\n') + '\n\n' : ''}${apps.length ? 'STORY APPS:\n' + apps.map(a => `${a.id} = ${a.label}`).join('\n') + '\n\n' : ''}ALREADY POSTED (do not repeat; follow-ups and replies are fine):\n${already}\n\nSTORY SO FAR (public parts only matter):\n${storyContext(ctxMsgs(s, 6), null, { viewer: 'public', kind: 'news' })}\n\nSPACES: ${on.join(', ')}\nITEMS: about ${Math.max(1, Math.min(12, Number(o.items) || 6))}\nPHOTOS: ${photos}\n\nWrite the JSON now.`;
+        const j = parseJsonLoose(await callPhoneAI({ system: WV.WORLD_VOICE_SYSTEM, user }, s, { maxTokens: Number(o.tokens) || 1800, label: 'World voice', kind: 'feed:world', isPublic: true, noPsyche: true, manual, deferredCount }));
+        if (epoch !== state.chatEpoch || mem() !== m) return 0;
+        const items = WV.normalizeWorldItems(j, { spaces, groups, apps, max: 12 }).filter(it => !hasPublicSpoiler(m, WV.worldItemText(it)));
+        let painted = 0, n = 0;
+        for (const it of items) {
+            if (epoch !== state.chatEpoch || mem() !== m) return n;
+            let img;
+            if (it.image && painted < photos && ['news', 'forum', 'social'].includes(it.space) && underCaps(m.imageLog || [], im, { turn: m.turn, day: (m.clock && m.clock.day) || 0 })) {
+                painted++;
+                try { const key = await paintMedia({ prompt: it.image, desc: String(it.title || it.text || '').slice(0, 60), type: 'photo', share: 'public' }, { request: it.image, owner: 'shared', kind: 'photo', skipRefresh: true }); const pic = key && state.media.byKey.get(key); img = pic && pic.id; } catch (e) { if (!isChatAbort(e)) console.warn('[Phone Sim] world photo', e); }
+                if (epoch !== state.chatEpoch || mem() !== m) return n;
+            }
+            const day = m.clock && m.clock.day;
+            if (it.space === 'news') n += state.memory.addPublic(newsId, [clean({ title: it.title, body: it.body, source: it.source, tag: it.tag, day, img, world: true })]).length;
+            else if (it.space === 'forum') {
+                const boards = m.forumBoards || (m.forumBoards = []); if (!boards.some(b => b.name.toLowerCase() === it.community.toLowerCase())) boards.push({ name: it.community });
+                n += state.memory.addPublic(forumId, [clean({ community: it.community, title: it.title, body: it.body, by: it.by, flair: it.flair, comments: it.comments || [], votes: 1 + Math.floor(Math.random() * 200), day, img, world: true })]).length;
+            } else if (it.space === 'social') {
+                const row = PAA.stampSocialClock(m, clean({ by: slug(it.by) || 'anon', text: it.text, comments: it.comments, img, day, turn: m.turn || 0, world: true }));
+                const added = state.memory.addPublic(socialId, [row]); n += added.length;
+                if (added.length && Array.isArray(m.publicFeeds[socialId])) m.publicFeeds[socialId] = PI.sortFeedChronological(m.publicFeeds[socialId]).slice(-PI.PUBLIC_FEED_CAP);
+            } else if (it.space === 'newsletter') {
+                const net = it.to ? nets.find(x => x.id === slug(it.to)) : null;
+                const mains = Object.values(m.cast).filter(c => c && (c.kind || 'character') === 'character' && c.hasPhone !== false && !c.pending);
+                let to = net ? mains.filter(c => (c.networks || {})[net.id]).map(c => c.id) : [];
+                if (!to.length) { const pov = activePovNow(); const sc = scene(); const here = (sc.present || sc.top || []).filter(id => mains.some(c => c.id === id)); to = pov && m.cast[pov] ? [pov] : here.length ? here : mains.map(c => c.id).slice(0, 4); }
+                to.slice(0, 6).forEach(id => { n += state.memory.addFeed(id, 'mail', [{ from: it.from, subject: it.subject, body: it.body, kind: 'newsletter', world: true }]).length; });
+            } else if (it.space === 'group') {
+                const t1 = nextTime([], 1);
+                addUserRecord('event', `[[PHONE:${it.by.toUpperCase()}:GROUP=${it.group}]]\n[${it.by}] ${t1}** ${it.text}`, {}, { skipCallback: true }); n++;
+            } else if (it.space === 'app') {
+                const p = profs.find(x => x.id === it.app); const owners = ((p && p.installedOn) || []).filter(ow => hasOwnKey(m.cast, ow) && !state.memory.noPhoneContent(ow));
+                const row = { id: 'wv' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), from: (p && p.label) || it.app, subject: it.title, title: it.title, body: it.body, kind: 'world', tag: 'world', time: clockText(), source: { appId: it.app }, at: Date.now() };
+                for (const ow of owners) { const ph = state.memory.phone(ow); const prev = Array.isArray(ph.feeds[it.app]) ? ph.feeds[it.app] : []; NOTIF.bumpPrivateSeq(ph, it.app, 1, { prevLen: prev.length, items: [row], mem: m, pov: ow }); ph.feeds[it.app] = [...prev, row].slice(-40); }
+                if (owners.length) n++;
+            }
+        }
+        m.worldLast = m.turn || 0;
+        state.memory.save(); rebuildEngine(); refreshPopout();
+        if (manual) toastr.success(`${n} new from the world.`, '🌍 Phone Sim');
+        return n;
+    } catch (err) {
+        if (err && err.budget && epoch === state.chatEpoch && mem() === m && !manual) deferJob({ type: 'world-voice', kind: 'feed:world', dedupeKey: 'world-voice', label: 'World voice', est: err.est, payload: {} });
+        else if (manual && !isChatAbort(err) && epoch === state.chatEpoch) toastr.error(redactSecrets(String((err && err.message) || err), s), 'Phone Sim: world voice failed', { escapeHtml: true });
+        return 0;
+    } finally { if (epoch === state.chatEpoch) state.worldBusy = false; if (t) toastr.clear(t); }
+}
+/** Rewrite the World brief for this story's canon, from the public world sheet and factions. Returns the new text (not saved). */
+export async function tailorWorldVoicePrompt(current = '') {
+    const s = S(); const m = mem(); if (!m) return '';
+    const nets = (m.networks || []).filter(n => n && !n.secret && n.vibe !== 'secret').map(n => `${n.name}${n.type ? ' (' + n.type + ')' : ''}`).join(', ');
+    const user = `CURRENT BRIEF:\n${String(current || '').trim() || WV.DEFAULT_WORLD_PROMPT}\n\nWORLD (public):\n${worldFor('news', { includeHidden: false })}\n\nFACTIONS: ${nets || '(none listed)'}\n\nRewrite the brief so it fits this world: name its real kinds of people, jobs, institutions, media, groups and public spaces, and how they talk. Keep every rule of the brief (ambient only, no plot, no secrets, varied voices and styles, society-wide spread of views). Plain text, under 350 words. Reply with ONLY JSON: { "value": "the brief" }`;
+    const j = parseJsonLoose(await callPhoneAI({ system: P.ASSIST_SYSTEM, user }, s, { maxTokens: 900, kind: 'suggest', manual: true, noUndo: true, isPublic: true, label: 'Tailor World voice' }));
+    return String((j && j.value) || '').trim();
 }
 async function runEvents() {
     const epoch = state.chatEpoch; const s = S(); const m = mem(); if (!m || !s.events.enabled || !(m.events || []).length) return;
@@ -11739,7 +11845,7 @@ export const {
 AIP.registerThemeProposeProvider(PT.createThemeProposeProvider(themeHost));
 PEH.registerExtraCapabilities({ appHost, AIP });
 
-export const api = { storyApps, communityPhotoItem, adultNameTags, makeMissingPicture, autoMissingPictures, ...extraApi, ...narrativeApi, ...onboardingApi, PHONE_INTERACTIONS: PI, PHONE_APP_ACTIONS: PAA, FEED_PAGE_SIZE, PUBLIC_FEED_CAP, FORUM_FEED_CAP, JOB_STATUSES, MAIL_FOLDERS, NOTE_TINTS, CAMERA_MODES, CAMERA_FACINGS, MAX_LIVE_CALL_TURNS, MAX_UPLOAD_PHOTO_BYTES, stableItemId, paginateItems, storyClockTimestamp, sortFeedChronological, normalizePhoneNumber, registerWalletPayoutHook, getWalletPayoutHook, isContactBlocked, isBlockedEitherWay, getOwnerAppState, getHotlines, saveHotline, deleteHotline, setWeatherDay, clearWeatherDay, getWeatherModel, setWeatherCustomConditions, searchLocalWeb, onAppSchedule, uploadPhoto, getPopoutAppContext, PHONE_THEME: PT, PHONE_SHELL: PSH, THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES, APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK, LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS, resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets, buildThemePreviewDoc, inspectThemePack, createThemeProposeProvider, resolveIconImage, getThemeModel, setThemeField, patchThemeLayer, resetThemeField, resetThemeLayer, promoteChatThemeToCard, copyCardThemeToChat, exportThemePack, importThemePack, deleteActiveCardTheme, appsSheet, getHomeLayout, setHomeLayout, getDeviceState, setDeviceState, resetDeviceState, syncDeviceFx, setContactBlocked, setPopMode, placePopout: () => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; if (h && h.classList?.contains('is-open')) placePopout(h); }, togglePopout, toggleDirectorDrawer, parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex, AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
+export const api = { runWorldVoice, tailorWorldVoicePrompt, storyApps, communityPhotoItem, adultNameTags, makeMissingPicture, autoMissingPictures, ...extraApi, ...narrativeApi, ...onboardingApi, PHONE_INTERACTIONS: PI, PHONE_APP_ACTIONS: PAA, FEED_PAGE_SIZE, PUBLIC_FEED_CAP, FORUM_FEED_CAP, JOB_STATUSES, MAIL_FOLDERS, NOTE_TINTS, CAMERA_MODES, CAMERA_FACINGS, MAX_LIVE_CALL_TURNS, MAX_UPLOAD_PHOTO_BYTES, stableItemId, paginateItems, storyClockTimestamp, sortFeedChronological, normalizePhoneNumber, registerWalletPayoutHook, getWalletPayoutHook, isContactBlocked, isBlockedEitherWay, getOwnerAppState, getHotlines, saveHotline, deleteHotline, setWeatherDay, clearWeatherDay, getWeatherModel, setWeatherCustomConditions, searchLocalWeb, onAppSchedule, uploadPhoto, getPopoutAppContext, PHONE_THEME: PT, PHONE_SHELL: PSH, THEME_PACKS, THEME_PACK_LIST, THEME_PACK_IDS, THEME_PACK_SCHEMA, THEME_SCOPES, APP_VARIANTS, DEFAULT_APP_TERMS, EMOJI_BANKS, EMOJI_BANK_IDS, DEFAULT_PHONE_LOOK, LAUNCHER_MODES, WIDGET_IDS, WIDGET_META, POP_MODES, DEVICE_DAMAGE_STATES, FOLDER_HOLD_MS, resolveTheme, sanitizeCustomCss, appLabel, appTerm, renamedBrandsLine, shareSheetTargets, buildThemePreviewDoc, inspectThemePack, createThemeProposeProvider, resolveIconImage, getThemeModel, setThemeField, patchThemeLayer, resetThemeField, resetThemeLayer, promoteChatThemeToCard, copyCardThemeToChat, exportThemePack, importThemePack, deleteActiveCardTheme, appsSheet, getHomeLayout, setHomeLayout, getDeviceState, setDeviceState, resetDeviceState, syncDeviceFx, setContactBlocked, setPopMode, placePopout: () => { const h = typeof document !== 'undefined' && document.getElementById ? document.getElementById('phx-popout') : null; if (h && h.classList?.contains('is-open')) placePopout(h); }, togglePopout, toggleDirectorDrawer, parseShortcut, matchesShortcut, buildSearchIndex, searchPhoneIndex, AI_PROPOSE: AIP, AI_GENERATORS: AIG, propose, PROPOSE_SOURCES, PROPOSAL_ITEM_TYPES, API_MIX_PRESETS, API_MIX_PRESET_KEYS, SETUP_STEPS, GENERATOR_KINDS, THEME_SCHEMA, APP_PURPOSE, LORE_ROLES, LORE_LEVER_FIELDS, sliceGraphemes, graphemeCount, computeTextDiff, registerThemeProposeProvider, getThemeProposeProvider, registerOptInAppsProvider, getOptInAppsProvider, registerStorySetupOpener, getStorySetupOpener, collectProposalSources, estimateProposalTokens, applyProposal, undoProposal, proposalUndoList, previewApiMixPreset, applyApiMixPreset, proposeSetupStep, applySetupStep, setupStatus, dismissStorySetup, completeStorySetup, openStorySetup, proposeProfileFill, proposeBatchProfiles, proposeAppTheme, cardThemeInfo, readActiveCardTheme, saveActiveCardTheme, conflictDiff, canUndoConflict, updateLoreDraft, approveLore, readLoreDraftLevers, onChatChanged, ASSET_MANIFEST: AM, readCardTheme, writeCardTheme, readGroupTheme, writeGroupTheme, cardThemeFile, groupThemeFile, chatFiles, chatFileKey, libraryMediaFile, buildVirtualTree, filterAssets, buildStoreZip, resolveAsset, getAssetMeta, saveAssetMeta, evaluatePhotoTriggers, recordPhotoViewed, photoSuggestionAction, photoSuggestions: () => (mem() && mem().photoSuggestions) || [], exportMediaZip, auditStorageHealth, planSafeMigration, applySafeMigration, rebuildMediaIndexFromDisk, recoverFromBackup, inspectBackup, writeBackup, APP_BRIDGE: AB, registerAppCapability, unregisterAppCapability, getAppPermissions, saveAppPermissions, getAppLimits, saveAppLimits, getAppActivity, undoAppActivity, unsubscribeApp, listAppSubscriptions, buildCustomAppPreview, buildCustomAppPreviewDoc, dispatchAppBridge, createAppPreviewSession, handleAppPreviewMessage, relayAppImage, allowedAppImagesFor, APP_PATCH: AP, WORLD_DESIGN: WDES, getTierLimits, resolveAiRoute, resolveTierPricing, canFillApp, getWorldDesign, saveWorldDesign, generateWorldDesign, blueprintApp, editApp, applyAppDraft, saveAppCode, deleteApp, getAppHistory, revertAppRevision, exportApp, inspectAppImport, importApp, resetChatTransientState, syncSharedReadToggle, migrateImportedMemory, stripSettingsSecrets, resetHomeLayout, explainTriggers, TIER_SET, unreadSummary, markAppSeen, markAllRead, switcherModel, activeScreen, rulesEnv, ensureWandMenu, updateBadge, NOTIF, storyTimeline, compileArcLockLabel, pinArcClue, removeArcClue, arcAdvanceAction, unifiedLockDirective: opts => ARCS.unifiedLockDirective(mem(), Object.assign({ nameOf }, opts || {})), registerSeedSurface, unregisterSeedSurface, listSeedSurfaces, getSeedSurface, newStage, ARCS, estimateCall, setKindCap, inspectInjection, promptLog, dryRunAutomations, dryRunEvent, drainDeferred, runAfterReplyAutomations, deferredQueue, runDeferredNow, dropDeferred, clearDeferred, resetUsage, feedsTick, onReceived, CALL_KINDS, CALL_KIND_LIST, AI_TIERS, TIER_META, compileSecretBrief, knowledgeLedger, activePov, pictureVisible, flushBatch, watcherRollback, onBeforeGenerate, onReplyDone, onWorldInfoLoaded, runMemories, memoryAction, memoryInbox: () => (mem() && mem().memoryInbox) || [], memoryLog: () => (mem() && mem().memoryLog) || [], socialPostPhoto, developMystery, runOffscreenLife, offscreenCandidates, setAutomationOn, SHARED_FEEDS, runSharedFeed, refreshSharedFeed, fillAutomation, automationIdeas, automationRows, budgetModel, adjustBudget, runWeather, setStoryStart, askStoryStart, cadenceList, newCadence, runCadenceNow, unreadFor, renameCharacterId, staleIds, secretNamesOf: id => (mem() && mem().cast[id] && mem().cast[id].secret) || null, pictureGate, pictureAccess, reorganizePlan, reorganizeApply, storageReport, mergeDuplicates, deleteChatFolder, splitPictures, writePicture, imageName, psychologyOn: () => psychologyOn(styleOf(S()), S()), homeApps, setAppSkin, resetAppSkins, themeAppsAI, runWatcher, watcherAction, npcStatus, npcAction, sceneRating, npcPicks, offscreenDay, npcSettings: () => NPC.npcSettings(S()), checkConflicts, conflictAction, canonSettings: () => CANON.canonSettings(S()), CANON_SOURCES: CANON.SOURCES, styleInfo, applyStyleRecommended, groupBeat, deleteMediaFile, undoActivity, photoNeverMap, misfiledEventPictures, moveEventPictures, refileMedia, visionDescribe, applyNameProposals, visionStatus, testVision, mergeCharacters, generateBacklog, takePhoto, refreshNews, refreshForum, forumFavs, socialPost, setForumFav, photoSheet, shareMediaAllChats, applySchemaName, applySchemaNames, aiNameMedia, createMedia, generateNeeded, scanMedia, photoUses, photoRoll, neededPhotos, uploadPicture, tidyMedia, removeTidiedOriginals, restoreOriginals, aiMatchInbox, pendingCast, acceptCast, dismissCast, addSuggestedChar, MEDIA_KINDS, phoneChats, deleteChat, restoreChats, attachBunnyTags, integrationStatus, syncDES, contextDashboard, CONTEXT_PRESETS, applyContextPreset, setDashboard, turnEstimate, copilotIdeas, runIdea, dismissIdea, copilotAskAI, assistField, appProfiles, saveAppProfile, setAppInstalled, createApp, editAppAI, fillApp, runRule, ruleStatus, suggestRules, newRule, ruleSummary, openManager, sendOutreach, outreachStatus, bunnyTags, fillProfile, applyProfile, generateContacts, addContacts, networkGroup, newNetwork, ovSet, ovClear, overrideCount, isOverridden, rawSettings, imageFolder, undoLast, usageText, messageOp, imagesPass, generateImages, generateCharImage, removeImage, redoImage, imageMap, newQuest, draftQuestStages, draftLore, writeLore, worldLoreFacts, charLoreFacts, loreBookFor, isDue, refreshQueueUi, queueStory, scene, worldSheet, pullWorld, fireEvent, undoEvent, suggestEvents, addEventFromTemplate, runEvents, eventEnv, S, saveSettings, rebuildEngine, E, state, library, buildStory, openPopout, closePopout, refreshPopout, renderPopout, decorateAll, updateInjection, scanCast, buildAppFor, refreshAppContent, runCustomAction, generateForMessage, DEFAULT_LIBRARY, EMPTY_LIBRARY, DEFAULTS, threadSummaries, validRecords };
 window.PhoneSim = api;
 
 jQuery(async () => {

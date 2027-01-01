@@ -2413,7 +2413,7 @@ const FREE_TIERS = {
     weave: 'fast', events: 'fast', combined: 'fast', outreach: 'fast', presence: 'fast',
     rules: 'fast', watcher: 'fast', canon: 'fast', memories: 'fast', cadence: 'fast',
     'offscreen-life': 'fast', offscreen: 'fast', news: 'fast', forum: 'fast',
-    'feed:social': 'fast', 'feed:calendar': 'fast', 'feed:jobs': 'fast', lore: 'fast',
+    'feed:social': 'fast', 'feed:world': 'fast', 'feed:calendar': 'fast', 'feed:jobs': 'fast', lore: 'fast',
     // Route apps/app-edit and other to fast so an unset coding tier does not inherit a paid strong tier.
     copilot: 'fast', backlog: 'fast', other: 'fast', apps: 'fast', 'app-edit': 'fast',
 };
@@ -2422,7 +2422,7 @@ const HYBRID_TIERS = {
     weave: 'fast', events: 'fast', combined: 'fast', outreach: 'fast', presence: 'fast',
     rules: 'fast', watcher: 'fast', canon: 'fast', memories: 'fast', cadence: 'fast',
     'offscreen-life': 'fast', offscreen: 'fast', news: 'fast', forum: 'fast',
-    'feed:social': 'fast', 'feed:calendar': 'fast', 'feed:jobs': 'fast', lore: 'fast',
+    'feed:social': 'fast', 'feed:world': 'fast', 'feed:calendar': 'fast', 'feed:jobs': 'fast', lore: 'fast',
     copilot: 'fast', backlog: 'fast', search: 'fast', scan: 'fast', pictures: 'fast', 'app-ai': 'fast',
     expand: 'standard', replies: 'standard', calls: 'standard', actions: 'standard',
     appfill: 'standard', profiles: 'standard', suggest: 'standard', other: 'standard',
@@ -2433,7 +2433,7 @@ const HYBRID_TIERS = {
 const FULL_TIERS = {
     search: 'fast', scan: 'fast', pictures: 'fast', 'app-ai': 'fast', weave: 'fast',
     watcher: 'fast', canon: 'fast', cadence: 'fast', offscreen: 'fast',
-    news: 'fast', forum: 'fast', 'feed:social': 'fast', 'feed:calendar': 'fast', 'feed:jobs': 'fast',
+    news: 'fast', forum: 'fast', 'feed:social': 'fast', 'feed:world': 'fast', 'feed:calendar': 'fast', 'feed:jobs': 'fast',
     copilot: 'fast', backlog: 'fast',
     expand: 'standard', replies: 'standard', calls: 'standard', actions: 'standard',
     appfill: 'standard', suggest: 'standard', events: 'standard', combined: 'standard',
