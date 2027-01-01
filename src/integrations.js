@@ -202,6 +202,19 @@ export function mergeBunnyTags(a, b, { maxTags = MAX_BUNNY_TAGS, maxChars = MAX_
     return kept.join(', ');
 }
 
+/** "Sam_Rivera" -> ["Sam Rivera"]; "Ash (Alex Reed)" -> ["Ash", "Alex Reed"]; "Alex Reed (AU)" -> ["Alex Reed"]. */
+function nameTagOwners(raw) {
+    const t = String(raw || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    const m = /^(.*?)\s*\(([^()]+)\)\s*$/.exec(t);
+    const names = m ? (/\s/.test(m[1].trim()) ? [m[1].trim()] : [m[1].trim(), m[2].trim()]) : [t]; // "Alias (Real Name)"; a note after a full name is not a name
+    const ok = names.filter(n => n && isSafeKey(n));
+    return ok.length ? ok : null;
+}
+const NAME_TAG_RE = /<NAME\s*:\s*([^<>\r\n]{1,60})>/gi;
+/**
+ * Parse BunnyMo blocks into { owner: tags }. The owner comes from a <NAME:Full Name> tag (tags after it, until the next
+ * NAME, belong to that name; several NAMEs may share a block) or from an older "Name:" line header.
+ */
 export function parseBunnyBlocks(text, out = {}, { defaultOwner = '' } = {}) {
     const target = out && typeof out === 'object' ? out : {};
     const rawDef = typeof defaultOwner === 'string' ? defaultOwner.trim() : '';
@@ -209,22 +222,32 @@ export function parseBunnyBlocks(text, out = {}, { defaultOwner = '' } = {}) {
     const clean = stripUnsafeTagBlocks(text);
     for (const { body } of findBunnyBlocks(clean)) {
         let cur = safeDefault || null;
+        const assign = chunk => {
+            if (!cur || !/<[^>]+>/.test(chunk)) return;
+            for (const who of (Array.isArray(cur) ? cur : [cur])) {
+                if (!isSafeKey(who)) continue;
+                const prev = hasOwn(target, who) ? target[who] : '';
+                const merged = mergeBunnyTags(prev, chunk);
+                if (merged) target[who] = merged;
+            }
+        };
+        const route = chunk => {
+            NAME_TAG_RE.lastIndex = 0; let last = 0; let mm;
+            while ((mm = NAME_TAG_RE.exec(chunk)) !== null) {
+                assign(chunk.slice(last, mm.index));
+                cur = nameTagOwners(mm[1]);
+                last = NAME_TAG_RE.lastIndex;
+            }
+            assign(chunk.slice(last));
+        };
         body.split(/\r?\n+/).forEach(line => {
             const mm = BUNNY_HEADER_RE.exec(line);
             if (mm) {
                 const name = mm[1].trim();
                 if (!isSafeKey(name)) { cur = null; return; }
                 cur = name;
-                if (mm[2]) {
-                    const prev = hasOwn(target, cur) ? target[cur] : '';
-                    const merged = mergeBunnyTags(prev, mm[2]);
-                    if (merged) target[cur] = merged;
-                }
-            } else if (cur && isSafeKey(cur) && /<[^>]+>/.test(line)) {
-                const prev = hasOwn(target, cur) ? target[cur] : '';
-                const merged = mergeBunnyTags(prev, line);
-                if (merged) target[cur] = merged;
-            }
+                if (mm[2]) route(mm[2]);
+            } else if (/<[^>]+>/.test(line)) route(line);
         });
     }
     return target;
@@ -239,6 +262,8 @@ export function extractEntryBunnyTags(text, { includeStandalone = true } = {}) {
     const clean = stripUnsafeTagBlocks(text);
     const headerless = [];
     for (const { body } of findBunnyBlocks(clean)) {
+        NAME_TAG_RE.lastIndex = 0;
+        if (NAME_TAG_RE.test(body)) continue; // owned by <NAME:…>: parseBunnyBlocks reads it
         for (const line of body.split(/\r?\n+/)) {
             if (BUNNY_HEADER_TEST_RE.test(line)) break;
             if (/<[^>]+>/.test(line)) headerless.push(line);
@@ -344,7 +369,10 @@ export function tagsFor(c, all, opts = undefined) {
     const cNameSafe = typeof c.name === 'string' && c.name.trim() && !isSecretForCast(c.name.trim(), c, null);
     const first = cNameSafe ? firstWordOf(c.name) : '';
     const firstSafe = first.length > 2 && !isSecretForCast(first, c, null);
+    const wordSet = x => x.trim().toLowerCase().split(/\s+/).sort().join(' ');
+    const nameSets = names.filter(n => /\s/.test(n)).map(wordSet);
     const k = keys.find(n => names.includes(n.trim().toLowerCase()))
+        || keys.find(n => /\s/.test(n.trim()) && nameSets.includes(wordSet(n))) // "Rivera Sam" = "Sam Rivera"
         || (firstSafe ? keys.find(n => firstWordOf(n) === first) : '');
     return k && hasOwn(all, k) ? all[k] : '';
 }

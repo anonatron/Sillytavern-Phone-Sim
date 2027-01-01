@@ -1930,6 +1930,7 @@ export async function collectBunnyTagsWith(host, opts = {}) {
     };
     const addEntry = (bookName, e) => {
         const cleaned = clean(e.content);
+        { const k0 = bookName && e.uid != null ? `${bookName}::${e.uid}` : ''; const r0 = loreMap0 && k0 && hasOwn(loreMap0, k0) ? loreMap0[k0] : null; if (r0 && !r0.rolledBack && r0.source === 'memories') return; } // a memory's topic tags are not the profile's tags
         parseBunnyBlocks(cleaned, out);
         if (focusKey && (focusHeadNames.length || focusIds.size)) {
             const lmKey = bookName && e.uid != null ? `${bookName}::${e.uid}` : '';
