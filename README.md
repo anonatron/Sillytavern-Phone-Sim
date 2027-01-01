@@ -90,7 +90,16 @@ To update, use SillyTavern's Extensions menu or run `git pull` in the extension 
 
 ### Slash commands
 
-`/phone [name]` opens the pop-out phone, `/phone-close` closes it, `/phone-gen` re-runs the newest phone tag, `/phone-scan` detects the cast, and `/phone-app`, `/phone-event`, `/phone-pic` and `/phone-text` build an app, create an event, make a picture or send a text.
+| Command | Purpose |
+| --- | --- |
+| `/phone [name]` | Open the pop-out phone (optionally for a specific character). |
+| `/phone-close` | Close the pop-out phone. |
+| `/phone-gen` | Re-run the Phone AI on the newest reply containing a `<phone>` tag. |
+| `/phone-scan` | Detect characters, relationships, and nicknames from the story. |
+| `/phone-app for=<name> <idea>` | Build a custom AI app for a character's phone. |
+| `/phone-event pov=<name> <idea>` | Create a phone event with the Phone AI. |
+| `/phone-pic pov=<name> <id>` | Generate a picture on a character's phone. |
+| `/phone-text pov=<name> to=<name> <text>` | Send a text from one character's phone to another. |
 
 ## Privacy
 
