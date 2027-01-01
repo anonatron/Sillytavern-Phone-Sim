@@ -42,7 +42,7 @@ export const STYLE_DIALS = {
 };
 export const STYLE_DEFAULTS = { perspective: 'second', plot: 'novel', narrator: 'limited', world: 'concentrated', strictPov: false };
 
-export const POV_MARK_RE = /<pov>\s*([^<\n]{1,60}?)\s*<\/pov>/gi;
+export const POV_MARK_RE = /<pov>\s*([^<\n]{1,60}?)\s*<\/pov>|<pov\s*=\s*["']([^"'<>\n]{1,60})["'][^<>]*>/gi; // <pov>Name</pov> or a POV line <pov="Name" day="…">
 // v4.62: a notes tag may carry attributes (<filter="notes" pov="Sam" time="11:35">)
 export const NOTES_RE = /<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*>([\s\S]*?)<\/filter>|<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*\/>/gi;
 const NOTES_OPEN_RE = /<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*>[\s\S]*$/i; // still streaming
@@ -95,11 +95,11 @@ export function readNoteMarks(text) {
     const src = String(text || ''); const out = {};
     ATTR_TAG_RE.lastIndex = 0; let m;
     while ((m = ATTR_TAG_RE.exec(src)) !== null) {
-        const tag = m[1].toLowerCase(); if (NOT_NOTE_TAGS.has(tag)) continue;
+        const tag = m[1].toLowerCase(); if (tag !== 'pov' && NOT_NOTE_TAGS.has(tag)) continue;
         const got = {}; let isNotes = false;
         ATTR_RE.lastIndex = 0; let a;
         while ((a = ATTR_RE.exec(m[2])) !== null) {
-            const key = (a[1] || '').toLowerCase(); const val = (a[2] ?? a[3] ?? '').trim(); if (!val) continue;
+            const key = (a[1] || tag).toLowerCase(); const val = (a[2] ?? a[3] ?? '').trim(); if (!val) continue; // <pov="Sam" …>: the tag names a bare value
             if (/^notes?$/i.test(val)) { isNotes = true; continue; }
             if (key === 'pov' || key === 'perspective') got.pov = val.replace(/^pov\s*[:=-]\s*/i, '');
             else if (key === 'day' && /^\d+$/.test(val)) got.day = Number(val);
@@ -124,10 +124,10 @@ export function readNoteMarks(text) {
 const GUIDE = {
     perspective: {
         first: 'Write in first person as the POV character: only what they perceive, know and believe.',
-        deep1st: 'Write in deep first person. Switch POV only at a natural beat (a scene break or a shift in tension), to the core character with the most at stake right now, and never mid-moment. Begin each POV section with a marker line <pov>Name</pov>. The new POV knows only what that character knows.',
+        deep1st: 'Write in deep first person. Switch POV only at a natural beat (a scene break or a shift in tension), to the core character with the most at stake right now, and never mid-moment. The new POV knows only what that character knows.',
         second: 'Write in second person: “you” is {{user}}’s character. Never write {{user}}’s dialogue, thoughts or decisions.',
         thirdLimited: 'Write in close third person limited, anchored strictly to the active POV character: only what they perceive, know and believe. Show everyone else solely from the outside through action, tone and expression.',
-        deep3rd: 'Write in close third person limited (rotating). Switch POV only at a natural beat (a scene break or a clear shift in tension), to the core character with the most at stake, and never mid-paragraph or mid-moment. Begin each POV section with a marker line <pov>Name</pov>. The new POV knows only what that character knows.',
+        deep3rd: 'Write in close third person limited (rotating). Switch POV only at a natural beat (a scene break or a clear shift in tension), to the core character with the most at stake, and never mid-paragraph or mid-moment. The new POV knows only what that character knows.',
         third: 'Write in third person. Stay in one viewpoint per scene beat; never head-hop between characters’ private thoughts inside the same moment, and keep each character acting only on what they know.',
         group: 'Turn-based: this reply is one character’s turn. Write only that character’s words and actions; never speak or act for anyone else.',
     },
@@ -140,7 +140,7 @@ const GUIDE = {
     narrator: {
         omniscient: 'The narration may let the reader know more than the characters, but characters act only on what they themselves know.',
         limited: 'Narrate only what the POV character knows and perceives. Others’ thoughts show only through their behaviour.',
-        unreliable: 'The narration is the POV’s biased account: their beliefs, misreadings and blind spots, which can be wrong. Never correct them in the narration. A new POV does not inherit the last POV’s beliefs. Keep your private narrative strategy (true facts, plans, misdirection) in a hidden block <filter="notes">…</filter> at the end of the reply; it is never shown and no character knows it.',
+        unreliable: 'The narration is the POV’s biased account: their beliefs, misreadings and blind spots, which can be wrong. Never correct them in the narration. A new POV does not inherit the last POV’s beliefs. Keep your private narrative strategy (true facts, plans, misdirection) in hidden notes; they are never shown and no character knows them.',
     },
     world: {
         immersive: 'The world lives off-screen: absent characters keep living their own lives and can come back changed by what happened meanwhile. People with no shared history are strangers who know each other only through introductions, rumours or reputation. Places have their own regulars.',
@@ -148,6 +148,13 @@ const GUIDE = {
         whimsical: 'A loose, playful world: go with the flow; continuity may bend for fun.',
     },
 };
+/** v4.63: the hidden-line formats Phone Sim reads best, given to the narrator only when the story's own prompt sets none. */
+export const POV_LINE_RULE = 'Open every reply with a hidden POV line, and add another on its own line wherever the narrator changes: <pov="{full name}" day="{N}" date="{Month DD, YYYY}" time="{HH:MM, 24h}">. The prose runs straight on after it.';
+export const NOTE_LINE_RULE = 'Hidden notes go on their own line after the moment they concern: <narrative note="{topic or name}" context="{terse fact, and who knows it}">. No quotation marks or angle brackets inside the values.';
+/** Does this chat already use hidden POV lines / notes in some format (so the story's own prompt defines them)? */
+export function chatHasHiddenLines(texts) {
+    return (texts || []).some(t => { const r = readStyleMarks(String(t || '')); return r.povs.length > 0 || r.notes.length > 0; });
+}
 const PSYCHOLOGY = 'Every character has an inner world and an outer persona. No one can read another’s thoughts, motives or knowledge; they only see behaviour and draw their own, possibly wrong, conclusions. Core beliefs change slowly, after repeated experience.';
 
 export const styleOf = s => Object.assign({}, STYLE_DEFAULTS, (s && s.style) || {});
@@ -214,11 +221,20 @@ export function stripStyleMarks(t) {
     return String(t)
         .replace(NOTES_RE, '')
         .replace(NOTES_OPEN_RE, '')
-        .replace(POV_MARK_RE, (_, name) => `\n\n<div class="phx-povmark">${String(name).replace(/[<>&"]/g, '')}</div>\n\n`);
+        .replace(POV_MARK_RE, (all, name) => (name ? `\n\n<div class="phx-povmark">${String(name).replace(/[<>&"]/g, '')}</div>\n\n` : all)); // a <pov="…"> line stays as written (the story hides it)
 }
 /** POV markers and hidden notes written in one reply. */
 export function readStyleMarks(t) {
-    const povs = [...String(t).matchAll(POV_MARK_RE)].map(x => x[1].trim());
+    const povs = [...String(t).matchAll(POV_MARK_RE)].map(x => (x[1] || x[2] || '').trim()).filter(Boolean);
     const notes = [...String(t).matchAll(NOTES_RE)].map(x => (x[1] || '').trim()).filter(Boolean);
+    // v4.63: one-line hidden notes in any tag format (<narrative note="topic" context="fact">): their quoted values
+    const src = String(t); ATTR_TAG_RE.lastIndex = 0; let m;
+    while ((m = ATTR_TAG_RE.exec(src)) !== null) {
+        const tag = m[1].toLowerCase(); if (tag === 'pov' || NOT_NOTE_TAGS.has(tag)) continue;
+        const vals = []; ATTR_RE.lastIndex = 0; let a;
+        let isNotesTag = false;
+        while ((a = ATTR_RE.exec(m[2])) !== null) { const v = (a[2] ?? a[3] ?? '').trim(); if (/^notes?$/i.test(v)) isNotesTag = true; else if (v) vals.push(v); }
+        if (vals.length && !isNotesTag) notes.push(vals.join(': '));
+    }
     return { povs, notes };
 }

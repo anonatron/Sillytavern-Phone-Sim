@@ -856,7 +856,22 @@ export function buildNarrativeInjection(m, settings, opts = {}) {
         }
     }
 
-    if (!povItems.length && !presentEntries.length) return empty();
+    // v4.63: the POV line (who narrates now, switch candidates) and each candidate's own narration style lead the block
+    const lead = typeof o.lead === 'string' ? o.lead.trim() : '';
+    const switchLines = [];
+    if (Array.isArray(o.switchTo)) {
+        for (const id of o.switchTo.slice(0, 3)) {
+            if (!isSafeKey(id) || id === rawPov || !hasOwn(m.cast, id)) continue;
+            const c = m.cast[id]; if (!isNarrativeEligible(c, { id }) || kindOfChar(c) === 'mystery') continue;
+            const rawVal = rawNarrativeValue(c, 'proseStyle', {}); if (!rawVal) continue;
+            const res = sanitizeNarrativeText(rawVal, { m, settings, cap: 240, audience: [], isPublic: true, scrub, checkPremise, checkLeaks, checkHidden });
+            if (res.redacted) redacted++;
+            if (res.blocked || !res.text) continue;
+            const nm = safeDisplayName(c, id, { m, settings, scrub, checkPremise, checkLeaks, checkHidden }); if (!nm.name) continue;
+            switchLines.push(`- If the POV passes to ${nm.name}, their narration: ${res.text}`);
+        }
+    }
+    if (!povItems.length && !presentEntries.length && !lead) return empty();
 
     const wrapOpen = '[Narrative voice & POV:\n';
     const wrapClose = ']';
@@ -869,6 +884,7 @@ export function buildNarrativeInjection(m, settings, opts = {}) {
     let includedPresentIds = [];
     let truncated = false;
     let remaining = innerBudget;
+    if (lead) { const l = lead.slice(0, Math.max(0, remaining - 1)); sections.push(l); remaining -= l.length + 1; }
 
     if (povItems.length) {
         const pf = fitPovSection(povName, povItems, remaining, rawPov, omitted);
@@ -889,7 +905,8 @@ export function buildNarrativeInjection(m, settings, opts = {}) {
         }
     }
 
-    if (!includedPovId && !includedPresentIds.length) return empty(truncated);
+    for (const line of switchLines) { if (line.length + 1 > remaining) { truncated = true; break; } sections.push(line); remaining -= line.length + 1; }
+    if (!includedPovId && !includedPresentIds.length && !lead) return empty(truncated);
     const text = `${wrapOpen}${sections.join('\n')}${wrapClose}`;
     return {
         text,

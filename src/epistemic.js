@@ -7,6 +7,16 @@ import { secretOf, containsSecretName } from './names.js';
 const THINK_RE = /<think\b[^>]*>[\s\S]*?(?:<\/think>|$)/gi;
 const NOTES_RE = /<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*\/>|<filter\s*=?\s*["']?notes["']?(?:\s[^<>]*?)?\s*>[\s\S]*?(?:<\/filter>|$)/gi;
 const PHONE_RE = /<phone\b([^>]*)>([\s\S]*?)(?:<\/phone>|$)/gi;
+// v4.63: hidden continuity lines in any tag/attribute format (<narrative note="…" context="…">, <filter event="…"/>,
+// <offscreen who="…">, <x="notes">…</x>). POV lines (<pov="…" …>) are kept: they carry no secrets and set the POV.
+export const MARKUP_TAGS = new Set(['phone', 'pov', 'a', 'img', 'span', 'div', 'p', 'font', 'b', 'i', 'u', 's', 'em', 'strong', 'small', 'br', 'hr', 'table', 'tr', 'td', 'th', 'thead', 'tbody', 'ul', 'ol', 'li', 'details', 'summary', 'audio', 'video', 'source', 'iframe', 'style', 'script', 'link', 'meta', 'input', 'button', 'label', 'svg', 'path', 'g', 'rect', 'circle', 'q', 'blockquote', 'code', 'pre', 'center', 'mark', 'sub', 'sup', 'section', 'article', 'header', 'footer', 'figure', 'figcaption', 'picture', 'canvas', 'select', 'option', 'textarea', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'bunnymotags']);
+const HIDDEN_LINE_RE = /<([A-Za-z][\w-]*)((?:\s*=\s*(?:"[^"]*"|'[^']*')|\s+[\w-]+\s*=\s*(?:"[^"]*"|'[^']*'))+)\s*\/?>/g;
+export function stripHiddenLines(text) {
+    let s = String(text == null ? '' : text);
+    if (!s.includes('=')) return s;
+    s = s.replace(/<([A-Za-z][\w-]*)((?:\s*=\s*(?:"[^"]*"|'[^']*')|\s+[\w-]+\s*=\s*(?:"[^"]*"|'[^']*'))+)\s*>([\s\S]*?)<\/\1\s*>/g, (all, tag) => (MARKUP_TAGS.has(tag.toLowerCase()) ? all : ''));
+    return s.replace(HIDDEN_LINE_RE, (all, tag) => (MARKUP_TAGS.has(tag.toLowerCase()) ? all : ''));
+}
 const LEGACY_PHONE_RE = /```[^\n]*\n\s*\[\[(?:PHONE|INTERNAL):[\s\S]*?(?:```|$)/gi;
 const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -20,7 +30,7 @@ function attrOf(attrs, key) {
  * Optionally strip or tag/scope <phone> blocks to a viewer (id, array/Set of ids, or 'public').
  */
 export function stripHiddenText(text, { stripPhone = false, phoneMode = 'keep', viewer = null, resolveId = null } = {}) {
-    let out = String(text == null ? '' : text).replace(THINK_RE, '').replace(NOTES_RE, '');
+    let out = stripHiddenLines(String(text == null ? '' : text).replace(THINK_RE, '').replace(NOTES_RE, ''));
     const mode = stripPhone ? 'strip' : phoneMode;
     if (mode === 'strip') {
         out = out.replace(PHONE_RE, ' ').replace(LEGACY_PHONE_RE, ' ');

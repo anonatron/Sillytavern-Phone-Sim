@@ -23,3 +23,18 @@ test('any tag and attribute names: the quoted values are read', () => {
     assert.deepEqual(readNoteMarks('<filter event="Sam privately knows the key is under the mat."/>'), {});
     assert.deepEqual(readNoteMarks('<span style="color: red">11:35</span><phone pov="Sam">x</phone>'), {});
 });
+import { chatHasHiddenLines, stripStyleMarks } from '../src/style.js';
+test('story POV lines and one-line hidden notes in their own format', () => {
+    const reply = '<pov="Sam Rivera" day="2" date="November 19, 2026" time="11:35">\nRain again.\n<narrative note="the key" context="Sam hid it; only Sam knows">\nMore rain.';
+    assert.deepEqual(readStyleMarks(reply).povs, ['Sam Rivera']);
+    assert.deepEqual(readStyleMarks(reply).notes, ['the key: Sam hid it; only Sam knows']);
+    assert.deepEqual(readNoteMarks(reply), { pov: 'Sam Rivera', day: 2, date: '2026-11-19', time: '11:35' });
+    const clean = stripHiddenText(reply);
+    assert.ok(!clean.includes('only Sam knows'));
+    assert.ok(clean.includes('<pov="Sam Rivera"'));
+    assert.ok(stripStyleMarks(reply).includes('<pov="Sam Rivera"'), 'a POV line is not turned into a visible divider');
+    assert.equal(chatHasHiddenLines(['plain prose']), false);
+    assert.equal(chatHasHiddenLines(['x', reply]), true);
+    assert.equal(stripHiddenText('a <offscreen who="Alex" doing="driving">b'), 'a b');
+    assert.equal(stripHiddenText('<span style="color:red">red</span>'), '<span style="color:red">red</span>');
+});

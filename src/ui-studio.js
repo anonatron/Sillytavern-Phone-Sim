@@ -566,6 +566,7 @@ export const SETTINGS_CATALOG = [
     // Style & Narrator
     ...Object.entries(STYLE_DIALS).map(([k, d]) => cat(`style.${k}`, `Style: ${d.label}`, 'settings', 'style', d.options.map(o => o[1]).join(', '), d.options.map(o => o[2]).join(' '))),
     cat('style.inject', 'Send style guide to narrator', 'settings', 'style', 'Inject compact narrative style guidance into the narrator prompt'),
+    cat('style.formats', 'POV line & hidden-note format', 'settings', 'style', 'Use the story prompt’s own POV/notes format, or give Phone Sim’s'),
     cat('style.strictPov', 'Strict POV firewall', 'settings', 'style', 'No head-hopping or off-POV leaks', 'Withholds other characters’ private texts, inner worlds, and narrator-only lore outside the active POV.'),
     cat('web.psychology', 'Psychology & beliefs mode', 'settings', 'style', 'Auto (follows style), Always on, or Off', 'Controls whether outer/inner persona and beliefs guide the narrator.'),
     cat('web.beliefs', 'Inject POV beliefs hint', 'settings', 'style', 'Include the active POV character’s beliefs and misunderstandings', 'Keeps mistaken beliefs alive when psychology is active. Small narrator prompt cost.'),

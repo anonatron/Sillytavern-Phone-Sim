@@ -16,7 +16,7 @@ import { ImageStore, chatKeyFor, folderFor } from './src/imagestore.js';
 import * as V from './src/vault.js';
 import { MediaLibrary, MEDIA_KINDS, SHAREABLE, SCHEMA_TYPES, schemaName } from './src/media.js';
 import { PhoneMemory, sanitizeJsonObject } from './src/memory.js';
-import { STYLE_DEFAULTS, psychologyOn, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, readNoteMarks, TIER_LABEL, TIER_SET, CONTEXT_PRESETS, SETTING_LABEL } from './src/style.js';
+import { STYLE_DEFAULTS, psychologyOn, styleOf, styleGuidance, styleTier, styleRecommended, stripStyleMarks, readStyleMarks, readNoteMarks, chatHasHiddenLines, POV_LINE_RULE, NOTE_LINE_RULE, TIER_LABEL, TIER_SET, CONTEXT_PRESETS, SETTING_LABEL } from './src/style.js';
 import { callPhoneAI as callPhoneAIRaw, parseJsonLoose, callVisionAI, visionStatus, testVision as testVisionRaw, redactSecrets } from './src/ai.js';
 import * as P from './src/prompts.js';
 import * as W from './src/watcher.js';
@@ -2273,18 +2273,30 @@ function styleBlock(view = null, lockedOverride = null) {
         const n = (ctx().chat || []).length; const notes = (m.narratorNotes || []).filter(x => x.mesId < n).slice(-3);
         if (notes.length) out.push('- Your own hidden narrative notes from earlier replies (never shown; no character knows them):\n' + notes.map(x => '    ' + x.text.replace(/\n+/g, ' ')).join('\n'));
     }
-    if (m) {
-        const ap = v.activePov || activePovNow(v.isImpersonate ? 'impersonate' : 'normal');
-        const cur = ap && m.cast[ap] ? nameOf(ap) : (ap || '');
-        const rotating = st.perspective === 'deep1st' || st.perspective === 'deep3rd';
-        if (rotating) {
-            const cand = (!m.povLocked && !v.isImpersonate) ? (scene().ranked || []).map(x => x.id).filter(id => id !== ap && m.cast[id] && (m.cast[id].kind || 'character') === 'character').slice(0, 3).map(nameOf) : [];
-            out.push(`- Current POV: ${cur || 'not set yet'}${m.povLocked && !v.isImpersonate ? ' (locked; stay in this POV)' : ''}.${cand.length ? ' If a natural beat comes for a switch, the characters with the most presence in this scene are: ' + cand.join(', ') + '.' : ''}`);
-        } else if (v.isLimited && cur) {
-            out.push(`- Current POV: ${cur}${m.povLocked && !v.isImpersonate ? ' (locked; stay in this POV)' : ''}.`);
-        }
-    }
+    // v4.63: hidden-line formats only when this story's own prompt sets none (style.formats: auto | phone | off)
+    const fm = s.style.formats || 'auto';
+    const chat = ctx().chat || [];
+    const giveFormats = fm === 'phone' || (fm === 'auto' && !chatHasHiddenLines(chat.slice(-12).filter(x => x && !x.is_system).map(x => x.mes)));
+    if (giveFormats && (st.perspective === 'deep1st' || st.perspective === 'deep3rd' || st.narrator === 'unreliable' || st.plot === 'epic')) out.push('- ' + POV_LINE_RULE);
+    if (giveFormats && st.narrator === 'unreliable') out.push('- ' + NOTE_LINE_RULE);
     return out.length ? '[Narrative style for this story:\n' + out.join('\n') + ']' : '';
+}
+/** v4.63: who narrates now (and who could take over at a natural beat), for the top of the narrative-direction block. */
+function povLead(view) {
+    const s = S(); const m = mem(); if (!m || !s.style.inject) return { text: '', candidates: [] };
+    const v = view || epistemicNow(); const st = styleOf(s);
+    const ap = v.activePov || activePovNow(v.isImpersonate ? 'impersonate' : 'normal');
+    const cur = ap && m.cast[ap] ? nameOf(ap) : (ap || '');
+    const rotating = st.perspective === 'deep1st' || st.perspective === 'deep3rd';
+    const lock = m.povLocked && !v.isImpersonate ? ' (locked; stay in this POV)' : '';
+    const lockLine = lock ? '- Stay in this POV (locked).' : '';
+    if (rotating) {
+        const cand = (!m.povLocked && !v.isImpersonate) ? (scene().ranked || []).map(x => x.id).filter(id => id !== ap && m.cast[id] && (m.cast[id].kind || 'character') === 'character').slice(0, 3) : [];
+        const candTxt = cand.length ? 'At a natural beat the POV may pass to: ' + cand.map(nameOf).join(', ') + '.' : '';
+        return { text: `- Current POV: ${cur || 'not set yet'}${lock}.${candTxt ? ' ' + candTxt : ''}`, lead: [lockLine, candTxt ? '- ' + candTxt : ''].filter(Boolean).join('\n'), candidates: cand };
+    }
+    if (v.isLimited && cur) return { text: `- Current POV: ${cur}${lock}.`, lead: lockLine, candidates: [] };
+    return { text: '', lead: '', candidates: [] };
 }
 export function styleInfo() { const s = S(); const st = styleOf(s); const tier = styleTier(st); const rec = styleRecommended(st); return { style: st, tier, tierLabel: TIER_LABEL[tier], changes: Object.entries(rec).filter(([k, v]) => getPath(s, k) !== v).map(([k, v]) => ({ path: k, label: SETTING_LABEL[k] || k, from: getPath(s, k), to: v })) }; }
 export function applyStyleRecommended() { const i = styleInfo(); i.changes.forEach(c => setPath(c.path, c.to)); saveSettings(); updateInjection(); return i.changes.length; }
@@ -2380,8 +2392,13 @@ export function updateInjection(opt = {}) {
         const body = s.story.queueStyle === 'woven' && state.woven.sig === sig && state.woven.text ? state.woven.text : compactHandoff(h.chosen, nameOf);
         add('now', 'handoff', HANDOFF_HEAD + '\n' + body + ']');
     }
-    const nh = NH.buildNarrativeInjection(m, s, { activePov: view.activePov, present: presentIds, personaId: personaIdNow(), mode, scrub: scrubNarrCreds });
+    const pl = povLead(view);
+    const nhOpts = { activePov: view.activePov, present: presentIds, personaId: personaIdNow(), mode, scrub: scrubNarrCreds };
+    let nh = NH.buildNarrativeInjection(m, s, nhOpts);
+    if (nh.text && (pl.lead || pl.candidates.length)) nh = NH.buildNarrativeInjection(m, s, Object.assign({}, nhOpts, { lead: pl.lead, switchTo: pl.candidates }));
+    if (nh.text && pl.text && !nh.povId) nh = Object.assign({}, nh, { text: nh.text.replace('[Narrative voice & POV:\n', '[Narrative voice & POV:\n' + pl.text + '\n') });
     if (nh.text) add(nh.tier, 'narrative', nh.text, false);
+    else if (pl.text) add('now', 'pov', '[Narrative voice & POV:\n' + pl.text + ']', false);
     const tStatic = tiers.static.join('\n'), tWorld = tiers.world.join('\n'), tNow = tiers.now.join('\n');
     const allText = [tStatic, tWorld, tNow].filter(Boolean).join('\n');
     const dNow = Math.max(0, numOr(s.narrator.depth, 1));
