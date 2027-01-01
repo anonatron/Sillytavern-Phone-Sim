@@ -311,7 +311,7 @@ export function characterEditorHtml(sel, api, charTab = 'identity', { idSuffix =
               : narrativeSectionHtml(cObj, m, api, { idSuffix, openMap, previewTab: narrPreviewTab })}
           <label>Who they are (private, used by the phone AI) <textarea class="text_pole" rows="2" data-f="bio">${esc(c.bio || '')}</textarea></label>
           <label>Public bio <small>(shown on contact cards, social profiles, and public feeds; blank = hidden)</small><textarea class="text_pole" rows="2" data-f="publicBio">${esc(c.publicBio || '')}</textarea></label>
-          ${isEntity ? '' : `<label>Look, for pictures (hair, eyes, build, usual clothes) <textarea class="text_pole" rows="2" data-f="look" placeholder="Blank = the phone AI fills it from the story when pictures are on">${esc(c.look || '')}</textarea></label>`}
+          ${isEntity ? '' : `<label>Look, for pictures (hair, eyes, build, usual clothes) <textarea class="text_pole" rows="2" data-f="look" placeholder="1girl/1boy, Name (Franchise), adult woman/man, 2 distinctive features, casual clothes… Blank = the phone AI fills it from the story when pictures are on">${esc(c.look || '')}</textarea></label>`}
           ${bunnyOn && !isEntity ? `<label>🐰 BunnyMo tags <small>(found in chat or lorebooks, or your own)</small><textarea class="text_pole" rows="2" data-f="tags" placeholder="<SPECIES:Human>, <DERE:Kuudere>, …">${esc(c.tags || '')}</textarea></label>` : ''}
           ${isEntity ? '' : secretSection(cObj, m)}`;
     } else if (tab === 'people') {

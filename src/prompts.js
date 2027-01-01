@@ -1,5 +1,8 @@
 // All prompt text in one place. {{placeholders}} are filled by fillTemplate().
 
+/** What a character's "look" (appearance for pictures) must contain: picture-prompt tags, comma-separated, this base first. */
+export const LOOK_SPEC = "picture-prompt tags, comma-separated, always starting with this base in this order: 1girl for a woman, 1boy for a man, 1other for anyone else; their name, with the canon franchise in brackets for a canon character (e.g. Alex Reed (Series Title)), or the name alone for an original character; adult woman, adult man or adult person; humanization if they are not human and the setting shows them in human form; 1-2 distinctive physical features; casual clothes when no scene calls for other clothing, or their signature accessories or casual style. Then add hair, eyes and build if the base has not covered them";
+
 /** Short direction injected into the MAIN narrative prompt (kept tiny on purpose). */
 export const PHONE_TIME_RULE = `[Phone tag format: one line per text as "Name (11:35): text". The time goes only in the brackets after the name; never put a time inside the text itself.]`;
 export const DEFAULT_NARRATOR_DIRECTION = `[Phone scenes: everyone in this story carries a smartphone. When characters who are apart need to talk, someone hides a conversation from people in the room, or a phone event (text, call, alert, post, news) would raise the stakes, write it as a phone tag inside your reply instead of describing the screen:
@@ -419,7 +422,7 @@ export function fillTemplate(tpl, vars) {
 
 /** Appended to EXPAND_SYSTEM only when picture generation is on. */
 export const EXPAND_IMAGE_RULE = `
-PICTURES ARE ON: photos you put in texts ([SOCIAL:id]) and "img" fields on social posts or news items become real generated pictures. Make each id a short descriptive slug of what is in the picture (e.g. [SOCIAL:alex-rooftop-selfie-night]), reuse an id to show the same photo again, and only add a picture when someone in the story would really send or post one. Cast entries may include "look": their appearance for pictures (hair, eyes, build, usual clothes), only from what the story says.`;
+PICTURES ARE ON: photos you put in texts ([SOCIAL:id]) and "img" fields on social posts or news items become real generated pictures. Make each id a short descriptive slug of what is in the picture (e.g. [SOCIAL:alex-rooftop-selfie-night]), reuse an id to show the same photo again, and only add a picture when someone in the story would really send or post one. Cast entries may include "look": their appearance for pictures, only from what the story says, as ${LOOK_SPEC}.`;
 
 export const IMAGE_SYSTEM = `You write prompts for an image generator that makes the pictures inside characters' phones in an interactive story (photos they send, social posts, news pictures, contact portraits, wallpapers).
 Rules:
@@ -450,7 +453,7 @@ export const PROFILE_FILL_SYSTEM = `You fill in ONE profile for an interactive s
 Reply with ONLY JSON:
 { "fields": { only the requested fields:
    "name": "", "handle": "chat username", "aliases": ["other names"], "kind": "character|npc|entity|mystery", "bio": "one line: who they are to the story",
-   "texting": "how they text: caps, punctuation, emoji/kaomoji habits (entities: house style)", "look": "appearance for pictures", "emoji": "one emoji",
+   "texting": "how they text: caps, punctuation, emoji/kaomoji habits (entities: house style)", "look": "${LOOK_SPEC}", "emoji": "one emoji",
    "rel": { "other id": "what that person is TO this person, from this person's side: close|friend|family|parent|child|partner|crush|ex|work|rival|teacher|student|mentor|boss|employee|enemy" }, "num": { "other id": true }, (true = they have that person's phone number; false = they know them but cannot text or call them)
    "nick": { "other id": "how they saved that person in their phone (only people they have the number of)" },
    "networks": [ { "id": "network id (reuse existing ids)", "name": "", "type": "family|friends|guild|team|school|company|agency|club|fandom|neighbourhood|online|other", "role": "their role in it" } ],
@@ -581,7 +584,7 @@ export const WATCHER_SYSTEM = `You keep the cast records of an interactive story
 - rel: what A now is TO B (one or two words, e.g. "friend", "ex", "rival", "mentor"; if A is B's teacher, type is "teacher"). Add typeBA only when B's side is not the plain reverse.
 - num: A got (value "yes") or lost (value "no") B's phone number.
 - nick: what A saved B as in their phone, or a new pet name A uses for B.
-- detail: a profile fact that changed for A. field is one of bio (who they are: job, role, situation), texting (how they text), look (appearance), aliases (a new name), kind (character, npc, entity or mystery), emoji. For bio, texting and look give the whole updated text, keeping what is still true.
+- detail: a profile fact that changed for A. field is one of bio (who they are: job, role, situation), texting (how they text), look (appearance), aliases (a new name), kind (character, npc, entity or mystery), emoji. For bio, texting and look give the whole updated text, keeping what is still true; a look is ${LOOK_SPEC}.
 - network: A joined or left a network from the NETWORKS list (net = its id, value "join" or "leave").
 - person: a new named person who matters and is not on the sheet (value = name, bio = one line, npc = true unless they are central).
 - feel: how A's feelings toward B moved, as small changes: "trust", "warmth", "tension", each a number from -15 to 15 (leave out what did not move). Only for a real moment between them on screen.
